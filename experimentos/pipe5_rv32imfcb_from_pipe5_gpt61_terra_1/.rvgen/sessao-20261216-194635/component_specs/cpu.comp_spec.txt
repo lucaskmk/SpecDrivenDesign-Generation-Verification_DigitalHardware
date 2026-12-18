@@ -1,0 +1,218 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end entity cpu;
+```
+
+## Responsibility
+Own PC and IF/ID, ID/EX, EX/MEM and MEM/WB registers. Fetch four bytes from the halfword-aligned PC, decompress combinationally, and carry original instruction bits, instruction PC, sequential PC, validity, typed operands, controls and exception metadata. Resolve decode, FS/rm legality and memory alignment exceptions in EX before any faulting store reaches MEM; flush younger instructions while allowing older MEM stores and WB writes to complete. Preserve original compressed bits for illegal-instruction mtval. Serialize each CSR instruction and MRET by draining all older stages including MEM/WB before execution and preventing younger instructions from passing until it completes. Commit FP results and accrued flags only for valid retired instructions; count retirement once. Launch iterative units only for valid nontrapping EX instructions and consume each result once. Drive unmasked external memory addresses and gate data_write asynchronously with reset, validity, store qualification and absence of a fault.
+
+## Timing
+
+- `cpu` is a five-stage `IF / ID / EX / MEM / WB` pipeline with registered `IF/ID`, `ID/EX`, `EX/MEM`, and `MEM/WB` boundaries. State advances on rising edges, except for asynchronous reset; falling edges do not advance architectural state.
+- `instr_addr` continuously exposes the halfword-aligned IF PC. `instr_data` asynchronously supplies the four consecutive little-endian bytes beginning at that address. On an unstalled edge, IF/ID captures the instruction and its PC; sequential PC advances by 2 or 4 according to the original instruction length.
+- Decompression is combinational. Carry the original bits, expanded instruction, length, instruction PC, sequential PC, validity, typed operands and destinations, controls, and exception metadata with the appropriate pipeline entry.
+- ID reads the integer and FP register files and applies WB-to-ID bypass. EX uses forwarded operands, resolves control flow and detects decode, FP enable, rounding-mode, and memory-alignment exceptions before a faulting store can reach MEM.
+- EX/MEM registers the selected result, forwarded store data, destination, memory controls, and validity. MEM drives the data bus from EX/MEM; asynchronous loads are formatted and captured in MEM/WB. An external memory commits a qualified store on a rising edge.
+- WB commits a valid result on a rising edge, ignoring integer writes to x0 but not FP writes to f0. A valid instruction retires exactly once. MEM and WB continue to drain while younger stages wait; an older MEM store and older WB retirement may complete on the same edge as a younger EX trap.
+- Integer DIV/DIVU/REM/REMU and FP FDIV.S/FSQRT.S use their iterative units. From launch until completion, hold PC, IF/ID, and ID/EX and insert EX/MEM bubbles. Launch only when the appropriate unit is ready and the EX instruction is valid, undiscarded, and nontrapping. Consume each completed result and its flags exactly once.
+- The integer divider completes 1–64 rising edges after acceptance; its result and `done` remain valid through the following consuming edge. The FP unit completes 1–256 edges after acceptance and holds result and flags until explicitly consumed. Neither accepts another request on its consuming edge.
+- Integer multiplication is combinational in `integer_alu`. FP add, subtract, multiply, and fused operations use the combinational `fp_arithmetic` dependency.
+- Each CSR instruction and MRET is serialized: drain **all** older stages, including MEM/WB, before executing it, and prevent younger instructions from passing it until it completes. ECALL and EBREAK must also be ordered sufficiently for precise traps.
+- Pipeline fill, stalls, redirects, and serialization preclude a one-instruction-per-edge guarantee. Inputs must be stable around relevant rising edges, and asynchronous paths must be allowed to settle.
+
+## Reset
+
+- `rst` is asynchronous and active high. While asserted, without waiting for a clock edge:
+  - PC and `instr_addr` are zero; all x0–x31 and f0–f31 read zero.
+  - All pipeline registers are invalid bubbles with register-write, memory-read, and memory-write controls clear.
+  - Integer and FP iterative units are idle, with `busy=0` and `done=0`; pending work and results are canceled.
+  - `mstatus=0x00003800`: MPP=`11`, FS=`01`, MIE=`0`, MPIE=`0`. `fcsr`, `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle`, and `minstret` are zero.
+  - `data_write=0` asynchronously, including between clock edges.
+- Reset overrides every write, store, trap, retirement, request, and result consumption, including on a coincident rising edge. A canceled iterative transaction must not later complete.
+- Deassertion alone does not advance execution or write state. Fetch resumes from zero on the next rising edge. Before the first reset, state other than hardwired x0 is unspecified.
+
+## Behavior
+
+- `cpu` **shall instantiate exactly one each** of `register_file`, `integer_alu`, `iterative_divider`, `load_formatter`, `compressed_decoder`, `fp_register_file`, `instruction_decoder`, `forwarding_unit`, `hazard_control`, `execute_control`, `fp_arithmetic`, `fp_div_sqrt`, `fp_misc`, and `csr_unit`. It shall not reimplement their behavior.
+- Connect dependencies according to their contracts. Their private operation encodings need not coincide: adapt selectors explicitly. Supply the integer divider with the instruction’s `funct3`, and the load formatter with decoded width and unsigned-load controls.
+- The fixed entity has no generics and contains no ROM or RAM. The environment supplies asynchronous instruction and data memory. The ISA is fixed to RV32IMFCB, Zicond, Zicsr, and minimal M-mode; asynchronous interrupts, S/U modes, PMP, and D are not required.
+- Instruction fields are `opcode=instr[6:0]`, `rd=instr[11:7]`, `funct3=instr[14:12]`, `rs1=instr[19:15]`, `rs2=instr[24:20]`, and `funct7=instr[31:25]`. Canonical immediates are:
+  - `I=sext(instr[31:20])`; `S=sext(instr[31:25] || instr[11:7])`.
+  - `B=sext(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`.
+  - `U=instr[31:12] || 12'b0`; `J=sext(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`.
+- If `instr_data[1:0] != 11`, use the low 16 bits as a compressed instruction and sequential PC `pc+2`; otherwise pass the full 32 bits through and use `pc+4`. Preserve the original compressed halfword independently of its expansion, including when the decompressor marks it illegal.
+- The integer bank has two read ports and hardwired x0. The FP bank has three read ports and writable f0. Carry source and destination **bank as well as index**: FP comparisons, float-to-integer conversions, FMV.X.W, and FCLASS write x; integer-to-float conversions and FMV.W.X read x and write f.
+- Independently bypass a valid WB result to each matching ID source. For each EX source, select a matching valid EX/MEM non-load result before a matching valid MEM/WB result, then the captured operand. Match both bank and index; never forward integer x0, but forward f0 normally. Forward to arithmetic, branches, JALR, memory bases, store data, iterative units, and all three FMA operands.
+- A valid ID/EX load followed by a valid IF/ID instruction using its typed destination causes a one-cycle load-use stall: hold PC and IF/ID and inject an ID/EX bubble. This applies to integer loads with nonzero `rd` and FP loads including `fd=f0`, including FMA source 3 and FP store data. Unused fields and cross-bank index matches are not dependencies.
+- Apply control in this order:
+  1. asynchronous reset;
+  2. accepted valid EX trap: redirect to `mtvec[31:2] || 00`, discard the faulting instruction and younger work;
+  3. unfinished valid EX multicycle operation: hold PC, IF/ID, ID/EX and bubble EX/MEM;
+  4. valid EX redirect, including MRET: redirect and flush younger work while preserving the redirecting instruction’s applicable effects;
+  5. serialization or load-use hold: hold PC and IF/ID, bubble ID/EX while older work drains;
+  6. normal advance.
+- `data_addr`, `data_width`, and `data_write_data` come from EX/MEM. Addresses are effective byte addresses, unmasked and modulo 2³². Reads return the asynchronous little-endian word at `data_addr & 0xFFFFFFFC`; select the addressed lane and extend byte or halfword loads. FP word loads pass all bits unchanged.
+- Width is `00` byte, `01` halfword, `10` word. Store data is the complete, unshifted forwarded 32-bit source; memory uses its low 8, 16, or 32 bits. Assert `data_write` only for a valid, nonfaulting EX/MEM store outside reset. Do **not** suppress an older valid MEM store merely because a younger EX instruction traps.
+- Commit FP results and OR per-instruction `NV,DZ,OF,UF,NX` flags into `fflags` only for valid retired instructions. A fault, bubble, or flush cannot write a register, memory, CSR, or flags, start an iterative unit, or increment `minstret`. A valid older retirement may coincide with a younger trap.
+- Binary input behavior is specified. Other `std_logic` values are unspecified. Bus values other than `data_write` are unspecified when their memory meaning does not apply.
+
+## Operations
+
+All named instructions in the RV32I, M, F, Zca/Zcf, Zba/Zbb/Zbs, Zicond, Zicsr, and M-mode references are required. The selectors below are **instruction fields**, not dependency-private selectors. Arithmetic and addresses wrap modulo 2³²; Boolean results are 0 or 1.
+
+**Integer control and memory**
+
+| Opcode | Selector | Operation |
+|---|---|---|
+| `37`, `17` | — | LUI, AUIPC: write `U`, `pc+U` |
+| `6F` | — | JAL: write sequential PC; redirect to `pc+J` |
+| `67` | `funct3=0` | JALR: write sequential PC; redirect to `(rs1+I) & 0xFFFFFFFE` |
+| `63` | `funct3=0/1/4/5/6/7` | BEQ/BNE/BLT/BGE/BLTU/BGEU; taken target `pc+B` |
+| `03` | `funct3=0/1/2/4/5` | LB/LH/LW/LBU/LHU |
+| `23` | `funct3=0/1/2` | SB/SH/SW |
+| `0F` | `funct3=0` | FENCE, including FENCE.TSO and nonzero `fm`, `rs1`, or `rd`: NOP |
+
+Signed branches use two’s-complement ordering; unsigned branches use unsigned ordering. Loads use `rs1+I`, stores `rs1+S`. Byte offsets 0–3 select successive bytes; aligned halfword offsets 0 and 2 select the low and high halves.
+
+**Integer OP, opcode `33`**
+
+| `funct7` | `funct3` | Operation |
+|---|---|---|
+| `00` | `0/1/2/3/4/5/6/7` | ADD/SLL/SLT/SLTU/XOR/SRL/OR/AND |
+| `20` | `0/4/5/6/7` | SUB/XNOR/SRA/ORN/ANDN |
+| `01` | `0/1/2/3/4/5/6/7` | MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU |
+| `10` | `2/4/6` | SH1ADD/SH2ADD/SH3ADD: `(rs1 << 1/2/3)+rs2` |
+| `05` | `4/5/6/7` | MIN/MINU/MAX/MAXU |
+| `04` | `4`, `rs2=0` | ZEXT.H |
+| `30` | `1/5` | ROL/ROR |
+| `24` | `1/5` | BCLR/BEXT |
+| `34`, `14` | `1` | BINV, BSET |
+| `07` | `5/7` | CZERO.EQZ/CZERO.NEZ: zero when rs2 is respectively zero/nonzero, else rs1 |
+
+MUL returns the low product; MULH, MULHSU, MULHU return the high half of signed×signed, signed×unsigned, unsigned×unsigned products respectively. Division truncates toward zero; signed remainder has the dividend’s sign.
+
+**Integer OP-IMM, opcode `13`**
+
+| `funct3` | `funct7` / `instr[24:20]` | Operation |
+|---|---|---|
+| `0/2/3/4/6/7` | any | ADDI/SLTI/SLTIU/XORI/ORI/ANDI using full sign-extended I |
+| `1` | `00` / shamt | SLLI |
+| `5` | `00` or `20` / shamt | SRLI or SRAI |
+| `1` | `30` / `00/01/02/04/05` | CLZ/CTZ/CPOP/SEXT.B/SEXT.H |
+| `5` | `30` / shamt | RORI |
+| `5` | `14/07` | ORC.B |
+| `5` | `34/18` | REV8, RV32 immediate `0x698` |
+| `1` | `24/34/14` / shamt | BCLRI/BINVI/BSETI |
+| `5` | `24` / shamt | BEXTI |
+
+Shifts, rotates, and bit indices use the low five amount bits. BEXT/BEXTI zero all result bits except bit 0. ORC.B independently produces `FF` for each nonzero input byte and `00` otherwise.
+
+**Compressed instructions**
+
+Prime fields map to registers 8–15 by prefixing `01`; FP prime fields select f8–f15. `ci` is the original low halfword. Signed immediates are sign-extended.
+
+| Quadrant `ci[1:0]` | `ci[15:13]` | Operation and immediate |
+|---|---|---|
+| `00` | `000` | C.ADDI4SPN: `ADDI rd',x2,imm`; `imm[9:6]=ci[10:7]`, `[5:4]=ci[12:11]`, `[3]=ci[5]`, `[2]=ci[6]`; zero is illegal |
+| `00` | `010/011/110/111` | C.LW/C.FLW/C.SW/C.FSW; `rs1'=ci[9:7]`, data register `ci[4:2]`; offset `[6]=ci[5]`, `[5:3]=ci[12:10]`, `[2]=ci[6]` |
+| `01` | `000` | C.ADDI/C.NOP: `rd=ci[11:7]`, immediate `sext(ci[12] || ci[6:2])` |
+| `01` | `001/101` | C.JAL/C.J; signed jump immediate below |
+| `01` | `010` | C.LI: `ADDI rd,x0,sext(ci[12] || ci[6:2])` |
+| `01` | `011` | C.ADDI16SP if `rd=x2`, otherwise C.LUI; rules below |
+| `01` | `100` | C.SRLI/C.SRAI/C.ANDI/C.SUB/C.XOR/C.OR/C.AND; selectors below |
+| `01` | `110/111` | C.BEQZ/C.BNEZ, comparing `rs1'=ci[9:7]` with x0; branch immediate below |
+| `10` | `000` | C.SLLI, `rd=ci[11:7]`, shamt `ci[6:2]`; `ci[12]=1` illegal |
+| `10` | `010/011` | C.LWSP/C.FLWSP; `rd=ci[11:7]`, offset `[7:6]=ci[3:2]`, `[5]=ci[12]`, `[4:2]=ci[6:4]`; LWSP x0 illegal, FLWSP f0 legal |
+| `10` | `100` | C.JR/C.MV/C.EBREAK/C.JALR/C.ADD; selectors below |
+| `10` | `110/111` | C.SWSP/C.FSWSP; source `ci[6:2]`, offset `[7:6]=ci[8:7]`, `[5:2]=ci[12:9]` |
+
+All unspecified low offset bits are zero. Other compressed quadrants/selectors not listed are illegal.
+
+- Jump immediate: `[11]=ci[12]`, `[10]=ci[8]`, `[9:8]=ci[10:9]`, `[7]=ci[6]`, `[6]=ci[7]`, `[5]=ci[2]`, `[4]=ci[11]`, `[3:1]=ci[5:3]`, `[0]=0`.
+- Branch immediate: `[8]=ci[12]`, `[7:6]=ci[6:5]`, `[5]=ci[2]`, `[4:3]=ci[11:10]`, `[2:1]=ci[4:3]`, `[0]=0`.
+- C.ADDI16SP immediate: `[9]=ci[12]`, `[8:7]=ci[4:3]`, `[6]=ci[5]`, `[5]=ci[2]`, `[4]=ci[6]`, `[3:0]=0`; zero is illegal. C.LUI sign-extends `ci[12] || ci[6:2]` then shifts left 12; zero immediate is illegal.
+- In quadrant 1 arithmetic, `ci[11:10]=00/01/10` selects SRLI/SRAI/ANDI. Shifts require `ci[12]=0`. With `ci[11:10]=11` and `ci[12]=0`, `ci[6:5]=00/01/10/11` selects SUB/XOR/OR/AND; `ci[12]=1` is illegal.
+- In quadrant 2 register transfers, let `r=ci[11:7]`, `s=ci[6:2]`. With `ci[12]=0`, `s=0,r!=0` is JR, `s=0,r=0` is illegal, and `s!=0` is MV. With `ci[12]=1`, `s=0,r=0` is EBREAK (`0x9002`), `s=0,r!=0` is JALR, and `s!=0` is ADD.
+- Architectural HINTs execute as NOPs, not traps: include C.NOP with nonzero immediate; C.ADDI with `rd=x0` or zero immediate; C.LI/C.LUI/C.SLLI/C.MV/C.ADD with `rd=x0`; and zero-shift C.SRLI/C.SRAI/C.SLLI when `ci[12]=0`. Reserved encodings remain illegal; in particular zero-immediate C.LUI and C.ADDI16SP are illegal.
+
+**RV32F**
+
+| Encoding | Operations |
+|---|---|
+| `07`, `funct3=2` | FLW: integer base, FP destination |
+| `27`, `funct3=2` | FSW: integer base, FP store source |
+| `43/47/4B/4F`, `fmt=instr[26:25]=00` | FMADD.S/FMSUB.S/FNMSUB.S/FNMADD.S, with FP `rs1`, `rs2`, `rs3=instr[31:27]` |
+| `53`, `funct7=00/04/08/0C` | FADD.S/FSUB.S/FMUL.S/FDIV.S |
+| `53`, `funct7=2C`, `rs2=0` | FSQRT.S |
+| `53`, `funct7=10`, `funct3=0/1/2` | FSGNJ.S/FSGNJN.S/FSGNJX.S |
+| `53`, `funct7=14`, `funct3=0/1` | FMIN.S/FMAX.S |
+| `53`, `funct7=50`, `funct3=2/1/0` | FEQ.S/FLT.S/FLE.S, integer destination |
+| `53`, `funct7=60`, `rs2=0/1` | FCVT.W.S/FCVT.WU.S, integer destination |
+| `53`, `funct7=68`, `rs2=0/1` | FCVT.S.W/FCVT.S.WU, integer source |
+| `53`, `funct7=70`, `rs2=0`, `funct3=0/1` | FMV.X.W/FCLASS.S, integer destination |
+| `53`, `funct7=78`, `rs2=0`, `funct3=0` | FMV.W.X, FP destination |
+
+Fused expressions are respectively `a*b+c`, `a*b-c`, `-(a*b)+c`, and `-(a*b)-c`, with one final rounding. Rounding-using operations accept `rm=000/001/010/011/100` for RNE/RTZ/RDN/RUP/RMM; `111` selects `frm`. Static `101/110`, or dynamic `frm=101/110/111`, trap as illegal. Other FP selectors must not be interpreted as rounding modes.
+
+Use exact binary32 semantics with guard/round/sticky information, subnormals, canonical arithmetic NaN `0x7FC00000`, and tininess after rounding. `FSGNJ*`, FMV, FCLASS, FLW, and FSW neither alter flags nor canonicalize payloads. FCLASS bits 0–9 represent `-inf, -normal, -subnormal, -zero, +zero, +subnormal, +normal, +inf, sNaN, qNaN`.
+
+**CSR and system**
+
+Opcode `73` uses `instr[31:20]` as CSR address and `funct3=1/2/3/5/6/7` for CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI. Immediate forms use zero-extended `instr[19:15]`. Return the old CSR value to `rd`; use the pre-write source even when `rd=rs1`. CSRRW/CSRRWI always write and suppress the read when `rd=x0`; set/clear forms suppress writing only when the **encoded** source index or zimm is zero.
+
+| CSR address | Meaning |
+|---|---|
+| `001/002/003` | `fflags`, `frm`, `fcsr`; aliases of `fcsr[4:0]`, `[7:5]`, `[7:0]` |
+| `300/301/305` | `mstatus`, `misa`, `mtvec` |
+| `340/341/342/343` | `mscratch`, `mepc`, `mcause`, `mtval` |
+| `B00/B80`, `B02/B82` | writable `mcycle/mcycleh`, `minstret/minstreth` |
+| `C00/C80`, `C02/C82` | read-only cycle and instret aliases |
+| `F14` | read-only `mhartid=0` |
+
+`mstatus` exposes writable MIE bit 3, MPIE bit 7, FS bits 14:13, and fixed MPP=`11`; other bits read zero. `misa=0x40001126`; legal writes may be ignored. `mtvec` retains its bits, but synchronous trap target is its base with low two bits cleared. `mepc` clears bit 0 and preserves bit 1. Counters are 64-bit; `mcycle` increments each non-reset rising edge and `minstret` once per valid retirement. An explicit write to either counter half suppresses that counter’s whole increment on that edge.
+
+Exact system words are ECALL=`0x00000073`, EBREAK=`0x00100073`, MRET=`0x30200073`. ECALL traps with cause 11; EBREAK and C.EBREAK with cause 3. MRET redirects to `mepc`, restores MIE from MPIE, sets MPIE, and keeps MPP=`11`.
+
+## Edge cases
+
+- DIV/DIVU by zero return `0xFFFFFFFF`; REM/REMU return the dividend. Signed `0x80000000 / 0xFFFFFFFF` returns `0x80000000`, with remainder zero. Division to x0 still executes its transaction; back-to-back requests each complete once.
+- A load to x0 still performs its aligned access but creates no x0 dependency. A load to f0 writes f0 and creates normal FP dependencies.
+- JALR clears bit 0 **after** addition and preserves bit 1. Compressed JAL/JALR link with `pc+2`; uncompressed jumps link with `pc+4`, including at a PC ending in binary `10`. A 32-bit instruction at PC 2 advances to PC 6.
+- `JAL x0,0` and `C.J 0` are architectural halt loops. Speculative IF addresses may change, but wrong-path stores and other effects must not commit.
+- CLZ/CTZ of zero are 32; CPOP ranges from 0 to 32. Shifts or rotations by zero return the source. Signed and unsigned comparisons and extrema must remain distinct.
+- FP `-0` compares equal to `+0`; FMIN orders `-0` below `+0`. For FMIN/FMAX one NaN returns the numeric operand, two NaNs return canonical NaN, and only sNaN sets NV. FEQ sets NV only for sNaN; FLT/FLE set NV for any NaN. Comparisons with NaN return zero.
+- Invalid float-to-integer conversion sets NV, not OF or NX: saturate below range to signed minimum or unsigned zero, above range or NaN to signed maximum or unsigned maximum. Determine representability after rounding. FMA `0 × infinity + qNaN` returns canonical NaN and sets NV.
+- With FS=`00`, every FP instruction and access to `fflags`, `frm`, or `fcsr` traps as illegal. With FS enabled, a retired FP-register modification or effective FP-CSR write makes FS Dirty (`11`); accrued nonzero FP flags also make it Dirty. Raw stores and non-flag-producing operations do not invent flags.
+- Unsupported or reserved instruction encodings, nonexistent CSRs, and effective writes to read-only CSRs trap with cause 2. A suppressed CSRRS/CSRRC write to a recognized read-only CSR is legal; a nonzero encoded rs1 holding zero is still an effective write.
+- Halfword accesses require address bit 0 clear; word accesses, including FLW/FSW and compressed forms, require bits 1:0 clear. Misaligned loads trap with cause 4 and stores with cause 6; `mtval` is the unmasked effective address. Byte accesses are always aligned.
+- On a synchronous trap, record the faulting PC in `mepc`, cause in `mcause`, and auxiliary value in `mtval`; set MPIE to prior MIE, clear MIE, keep MPP=`11`, and redirect to the `mtvec` base. Illegal-instruction `mtval` uses the original instruction bits: zero-extend the original 16-bit compressed encoding, not its expansion; use the original word for a 32-bit instruction. ECALL uses zero; EBREAK may use zero or its PC.
+- Trap suppression is age-sensitive: the faulting instruction and all younger instructions have no effects, but an older MEM store and older WB register/FP/flag retirement remain valid. Do not globally gate `data_write` merely because EX traps.
+- Full-width combinational division or remainder is prohibited for integer and FP iterative operations. Use only `ieee.std_logic_1164` and `ieee.numeric_std`; no `float_pkg` or `real`.
+
+## Test strategy
+
+Use GHDL and Cocotb with binary inputs, stable around active edges and allowed to settle. Supply four ROM bytes starting at `instr_addr`, supply the aligned RAM word at `data_addr & 0xFFFFFFFC`, and commit qualified stores at rising edges using the low source bits and indicated width. Compare architectural state and signatures against an independent ISA oracle; observe register values through stores. Account for pipeline latency and record deterministic random seeds.
+
+1. **Reset and timing:** Assert reset between edges during normal execution, a pending store, each iterative computation, and result availability. Check immediate PC and write-enable behavior, canceled transactions, reset priority at a store edge, cleared integer/FP state and CSRs, no falling-edge advancement, and restart from zero.
+2. **Decode and arithmetic:** Execute every listed legal instruction and representative reserved selectors. Cover immediate boundaries, wraparound, signed/unsigned comparisons, multiplication high halves, B/Zicond boundaries, shifts 0 and 31, CLZ/CTZ zero, CPOP, byte operations, and division special cases. Use distinguishable operands and independent expected results.
+3. **Fetch and compressed integration:** Exercise every compressed family, prime-register boundaries, stack offsets, sign-extended and shuffled immediates, mixed 16/32-bit streams, 32-bit fetch at PC 2, both compressed link forms, bit-1-preserving targets, and both halt loops. Check HINTs and FENCE variants do not trap or modify state; check reserved compressed encodings trap with their original halfword in `mtval`.
+4. **Typed forwarding and hazards:** Exercise WB-to-ID and both EX forwarding stages for every used source, priority with competing producers, cross-bank equal indices, x0 versus f0, load-to-store base/data, FLW-to-f0 followed by each FMA operand and FP stores, and compressed FP accesses. Verify one-cycle load-use holds and that older stores and writes drain once during stalls.
+5. **Iterative integration:** Test all integer division forms and FP divide/square-root with forwarded operands, back-to-back operations, special values, reset, and wrong-path instructions. Check the respective completion bounds, launch-cycle holds, stable completion, one consumption and retirement per request, no launch on illegal FS/rm or flushed work, and no prohibited full-width combinational division/remainder in source or synthesis.
+6. **FP datapaths and flags:** Compare all FP operations and all five rounding modes against an exact independent binary32 oracle. Include ties, cancellation distinguishing fused from separately rounded arithmetic, subnormal inputs and outputs, tininess after rounding, overflow directions, signed zeros, infinities, qNaN/sNaN, conversion saturation, raw payload preservation, and exact `NV/DZ/OF/UF/NX`. Test static and dynamic rounding and invalid modes.
+7. **CSR ordering and traps:** Test all six CSR forms, encoded-zero versus zero-valued register sources, `rd=rs1`, read-only and nonexistent addresses, aliases, masks, counter writes and rollover, FS transitions, and `mepc[1]`. Place flag-clearing CSR, FP operation, and flag-reading CSR adjacently; verify full drain through MEM/WB and blocking of younger work. Test ECALL, EBREAK/C.EBREAK, MRET, illegal FP/CSR/instruction, and misaligned integer and FP accesses.
+8. **Precise side effects and priority:** Put distinct older MEM stores and WB writes ahead of each EX trap and distinct wrong-path stores, FP operations, and iterative operations behind it. Verify older effects complete, faulting and younger effects do not, and `minstret` counts exactly valid retirements. At the `hazard_control` interface separately test simultaneous trap, multicycle wait, redirect, serialization, and load-use indications against its priority table.
+9. **Whole programs and structure:** Run applicable official `spec-riscv-test`, ACT4 programs, and CoreMark through the external memory interface; compare signatures and detect `tohost` or halt loops. Check that all fourteen named dependencies are instantiated exactly once, that their behavior is not duplicated in `cpu`, and that no internal ROM or RAM replaces the external interface.

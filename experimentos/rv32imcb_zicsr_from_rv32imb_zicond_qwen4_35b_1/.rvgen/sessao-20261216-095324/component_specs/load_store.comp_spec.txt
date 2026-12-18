@@ -1,0 +1,139 @@
+# Component semantic contract: load_store
+
+## Public interface
+```vhdl
+entity load_store is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        imm_i : in std_logic_vector(31 downto 0);
+        imm_s : in std_logic_vector(31 downto 0);
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_store;
+```
+
+## Responsibility
+Data-access unit. Computes the effective address in bytes without masking the low bits: rs1 + imm_i for loads and rs1 + imm_s for stores, driven onto data_addr. For loads it selects the field from the 32-bit data_read_data word using data_addr(1:0) - byte offsets 00/01/10/11 select bits 7:0/15:8/23:16/31:24, halfword offset 00 uses bits 15:0 and offset 10 uses bits 31:16 - and applies sign extension for LB/LH (resize(signed(...))) or zero extension for LBU/LHU and LW. For stores it asserts mem_write, sets data_width to "00"/"01"/"10" and passes rs2 through data_write_data. For every non-store instruction data_write is '0'.
+
+## Timing
+
+Purely combinational. The component has no clock, no enable, and no state. At every simulation time each output is a function of the current input values only. After any input change, the outputs settle to the values defined by this contract (zero-delay combinational propagation). There is no pipeline, no registered output, and no dependence on previous inputs or on any earlier value of the same inputs.
+
+Because the component is combinational, its outputs are already stable at the rising clock edge at which the parent captures them: a STORE instruction presents `data_write = '1'`, the correct `data_width`, and the full `rs2_data` for the whole cycle in which it is decoded, and every non-store instruction presents `data_write = '0'` for its whole cycle. There is no cycle in which a store write is asserted late, early, or split across edges.
+
+## Reset
+
+None. The component has no reset port and holds no state. Its outputs are fully determined by its inputs at all times, including before, during, and after any reset asserted elsewhere in the system.
+
+Consequences that are part of this contract:
+
+- Reset produces no transient, no default, and no forced value on any output of this component. There is no state to clear, so there is nothing for reset to initialize.
+- During reset the outputs follow the inputs exactly as they do in normal operation. In particular, `data_write` is `'1'` if and only if the `opcode` input currently equals `"0100011"`; the component does not suppress the write control because reset is asserted somewhere else in the system. Any requirement that the bus stay quiet during reset is a property of the parent's stimulus, not of this component.
+- Reset does not change the address arithmetic, the field selection, or the extension rules. Those are pure functions of the current inputs.
+
+## Behavior
+
+The component is the data-access unit. It forms a 32-bit byte effective address and, for loads, extracts and extends the requested field from the 32-bit memory word; for stores, it drives the write controls and the write data.
+
+- **Effective address.** `data_addr = rs1_data + imm_i` (modulo 2^32) when `opcode = LOAD`; `data_addr = rs1_data + imm_s` (modulo 2^32) when `opcode = STORE`. Both classes use the **same** arithmetic: unsigned 32-bit modular addition, carry-out discarded, no saturation, no trap. The earlier wording "modulo 32" for the store path was a typo and is corrected here: it is modulo 2^32, identical to the load path. The selection of `imm_i` versus `imm_s` depends on `opcode` alone, never on `funct3`. The low two bits of `data_addr` are **not** masked; the full 32-bit sum is driven. For any other opcode, `data_addr` is unspecified.
+- **Selector derivation and encoding scope.** `load_store` has no generated dependencies, so no private selector encoding is shared with, or adapted between, other components. The parent derives `opcode` and `funct3` directly from the instruction word (`opcode = instr[6:0]`, `funct3 = instr[14:12]`) and drives them onto this component's inputs; the only encodings this component recognizes are the architectural RV32I values `"0000011"` (LOAD) and `"0100011"` (STORE). The parent's adaptation on the output side is a straight pass-through: `data_addr`, `data_write`, `data_width`, and `data_write_data` are forwarded to the CPU public ports without re-encoding, so the `data_width` values `"00"`/`"01"`/`"10"` produced here are exactly the values seen on the public port.
+- **Write control.** `data_write = '1'` if and only if `opcode = STORE`. For every non-store instruction — including all loads — `data_write = '0'`.
+- **Store width and data.** For `opcode = STORE`, `data_width` encodes the access size per `funct3` (see Operations) and `data_write_data = rs2_data` (all 32 bits, untruncated). For non-stores, `data_width` and `data_write_data` are unspecified.
+- **Load result.** For `opcode = LOAD`, `load_data` is the field of `data_read_data` selected by `funct3` and `data_addr(1:0)`, **then extended** according to `funct3` (see Operations). The selected field is an internal intermediate; it is not an output and must not be treated as one. The only observable load value is the post-extension `load_data`. `LW` is the identity transformation: it performs no extension of any kind, because the field is already the full 32-bit word. For non-loads, `load_data` is unspecified.
+
+Addition is unsigned 32-bit modular addition; the carry-out is discarded. `imm_i` and `imm_s` arrive already sign-extended to 32 bits by their producer; the component adds their full 32-bit patterns to `rs1_data` and does not re-extend, truncate, or sign-convert them.
+
+## Operations
+
+Encoded selectors and the exact transformations.
+
+**Opcode selectors**
+
+| opcode | Class | Effect |
+|---|---|---|
+| `"0000011"` (0x03) | LOAD | address from `imm_i`; `load_data` defined; `data_write = '0'` |
+| `"0100011"` (0x23) | STORE | address from `imm_s`; `data_write = '1'`; width/data defined |
+| any other | non-memory | `data_write = '0'`; `data_addr`, `data_width`, `data_write_data`, `load_data` unspecified |
+
+These two opcode values are the architectural RV32I encodings presented on the public `opcode` input by the parent decoder. They are not a shared private encoding with any dependency (this component has none), and no other entity is required to use the same numeric values for its own internal selectors.
+
+**Load operations** (`opcode = LOAD`), selected by `funct3`. The "selected field" column is an internal intermediate; the `load_data` column is the observable, post-extension result.
+
+| funct3 | Operation | Field selected from `data_read_data` | `load_data` (observable, post-extension) |
+|---|---|---|---|
+| `"000"` | LB | byte at offset `data_addr(1:0)`: `00`→bits 7:0, `01`→bits 15:8, `10`→bits 23:16, `11`→bits 31:24 | sign-extend the 8-bit field to 32 bits (`resize(signed(field), 32)`, field MSB replicated) |
+| `"001"` | LH | `data_addr(1:0)="00"`→bits 15:0; `"10"`→bits 31:16. Offsets `"01"`/`"11"` are unaligned and out of scope (unspecified) | **sign-extend** the 16-bit field to 32 bits (`resize(signed(field), 32)`); the result is `0xFFFFxxxx` when bit 15 of the field is `'1'` |
+| `"010"` | LW | `data_read_data(31:0)`; `data_addr(1:0)` is ignored | **no extension**; `load_data = data_read_data` exactly (identity on all 32 bits) |
+| `"100"` | LBU | byte at offset `data_addr(1:0)` as for LB | zero-extend the 8-bit field to 32 bits (upper 24 bits `'0'`) |
+| `"101"` | LHU | halfword as for LH (aligned offsets only) | **zero-extend** the 16-bit field to 32 bits (upper 16 bits `'0'`) |
+| other | unspecified | — | unspecified |
+
+Note on LW: LW is a full-word load. It neither sign-extends nor zero-extends; the phrase "zero extension for LW" is incorrect and is not part of this contract. `load_data` for LW equals `data_read_data` bit-for-bit, including when `data_read_data(31) = '1'`.
+
+**Store operations** (`opcode = STORE`), selected by `funct3`:
+
+| funct3 | Operation | `data_width` | `data_write` | `data_write_data` |
+|---|---|---|---|---|
+| `"000"` | SB | `"00"` | `'1'` | `rs2_data` |
+| `"001"` | SH | `"01"` | `'1'` | `rs2_data` |
+| `"010"` | SW | `"10"` | `'1'` | `rs2_data` |
+| other | unspecified | unspecified | `'1'` (still a STORE) | unspecified |
+
+`data_width` encoding: `"00"` = byte, `"01"` = halfword, `"10"` = word. The value `"11"` is never produced. This encoding is the CPU public-port encoding and is passed through unchanged by the parent. `data_write_data` carries all 32 bits of `rs2_data`; the unit does not truncate it — the memory selects the low 8/16/32 bits according to `data_width`.
+
+## Edge cases
+
+- **Address wrap.** `rs1_data + imm` is modulo 2^32 for **both** loads and stores. Example: `rs1_data = 0xFFFFFFFF`, `imm = 0x00000002` → `data_addr = 0x00000001`. Carry-out is discarded.
+- **Low bits not masked.** `rs1_data = 0x00000003`, `imm = 0x00000003` → `data_addr = 0x00000006` (not `0x00000004`). The unit never clears `data_addr(1:0)`.
+- **`rs1_data = 0` (x0).** `data_addr` equals the 32-bit pattern of the selected immediate.
+- **Byte loads at every offset are defined**, including offset `"11"` (bits 31:24).
+- **Halfword loads at odd offsets** (`data_addr(0) = '1'`) are out of scope; their `load_data` is unspecified. Aligned offsets `"00"`/`"10"` are fully defined.
+- **LW ignores `data_addr(1:0)`**; `load_data = data_read_data` for any offset, with no extension applied.
+- **The selected half is not an output.** For LH the observable `load_data` is the sign-extended half, so a half with bit 15 = `'1'` yields `0xFFFFxxxx`, never `0x0000xxxx`. Only LHU yields the zero-extended `0x0000xxxx`. Any expectation stated for LH must be the post-extension value.
+- **Store data is not truncated** by the unit: `data_write_data` carries all 32 bits of `rs2_data` even for SB/SH.
+- **A load never asserts `data_write`**; `data_write = '0'` for LOAD and for every non-memory opcode.
+- **`funct3` values outside the tables** (for either LOAD or STORE opcode) are unspecified.
+- **`data_read_data = 0x00000000`:** LB/LBU/LH/LHU/LW all produce `0x00000000`. **`data_read_data = 0xFFFFFFFF`:** LB/LBU produce `0xFFFFFFFF` (sign and zero extension coincide for an all-ones byte), LH/LHU produce `0xFFFFFFFF`, LW produces `0xFFFFFFFF`.
+- **Extension boundary:** selected byte `0x80` → LB = `0xFFFFFF80`, LBU = `0x00000080`. Selected half `0x8000` → LH = `0xFFFF8000`, LHU = `0x00008000`.
+- **Worked halfword example used by the tests:** `data_read_data = 0x9ABCDEF0`. Lower half `0xDEF0` (bit 15 = `'1'`), upper half `0x9ABC` (bit 15 = `'1'`). Offset `"00"`: LH → `0xFFFFDEF0`, LHU → `0x0000DEF0`. Offset `"10"`: LH → `0xFFFF9ABC`, LHU → `0x00009ABC`. The raw halves `0xDEF0`/`0x9ABC` are never observed on `load_data`.
+- **Worked byte example used by the tests:** `data_read_data = 0x80604020`. Offsets `"00"`/`"01"`/`"10"` select `0x20`/`0x40`/`0x60` (bit 7 = `'0'`), so LB and LBU agree; offset `"11"` selects `0x80` (bit 7 = `'1'`), so LB → `0xFFFFFF80` while LBU → `0x00000080`.
+
+## Test strategy
+
+Normative evidence plan. Each item states the control class, the causal input-to-output relation, the distinguishable source values required so a wrong selection cannot pass, and the single semantic factor varied. Tests must **not** constrain outputs this contract marks unspecified (`data_width`/`data_write_data` for non-stores; `data_addr`/`data_width`/`data_write_data`/`load_data` for non-memory opcodes; odd halfword offsets; invalid `funct3`).
+
+**Observation scope.** These are component-level tests that drive `load_store` directly and check its outputs. They are not CPU public-port tests, and they must not be reported as such. The CPU conformance suite observes only `instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, and `data_read_data`; internal selector values (which immediate was chosen, which internal decode line fired) are not directly observable there and must not be claimed as observed. The single internal quantity that becomes externally visible is `data_width`, which the parent forwards to the public port unchanged. Because `load_store` has no generated dependencies, no test here requires two entities to agree on a numeric selector encoding, and no cross-component encoding adaptation is exercised.
+
+1. **Address-source routing (LOAD vs STORE).** Control class: `opcode`. Relation: `data_addr = rs1_data + imm_i` for LOAD, `rs1_data + imm_s` for STORE, both modulo 2^32. Set `rs1_data = 0x10000000`, `imm_i = 0x00000004`, `imm_s = 0x00000008` (all distinct, so the two candidate sums `0x10000004` and `0x10000008` differ). With `opcode = LOAD` require `data_addr = 0x10000004`; with `opcode = STORE` require `data_addr = 0x10000008`. Vary only `opcode`; hold all other inputs fixed.
+
+2. **Write assertion.** Control class: opcode class (STORE vs LOAD vs non-memory). Relation: `data_write = '1'` iff `opcode = STORE`. Drive `opcode = STORE` (expect `'1'`), `opcode = LOAD` (expect `'0'`), and `opcode = "0110011"` (a non-memory value, expect `'0'`). Vary only `opcode`.
+
+3. **Store width encoding.** Control class: `funct3` within STORE. Relation: `data_width = "00"/"01"/"10"` for `funct3 = "000"/"001"/"010"`. Fix `opcode = STORE` and all data inputs; vary `funct3` over the three values; require the three pairwise-distinct encodings (no two equal) and require that `"11"` is never produced.
+
+4. **Store write-data passthrough.** Control class: `rs2_data` value (opcode fixed STORE). Relation: `data_write_data = rs2_data` bit-for-bit. Use `rs2_data` patterns `0x00000000`, `0xFFFFFFFF`, `0xA5A55A5A`, `0xDEADBEEF`; for each require `data_write_data` equals `rs2_data` on all 32 bits, for SB, SH, and SW alike (no truncation, no zeroing of high bits). Vary only `rs2_data`.
+
+5. **Byte field selection (LB and LBU).** Control class: `data_addr(1:0)`. Relation: selected byte = `data_read_data(8*off+7 downto 8*off)` for `off = data_addr(1:0)`, then extended per `funct3`. Set `data_read_data = 0x80604020` so the four bytes are pairwise distinct (`0x20`, `0x40`, `0x60`, `0x80`) and the byte at offset `"11"` has bit 7 = `'1'`. For each `off` in {`00`,`01`,`10`,`11`}, set `rs1_data = 0x20000000` and `imm_i = off` so `data_addr(1:0) = off`, and require the **full** `load_data`:
+   - LBU (`funct3 = "100"`): `0x00000020`, `0x00000040`, `0x00000060`, `0x00000080` for offsets `00`,`01`,`10`,`11`.
+   - LB (`funct3 = "000"`): `0x00000020`, `0x00000040`, `0x00000060`, `0xFFFFFF80` for offsets `00`,`01`,`10`,`11`.
+   Vary only `data_addr(1)`/`data_addr(1:0)` (via `imm_i`), holding `data_read_data` and `funct3` fixed within each sweep. Do not check only the low byte of `load_data`; the upper bits are part of the required result.
+
+6. **Halfword field selection and extension (LH and LHU).** Control class: `data_addr(1)` with `opcode = LOAD` (aligned offsets only). Relation: `data_addr(1)='0'` selects `data_read_data(15:0)`; `'1'` selects `data_read_data(31:16)`; the selected half is then extended according to `funct3` before it appears on `load_data`. Set `data_read_data = 0x9ABCDEF0` (lower half `0xDEF0`, upper half `0x9ABC`; both halves have bit 15 = `'1'`, so sign and zero extension are distinguishable). Require the **post-extension** `load_data`, never the raw selected half:
+   - LH (`funct3 = "001"`), offset `"00"`: `load_data = 0xFFFFDEF0`; offset `"10"`: `load_data = 0xFFFF9ABC`.
+   - LHU (`funct3 = "101"`), offset `"00"`: `load_data = 0x0000DEF0`; offset `"10"`: `load_data = 0x00009ABC`.
+   Vary only `data_addr(1)` (via `imm_i`) within each `funct3` sweep, and only `funct3` between the two sweeps; hold `data_read_data` fixed. Do not test odd offsets (unspecified). It is explicitly **wrong** to require `load_data = 0x0000DEF0` or `0x00009ABC` for LH: those are the LHU values, and LH must sign-extend because bit 15 of both halves is `'1'`.
+
+7. **LW passthrough and offset independence.** Control class: `data_addr(1:0)` with `opcode = LOAD`, `funct3 = "010"`. Relation: `load_data = data_read_data` regardless of offset, with no extension applied. Set `data_read_data = 0xDEADBEEF` (bit 31 = `'1'`, so an erroneous sign- or zero-extension would be visible); sweep `data_addr(1:0)` over all four offsets; require `load_data = 0xDEADBEEF` in every case. Vary only `data_addr(1:0)`.
+
+8. **Sign vs zero extension.** Control class: `funct3` (signed LB/LH vs unsigned LBU/LHU). Relation: sign extension replicates the field MSB; zero extension forces the upper bits to `'0'`. Choose fields with MSB = 1: byte `0x80` (`data_read_data = 0x00000080`, offset `00`) and half `0x8000` (`data_read_data = 0x00008000`, offset `00`). For LB require `load_data = 0xFFFFFF80`; for LBU require `0x00000080`. For LH require `0xFFFF8000`; for LHU require `0x00008000`. Vary only `funct3` between the signed and unsigned variant, holding the selected field value fixed.
+
+9. **Address arithmetic boundary (wrap and no-mask).** Control class: `rs1_data`/`imm` pair. Relation: `data_addr = (rs1_data + imm) mod 2^32` with low bits preserved, for both the `imm_i` (LOAD) and `imm_s` (STORE) paths. Cases: (`rs1_data = 0xFFFFFFFF`, `imm_i = 0x00000002`) → `data_addr = 0x00000001` (wrap); (`rs1_data = 0x00000003`, `imm_i = 0x00000003`) → `data_addr = 0x00000006` (low bits not masked); (`rs1_data = 0x00000000`, `imm_i = 0xFFFFFFFF`) → `data_addr = 0xFFFFFFFF`; and the same wrap case repeated with `opcode = STORE` and `imm_s = 0x00000002` → `data_addr = 0x00000001`, confirming the store path uses modulo 2^32 and not a narrower modulus. Vary only the immediate (or `rs1_data`) per case; require the exact 32-bit `data_addr`.
+
+10. **Non-memory opcode default.** Control class: `opcode` = non-memory (e.g., `"0110011"`). Relation: `data_write = '0'`. Drive a non-memory opcode with arbitrary `rs1_data`/`rs2_data`/`imm_i`/`imm_s`/`data_read_data`; require `data_write = '0'`. Do not check the other outputs (unspecified). Vary only `opcode` into the non-memory class.

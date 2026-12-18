@@ -1,0 +1,113 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Performs 32-bit RV32I arithmetic, logic, shift, and comparison operations (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, and PASS_B for LUI), as well as effective address and JALR/AUIPC computations.
+
+## Timing
+
+`alu` is purely combinational. It has no clock input and no sequential state. Any change on `a`, `b`, or `alu_op` propagates combinationally to `result` within the same cycle, with no clock-edge latency.
+
+## Reset
+
+`none`
+
+## Behavior
+
+`alu` accepts two 32-bit operands `a` and `b` and a 4-bit operation selector `alu_op`, and drives the 32-bit `result` according to RV32I arithmetic, logic, shift, comparison, and pass-through semantics:
+
+- **Arithmetic (`ADD`, `SUB`)**: Performs 32-bit two's-complement/unsigned modular addition or subtraction (`(a + b) mod 2^32` or `(a - b) mod 2^32`). `ADD` also serves effective address generation (`rs1 + imm`), `AUIPC` (`pc + imm_u`), and `JALR` base address computation (`rs1 + imm_i`); bit `0` of the sum is not cleared by `alu`.
+- **Shifts (`SLL`, `SRL`, `SRA`)**: Shifts `a` by the 5-bit unsigned shift amount `b(4 downto 0)` (`0` to `31`). Bits `b(31 downto 5)` are ignored.
+  - `SLL`: Logical left shift; vacated least-significant bits are filled with `'0'`.
+  - `SRL`: Logical right shift; vacated most-significant bits are filled with `'0'`.
+  - `SRA`: Arithmetic right shift; vacated most-significant bits are filled with copies of the sign bit `a(31)`.
+- **Comparisons (`SLT`, `SLTU`)**: Compares `a` and `b` and drives `result` to `0x00000001` if `a < b` under the selected interpretation, or `0x00000000` otherwise.
+  - `SLT`: Interprets `a` and `b` as 32-bit signed two's-complement integers.
+  - `SLTU`: Interprets `a` and `b` as 32-bit unsigned integers.
+- **Bitwise Logic (`XOR`, `OR`, `AND`)**: Computes the bitwise exclusive-OR, inclusive-OR, or AND of `a` and `b` across all 32 bit positions (`31 downto 0`).
+- **Pass-Through (`PASS_B`)**: Routes `b` directly to `result` across all 32 bits, ignoring `a` (used for `LUI`).
+- **Unassigned Selectors**: Any `alu_op` value not listed as an active operation in `## Operations` drives `result` to `0x00000000`.
+
+## Operations
+
+| `alu_op` | Operation | `result` Semantics |
+|---|---|---|
+| `"0000"` | `ADD` | 32-bit sum `(a + b) mod 2^32` |
+| `"0001"` | `SLL` | `a` shifted left logically by `b(4 downto 0)` |
+| `"0010"` | `SLT` | `0x00000001` if signed `a <` signed `b`, else `0x00000000` |
+| `"0011"` | `SLTU` | `0x00000001` if unsigned `a <` unsigned `b`, else `0x00000000` |
+| `"0100"` | `XOR` | Bitwise `a xor b` |
+| `"0101"` | `SRL` | `a` shifted right logically by `b(4 downto 0)` |
+| `"0110"` | `OR` | Bitwise `a or b` |
+| `"0111"` | `AND` | Bitwise `a and b` |
+| `"1000"` | `SUB` | 32-bit difference `(a - b) mod 2^32` |
+| `"1101"` | `SRA` | `a` shifted right arithmetically by `b(4 downto 0)` |
+| `"1111"` | `PASS_B` | `b` unmodified (`a` ignored) |
+| `"1001"`, `"1010"`, `"1011"`, `"1100"`, `"1110"` | Reserved | `0x00000000` |
+
+## Edge cases
+
+- **32-bit Wrap-Around (No Overflow Trap)**:
+  - `ADD` wraps modulo `2^32` on both signed and unsigned overflow (e.g., `0xFFFFFFFF + 0x00000001 = 0x00000000`, `0x7FFFFFFF + 0x00000001 = 0x80000000`).
+  - `SUB` wraps modulo `2^32` on borrow/underflow (e.g., `0x00000000 - 0x00000001 = 0xFFFFFFFF`, `0x80000000 - 0x00000001 = 0x7FFFFFFF`).
+- **Shift Amount Boundaries**:
+  - `b(4 downto 0) = "00000"` (`0`): `SLL`, `SRL`, and `SRA` return `a` unchanged.
+  - `b(4 downto 0) = "11111"` (`31`): `SLL` places `a(0)` at bit `31` and zeros bits `30 downto 0`; `SRL` places `a(31)` at bit `0` and zeros bits `31 downto 1`; `SRA` yields `0xFFFFFFFF` when `a(31) = '1'` and `0x00000000` when `a(31) = '0'`.
+  - Non-zero upper bits `b(31 downto 5)` do not alter the shift amount for `SLL`, `SRL`, or `SRA`.
+- **Comparison Boundaries**:
+  - Equal operands (`a = b`) always yield `0x00000000` for both `SLT` and `SLTU`, including `0x00000000`, `0x80000000`, and `0xFFFFFFFF`.
+  - Opposite-sign extremes (`a = 0x80000000`, `b = 0x7FFFFFFF`) yield `0x00000001` for `SLT` and `0x00000000` for `SLTU`; conversely, (`a = 0x7FFFFFFF`, `b = 0x80000000`) yields `0x00000000` for `SLT` and `0x00000001` for `SLTU`.
+  - `0xFFFFFFFF < 0x00000000` yields `0x00000001` for `SLT` and `0x00000000` for `SLTU`.
+- **Unmasked Bit 0 on `ADD`**: When `a` and `b` sum to an odd address (bit `0` = `'1'`), `ADD` preserves bit `0` in `result`.
+- **`PASS_B` Independence**: Changing `a` across any values while holding `alu_op = "1111"` and `b` constant leaves `result = b`.
+
+## Test strategy
+
+The verification plan requires stimulus vectors exercising every public behavior and control class while varying one semantic factor at a time and using distinguishable operands so erroneous operation selection, slicing, or extension cannot pass by coincidence:
+
+1. **Operation Decode and Selection (`alu_op`)**
+   - *Control classes*: All 11 active `alu_op` encodings (`ADD`, `SUB`, `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND`, `PASS_B`) and all 5 reserved encodings (`"1001"`, `"1010"`, `"1011"`, `"1100"`, `"1110"`).
+   - *Causal relation*: Driving `alu_op` selects the corresponding transformation of `(a, b)` onto `result`, or `0x00000000` for reserved encodings.
+   - *Distinguishable sources & single-factor variation*: Because `SLT` and `SLTU` only produce `0x00000000` or `0x00000001` while reserved encodings produce `0x00000000`, step `alu_op` alone across all 16 encodings from `"0000"` to `"1111"` on two complementary asymmetric pairs:
+     - On `(a, b) = (0x80000106, 0x00000007)`, `ADD` (`0x8000010D`), `SUB` (`0x800000FF`), `SLL` (`0x00008300`), `SLT` (`0x00000001`), `XOR` (`0x80000101`), `SRL` (`0x01000002`), `SRA` (`0xFF000002`), `OR` (`0x80000107`), `AND` (`0x00000006`), and `PASS_B` (`0x00000007`) evaluate to 10 pairwise-distinct non-zero 32-bit words, while `SLTU` and the 5 reserved encodings evaluate to `0x00000000`.
+     - On `(a, b) = (0x00000106, 0x80000007)`, `SLTU` evaluates to `0x00000001`, which is distinct from `SLT` (`0x00000000`), `AND` (`0x00000006`), `PASS_B` (`0x80000007`), and the reserved encodings (`0x00000000`), distinguishing every active `alu_op` from every other active `alu_op` and from reserved encodings across the two sweeps.
+
+2. **32-Bit Modular Arithmetic (`ADD`, `SUB`)**
+   - *Control classes*: `ADD` (`"0000"`) and `SUB` (`"1000"`) covering normal values, odd sums/differences (effective address and `JALR` alignment check), unsigned wrap-around, and signed `0x7FFFFFFF`/`0x80000000` crossings.
+   - *Causal relation*: `result = (a + b) mod 2^32` for `ADD` and `(a - b) mod 2^32` for `SUB`.
+   - *Distinguishable sources & single-factor variation*: Use operands with `a /= b`, `a /= 0`, `b /= 0`, and odd `a + b` (e.g., `a = 0x10000002`, `b = 0x00000003`) so `ADD`, `SUB`, `a`, and `b` differ and bit `0` is verified unmasked. Hold `a` fixed at `0x7FFFFFFF` and vary `b` across `{0x00000000, 0x00000001, 0xFFFFFFFF}`; hold `a` fixed at `0x00000000` and vary `b` across `{0x00000001, 0x80000000, 0xFFFFFFFF}` under both `ADD` and `SUB`.
+
+3. **Shift Amount Slicing and Fill Modes (`SLL`, `SRL`, `SRA`)**
+   - *Control classes*: `SLL` (`"0001"`), `SRL` (`"0101"`), `SRA` (`"1101"`), with `b(4 downto 0)` in `{0, 1, 5, 16, 31}`, `a(31)` in `{'0', '1'}`, and `b(31 downto 5)` in `{all-zero, all-ones, mixed non-zero}`.
+   - *Causal relation*: `result` equals `a` shifted by `b(4 downto 0)` with zero fill (`SLL`, `SRL`) or sign-bit replication (`SRA`), independent of `b(31 downto 5)`.
+   - *Distinguishable sources & single-factor variation*:
+     - Use asymmetric `a` values (`0x80000001`, `0x5AA51234`, `0xA55A8765`) so every shift amount and direction produces a distinct output.
+     - With `a` fixed and `b(31 downto 5)` held at zero, vary only `b(4 downto 0)` across `{0, 1, 5, 16, 31}` by driving full 32-bit `b` across `{0x00000000, 0x00000001, 0x00000005, 0x00000010, 0x0000001F}`.
+     - With `a` fixed and `b(4 downto 0) = "00100"` (`4`) held constant, vary only `b(31 downto 5)` by driving full 32-bit `b` across `{0x00000004, 0xFFFFFFE4, 0x12345664}` (exercising all-zeros, all-ones, and mixed upper bits in `b(31 downto 5)`) to prove upper bits of `b` are ignored.
+     - With `b = 0x00000008` fixed, flip only `a(31)` between `0x7F000000` and `0xFF000000` under `SRL` and `SRA` to verify zero-extension vs sign-extension.
+
+4. **Signed vs Unsigned Comparisons (`SLT`, `SLTU`)**
+   - *Control classes*: `SLT` (`"0010"`) and `SLTU` (`"0011"`) across `a < b`, `a = b`, `a > b` for same-sign and opposite-sign pairs.
+   - *Causal relation*: `result` is `0x00000001` iff the selected relation holds, else `0x00000000`.
+   - *Distinguishable sources & single-factor variation*: Test pairs where signed and unsigned results diverge (`(0xFFFFFFFF, 0x00000001)` and `(0x80000000, 0x7FFFFFFF)`) and swapped pairs (`(0x00000001, 0xFFFFFFFF)`, `(0x7FFFFFFF, 0x80000000)`). Hold `b` fixed at `0x80000000` and vary `a` across `{0x7FFFFFFF, 0x80000000, 0x80000001}` to confirm boundary strictness (`a = b` returns `0`).
+
+5. **Bitwise Logic (`XOR`, `OR`, `AND`)**
+   - *Control classes*: `XOR` (`"0100"`), `OR` (`"0110"`), `AND` (`"0111"`).
+   - *Causal relation*: Each bit `result(i)` equals the selected boolean function of `(a(i), b(i))` for `i` in `31 downto 0`.
+   - *Distinguishable sources & single-factor variation*: Drive `(a, b) = (0xF0F00F0F, 0xCCCC3333)` so all four input bit pairs `(0,0), (0,1), (1,0), (1,1)` appear in every byte and `XOR`, `OR`, `AND`, `a`, `b` are all distinct. Then hold `a = 0xA5A55A5A` fixed and vary `b` across `{0x00000000, 0xFFFFFFFF, 0xA5A55A5A, 0x5A5AA5A5}`.
+
+6. **Pass-Through Routing (`PASS_B`)**
+   - *Control classes*: `PASS_B` (`"1111"`).
+   - *Causal relation*: `result = b` across all 32 bits, independent of `a`.
+   - *Distinguishable sources & single-factor variation*: Hold `b = 0x12345000` fixed and vary `a` across `{0x00000000, 0xAAAAAAAA, 0xFFFFFFFF}` (so `a /= b` and `a + b /= b`) to confirm `a` does not affect `result`; then hold `a = 0xDEAD0001` fixed and vary `b` across `{0x00000000, 0x80000000, 0xFFFFF000, 0xFFFFFFFF}` to verify all 32 bits pass through.

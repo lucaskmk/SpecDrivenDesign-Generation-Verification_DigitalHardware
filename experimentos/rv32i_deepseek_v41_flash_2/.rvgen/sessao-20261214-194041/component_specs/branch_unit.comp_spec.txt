@@ -1,0 +1,190 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_branch : in std_logic;
+        taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Decode branch conditions and compare rs1/rs2 as signed or unsigned according to funct3, producing the taken signal.
+
+## Timing
+
+- `branch_unit` is purely combinational. It has no clock port, no storage, and no internal state.
+- `taken` is a function of the current values of `rs1_data`, `rs2_data`, `funct3`, and `is_branch` only. It does not depend on time, on any previous input vector, or on any signal outside this interface.
+- After any change on any input, `taken` settles to its new value within the propagation delay of the unit. No clock edge, no enable, and no handshake is required to observe the result.
+- `taken` is valid and stable for the entire interval during which the four inputs are held constant. The consumer samples it in the same cycle in which the operands and the decoded `funct3` are presented.
+- There is no setup or hold requirement relative to any clock. Inputs may change at any time; the output follows.
+- The unit imposes no ordering constraint on its inputs: `rs1_data`, `rs2_data`, `funct3`, and `is_branch` may change simultaneously or in any sequence.
+
+## Reset
+
+- None. The entity has no `rst` port and holds no state, so there is no reset behavior to define.
+- `taken` is defined at every instant, including before the first clock edge of the enclosing CPU and while the enclosing CPU's `rst` is asserted.
+- If the enclosing CPU asserts its own reset, `branch_unit` continues to compute `taken` from whatever values are present on its inputs. Suppressing or ignoring `taken` during reset is the responsibility of the enclosing CPU, not of this unit.
+- Because there is no reset port, no reset stimulus can be applied to this unit directly. A testbench must not instantiate an enclosing CPU, and must not reach into any hierarchy, in order to assert one.
+- Testbenches must not assume any initialization sequence, and must not expect `taken` to be `'0'` or `'U'` at time zero for any reason other than the input vector applied.
+
+## Behavior
+
+- `taken = '1'` if and only if `is_branch = '1'` **and** the condition selected by `funct3` holds for the pair `(rs1_data, rs2_data)`.
+- `taken = '0'` in every other case.
+- `is_branch = '0'` forces `taken = '0'` for every value of `funct3` and every operand pair. This masking is unconditional and takes precedence over the `funct3` selection.
+- `funct3` values `"010"` and `"011"` are reserved and select no condition. With `is_branch = '1'`, they produce `taken = '0'` for every operand pair.
+- Equality and inequality are evaluated over all 32 bits of both operands. No bit of either operand is ignored, truncated, or masked.
+- Signed comparisons interpret `rs1_data(31)` and `rs2_data(31)` as sign bits and compare the operands as two's-complement 32-bit integers.
+- Unsigned comparisons interpret each operand as a 32-bit unsigned integer.
+- The unit is stateless and deterministic: the same four-input vector always produces the same `taken` value, regardless of what was applied before.
+- `taken` is a single-bit `std_logic`. For inputs drawn only from `'0'` and `'1'`, `taken` is always exactly `'0'` or `'1'`; it is never `'U'`, `'X'`, `'Z'`, `'W'`, or `'-'`.
+
+## Operations
+
+`funct3` is the only encoded selector. The table below is exhaustive.
+
+| `funct3` | `is_branch` | Condition on `(rs1_data, rs2_data)` | `taken` |
+|---|---|---|---|
+| `"000"` | `'1'` | `rs1_data = rs2_data` (all 32 bits equal) | `'1'` if equal, else `'0'` |
+| `"001"` | `'1'` | `rs1_data /= rs2_data` (any of the 32 bits differs) | `'1'` if unequal, else `'0'` |
+| `"010"` | `'1'` | reserved — no condition | `'0'` |
+| `"011"` | `'1'` | reserved — no condition | `'0'` |
+| `"100"` | `'1'` | `signed(rs1_data) < signed(rs2_data)` | `'1'` if true, else `'0'` |
+| `"101"` | `'1'` | `signed(rs1_data) >= signed(rs2_data)` | `'1'` if true, else `'0'` |
+| `"110"` | `'1'` | `unsigned(rs1_data) < unsigned(rs2_data)` | `'1'` if true, else `'0'` |
+| `"111"` | `'1'` | `unsigned(rs1_data) >= unsigned(rs2_data)` | `'1'` if true, else `'0'` |
+| any of the 8 | `'0'` | not evaluated | `'0'` |
+
+Encoding structure of the selector (a property of the ISA encoding, stated here so that test vectors can be chosen to separate the selector bits):
+
+- `funct3(2) = '0'` selects an equality-class condition (`"000"`, `"001"`); `funct3(2) = '1'` selects an ordering-class condition (`"100"`–`"111"`).
+- Within the ordering class, `funct3(1) = '0'` selects signed comparison and `funct3(1) = '1'` selects unsigned comparison.
+- `funct3(0) = '0'` selects the "less-than" / "equal" polarity; `funct3(0) = '1'` selects the "greater-or-equal" / "not-equal" polarity.
+
+This selector encoding is private to `branch_unit`. It is not observable at the CPU's public ports, and no other component is required to share it.
+
+## Edge cases
+
+- **Masking dominates.** `is_branch = '0'` yields `taken = '0'` even when `funct3` names a valid condition and the operands satisfy it, and even when `funct3` is reserved.
+- **Reserved selectors.** `funct3 = "010"` or `"011"` with `is_branch = '1'` yields `taken = '0'` for equal operands, for ordered operands, and for every other pair. They must not alias `"000"`, `"001"`, `"100"`, `"101"`, `"110"`, or `"111"`.
+- **Equality is value-independent.** `rs1_data = rs2_data = 0x00000000` and `rs1_data = rs2_data = 0xFFFFFFFF` both make `"000"` taken and `"001"` not taken. Equality must not be inferred from a subset of bits.
+- **Single-bit differences.** Operands differing only in bit 0, only in bit 16, only in bit 24, or only in bit 31 are all unequal. Any of these must make `"001"` taken and `"000"` not taken.
+- **Signed/unsigned disagreement at the sign boundary.** `rs1_data = 0x80000000`, `rs2_data = 0x7FFFFFFF`: `"100"` is taken, `"101"` is not taken, `"110"` is not taken, `"111"` is taken. The reversed pair (`rs1_data = 0x7FFFFFFF`, `rs2_data = 0x80000000`) swaps all four. These four values are row L of the expected-output table below; the reversed pair is row K.
+- **Signed/unsigned disagreement with negative operands.** `rs1_data = 0xFFFFFFFF`, `rs2_data = 0x00000001`: `"100"` is taken, `"101"` is not, `"110"` is not, `"111"` is taken. The reversed pair swaps all four.
+- **Signed/unsigned disagreement with zero.** `rs1_data = 0x00000000`, `rs2_data = 0x80000000`: `"100"` is not taken, `"101"` is taken, `"110"` is taken, `"111"` is not taken. The reversed pair swaps all four.
+- **Complement invariants.** For `is_branch = '1'` and any operand pair, exactly one of `{"000", "001"}` is taken, exactly one of `{"100", "101"}` is taken, and exactly one of `{"110", "111"}` is taken.
+- **No operand extension.** Operands are consumed as exactly 32 bits. No sign-extension, zero-extension, or width adaptation of either operand is part of the contract.
+- **Defined output.** With all four inputs at `'0'`/`'1'`, `taken` is never a metavalue.
+
+## Test strategy
+
+The plan below is normative. Each step states the control class, the stimulus, the causal input-to-output relation being evidenced, and the wrong behavior that the step rules out. Every step is executable against the entity as declared, with no clock and no reset sequence.
+
+### Operand pool (distinguishable source values)
+
+All vectors below are applied with `is_branch = '1'` unless a step says otherwise. The pool is chosen so that no two entries are indistinguishable under any single wrong selection of comparison class or operand width.
+
+| ID | `rs1_data` | `rs2_data` | Distinguishing property |
+|---|---|---|---|
+| A | `0x00000000` | `0x00000000` | equal, all-zero |
+| B | `0xFFFFFFFF` | `0xFFFFFFFF` | equal, all-one |
+| C | `0x00000000` | `0x00000001` | differ in bit 0 only; signed and unsigned agree |
+| D | `0x00000001` | `0x00000000` | reverse of C |
+| E | `0x00000000` | `0x00010000` | differ in bit 16 only |
+| F | `0x00000000` | `0x01000000` | differ in bit 24 only |
+| G | `0x00000000` | `0x80000000` | differ in bit 31 only; signed and unsigned disagree |
+| H | `0x80000000` | `0x00000000` | reverse of G |
+| I | `0xFFFFFFFF` | `0x00000001` | signed and unsigned disagree with a negative operand |
+| J | `0x00000001` | `0xFFFFFFFF` | reverse of I |
+| K | `0x7FFFFFFF` | `0x80000000` | signed max vs signed min; signed and unsigned disagree |
+| L | `0x80000000` | `0x7FFFFFFF` | reverse of K |
+
+### Expected outputs for the pool with `is_branch = '1'`
+
+| ID | `"000"` | `"001"` | `"100"` | `"101"` | `"110"` | `"111"` |
+|---|---|---|---|---|---|---|
+| A | 1 | 0 | 0 | 1 | 0 | 1 |
+| B | 1 | 0 | 0 | 1 | 0 | 1 |
+| C | 0 | 1 | 1 | 0 | 1 | 0 |
+| D | 0 | 1 | 0 | 1 | 0 | 1 |
+| E | 0 | 1 | 1 | 0 | 1 | 0 |
+| F | 0 | 1 | 1 | 0 | 1 | 0 |
+| G | 0 | 1 | 0 | 1 | 1 | 0 |
+| H | 0 | 1 | 1 | 0 | 0 | 1 |
+| I | 0 | 1 | 1 | 0 | 0 | 1 |
+| J | 0 | 1 | 0 | 1 | 1 | 0 |
+| K | 0 | 1 | 0 | 1 | 1 | 0 |
+| L | 0 | 1 | 1 | 0 | 0 | 1 |
+
+`"010"` and `"011"` are expected to be `0` for every row.
+
+### Step 1 — Control-class sweep
+
+- Control classes: the 16 combinations of `is_branch ∈ {'0','1'}` and `funct3 ∈ {"000".."111"}`.
+- Stimulus: for each class, apply all 12 pool vectors.
+- Check: `taken` equals the table above for `is_branch = '1'`, and equals `'0'` for every vector when `is_branch = '0'`.
+- Rules out: any class that aliases another class, any class that ignores `is_branch`, and any reserved selector that behaves like a defined one.
+
+### Step 2 — Selector-bit separation (one factor at a time)
+
+- Hold `rs1_data`, `rs2_data`, and `is_branch = '1'` fixed; vary `funct3` across all eight values; check the eight outputs against the table.
+- Repeat with vectors G, I, and K, whose signed and unsigned expectations differ.
+- Rules out: a selector that reads the wrong bit position, that treats `funct3(1)` as the equality/ordering bit, or that treats `funct3(2)` as the signed/unsigned bit. Vectors G, I, K are required here because vectors C, D, E, F produce identical signed and unsigned results and cannot expose a swapped signed/unsigned selector; G, I, K and their reverses H, J, L are the pool entries whose signed and unsigned orderings disagree.
+
+### Step 3 — Mask separation (one factor at a time)
+
+- Hold `rs1_data`, `rs2_data`, and `funct3` fixed at a class whose condition is satisfied; vary `is_branch` from `'0'` to `'1'`; check `taken` goes from `'0'` to `'1'`.
+- Repeat for a class whose condition is not satisfied; check `taken` stays `'0'` in both states.
+- Repeat for `funct3 = "010"` and `"011"`; check `taken` stays `'0'` in both states.
+- Rules out: a mask that is ignored, inverted, or applied only to some selectors.
+
+### Step 4 — Operand-bit coverage (one factor at a time)
+
+- Hold `funct3 = "000"` and `is_branch = '1'`; apply A, B, C, E, F, G; check `taken` is `'1'` only for A and B.
+- Hold `funct3 = "001"` and `is_branch = '1'`; apply the same vectors; check `taken` is `'0'` only for A and B.
+- Rules out: equality computed over a truncated operand. Vector E rules out truncation to the low 16 bits; vector F rules out truncation to the low 24 bits; vector G rules out truncation to the low 31 bits.
+
+### Step 5 — Signed/unsigned separation
+
+- Hold `is_branch = '1'`; apply G, H, I, J, K, L; check `"100"`/`"101"` against the signed column and `"110"`/`"111"` against the unsigned column.
+- Rules out: signed and unsigned selectors that are swapped, that both use the same interpretation, or that sign-extend an operand before comparing. Vectors G, I, K are required because they are pool entries where the signed and unsigned orderings disagree.
+
+### Step 6 — Complement invariants
+
+- For every pool vector with `is_branch = '1'`, check that exactly one of `{"000","001"}` is `'1'`, exactly one of `{"100","101"}` is `'1'`, and exactly one of `{"110","111"}` is `'1'`.
+- Rules out: a polarity bit that is ignored, duplicated, or inverted for one of the three pairs.
+
+### Step 7 — Golden-model sweep
+
+- Compute the expected `taken` in the testbench from the Operations table, independently of the device under test.
+- Apply the full cross product of the 12 pool vectors × 8 `funct3` values × 2 `is_branch` values (192 vectors) and compare every observed `taken` against the golden model.
+- Rules out: any residual mismatch not covered by the targeted steps above.
+
+### Step 8 — Randomized stimulus
+
+- Draw `N ≥ 2000` random vectors. Draw `is_branch` uniformly from `{'0','1'}` and `funct3` uniformly from the eight values.
+- Draw `rs1_data` and `rs2_data` from a biased distribution: with probability 1/2 from the boundary set `{0x00000000, 0x00000001, 0x00000002, 0x7FFFFFFE, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF}`, otherwise uniformly over all 32-bit values.
+- Compare every observed `taken` against the golden model.
+- Rules out: boundary behavior that the fixed pool misses, and any dependence on operand values outside the pool.
+
+### Step 9 — Statelessness and timing
+
+- Apply vector A with `funct3 = "000"`, `is_branch = '1'`; observe `taken = '1'`.
+- Apply a sequence of other vectors, then re-apply vector A with the same `funct3` and `is_branch`; observe `taken = '1'` again.
+- Apply vector C with `funct3 = "000"`, `is_branch = '1'`; observe `taken = '0'`; then apply vector A with the same selector; observe `taken = '1'` without any intervening clock edge.
+- Rules out: hidden state, latching, or a result that depends on the previous vector.
+- Additionally, assert that `taken` is never `'U'`, `'X'`, `'Z'`, `'W'`, or `'-'` in any of the steps above.
+
+### Step 10 — Reset independence (no reset stimulus)
+
+- The entity has no `rst` port and no `clk` port. The testbench must not drive a reset, must not instantiate an enclosing CPU, and must not reach into any hierarchy to assert one.
+- Run Steps 1 through 9 with no reset stimulus applied at any point; every check must pass.
+- Check that the design under test exposes exactly the five declared ports (`rs1_data`, `rs2_data`, `funct3`, `is_branch`, `taken`) and no reset-like or clock-like port; an extra reset port would be a contract violation.
+- Reset independence is therefore established structurally (no reset port, no state) and dynamically by Step 9 (the output depends only on the current inputs).
+- Rules out: a testbench or a consumer that assumes `taken` is forced to `'0'` by reset, and any behavior that would only be correct after a reset sequence.

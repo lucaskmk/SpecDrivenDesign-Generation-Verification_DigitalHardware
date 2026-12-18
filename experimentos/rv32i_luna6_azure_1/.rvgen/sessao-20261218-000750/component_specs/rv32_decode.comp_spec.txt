@@ -1,0 +1,160 @@
+# Component semantic contract: rv32_decode
+
+## Public interface
+```vhdl
+entity rv32_decode is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm : out std_logic_vector(31 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_src_imm : out std_logic;
+        alu_src_pc : out std_logic;
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        load_en : out std_logic;
+        store_en : out std_logic;
+        mem_funct3 : out std_logic_vector(2 downto 0);
+        branch_en : out std_logic;
+        branch_funct3 : out std_logic_vector(2 downto 0);
+        jal : out std_logic;
+        jalr : out std_logic
+    );
+end rv32_decode;
+```
+
+## Responsibility
+Combinationally decode RV32I instructions, generate the format-correct sign-extended immediate, and produce ALU, register-writeback, branch, jump, and memory control signals. Supports the specified integer, load/store, branch, and jump instructions.
+
+## Timing
+
+`rv32_decode` is purely combinational. For every change to `instr`, all outputs shall settle to the decode of that instruction after combinational propagation. There is no clock, state, handshake, or cycle-to-cycle behavior.
+
+## Reset
+
+None. The component has no reset input and retains no state.
+
+## Behavior
+
+`instr` is the complete 32-bit RV32I instruction word. Its opcode is `instr(6 downto 0)`, `rd` is `instr(11 downto 7)`, `funct3` is `instr(14 downto 12)`, `rs1` is `instr(19 downto 15)`, `rs2` is `instr(24 downto 20)`, and `funct7` is `instr(31 downto 25)`.
+
+`imm` is the format-correct immediate for the instruction’s opcode class, whether or not the remaining fields form a supported instruction:
+
+- I-type: sign-extend `instr(31 downto 20)` to 32 bits.
+- S-type: sign-extend `instr(31 downto 25) & instr(11 downto 7)` to 32 bits.
+- B-type: sign-extend `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` to 32 bits.
+- U-type: `instr(31 downto 12) & x"000"`, without sign extension.
+- J-type: sign-extend `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` to 32 bits.
+- For opcode classes without an immediate, or an unrecognized opcode, `imm` is zero.
+
+A recognized opcode with an unsupported `funct3` or `funct7` still produces the immediate specified for its opcode class, but is otherwise an unsupported instruction.
+
+For unsupported instructions, all control outputs shall be inactive/default: `alu_op` is ADD; `alu_src_imm`, `alu_src_pc`, `reg_write`, `load_en`, `store_en`, `branch_en`, `jal`, and `jalr` are zero; `wb_sel`, `mem_funct3`, and `branch_funct3` are zero.
+
+`alu_src_pc` selects the PC as the ALU’s first operand instead of a register operand. `alu_src_imm` selects `imm` as the ALU’s second operand instead of a register operand. `alu_op` identifies the requested ALU operation. These source controls describe ALU operands; branch and jump target selection is indicated by `branch_en`, `jal`, or `jalr`.
+
+`reg_write` indicates that the instruction writes its destination register. `wb_sel` identifies the writeback result class. `load_en` and `store_en` indicate a valid load or store. For valid loads and stores, `mem_funct3` equals the instruction’s `funct3`; otherwise it is zero. `branch_en` indicates a valid conditional branch; for valid branches, `branch_funct3` equals the instruction’s `funct3`, otherwise it is zero. `jal` and `jalr` indicate their respective valid jump instructions.
+
+## Operations
+
+`alu_op` encodings are:
+
+| `alu_op` | Operation |
+|---|---|
+| `0000` | ADD |
+| `0001` | SUB |
+| `0010` | SLL |
+| `0011` | SLT (signed) |
+| `0100` | SLTU (unsigned) |
+| `0101` | XOR |
+| `0110` | SRL |
+| `0111` | SRA |
+| `1000` | OR |
+| `1001` | AND |
+| `1010` | PASS_IMM: result is `imm` |
+| `1011`–`1111` | Reserved; never selected by this decoder |
+
+`wb_sel` encodings are:
+
+| `wb_sel` | Writeback result class |
+|---|---|
+| `00` | ALU result |
+| `01` | Loaded memory value |
+| `10` | `pc + 4` |
+| `11` | Reserved; never selected by this decoder |
+
+The supported instruction decodes are:
+
+| Instruction class | Required encoding | `alu_op` | `alu_src_imm` | `alu_src_pc` | `reg_write` | `wb_sel` | Other controls |
+|---|---|---:|---:|---:|---:|---:|---|
+| LUI | opcode `0110111` | PASS_IMM | 1 | 0 | 1 | `00` | — |
+| AUIPC | opcode `0010111` | ADD | 1 | 1 | 1 | `00` | — |
+| JAL | opcode `1101111` | ADD | 1 | 1 | 1 | `10` | `jal=1` |
+| JALR | opcode `1100111`, `funct3=000` | ADD | 1 | 0 | 1 | `10` | `jalr=1` |
+| Branch | opcode `1100011`, supported `funct3` below | SUB | 0 | 0 | 0 | `00` | `branch_en=1`; `branch_funct3=funct3` |
+| Load | opcode `0000011`, supported `funct3` below | ADD | 1 | 0 | 1 | `01` | `load_en=1`; `mem_funct3=funct3` |
+| Store | opcode `0100011`, supported `funct3` below | ADD | 1 | 0 | 0 | `00` | `store_en=1`; `mem_funct3=funct3` |
+| OP-IMM | opcode `0010011`, supported `funct3` and shift encoding below | Operation from table below | 1 | 0 | 1 | `00` | — |
+| OP | opcode `0110011`, supported `funct3` and `funct7` below | Operation from table below | 0 | 0 | 1 | `00` | — |
+
+Branch `funct3` encodings are `000` BEQ, `001` BNE, `100` BLT, `101` BGE, `110` BLTU, and `111` BGEU. Other branch `funct3` values are unsupported.
+
+Load `funct3` encodings are `000` LB, `001` LH, `010` LW, `100` LBU, and `101` LHU. Other load `funct3` values are unsupported.
+
+Store `funct3` encodings are `000` SB, `001` SH, and `010` SW. Other store `funct3` values are unsupported.
+
+OP-IMM encodings are:
+
+| `funct3` | Required `instr(31 downto 25)` | Operation |
+|---|---|---|
+| `000` | Any | ADD |
+| `010` | Any | SLT |
+| `011` | Any | SLTU |
+| `100` | Any | XOR |
+| `110` | Any | OR |
+| `111` | Any | AND |
+| `001` | `0000000` | SLL |
+| `101` | `0000000` | SRL |
+| `101` | `0100000` | SRA |
+
+All other OP-IMM encodings are unsupported. For shift-immediate instructions, the shift amount remains in `instr(24 downto 20)`; `imm` is still the sign-extended I-type immediate.
+
+OP encodings are:
+
+| `funct3` | Required `funct7` | Operation |
+|---|---|---|
+| `000` | `0000000` | ADD |
+| `000` | `0100000` | SUB |
+| `001` | `0000000` | SLL |
+| `010` | `0000000` | SLT |
+| `011` | `0000000` | SLTU |
+| `100` | `0000000` | XOR |
+| `101` | `0000000` | SRL |
+| `101` | `0100000` | SRA |
+| `110` | `0000000` | OR |
+| `111` | `0000000` | AND |
+
+All other OP encodings are unsupported.
+
+## Edge cases
+
+- `x0` and `rd` do not affect decoding: the decoder does not suppress otherwise valid control signals based on register fields.
+- JALR is supported only with `funct3=000`. Its I-type immediate is generated even when `funct3` makes the instruction unsupported.
+- Shift-immediate encodings are distinguished by the full `instr(31 downto 25)` field as specified above. Other upper-bit patterns are unsupported.
+- For each recognized immediate-bearing opcode, immediate formation is independent of whether the instruction’s function encoding is supported.
+- Reserved or unsupported encodings must not assert a write, memory, branch, or jump control.
+- This contract defines behavior for binary instruction bits (`'0'` and `'1'`). No behavior is specified for `instr` values containing unknown or high-impedance bits.
+- Misaligned addresses, memory behavior, branch comparison results, and jump target calculation are outside this component’s interface and are not decoded here.
+
+## Test strategy
+
+Use executable Cocotb checks that drive one instruction, allow combinational outputs to settle, and assert every output. Build instruction words with format-specific encoders so each tested field is controlled explicitly. Unless a test is specifically varying a field, hold all other instruction fields constant.
+
+- **Opcode classes and defaults:** Test at least one valid instruction from every supported opcode class. For each class, assert the complete output tuple, not only the asserted control. Test unrecognized opcodes and unsupported function encodings and assert all default controls, while also checking the format-specific `imm` behavior where applicable. Change only the opcode or the function field between paired valid/invalid cases.
+- **Immediate extraction, packing, and extension:** For I, S, B, and J formats, use separate patterns that set each immediate source bit in turn, with other immediate bits zero, and assert the exact 32-bit output. Include zero, positive values, the largest positive value, the smallest negative value, and all-ones negative values. For B and J, independently exercise every rearranged source bit and assert the implicit low zero. For U format, vary the sign bit and low/high source bits independently and assert zero low 12 bits and no sign extension. Use distinguishable bit patterns so swapped, omitted, or duplicated source bits cannot pass. Also test zero immediate for each format.
+- **ALU operation decode:** Exercise every OP and OP-IMM row in the operation tables. Assert the exact `alu_op` and source controls, and assert all unrelated controls remain inactive. For OP, vary `funct3` while holding `funct7` fixed where possible; for ADD/SUB and SRL/SRA, hold `funct3` fixed and vary only `funct7`. For OP-IMM shifts, test each listed upper-bit encoding and at least two distinct `instr(24 downto 20)` values while changing no other field. Test invalid shift upper-bit patterns and assert defaults.
+- **Writeback selection and register-write control:** For LUI, AUIPC, JAL, JALR, OP, OP-IMM, and loads, assert `reg_write=1` and the specified `wb_sel`. For branches and stores assert `reg_write=0`. Change only the opcode class when comparing ALU, memory, and `pc + 4` writeback classes. Vary `rd` between zero and nonzero values and verify the decode controls are unchanged.
+- **ALU source controls:** Assert the specified `alu_src_imm` and `alu_src_pc` pair for every valid instruction class. Use paired instructions differing only by opcode to distinguish PC selection from register selection and immediate selection from register selection.
+- **Load/store and memory function routing:** Test each valid load and store `funct3`; assert the corresponding enable, exact `mem_funct3`, and all other controls. Use different `funct3` values with the same opcode and hold the remaining fields constant. Test every unsupported load/store `funct3` and assert no memory enable and zero `mem_funct3`.
+- **Branch function routing:** Test all six supported branch `funct3` values and assert `branch_en=1` and the exact `branch_funct3`. Test the two unsupported values and assert both are zero. Vary only `funct3` between cases; use nonzero encodings so an incorrectly hardwired zero result is detected.
+- **Jump controls:** Test JAL and valid JALR separately and assert their respective jump flags, writeback selection, and all other outputs. Test JALR with each nonzero `funct3` and assert the unsupported-instruction defaults, retaining its I-immediate assertion.
+- **Combinational response:** Apply consecutive, different valid and invalid instructions without any clock or reset stimulus. After each input change, assert the full expected output tuple; include transitions that change every output class to detect stale values from a preceding instruction.

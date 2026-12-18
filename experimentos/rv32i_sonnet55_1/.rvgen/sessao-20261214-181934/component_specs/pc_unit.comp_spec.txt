@@ -1,0 +1,168 @@
+# Component semantic contract: pc_unit
+
+## Public interface
+```vhdl
+entity pc_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        imm : in std_logic_vector(31 downto 0);
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        branch_taken : in std_logic;
+        jalr_target : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0);
+        pc_plus4 : out std_logic_vector(31 downto 0)
+    );
+end pc_unit;
+```
+
+## Responsibility
+Holds the 32-bit PC register. An asynchronous active-high rst forces pc to 0x00000000 immediately. On each rising edge, pc takes next_pc. It also computes pc+4 (pc_plus4) and next_pc combinationally with the priority JAL/JALR (jal: pc+imm; jalr: (rs1+imm) & 0xFFFFFFFE, supplied as jalr_target), then taken branch (pc+imm), then pc+4. 'jal x0, 0' therefore keeps the same PC.
+
+## Timing
+
+- `pc` is sequential state. It changes only on a rising edge of `clk` while `rst = '0'`, or immediately and asynchronously when `rst` becomes `'1'`.
+- Between rising edges, `pc` is stable regardless of changes on `imm`, `is_jal`, `is_jalr`, `branch_taken` and `jalr_target`.
+- At each rising edge with `rst = '0'`, the component samples `imm`, `is_jal`, `is_jalr`, `branch_taken`, `jalr_target` and the current `pc`. Immediately after the edge, `pc` holds the next-PC value defined in Behavior.
+- `pc_plus4` is combinational. It is a function only of the current `pc` and updates whenever `pc` updates (no clock needed).
+- Inputs must be stable and valid (`'0'` or `'1'`, never `'U'`, `'X'`, `'Z'`) around the rising edge. Behavior with metastable or unknown inputs is not defined.
+- Deasserting `rst` must not coincide with a rising edge of `clk`. Release is defined only when `rst` falls away from the edge, for example in the middle of a clock cycle.
+
+## Reset
+
+- `rst` is asynchronous and active-high.
+- When `rst = '1'`, `pc = 0x00000000` immediately, without waiting for any clock edge, and `pc_plus4 = 0x00000004`.
+- While `rst = '1'`, rising edges of `clk` have no effect and all other inputs are ignored. `pc` remains `0x00000000`.
+- After `rst` returns to `'0'`, `pc` remains `0x00000000` until the next rising edge of `clk`. That edge loads the next-PC value computed from `pc = 0x00000000`.
+- The component has no other state, so reset fully defines its state.
+
+## Behavior
+
+Port semantics:
+
+| Port | Dir | Meaning |
+|---|---|---|
+| `clk` | in | Clock. The rising edge commits the next PC. |
+| `rst` | in | Asynchronous active-high reset, as defined in Reset. |
+| `imm` | in | 32-bit offset, interpreted as a two's-complement value. It is added to the current `pc` for JAL and for a taken branch. It is ignored for the sequential path and for JALR. |
+| `is_jal` | in | `'1'` selects the JAL path: next PC = `pc + imm`. |
+| `is_jalr` | in | `'1'` selects the JALR path: next PC = `jalr_target`. |
+| `branch_taken` | in | `'1'` selects the taken-branch path: next PC = `pc + imm`. It is honored only when neither `is_jal` nor `is_jalr` is `'1'`. |
+| `jalr_target` | in | Complete 32-bit JALR target, already computed and masked by the caller as `(rs1 + imm) & 0xFFFFFFFE`. The component uses it verbatim and does not modify any of its bits, including bit 0. |
+| `pc` | out | Current PC register value. |
+| `pc_plus4` | out | `pc + 4`, modulo 2^32. |
+
+Next-PC value, evaluated from the current `pc` and the inputs, with priority in this order:
+
+1. If `is_jalr = '1'`: next PC = `jalr_target`. This also applies when `is_jal = '1'` at the same time.
+2. Else if `is_jal = '1'`: next PC = `pc + imm` (modulo 2^32).
+3. Else if `branch_taken = '1'`: next PC = `pc + imm` (modulo 2^32).
+4. Else: next PC = `pc + 4` (modulo 2^32), the same value as `pc_plus4`.
+
+All additions wrap modulo 2^32 without any flag or exception.
+
+`pc_plus4` does not depend on any input other than the current `pc`.
+
+Consequence: with `is_jal = '1'` and `imm = 0x00000000`, the next PC equals the current `pc`. `pc` therefore stays unchanged on every successive rising edge (the `jal x0, 0` halt loop).
+
+## Operations
+
+There is no encoded selector. The next-PC source is chosen by three independent one-bit controls, with this priority table:
+
+| `is_jalr` | `is_jal` | `branch_taken` | Next PC after the edge |
+|:-:|:-:|:-:|---|
+| 1 | 0 | 0 | `jalr_target` |
+| 1 | 0 | 1 | `jalr_target` |
+| 1 | 1 | 0 | `jalr_target` |
+| 1 | 1 | 1 | `jalr_target` |
+| 0 | 1 | 0 | `pc + imm` |
+| 0 | 1 | 1 | `pc + imm` |
+| 0 | 0 | 1 | `pc + imm` |
+| 0 | 0 | 0 | `pc + 4` |
+
+The caller is expected not to assert `is_jal` and `is_jalr` together. The `is_jalr`-wins row is defined only so that the behavior is total.
+
+## Edge cases
+
+- **Reset value:** `pc = 0x00000000` and `pc_plus4 = 0x00000004` while `rst = '1'`, even if no clock edge occurs.
+- **Reset during operation:** if `rst` rises while `pc` is non-zero, `pc` becomes zero immediately, mid-cycle, without a clock edge.
+- **Clock edges during reset:** they never change `pc`, even if `is_jal`, `is_jalr` or `branch_taken` are asserted.
+- **Halt loop:** `is_jal = '1'` with `imm = 0` holds `pc` constant across any number of edges.
+- **Not-taken branch:** with `is_jal = '0'`, `is_jalr = '0'` and `branch_taken = '0'`, a non-zero `imm` has no effect and the next PC is `pc + 4`.
+- **JALR ignores `imm` and `pc`:** the next PC is exactly `jalr_target`.
+- **JALR bit 0:** if `jalr_target(0) = '1'`, the next `pc` has bit 0 set. The component does not mask it.
+- **Negative offsets:** `imm` is two's complement. For example, `pc = 0x00000010` and `imm = 0xFFFFFFF0` give next PC `0x00000000`.
+- **Wrap above:** `pc = 0xFFFFFFFC` gives `pc_plus4 = 0x00000000`. In the sequential path the next PC is `0x00000000`.
+- **Wrap below:** `pc = 0x00000004` and `imm = 0xFFFFFFF0` give next PC `0xFFFFFFF4`.
+- **Wrap by addition:** `pc = 0xFFFFFFF0` and `imm = 0x00000020` give next PC `0x00000010`.
+- **Branch and JAL sharing `imm`:** both use the same `pc + imm` value. They differ only in which control asserts it.
+- **Combined controls:** `branch_taken = '1'` together with `is_jal` or `is_jalr` never changes the result of the JAL/JALR path.
+- **Input changes between edges:** they never change `pc`. An input pulse that falls entirely between two rising edges has no effect.
+
+## Test strategy
+
+General rules for every test:
+
+- Drive inputs well before the rising edge and sample outputs after the edge settles.
+- Use a golden model computed in the testbench with 32-bit modular arithmetic.
+- Pick source values so that `pc + 4`, `pc + imm` and `jalr_target` are all pairwise different in every test that checks selection. Use `imm` values that are never 4 or 0, except in the halt-loop test.
+- Vary exactly one factor per test step and hold all others fixed.
+- Reach arbitrary `pc` values with a preceding JALR step (`is_jalr = '1'`, chosen `jalr_target`) after reset. Check each such step's result too.
+
+1. **Reset value and asynchronous behavior (reset control class).**
+   - Check `pc = 0`, `pc_plus4 = 4`, after applying `rst = '1'` at time 0, with no clock edge yet.
+   - Advance `pc` to a non-zero value, such as `0x00001230`. Assert `rst` in the middle of a clock cycle, with no edge in the window, and check that `pc = 0` and `pc_plus4 = 4` immediately.
+   - Toggle `clk` with `rst = '1'` and with `is_jal`, `is_jalr` and `branch_taken` each asserted in turn, using non-zero `imm` and `jalr_target`. `pc` must stay 0.
+   - Release `rst` away from a clock edge. Check that `pc` stays 0 until the first rising edge. Then check that the first edge gives `0 + 4` with all controls at 0, and in a separate run gives `jalr_target` with `is_jalr = '1'`.
+
+2. **Sequential path (all controls 0).**
+   - Set `imm = 0x00000100` and `jalr_target = 0x00002000`, which are distinct from 4 and from each other. Run at least 4 consecutive edges.
+   - Check `pc` goes 4, 8, 12, 16, so neither `imm` nor `jalr_target` leaks in.
+   - Then change only `imm` to a different non-zero value, and then only `jalr_target`. `pc` must still advance by exactly 4.
+
+3. **JAL path (`is_jal = 1`, `is_jalr = 0`, `branch_taken = 0`).**
+   - Start from a known non-zero `pc`, such as `0x00001000`, with `imm = 0x00000200` and `jalr_target = 0x00008000`.
+   - Expect `0x00001200`. This differs from `pc+4` (`0x1004`) and from `jalr_target`, so a wrong source is detectable.
+   - Repeat changing only `imm` to a negative value, such as `0xFFFFFF00`. Expect `0x00000F00`.
+   - Repeat changing only the starting `pc`, with `imm` fixed. The result must track `pc + imm`.
+
+4. **Branch path (`branch_taken = 1`, `is_jal = 0`, `is_jalr = 0`).**
+   - Use the same `pc`, `imm` and `jalr_target` as test 3.
+   - Expect `pc + imm`.
+   - Hold everything fixed and change only `branch_taken` from 1 to 0. The result must change from `pc + imm` to `pc + 4`. This proves a not-taken branch with non-zero `imm` falls through.
+   - Test a negative `imm` with `branch_taken = 1`, giving a backward branch.
+
+5. **JALR path (`is_jalr = 1`, `is_jal = 0`, `branch_taken = 0`).**
+   - Start from `pc = 0x00001000` with `imm = 0x00000200` and `jalr_target = 0x00004440`.
+   - Expect exactly `0x00004440`. The result must not equal `pc + imm` or `pc + 4`.
+   - Change only `imm`. The result must stay the same.
+   - Change only `jalr_target`. The result must follow it.
+   - Use `jalr_target = 0x00004441` (bit 0 set) and check that the result is exactly `0x00004441`, which confirms verbatim use.
+
+6. **Priority matrix.**
+   - With `pc`, `imm` and `jalr_target` fixed and giving three distinct results (`pc + 4`, `pc + imm`, `jalr_target`), run all 8 combinations of (`is_jalr`, `is_jal`, `branch_taken`) from a fresh known `pc` each time.
+   - Check each result against the table in Operations.
+   - Each pair of rows that differs in a single control must be covered: toggling `branch_taken` under `is_jal = 1` must not change the result; toggling `is_jal` under `is_jalr = 1` must not change the result; toggling `is_jal` with `is_jalr = 0` and `branch_taken = 0` must switch between `pc + 4` and `pc + imm`.
+
+7. **Halt loop.**
+   - Move `pc` to a non-zero, 4-aligned value, then apply `is_jal = 1` with `imm = 0` for at least 5 consecutive edges.
+   - `pc` must be unchanged after every edge. Also run the same test at `pc = 0`.
+   - Then drop `is_jal` to 0 and check `pc` advances by 4.
+
+8. **`pc_plus4` output.**
+   - At each `pc` value reached in the tests above, check `pc_plus4 = pc + 4` modulo 2^32, both before and after the edge.
+   - While `pc` is held, change each of `imm`, `is_jal`, `is_jalr`, `branch_taken` and `jalr_target` one at a time and check `pc_plus4` does not change.
+   - Reach `pc = 0xFFFFFFFC` through JALR and check `pc_plus4 = 0x00000000`. With all controls 0, the next edge makes `pc = 0x00000000`.
+
+9. **Wraparound.**
+   - JAL from `pc = 0x00000004` with `imm = 0xFFFFFFF0` gives `0xFFFFFFF4`.
+   - JAL from `pc = 0xFFFFFFF0` with `imm = 0x00000020` gives `0x00000010`.
+   - A taken branch from `pc = 0x00000010` with `imm = 0xFFFFFFF0` gives `0x00000000`.
+   - Repeat the first two with `branch_taken` instead of `is_jal`, to show both paths wrap identically.
+
+10. **Timing.**
+    - With `pc` at a known value, change `imm`, `is_jal`, `is_jalr`, `branch_taken` and `jalr_target` mid-cycle, away from any edge. Check `pc` does not change until the next rising edge.
+    - Pulse a control high and low between two edges without an intervening rising edge. Check `pc` is unaffected afterwards.
+    - Check the committed value uses the input values present at the rising edge, not values applied after it.
+    - Check that no update happens on the falling edge.

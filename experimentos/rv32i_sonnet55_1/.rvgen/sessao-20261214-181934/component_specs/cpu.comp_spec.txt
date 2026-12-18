@@ -1,0 +1,678 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top level with the exact contract entity (clk, rst, instr_addr, instr_data, data_addr, data_write, data_width, data_write_data, data_read_data). It instantiates pc_unit, imm_gen, control_unit, reg_file, alu, branch_unit and load_store_unit and wires the single-cycle datapath. instr_addr = pc. ALU operand A is rs1 or pc and operand B is rs2 or imm. The writeback mux picks alu result, load_data, pc+4 or the lui immediate. The ALU result is the effective address for loads and stores. jalr_target = (alu result) with bit 0 cleared. It contains no ROM or RAM and no generics.
+
+## Timing
+
+- `cpu` is a single-cycle machine. Each rising edge of `clk` with `rst = '0'` completes exactly one instruction. That instruction is the one fetched at the `instr_addr` value present just before the edge.
+- **Combinational outputs.** `instr_addr`, `data_addr`, `data_write`, `data_width` and `data_write_data` are combinational functions of:
+  - the current architectural state (the program counter and the 32 registers),
+  - `instr_data`,
+  - `rst`. `rst` affects only `data_write`, through the mandatory gating in Reset. `instr_addr` and the register reads also follow `rst` through the reset rule.
+- **Role of `data_read_data`.** `data_read_data` affects only the value committed to a register by a load. It never affects an output port.
+- **Combinational chain.** No clock edge is needed for any output to follow a change of its inputs. The settling chain is `instr_addr` → external instruction memory → `instr_data` → `data_*` outputs → external data memory → `data_read_data`. It must settle within one cycle.
+- **Fetch.** `instr_addr` always equals the current program counter. It changes only at a rising edge or at reset assertion, and it is stable between edges regardless of any other input.
+- **State commit.** Architectural state changes only at a rising edge of `clk` while `rst = '0'`, or by reset.
+  - The values used at the edge are those present immediately before it: the old register values, `instr_data` and `data_read_data`.
+  - Changes to `instr_data` or `data_read_data` after the edge do not alter what was committed.
+  - No state changes on the falling edge or at any other time.
+- **Data memory commit.** `cpu` only presents a store request (`data_write = '1'`, address, width, data) during the instruction's cycle. The external memory commits it at the same rising edge.
+- **No bypass.** All register reads in a cycle return the values held before the edge. An instruction never sees its own write, so `rd = rs1` or `rd = rs2` reads the old value.
+- **Halt loop.** `jal x0, 0` gives next PC = current PC. `instr_addr` is therefore identical after every successive edge.
+- **Fetch-address precondition (single rule).**
+  - The only precondition on a fetch address is 4-byte alignment: `instr_addr(1:0) = "00"`.
+  - The PC is an unsigned 32-bit value and all PC arithmetic is modulo 2^32. "Non-negative" has no meaning for the PC and is not a precondition. No test places the PC "high enough" to avoid wraps.
+  - Wrap-around is legal, and wrapped addresses are still 4-aligned. Examples:
+    - `0x00000004 + (-16) = 0xFFFFFFF4`
+    - a forward wrap to `0xFFFFFFFC`
+    - a sequential wrap from `0xFFFFFFFC` to `0x00000000`
+  - The parent clears only bit 0 of the JALR sum, so it does not guarantee a 4-aligned JALR target. Test programs must make `rs1 + I` have bit 1 equal to 0. A JALR target with bit 1 set is outside the contract.
+- **Data alignment scope.**
+  - Every data access is naturally aligned for its width: a byte at any offset, a halfword at `addr(0) = 0`, a word at `addr(1:0) = "00"`.
+  - Misaligned fetches and misaligned data accesses are outside the contract. This contract defines no behavior for them, and no test may create them.
+- **Inputs.** All inputs carry only `'0'` or `'1'`. Behavior for `'U'`, `'X'`, `'Z'` or `'W'` on `instr_data`, `data_read_data`, `clk` or `rst` is undefined and must not be tested.
+- **Reset release.** `rst` must not change at a rising edge of `clk`. Release is defined only when `rst` falls away from the edge, for example mid-cycle.
+
+## Reset
+
+**CPU-contract requirements (validator-facing).** `rst` is asynchronous and active-high. While `rst = '1'`, with no clock edge required:
+- `instr_addr = x"00000000"`.
+- Every register reads `x"00000000"`. Any `rs1` or `rs2` value used by the instruction fetched at address 0 is therefore zero. For example, for `sw x7, 0(x8)` at address 0, `data_write_data = x"00000000"` and `data_addr = x"00000000"`. These two values are consequences of the registers reading zero.
+- Rising edges of `clk` change no state.
+
+**Further reset behavior.**
+- A reset pulse that begins and ends between clock edges, or while `clk` is held constant, still clears the program counter and all registers.
+- After release, `instr_addr` stays `x"00000000"` and all registers stay zero until the first rising edge. That edge executes the instruction at address 0 with all registers zero.
+- Behavior before the first reset is unspecified. Tests apply reset before relying on any state.
+
+**`data_write` during reset (changed rule: one definite, mandatory rule).**
+- The public CPU contract requires only that `data_write` is `'1'` in the cycle of a store and `'0'` for any instruction that is not a store. It does not require any particular `data_write` value while `rst = '1'`.
+- **This implementation always gates.** `cpu` drives `load_store_unit.mem_write = control_unit.mem_write AND NOT rst`.
+  - The gating is combinational and needs no clock edge.
+  - It is mandatory and unconditional. It is not a design option.
+  - Consequently `data_write = '0'` while `rst = '1'`, even when ROM[0] is a store.
+  - `control_unit`, `alu` and `load_store_unit` have no reset input and do no gating. `cpu` is the only place the gating lives.
+  - Any wording in an earlier version of this contract such as "optional", "may quiet the data bus" or "T1b is optional" is void.
+- **Test obligation.**
+  - **T1b** is a required test of the CPU deliverable. It is Group I, "implementation-specific, cpu parent".
+  - It runs on the CPU public ports only. It is reported separately from RV32I conformance and is never attributed to a dependency.
+  - Validator-facing (`spec-riscv-test`) conformance tests must not assert any `data_write` value while `rst = '1'`. Only T1b may.
+
+## Behavior
+
+**Changes from the previous contract. Everything not listed is preserved.**
+1. **Reset gating.** `data_write = mem_write AND NOT rst` is now mandatory, and T1b is a required Group I test (see Reset). The earlier "optional" wording is removed.
+2. **Operand-source table.** The JAL and BRANCH rows now agree with the wiring (see Operations).
+   - JAL: A = `pc`, B = J immediate.
+   - BRANCH: A = `pc`, B = B immediate, with `rs1` and `rs2` compared in `branch_unit`.
+   - "None/unused" is allowed only for the LUI ALU result and the store data path.
+3. **Fetch precondition.** The only fetch-address precondition is 4-alignment. The "non-negative" assertion and the "PC high enough" placement are removed. Wrap tests are valid.
+4. **T2 Layout B.** The registers are named from the real fields: `rs1 = x31`, `rs2 = x28`, `rd = x28`. Both x31 and x28 are preset to the same value.
+5. Reporting groups are stated explicitly (see Test strategy).
+6. Preserved from earlier revisions:
+   - Misaligned fetches and accesses are outside the contract.
+   - Misaligned-load selection is a private choice of `load_store_unit`.
+   - The T3 operand pair and the ADDI `instr(30)` example are as before.
+   - The T7 sweeps do not clobber their own sources.
+   - The selector adaptation between `control_unit` and `alu` is explicit.
+
+**Structure (fixed, not optional).** `cpu` instantiates each of `imm_gen`, `reg_file`, `control_unit`, `alu`, `branch_unit`, `load_store_unit` and `pc_unit` exactly once, and does not reimplement their behavior. It contains no ROM, no RAM and no generics. The entity is exactly the one in the interface.
+
+**Datapath wiring (internal, not observable on public ports).**
+- `imm_gen.instr`, `control_unit.instr` = `instr_data`.
+- `reg_file`:
+  - `clk` and `rst` are the CPU `clk` and `rst`.
+  - `rs1_addr = instr(19:15)`, `rs2_addr = instr(24:20)`, `rd_addr = instr(11:7)`.
+  - `rd_we = control_unit.reg_write`.
+  - `rd_data` is the writeback value.
+- `alu`:
+  - `a` is `pc` when `control_unit.alu_src_a_pc = '1'`, else `rs1`.
+  - `b` is `imm_gen.imm` when `control_unit.alu_src_b_imm = '1'`, else `rs2`.
+  - `alu.alu_op` is the adapted code (see Operations).
+  - For JAL and BRANCH, `control_unit` drives both selects to `'1'`, so `alu.result = pc + imm`. `pc_unit` forms the same sum itself from `imm`, so this ALU result is not consumed.
+- `branch_unit`: `rs1_data`, `rs2_data`, `funct3 = instr(14:12)`, `is_branch = control_unit.is_branch`.
+- `pc_unit`:
+  - `clk` and `rst` are the CPU `clk` and `rst`.
+  - `imm = imm_gen.imm`.
+  - `is_jal` and `is_jalr` come from `control_unit`.
+  - `branch_taken = branch_unit.taken`.
+  - `jalr_target = alu.result(31:1) & '0'`.
+  - `instr_addr = pc_unit.pc`.
+- `load_store_unit`:
+  - `addr = alu.result`, `store_data = rs2`, `funct3 = instr(14:12)`.
+  - `mem_write = control_unit.mem_write AND NOT rst` (mandatory, see Reset).
+  - `width_in = control_unit.data_width`.
+  - `data_read_data` is the CPU input.
+  - Its outputs drive the `data_addr`, `data_write`, `data_width` and `data_write_data` ports. `load_data` goes to the writeback mux.
+- Writeback value, selected by `control_unit.result_sel` (private encoding of `control_unit`):
+  - `"00"`: `alu.result`.
+  - `"01"`: `load_store_unit.load_data`.
+  - `"10"`: `pc_unit.pc_plus4`.
+  - `"11"`: `imm_gen.imm` (LUI).
+
+**Ports**
+
+| Port | Dir | Meaning |
+|---|---|---|
+| `clk` | in | Rising edge completes one instruction. |
+| `rst` | in | Asynchronous active-high reset (see Reset). |
+| `instr_addr` | out | Program counter of the current instruction, always. |
+| `instr_data` | in | Instruction word at `instr_addr`, asynchronous read. |
+| `data_addr` | out | Byte effective address. For loads it is `rs1 + I` and for stores it is `rs1 + S`, modulo 2^32, with bits 1:0 not masked. |
+| `data_write` | out | `'1'` during a store instruction (SB, SH, SW) when `rst = '0'`. `'0'` for every other instruction, including loads, branches, jumps, ALU instructions and unsupported encodings. This implementation also drives `'0'` while `rst = '1'` (Reset). Only T1b asserts that. |
+| `data_width` | out | `"00"` byte, `"01"` halfword, `"10"` word. For loads and stores it equals `instr_data(13:12)`. |
+| `data_write_data` | out | For stores, the full 32-bit `rs2`, unmodified. The consumer uses the low 8, 16 or 32 bits according to `data_width`. |
+| `data_read_data` | in | The 32-bit little-endian word at byte address `data_addr & 0xFFFFFFFC`. Lane 0 is bits 7:0, lane 1 is 15:8, lane 2 is 23:16 and lane 3 is 31:24. |
+
+For non-load, non-store instructions, `data_addr`, `data_width` and `data_write_data` carry no defined meaning, and tests do not check them there. `data_write` is still `'0'`.
+
+**Instruction semantics.** Notation: `pc` is the current PC, `imm` is the immediate of the instruction's format, and `rs1` and `rs2` are the old register values. The next PC is `pc + 4` unless stated otherwise. All arithmetic wraps modulo 2^32. I, S, B and J immediates are sign-extended from `instr(31)`. U is `instr(31:12)` followed by 12 zero bits. B and J have bit 0 equal to 0.
+
+| Instruction | Effect on `rd` | Next PC | Data side |
+|---|---|---|---|
+| `lui` | `rd = U` | `pc+4` | none |
+| `auipc` | `rd = pc + U` | `pc+4` | none |
+| `jal` | `rd = pc + 4` | `pc + J` | none |
+| `jalr` | `rd = pc + 4` (old `rs1` is used for the target) | `(rs1 + I) & x"FFFFFFFE"` | none |
+| `beq bne blt bge bltu bgeu` | none | `pc + B` if the condition holds, else `pc+4` | none |
+| `lb lh lw lbu lhu` | `rd = ` selected, extended load value | `pc+4` | `data_addr = rs1 + I`, `data_write = '0'`, `data_width` as above |
+| `sb sh sw` | none | `pc+4` | `data_addr = rs1 + S`, `data_write = '1'`, `data_width` as above, `data_write_data = rs2` |
+| OP and OP-IMM | `rd = ` ALU function (see Operations) | `pc+4` | none |
+
+- **Branch conditions.** The conditions compare `rs1` against `rs2`, in that order.
+  - BEQ is equality and BNE is inequality.
+  - BLT and BGE are signed. BLTU and BGEU are unsigned.
+  - A taken branch has next PC `pc + B`. The branch offset is `B`, never `rs1`.
+- **Next-PC priority.** The order is JAL/JALR, then taken branch, then `pc + 4`.
+- **Load value (aligned accesses, which are the only ones in the contract).**
+  - A byte load selects lane `data_addr(1:0)` of `data_read_data`.
+  - A halfword load (`data_addr(0) = 0`) selects `data_read_data(15:0)` when `data_addr(1) = '0'` and `data_read_data(31:16)` when `data_addr(1) = '1'`.
+  - A word load (`data_addr(1:0) = "00"`) returns all 32 bits of `data_read_data`.
+  - LB and LH sign-extend. LBU and LHU zero-extend.
+  - `data_read_data` has no effect on any output other than the value committed to `rd` by a load.
+- **`x0`.** A write whose `rd = x0` is ignored for every instruction class. `x0` always reads zero.
+- **Register read.** Both source registers are read asynchronously by the `rs1` and `rs2` fields (`instr(19:15)` and `instr(24:20)`). They are read even when the instruction does not use them. The value is only used where the instruction defines it.
+- **Instruction-field use (component choice, not RV32I).** Only `instr(6:0)` (opcode), `instr(14:12)` (`funct3`) and `instr(30)` participate in operation selection. Other bits take part only as `rd`, `rs1`, `rs2` or immediate bits.
+- **Unsupported encodings (contract-defined no-op, Group N).** No register write, `data_write = '0'`, next PC = `pc + 4`. The cases are:
+  - any opcode not listed in Operations (FENCE, ECALL, EBREAK, CSR opcodes, and any word whose `instr(1:0) /= "11"`),
+  - LOAD with `funct3` 011, 110 or 111,
+  - STORE with `funct3` 011 or 100–111,
+  - BRANCH with `funct3` 010 or 011.
+
+  These cases are not required by the upstream RV32I profile. They are defined here so that behavior is total, and they are reported separately from the upstream-required behavior.
+- **Non-canonical words (Group N, component-defined).**
+  - OP with `instr(31:25)` other than `0x00`/`0x20`, or with `instr(30) = 1` on a `funct3` other than `000`/`101`.
+  - SLLI with `instr(31:25) /= 0`.
+  - OP-IMM `funct3 = 101` with `instr(31:25)` other than `0x00`/`0x20`.
+  - JALR with `funct3 /= 000`.
+  - Behavior is defined only by the component rules (decoded from `funct3` and `instr(30)`; JALR decoded as JALR). It is never RV32I conformance evidence.
+- **Alignment.**
+  - `data_addr` is always the unmasked `rs1 + imm`, and that is the only address statement made.
+  - What `cpu` returns for LH at `addr(0) = 1`, or for LW at `addr(1:0) /= "00"`, is not specified. The current `load_store_unit` is deterministic there: LH ignores `addr(0)` and LW ignores `addr(1:0)`. That is a private choice of `load_store_unit`. It is not CPU behavior, and no required test or validator-facing claim may depend on it.
+
+## Operations
+
+The instruction is selected by `instr(6:0)`, `instr(14:12)` (`funct3`) and `instr(30)` (`f30`).
+
+**Opcode classes**
+
+| `instr(6:0)` | Class | Recognized `funct3` |
+|---|---|---|
+| `0110111` | LUI | ignored |
+| `0010111` | AUIPC | ignored |
+| `1101111` | JAL | ignored |
+| `1100111` | JALR | ignored (`000` canonical, others Group N) |
+| `1100011` | BRANCH | 000, 001, 100, 101, 110, 111 |
+| `0000011` | LOAD | 000, 001, 010, 100, 101 |
+| `0100011` | STORE | 000, 001, 010 |
+| `0010011` | OP-IMM | all 8 |
+| `0110011` | OP | all 8 |
+| any other value (119 values) | no-op | n/a |
+
+**Branch `funct3`**
+
+| `funct3` | Instruction | Taken when |
+|---|---|---|
+| 000 | BEQ | `rs1 = rs2` |
+| 001 | BNE | `rs1 /= rs2` |
+| 100 | BLT | signed `rs1 < rs2` |
+| 101 | BGE | signed `rs1 >= rs2` |
+| 110 | BLTU | unsigned `rs1 < rs2` |
+| 111 | BGEU | unsigned `rs1 >= rs2` |
+| 010, 011 | none | never (no-op, Group N) |
+
+**Load and store `funct3`**
+
+| `funct3` | Load | Result | Store | `data_width` |
+|---|---|---|---|---|
+| 000 | LB | sign-extended byte | SB | `00` |
+| 001 | LH | sign-extended halfword | SH | `01` |
+| 010 | LW | word | SW | `10` |
+| 100 | LBU | zero-extended byte | none | `00` |
+| 101 | LHU | zero-extended halfword | none | `01` |
+| 011, 110, 111 | none | no-op | none | n/a |
+
+**OP and OP-IMM function.** `shamt` is `rs2(4:0)` for OP and `instr(24:20)` for OP-IMM. Operand B is `rs2` for OP and the sign-extended I immediate for OP-IMM.
+
+| `funct3` | OP | OP-IMM |
+|---|---|---|
+| 000 | `f30 = 0`: ADD. `f30 = 1`: SUB. | ADD, whatever `f30` is. `f30` is bit 10 of the immediate. |
+| 001 | SLL | SLLI (`f30` ignored) |
+| 010 | signed set-less-than (0 or 1) | SLTI |
+| 011 | unsigned set-less-than (0 or 1) | SLTIU (immediate is sign-extended first, then compared unsigned) |
+| 100 | XOR | XORI |
+| 101 | `f30 = 0`: SRL. `f30 = 1`: SRA. | `f30 = 0`: SRLI. `f30 = 1`: SRAI. |
+| 110 | OR | ORI |
+| 111 | AND | ANDI |
+
+- Shifts use only the low 5 bits of the shift amount.
+- Bits 31 and 29:25 of the instruction do not select an operation. The upstream-required encodings have `instr(31:25) = 0x00`, or `0x20` for SUB, SRA and SRAI.
+- For OP-IMM with `funct3 = 000`, `f30 = 1` needs an immediate with bit 10 set (`0x400`–`0x7FF` or `0xC00`–`0xFFF`). An immediate such as `-0x7C0 = 0x840` has `instr(30) = 0` and does not exercise the rule.
+
+**Operand and writeback sources (changed: JAL and BRANCH rows corrected).** The table matches the wiring: A is `pc` when `alu_src_a_pc = '1'`, and B is the immediate when `alu_src_b_imm = '1'`.
+
+| Class | Source A | Source B | Value written to `rd` |
+|---|---|---|---|
+| OP | `rs1` | `rs2` | ALU function |
+| OP-IMM | `rs1` | I immediate | ALU function |
+| AUIPC | `pc` | U immediate | `pc + U` (ALU path) |
+| LUI | `rs1` (`alu_src_a_pc = '0'`), ALU result unused | U immediate (`alu_src_b_imm = '1'`), ALU result unused | `U`, taken directly from `imm_gen` (`result_sel = "11"`) |
+| LOAD | `rs1` | I immediate | loaded value |
+| STORE | `rs1` | S immediate | none (store data is `rs2`, not via the ALU) |
+| JAL | **`pc`** | **J immediate** | `pc + 4`. ALU result `pc + J` equals the jump target. |
+| JALR | `rs1` | I immediate | `pc + 4`. ALU result `rs1 + I` gives the target after bit 0 is cleared. |
+| BRANCH | **`pc`** | **B immediate** | none. ALU result `pc + B` is the taken target. The `rs1`/`rs2` comparison is done by `branch_unit`, not by the ALU. |
+
+- "None" or "unused" is allowed only for the LUI ALU result and the store data path. It is never allowed for JAL or BRANCH operands.
+- The ALU never receives `rs1` and `rs2` for a branch.
+
+**Private selector encodings and the parent's adaptation (explicit).**
+- The `alu_op` encodings of `control_unit` and `alu` are two independent private contracts. The `result_sel` encoding is private to `control_unit`. `branch_unit.funct3` and `load_store_unit.funct3` are their own private encodings. No entity is required to share a numeric code with another.
+- Both the `control_unit` and `alu` encodings happen to use `0000`–`1001` for the same ten operations. `cpu` must not rely on that. It converts with an explicit case table by operation name:
+
+| `control_unit.alu_op` | Operation | `alu.alu_op` driven by `cpu` |
+|---|---|---|
+| `0000` | ADD | `0000` |
+| `0001` | SUB | `0001` |
+| `0010` | SLL | `0010` |
+| `0011` | SLT | `0011` |
+| `0100` | SLTU | `0100` |
+| `0101` | XOR | `0101` |
+| `0110` | SRL | `0110` |
+| `0111` | SRA | `0111` |
+| `1000` | OR | `1000` |
+| `1001` | AND | `1001` |
+| `1010`–`1111` (never produced by `control_unit`) | none | `0000` (ADD) |
+
+- `cpu` never drives the `alu` PASS_B code `1010`. LUI uses `result_sel = "11"` and `imm_gen`'s U immediate.
+- Alternatively, an implementation may derive `alu.alu_op` directly from `instr(6:0)`, `funct3` and `instr(30)`. The rule is:
+  - OP with `funct3 = 000` uses `f30` to choose ADD or SUB.
+  - OP-IMM with `funct3 = 000` is always ADD.
+  - `funct3 = 101` (OP and OP-IMM) uses `f30` for SRL or SRA.
+  - The other `funct3` values follow `funct3` only.
+  - All non-OP, non-OP-IMM classes use ADD.
+- `branch_unit.funct3` and `load_store_unit.funct3` are `instr(14:12)`. The `load_store_unit` load-type encoding equals the instruction field.
+- `data_width` is `"00"` byte, `"01"` halfword, `"10"` word. `"11"` is never produced.
+- CPU public-port tests do not observe any internal selector. They observe only its effect on `instr_addr`, `data_*` and program results.
+
+## Edge cases
+
+- **Halt loop.** `jal x0, 0` keeps `instr_addr` unchanged on every edge. It writes nothing because `rd = x0`. After halt, no register or memory state changes.
+- **`rd = x0`.** For every class (ALU, `lui`, `auipc`, `jal`, `jalr`, load), the register file is unchanged and the PC effect is unchanged. A `jal x0` jumps, and a `lw x0` from an aligned address still presents a load address with `data_write = '0'`.
+- **`rd = rs1` and `rd = rs2`.**
+  - `addi x1, x1, 1` uses the old `x1`.
+  - `jalr x1, 0(x1)` with an aligned `x1` jumps to the old `x1` value and writes `pc + 4` into `x1`.
+  - `lw x1, 0(x1)` with a word-aligned `x1` uses the old `x1` as the base.
+- **JALR.**
+  - The target is `(rs1 + I)` with bit 0 cleared, and no other bit is changed.
+  - Only targets that are 4-aligned after the clearing are in scope. A target with bit 1 set is a misaligned fetch and is outside the contract.
+  - An `rs1 + I` with bit 0 set and bit 1 clear is in scope and gives an aligned target.
+  - When `rs1 = x0`, the target is `I & ~1`.
+  - The target differs from `pc + I`. Using `pc` as the base is wrong.
+  - JALR with `funct3 /= 000` behaves the same (Group N).
+- **JAL/JALR link.** The link value is `pc + 4` of the jump itself.
+- **JAL and BRANCH ALU operands.** Both select `pc` as A and the immediate as B. Neither is a "none/none" case. A BRANCH is never "A = `rs1`, B = `rs2`" at the ALU.
+- **Branches.**
+  - A not-taken branch with non-zero `B` goes to `pc + 4`.
+  - A branch with `B = 0` that is taken holds the PC.
+  - Backward branches have negative `B`.
+  - The 4-aligned extremes are `B = +4092` and `B = -4096`. `+4094` is not 4-aligned and is not used.
+  - `funct3` 010 and 011 never branch, even with equal operands (Group N).
+  - In-scope branch and JAL offsets are multiples of 4. Offset bit 1 is never set.
+  - Equal operands from two different registers require both registers to hold the same value.
+- **PC wrap (legal, only 4-alignment is required).**
+  - `pc = 0xFFFFFFFC` with sequential flow gives next PC `0x00000000`.
+  - `jal` or a taken branch from a high `pc` with a positive offset wraps modulo 2^32.
+  - `jal` or a taken branch from a low `pc` with a negative offset wraps downward. For example `0x00000004 - 16 = 0xFFFFFFF4`.
+  - The ROM model returns a defined word (NOP by default) at wrapped addresses.
+- **`auipc` and `lui`.**
+  - `auipc` adds the PC of the `auipc` itself.
+  - `lui` with U = `0x80000000` gives `x"80000000"`.
+  - Neither is sign-extended beyond bit 31.
+- **Shifts.**
+  - Shift amount 0 returns the operand unchanged.
+  - Shift amount 31 is valid.
+  - For OP, `rs2(31:5)` is ignored.
+  - `srai` has `instr(30) = 1` with `imm(11:5) = 0x20`. It must be decoded as an arithmetic shift, not as an immediate with bit 10 set.
+  - `slli` with `instr(30) = 1` is still SLL (Group N).
+- **ADDI and `instr(30)`.** ADDI with an immediate that has bit 10 set (for example `0xC47` or `0xC00`–`0xFFF`) is ADD, not SUB. `OP` with the same `f30 = 1` and `funct3 = 000` is SUB.
+- **Comparisons.**
+  - `slti` and `sltiu` use the sign-extended immediate. `sltiu rd, rs, -1` compares against `0xFFFFFFFF`.
+  - `sltiu rd, rs, 1` yields 1 only when `rs = 0`.
+- **Loads (aligned accesses only).**
+  - Sign boundaries: `0x7F` gives `0x0000007F` and `0x80` gives `0xFFFFFF80` for LB. `0x7FFF` gives `0x00007FFF` and `0x8000` gives `0xFFFF8000` for LH. LBU and LHU never set bits above their field.
+  - `data_addr` is the full sum (`rs1 + I`). For byte loads the value is selected by the low two address bits. For aligned halfword loads it is selected by `addr(1)`. Upper address bits do not alter the selected value. Addresses with bit 31 set are ordinary addresses.
+  - Reserved load `funct3` values write nothing (Group N).
+- **Stores.**
+  - `data_write_data` carries all 32 bits of `rs2` for SB, SH and SW. `data_width` tells how many low bits are valid.
+  - The store address uses the S immediate, whose low 5 bits come from `instr(11:7)`. This differs from a load of the same field values.
+  - `rs1` is the base and `rs2` is the data.
+- **Negative offsets.** `rs1 + imm` wraps. For example `0x1000 + (-4)` gives `0x0FFC`.
+- **Register-file hazards.**
+  - A register written by one instruction is visible to the next instruction. This is a normal consequence of the edge commit and is not a bypass.
+  - There are no stalls, no flushes and no multi-cycle behavior.
+- **Mid-cycle changes.**
+  - A change of `instr_data` mid-cycle changes the combinational outputs immediately. The instruction committed at the edge is the one present just before it.
+  - A change of `data_read_data` mid-cycle changes the value a load would commit. Only the value present just before the edge counts.
+- **Reset with a store at address 0.**
+  - While `rst = '1'`, `data_write_data = 0` and `data_addr = 0` because the registers read zero. Both are CPU-contract consequences.
+  - `data_write = '0'` because of the mandatory gating. This is the Group I check T1b. It is not a validator-facing requirement.
+- **Register fields in hand-built words.** `rs1 = instr(19:15)`, `rs2 = instr(24:20)` and `rd = instr(11:7)`.
+  - Forcing `instr(21:20) = 00` limits `rs2` to multiples of 4, at most x28.
+  - Forcing `instr(8:7) = 00` limits `rd` to multiples of 4, at most x28.
+  - A claim that operands are equal must name each field's register and preset every named register to the same value.
+- **Upstream non-requirements.** FENCE, ECALL, EBREAK, CSRs, interrupts and misaligned accesses are not required by the upstream profile. The no-op behavior above is the contract-defined behavior for unsupported encodings.
+
+## Test strategy
+
+All tests are Cocotb with GHDL. They are cycle-based against an independent Python RV32I oracle that is written from this contract and shares no code with the design.
+
+**Reporting groups (reported separately, never merged).**
+- **Group C (canonical RV32I conformance):** the verdict on upstream-required behavior.
+- **Group N (contract-defined, component choices):**
+  - the T2 check that the other 119 opcodes are no-ops;
+  - T3 non-canonical `funct7` (and `instr(30)` on funct3 other than `000`/`101`, and SLLI with `instr(30) = 1`);
+  - T8 branch `funct3` 010 and 011;
+  - T9 JALR `funct3` 001–111;
+  - T11 and T12 reserved `funct3`;
+  - T15.
+  
+  These must pass for the contract, but they are not RV32I conformance evidence.
+- **Group I (implementation-specific, cpu parent):** T1b only. It is required for the deliverable, it is not RV32I conformance, and validator-facing tests never assert it.
+- A sweep that mixes groups is split. Its canonical cells count as Group C and the rest are reported in Group N.
+
+**Harness (normative).**
+- The virtual ROM is a sparse map from word address to instruction. It is read combinationally from `instr_addr`. Unmapped addresses return `0x00000013` (NOP), including wrapped addresses.
+- The virtual RAM is a sparse word map. It is read combinationally at `data_addr & ~3`. It commits SB, SH and SW only at the rising edge, using `data_width`, `data_addr(1:0)` and the low bits of `data_write_data`, in little-endian lanes.
+- The clock period is 10 ns, and the rising edge is at the period boundary.
+- After driving inputs or after an edge, wait at least 1 ns with the memory models re-evaluated until `instr_data` and `data_read_data` are stable.
+- In each cycle with `rst = '0'`, sample all outputs 1 ns before the rising edge and compare them to the oracle.
+- The per-cycle checks on every such cycle of every test are:
+  - `instr_addr` equals the oracle PC.
+  - `data_write` equals 1 iff the oracle instruction is SB, SH or SW.
+  - For loads and stores, `data_addr` is exact (all 32 bits), `data_width` is exact, and for stores `data_write_data` is exact.
+- The oracle RAM must equal the harness RAM after every cycle.
+- Register contents are observed by storing registers to RAM (`sw xN, off(x0)` dumps). A dump of all 32 registers is run at the end of every test group. Exact comparison includes `x0 = 0`.
+- While `rst = '1'`, validator-facing tests check only `instr_addr` and the register-zero consequences. They assert no `data_write` value. Only T1b asserts `data_write` during reset.
+
+**Alignment preconditions (apply to every test except where stated).**
+- Before running a program, the harness asserts on the oracle trace that every fetch address is **4-aligned** (`pc(1:0) = "00"`). This is the only assertion on fetch addresses.
+  - The PC is an unsigned 32-bit value modulo 2^32, so wrapped addresses such as `0xFFFFFFF4` and `0xFFFFFFFC`, and the sequential wrap `0xFFFFFFFC` → `0`, satisfy it.
+  - No assertion that addresses are "non-negative", and no placement of the PC "high enough", is made.
+- It also asserts that every executed load or store is naturally aligned for its width (byte any offset, halfword even, word multiple of 4).
+- A violation is a bug in the test, not a DUT result.
+- Registers used as memory bases or as JALR sources are loaded with dedicated aligned values, for example `A(i) = V(i) & 0xFFFFFFFC`, or fixed addresses such as `0x00002000`. `V(i)` itself is used only as data.
+- Branch, JAL and JALR offsets are multiples of 4, with offset bit 1 never set alone.
+- The only exception to alignment is bit 0 of a JALR sum, which is cleared before use. Programs choose `rs1 + I` with bit 1 equal to 0.
+
+**Distinguishable values (applies to all tests).**
+- Every register `i` in 1..31 is loaded by a preamble of `lui` plus `addi` with `V(i) = ((i * 0x9E3779B1) xor 0xA5C35A3C) mod 2^32`.
+- The preamble asserts that all 31 values are pairwise distinct, nonzero, and that bit 31 and bit 0 vary across them. It is itself checked by the register dump.
+- Immediates, offsets and PCs are chosen so that every candidate wrong source (`rs1` against `rs2`, `pc` against `rs1`, imm against `rs2`, `pc + 4` against target, and so on) gives a different observable result. Each test asserts this distinctness on its oracle values before running.
+- Register index fields are chosen so the index differs from the register's value and from the immediate bits. A field mis-wiring then cannot give the correct result by coincidence.
+
+**T1. Reset and fetch (reset control class, validator-facing).**
+- Causal relation: `rst = '1'` forces `instr_addr = 0` and all registers to read zero. Release restarts execution from address 0.
+- Procedure, varying only the reset timing:
+  - Apply reset at time 0 before any edge. Check `instr_addr = 0`.
+  - Run a preamble, then assert `rst` mid-cycle with `clk` low. Check `instr_addr = 0` before any edge.
+  - Repeat with `clk` high at the moment of assertion.
+  - Repeat with a reset pulse between two rising edges.
+- With ROM[0] = `sw x7, 0(x8)` and `x7` and `x8` nonzero before reset, check during `rst = '1'`:
+  - `data_write_data = 0` and `data_addr = 0` immediately. These follow from the registers reading zero.
+  - `instr_addr` and the register state stay unchanged across several rising edges with `rst = '1'`.
+  - `data_write` is not checked here (see T1b).
+- Release away from an edge, and check:
+  - `instr_addr` stays 0 until the first edge.
+  - In the first cycle with `rst = '0'`, `data_write = '1'` (a store). The first edge executes ROM[0] with all registers zero.
+  - A register dump afterwards shows zeros except for the first instruction's effects.
+- Repeat with ROM[0] = `lui x5, 0x12345` to prove execution restarts and nothing is stuck.
+
+**T1b. Reset gating of `data_write` (required, Group I, implementation-specific, cpu parent).**
+- Rule under test: `cpu` always drives `data_write = control_unit.mem_write AND NOT rst`, combinationally (see Reset).
+- Procedure, on the CPU public ports only:
+  - With ROM[0] a store (run SB, SH and SW) and `rst = '1'`, with no clock edge, check `data_write = '0'`.
+  - Repeat with `clk` low, then `clk` high, then across several rising edges while `rst = '1'`.
+  - Release `rst` mid-cycle and check `data_write = '1'` in the same cycle (the store is presented and is not suppressed after release).
+  - Re-assert `rst` mid-cycle with the same store on `instr_data` and check `data_write` returns to `'0'` immediately.
+- This test is required for the deliverable. It is reported as Group I, separately from RV32I conformance. It is never attributed to `control_unit`, `alu` or `load_store_unit`, and no validator-facing test asserts it.
+
+**T2. Opcode class decode.**
+- Causal relation: with every register and every non-opcode field held fixed, the opcode selects which behavior occurs.
+- Layout A (alignment-safe):
+  - `rs1` is a register holding the aligned value `0x00002000`, a data base and an aligned JALR source.
+  - `rs2` is a different register holding `V(rs2)`.
+  - `instr(21:20) = 00` and `instr(8:7) = 00`. All of I, S, B and J offsets are then multiples of 4, so JAL targets, JALR targets, branch targets and LW/SW addresses are all aligned.
+  - The other bits of `rd`, `rs1`, `rs2` and the immediate are chosen so that every class gives a different observable result.
+  - Run with `funct3 = 000` and again with `funct3 = 010`. The first covers LB/SB/BEQ/ADDI/ADD. The second covers LW/SW and shows that the branch word with `funct3 = 010` is a no-op (Group N).
+  - Run the branch word with the `rs2` field naming the same register as `rs1` (equal operands, taken) and with a different register (not taken).
+- Layout B (all-ones payload where alignment allows). Fields are named from the real bit positions:
+  - Set all bits of `instr(31:7)` to one except `instr(21:20)` and `instr(8:7)`, which stay zero.
+  - Then `funct3 = instr(14:12) = 111`, `rs1 = instr(19:15) = 11111 = x31`, `rs2 = instr(24:20) = 11100 = x28` and `rd = instr(11:7) = 11100 = x28`.
+  - **Preset both x31 and x28 to the same aligned value `0x00002000`.** Presetting only x31 does not make the compared operands equal.
+  - Because `funct3 = 111`, LOAD and STORE are no-ops here. BRANCH is BGEU with `rs1 = rs2` value, so it is taken, with a B offset whose bits 1:0 are 0.
+  - Offsets for JAL, JALR and the branch have bits 1:0 equal to 0 (`instr(21:20) = 00` and `instr(8:7) = 00`).
+  - Every class that writes `rd` (OP, OP-IMM, LUI, AUIPC, JAL, JALR) writes `x28`, never `x31`. Re-preset x28 and x31 before each opcode run, so the next run again has equal operands.
+  - The oracle value for the dump after each run is computed from the real fields. Stores, branches and loads with `funct3 = 111` leave all registers unchanged (loads and stores are Group N no-ops here).
+  - This covers the all-ones effect on the register and function fields without producing a misaligned target.
+- For each layout, vary only `instr(6:0)` over all 128 values.
+  - The nine recognized classes must behave as in Behavior (Group C, except where a non-canonical `funct3` is used, which is Group N).
+  - The other 119 opcodes must be no-ops: no register change, `data_write = '0'`, next PC = `pc + 4` (Group N).
+  - Check with the per-cycle checks and the dump.
+- Single-bit neighbors: for each recognized opcode, flip each of its 7 bits in turn, with all other bits fixed. The word must follow the neighbor's row, which is a no-op unless the neighbor is itself a recognized opcode. Examples are `0110011` against `0110111`, `0010011` against `0010111`, `1100011` against `1100111`, and `0000011` against `0100011`. The alignment preconditions apply to each neighbor word that is recognized.
+
+**T3. OP and OP-IMM operation selection.**
+- Causal relation: `funct3` and `instr(30)` select the ALU function. The `cpu` adaptation between `control_unit.alu_op` and `alu.alu_op` is exercised only through these results.
+- Operands: `rs1 = 0x80F00F35` and `rs2 = 0x00000047` (shamt 7). The OP-IMM counterpart uses immediate `0x047`. The pair `rs2 = 0x43` and immediate `0x043` is forbidden, because it gives AND = SLT = 1.
+- Distinctness assertion before running: the 10 OP results must be pairwise distinct. They are:
+
+  | Op | Result |
+  |---|---|
+  | ADD | `0x80F00F7C` |
+  | SUB | `0x80F00EEE` |
+  | SLL | `0x78079A80` |
+  | SLT | `0x00000001` |
+  | SLTU | `0x00000000` |
+  | XOR | `0x80F00F72` |
+  | SRL | `0x0101E01E` |
+  | SRA | `0xFF01E01E` |
+  | OR | `0x80F00F77` |
+  | AND | `0x00000005` |
+
+- With the sign of `rs1` negative and `rs2` positive, SLT and SLTU differ and SRL and SRA differ.
+- A second pair, `rs1 = 0x12345678` and `rs2 = 0xFEDCBA94` (shamt 20), is used as an additional check, not as a distinctness substitute. It is run with the oracle. SRA equals SRL there because `rs1` is positive. All other 9 results are asserted distinct.
+- OP procedure:
+  - Sweep `funct3` 0..7 with `f30 = 0`, then `f30 = 1`. The 10 canonical cells (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND) are Group C. The other 6 cells (`f30 = 1` on `funct3` other than 000 and 101) are Group N.
+  - For each `funct3` other than 000 and 101, `f30` must not change the result (Group N).
+- OP-IMM procedure:
+  - Non-shift operations (`funct3` 000, 010, 011, 100, 110, 111) use immediate `0x047` with `f30 = 0`.
+  - The `f30 = 1` variants use immediate `0x447` and `0xC47`. Both have bit 10 set, so `instr(30) = 1`. They do not use `-0x7C0` (`0x840`), which has bit 10 clear.
+  - For `funct3 = 000`, `f30 = 1` must still give ADD:
+    - `rs1 + 0x447`.
+    - `rs1 + 0xFFFFFC47 = 0x80F00B7C`.
+  - For these non-shift operations the immediate changes with `f30`, so each result is compared with the oracle for that immediate. The assertion is that `f30` does not select an operation. These words are Group C.
+  - Shift immediates use canonical encodings with shamt 7: SLLI `0x007`, SRLI `0x007`, SRAI `0x407`. Their results equal the OP SLL, SRL and SRA results above (Group C).
+  - SLLI with `f30 = 1` (immediate `0x407`) must still give SLL by 7 (Group N).
+- Run OP and OP-IMM at `funct3 = 000`, `f30 = 1`, changing only the opcode. OP gives SUB. OP-IMM gives ADD with immediate `0x400 | rs2_index`.
+- Shifts:
+  - For OP use `shamt` in {0, 1, 4, 15, 16, 30, 31}, with `rs1` having bit 31 = 0 and then 1.
+  - Also set `rs2(31:5)` to 0 and to all ones, with the same `rs2(4:0)`. Results must be equal.
+- OP-IMM shifts: `srai` encodes as `0x400 | shamt` and `srli` as `shamt`. Check both for `shamt` in {0, 1, 31}.
+- SLTI and SLTIU: use immediates `-1`, `1`, `0x7FF` and `-0x800` against `rs1` values `0`, `1`, `0x7FFFFFFF`, `0x80000000` and `0xFFFFFFFF`.
+- Compare each result to the oracle through the dump.
+- Group N sweep: `funct7` values other than `0x00` and `0x20`, for example `0x01` and `0x40`, on OP and on shift immediates. Results depend only on `instr(30)` and the operation fields.
+
+**T4. Operand-source selection.**
+- Causal relation: operand A is `rs1` or `pc` according to the class, and operand B is `rs2` or the immediate according to the class.
+- Procedure:
+  - Run `addi` and `auipc` with the same imm and the same `rs1` value. Place them at a PC different from `rs1`. Only the opcode varies. The results are `rs1 + I` and `pc + U`.
+  - Run `add` and `addi` with the same register fields. Set `rs2` to a value that differs from imm, and the `rs2` index to a number that differs from the imm low bits. Only the opcode varies.
+  - Run `jalr` with `rs1` a large 4-aligned value distinct from `pc` and with a multiple-of-4 immediate.
+  - Run `jal` and a taken branch and check that the targets are `pc + J` and `pc + B`. These follow the A = `pc`, B = immediate wiring. A wrong source (`rs1` or `rs2` in place of `pc`, or `rs2` in place of the immediate) gives a different next `instr_addr`. Choose `rs1`, `rs2`, `pc` and the offset so that these candidates are distinct.
+  - Run loads and stores with an aligned base register (`A(a)`, or `0x00002000` plus a fixed offset) and a non-zero immediate that is a multiple of the access width. `pc` is far from `rs1`. `data_addr` must equal `rs1 + imm` exactly. A PC-based address or an `rs2`-based address fails.
+  - Run `lui` with `rs1` non-zero, and check the result does not depend on `rs1`.
+
+**T5. Immediate formats and boundaries (one format at a time).**
+- Causal relation: the instruction bit fields map to the immediate as in the RV32I tables.
+- Procedure, per format. Use a fixed non-zero `rd`, `rs1` and `rs2` pattern, and vary only the immediate value:
+  - **I:**
+    - With `addi`: `0x000`, `0x001`, `0x7FF`, `0x800`, `0xFFF`, and each bit 0..11 set alone.
+    - With `lw` from an aligned base: only word-aligned values (bits 2..11 alone, `0x000`, `0x7FC`, `0x800`, `0xFFC`).
+    - With `lb` and `lh`: any offset aligned for the width.
+    - With `jalr` from an aligned `rs1`: bits 2..11 alone and bit 0 alone (which is cleared). Bit 1 alone is excluded.
+  - **S:**
+    - The same classes of values, with low 5 bits and high 7 bits set independently.
+    - `sw` uses `0x01C`, `0x7E0`, `0x7FC`, `0x800`. `sb` uses `0x01F` and `0x7FF`. `sh` uses even offsets.
+    - Check the store address and data.
+  - **B (beq taken):**
+    - Offsets `+4`, `+8`, `+4092`, `-4`, `-8`, `-4096`, plus offsets with each bit from 2 to 12 set alone.
+    - Offset bit 1 alone is excluded.
+    - Use any 4-aligned PC. A base such as `0x00010000` is a convenience only. A target that wraps below 0 or above `0xFFFFFFFF` is legal, and the expected `instr_addr` is computed modulo 2^32.
+    - Observe the next `instr_addr`.
+  - **J (jal):**
+    - Offsets `+4`, `-4`, `+1048572`, `-1048576`, and each bit from 2 to 20 set alone.
+    - Use any 4-aligned PC base. Wrapped targets are legal and are checked modulo 2^32. Bit 1 alone is excluded.
+    - The link value must be `pc + 4`.
+  - **U (lui, auipc):** `0x00000`, `0x00001`, `0x7FFFF`, `0x80000`, `0xFFFFF`, and `rd` low bits non-zero to prove that the low 12 bits stay 0.
+- The sign extension for I, S, B and J is checked by toggling only `instr(31)` with the rest fixed. The rest is chosen so that both resulting offsets are aligned.
+- Observation is through the dump, `data_addr`, or `instr_addr`, as appropriate for the format.
+
+**T6. Writeback source selection.**
+- Causal relation: the value written to `rd` comes from the ALU, the load, `pc + 4` or the `lui` immediate according to the class. The `cpu` selection of the writeback source is observed only through this result.
+- Procedure:
+  - Set up registers so that for one `rd` the four candidates are pairwise different: an ALU sum, a memory word, `pc + 4`, and a U immediate.
+  - Execute `add` (ALU), `lw` from an aligned address (load), `jal` and `jalr` to aligned targets (`pc + 4`), and `lui` (U) one at a time. `auipc` goes to the ALU path with the `pc + U` result.
+  - Check the dump after each.
+  - `jal` and `jalr` must give `pc + 4` and not the target.
+  - A load must not give the address.
+  - Stores and branches must leave `rd` unchanged, even when the `rd` field is nonzero.
+
+**T7. Register addressing.**
+- Causal relation: the `rs1`, `rs2` and `rd` fields select exactly the register addressed.
+- Sweep rule: a sweep never lets its destination alias a source that is still to be read.
+  - The destination `D` is a register outside the index being read.
+  - After each step, `xD` is dumped (`sw xD, off(x0)`) and then restored to its preamble value by `lui` plus `addi`.
+  - Every swept source therefore still holds `V(index)` when it is read.
+- Procedure:
+  - **rs1:** for each `a` in 0..31, run `add xD, xa, x0` with `D = x31` for `a /= 31` and `D = x30` for `a = 31`. The result is `V(a)` (0 for `a = 0`). Dump and restore as above.
+  - **rs2:** for each `b` in 0..31, run `add xD, x0, xb` with the same choice of `D` and the same dump and restore.
+  - **Port separation:** run `sub xD, xa, xb` for chosen pairs `(a, b)` and then `(b, a)`, with `D` outside `{a, b}` (restored afterwards). Results must be negatives of each other. Run with `a = b` and expect 0.
+  - **rd:** for each `d` in 1..31, run `addi xd, x0, 0x555`. Dump all registers after each. Only `xd` changes relative to the previous dump. Repeat in descending order.
+  - **x0:** execute `addi x0, x1, 5`, `lui x0, 0xFFFFF`, `jal x0, +8`, `lw x0, 0(xB)` with `xB` holding a word-aligned address of a nonzero word, and `jalr x0, 0(xT)` with `xT` holding an aligned target. Dump. `x0` reads 0 and all other registers are unchanged.
+  - **Read before write:**
+    - Run `addi x1, x1, 1` and `add x2, x2, x2` with arbitrary `V` values.
+    - Run `jalr x3, 0(x3)` with `x3` preloaded with an aligned target.
+    - Run `lw x4, 0(x4)` with `x4` preloaded with a word-aligned address.
+    - Each must use the old value.
+    - Run each with `rd = rs1`. For `add`, also run `rd = rs2` and both.
+    - Repeat for `x1`, `x31` and an intermediate register.
+
+**T8. Branches.**
+- Causal relation: the condition selected by `funct3`, applied to (`rs1`, `rs2`), chooses `pc + B` or `pc + 4`.
+- Operand relation classes: EQ (`0x12345678`, `0x12345678`), LT_both (`2`, `5`), GT_both (`5`, `2`), SLT_UGT (`0x80000000`, `1`), SGT_ULT (`1`, `0x80000000`).
+- Procedure:
+  - For each class and each of the six branch `funct3` values, use `B = +16` (distinct from 4) and observe the next `instr_addr`. All 30 outputs must match the oracle (Group C).
+  - Sweep `funct3` over all 8 values, so `010` and `011` are checked against all classes. They are always not taken (Group N).
+  - Repeat with `B = -16`.
+  - Swap `rs1` and `rs2` with `funct3` fixed, so BLT, BGE, BLTU and BGEU flip.
+  - Use distinct register fields so that an implementation that compares the wrong registers gives a different result.
+  - Flip each bit of `rs2` alone from an equal base (`0xA5A5A5A5`) for BEQ and BNE, including bit 31. BLT and BLTU differ on bit 31.
+  - Run non-branch instructions (for example `add` with the same operand pair, and `jalr` to an aligned target) to check they never redirect through a branch condition.
+  - Check that a taken branch writes no register.
+  - A taken branch with `B = 0` holds the PC. Check it for 3 edges, then end the test.
+
+**T9. JAL and JALR.**
+- Causal relation: the next PC and the link value follow the semantics in Behavior.
+- Procedure:
+  - **JAL:** from `pc = 0x00001000`, `jal x5, +0x200` gives next PC `0x1200` and `x5 = 0x1004`. Then use a negative offset. `jal` with `rd = x0` leaves registers unchanged.
+  - **JALR:** with an aligned `rs1` chosen so that `rs1 + I`, `pc + I` and `pc + 4` are all distinct, check the target.
+  - Cases for `rs1 + I`:
+    - A multiple-of-4 `I`.
+    - An `I` with bit 0 set and bit 1 clear (target bit 0 cleared, giving an aligned target).
+    - A negative `I` that is a multiple of 4.
+    - `rs1 = x0` with `I = 0x200`, and with `I = 0x201` (target `0x200`).
+  - A target with bit 1 set is not tested.
+  - Check that the link value is `pc + 4` and that `rd = rs1` uses the old `rs1` for the target.
+  - Vary only `funct3` over 0..7 for `jalr`. Behavior must not change. `funct3 = 000` is Group C and `001`–`111` are Group N.
+  - **Wrap checks (legal, only 4-alignment asserted):**
+    - JAL from `pc = 0x00000004` with offset `-16` goes to `0xFFFFFFF4`.
+    - JAL from `pc = 0xFFFFFFF0` with `+32` goes to `0x00000010`.
+    - A branch from `pc = 0x00000010` with `-16` goes to `0x00000000`.
+    - Sequential execution from `0xFFFFFFFC` goes to 0. A JALR sets up `pc = 0xFFFFFFFC` before these.
+    - The ROM model returns a defined word (NOP by default) at each wrapped address. The harness asserts only that these fetch addresses are 4-aligned.
+
+**T10. Next-PC priority.**
+- Causal relation: JAL/JALR take effect over a branch, and a branch over sequential flow.
+- Procedure:
+  - Run a taken branch and a not-taken branch at the same `pc` with the same `B`. Only the register values vary. This switches between `pc + B` and `pc + 4`.
+  - Run `jal` and `jalr` at a `pc` where their aligned targets, `pc + B`, and `pc + 4` are all distinct.
+  - Run a long sequence of straight-line code with distinct non-zero immediates in its instructions (none equal to 4). The PC must increase by exactly 4 each cycle.
+
+**T11. Loads.**
+- Causal relation: `data_addr = rs1 + I`, and the loaded value is the byte, halfword or word selected by `funct3` and the low address bits, then extended.
+- Source words: `WA = 0x8C7D6E9F` and `WB = 0x73829162`. Boundary words `0x0000007F`, `0x00000080`, `0x00007FFF`, `0x00008000`, `0xFFFFFFFF` and `0x00000000`, each placed in every lane or halfword with the other lanes set to a different value such as `0xA5`.
+- Required group (Group C), aligned accesses only:
+  - LB and LBU: each `data_addr(1:0)` in {00, 01, 10, 11}.
+  - LH and LHU: `data_addr(1:0)` in {00, 10}.
+  - LW: `data_addr(1:0) = 00`.
+  - Run each load on each source word. Vary only `funct3`, then only the address low bits, then only the word.
+- Run LB against LBU and LH against LHU on bytes and halfwords with the top bit set. Results differ in the upper bits. With the top bit clear, they are equal.
+- Split the address as `rs1` and `I` in several ways with the same sum, using one family per width:
+  - Byte: `0x2000 + 3`, `0x2003 + 0`, `0x2004 - 1`.
+  - Halfword: `0x2000 + 2`, `0x2002 + 0`, `0x2004 - 2`.
+  - Word: `0x2000 + 4`, `0x2004 + 0`, `0x2008 - 4`.
+  - `data_addr` and the result must be identical within a family. Include a case where `rs1 + I` has a different low-bit pattern from `rs1` alone, and a case with negative `I`.
+- Check that `data_addr` is the full unmasked sum (for example `0x00002003` with LB, and `0x80000002` with LB or LH).
+- Group N: loads with reserved `funct3` (011, 110, 111) at an aligned address give no register write, `data_write = '0'` and next PC = `pc + 4`.
+- Change only `data_read_data` mid-cycle, before the edge, on an aligned load. The committed `rd` must follow the last value.
+- Misaligned LH or LW: not tested in this group, and not part of the pass criterion. An optional informational run may record what the current `load_store_unit` returns. That result is a private implementation choice and is not evidence of CPU behavior.
+
+**T12. Stores.**
+- Causal relation: `data_write = '1'`, `data_addr = rs1 + S`, `data_width` follows `funct3`, `data_write_data = rs2`.
+- Procedure:
+  - Use `rs2 = 0x8C7D6E9F` (distinct bytes) and a word-aligned `rs1` base in a register different from `rs2`'s.
+  - For each of SB, SH and SW and each valid alignment (SB: offsets 0..3. SH: offsets 0 and 2. SW: offset 0), store into a RAM word initialized to `0x11223344`. Check that only the intended bytes change, with the other lanes keeping their old values.
+  - Check that `data_write_data` is the full `rs2` in all three widths.
+  - Test `S` immediates whose low 5 bits and high 7 bits have different values, so that a swapped split gives a different address. These are multiples of the access width (for example `0x0A4` for SW). Test negative offsets that are multiples of the width.
+  - Swap the roles of `rs1` and `rs2` registers in the encoding. The address and data must follow the fields.
+  - Check that stores write no register and leave `rd` unchanged.
+  - Store then load back at all widths and sign variants.
+  - Check that `data_write = '0'` in every cycle that is not a store, using the per-cycle check.
+- Group N: SB, SH or SW encodings with reserved `funct3` (011, 100–111) give `data_write = '0'` and no RAM change, with an aligned base.
+
+**T13. Halt loop.**
+- Causal relation: `jal x0, 0` keeps the PC.
+- Procedure:
+  - Run a program ending in `halt: jal x0, 0` at a non-zero 4-aligned address, reached by a JALR to an aligned target, and at address 0.
+  - Run at least 8 further edges. Check `instr_addr` is constant, the register dump is unchanged, and RAM is unchanged.
+  - Then change ROM at the halt address mid-run to a NOP and check that the PC advances by 4 at the next edge.
+
+**T14. Timing and combinational behavior.**
+- Causal relation: outputs follow inputs without a clock, and state changes only at rising edges.
+- Memory-access words used here have aligned base registers and aligned offsets. Any word that is actually committed at an edge obeys the alignment preconditions.
+- Procedure:
+  - Hold `clk` low and change `instr_data` among a store, a load, an ALU instruction and a branch. Outputs (`data_*`) must follow with no edge and state must not change.
+  - Hold `clk` high, then check that nothing changes at the falling edge.
+  - With `clk` constant, change `data_read_data` (aligned load) and check that no state changes until the next rising edge.
+  - Change `instr_data` right after a rising edge, and check the committed result of the previous edge does not change.
+  - Pulse `rst` high and low between edges, and check that it clears state (T1).
+  - Re-apply an earlier instruction and register state, and check that the same outputs are produced.
+
+**T15. Contract-defined unsupported encodings (Group N).**
+- Causal relation: unsupported encodings have no effect except `pc + 4`.
+- Procedure:
+  - Run FENCE (`0x0000000F`), ECALL (`0x00000073`), EBREAK (`0x00100073`), a CSR opcode word, the all-zero word, the all-ones word, words with `instr(1:0) /= "11"`, a load with `funct3` 110, a store with `funct3` 011, and a branch with `funct3` 010.
+  - Each is placed between instructions that make register and memory state visible.
+  - Check that registers and RAM are unchanged and `data_write = '0'`, and that the PC advances by 4.
+
+**T16. Randomized regression.**
+- Generate at least 5000 instructions with a fixed seed (logged), drawn only from the 37 required RV32I instructions. At least 40% are ALU, 20% loads and stores, 15% branches, and the rest are jumps, `lui` and `auipc`.
+- Programs are structured so that branch and jump targets stay inside a mapped region and are 4-aligned. Memory accesses are aligned and fall within a mapped data region. Register choices are biased toward `x0`, collisions between `rd`, `rs1` and `rs2`, and corner values (`0`, `1`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`).
+- Compare all per-cycle outputs against the oracle every cycle, and dump registers and RAM at the end.
+- On failure, report the cycle number, PC, instruction word, and the expected and actual values in hex.
+- The randomized run supplements T1–T15 and never replaces them.
+
+**Pass criterion.**
+- **RV32I conformance verdict (Group C):** T1 and T2–T16, restricted to their canonical cells, pass with every comparison bit-exact. T1b, Group N and the optional misaligned-load informational run are not counted toward it.
+- **Group N** (T2 non-recognized opcodes, T3 non-canonical `funct7` and `instr(30)` cells, T8 `funct3` 010/011, T9 JALR `funct3` 001–111, T11 and T12 reserved `funct3`, T15) must pass for the contract. It is reported separately.
+- **Group I (T1b)** is required for the CPU deliverable and must pass. It is reported separately and is never part of the validator-facing conformance result.
+- Each test that depends on distinguishable values first asserts that its oracle results differ, so that it cannot pass by coincidence.
+- Each test also asserts its alignment preconditions on the oracle trace. The only fetch-address assertion is 4-alignment.

@@ -1,0 +1,321 @@
+# Component semantic contract: pc_unit
+
+## Public interface
+```vhdl
+entity pc_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        jump : in std_logic;
+        jalr : in std_logic;
+        branch_taken : in std_logic;
+        imm : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0);
+        pc_plus4 : out std_logic_vector(31 downto 0)
+    );
+end pc_unit;
+```
+
+## Responsibility
+Maintain the current PC with an active-high asynchronous reset and update it on each rising clock edge. It exposes pc plus four, forms pc plus immediate for JAL and taken branches, forms (rs1 plus immediate) with bit zero cleared for JALR, and applies the priority jump/JALR, taken branch, then sequential PC.
+
+## Timing
+
+- `pc` continuously exposes the current 32-bit program counter.
+- When `rst = '0'`, the PC updates on every rising edge of `clk`. There is no clock-enable or stall input.
+- The next PC is determined from:
+  - the value of `pc` immediately before the rising edge;
+  - the values of `jump`, `jalr`, `branch_taken`, `imm`, and `rs1_data` sampled at that rising edge.
+- Changes to `jump`, `jalr`, `branch_taken`, `imm`, or `rs1_data` between rising edges do not change `pc` or `pc_plus4`.
+- A selector may remain asserted for multiple edges. It is reevaluated on every rising edge; it is not remembered as a one-cycle pulse.
+- `pc_plus4` continuously reflects the current `pc` plus four, modulo \(2^{32}\). It is not the next-PC output and is independent of all redirect selectors.
+- After a PC update, `pc_plus4` reflects the new PC after normal HDL settling in the same simulation time step; no additional clock edge is required.
+- Synchronous inputs must be stable before the rising edge. Changes made exactly at the same simulation instant as a rising edge, and simultaneous reset deassertion and clock rise, are outside the contract.
+
+## Reset
+
+- `rst` is active-high and asynchronous.
+- Whenever `rst = '1'`, regardless of clock level or input values:
+  - `pc = 0x00000000`;
+  - `pc_plus4 = 0x00000004`.
+- Reset assertion takes effect without waiting for a clock edge.
+- Reset has priority over every rising clock edge and every redirect selector.
+- A rising edge while `rst = '1'` does not update or remember the values of any synchronous inputs.
+- Reset deassertion does not itself update the PC. The PC remains `0x00000000` until the next rising edge with `rst = '0'`.
+- If selectors remain asserted after reset deassertion, they are first evaluated at the next rising edge. If they are cleared before that edge, they have no effect.
+- The PC has no defined power-up value until reset has been asserted.
+- All reset and control inputs are required to be resolved `'0'` or `'1'`. Behavior with `'U'`, `'X'`, `'Z'`, or weak logic values is outside the contract.
+
+## Behavior
+
+All additions are 32-bit additions modulo \(2^{32}\), with no saturation and no retained carry.
+
+Define:
+
+- `add32(a, b) = (a + b) mod 2^32`.
+- `clear_bit0(a)` replaces bit 0 of `a` with `0` and preserves bits `31 downto 1`.
+
+For a rising edge with `rst = '0'`, using the pre-edge value of `pc`:
+
+```text
+sequential_target = add32(pc, 0x00000004)
+pc_relative_target = add32(pc, imm)
+jalr_target = clear_bit0(add32(rs1_data, imm))
+```
+
+The next-PC selection is:
+
+```text
+if jalr = '1':
+    next_pc = jalr_target
+elsif jump = '1':
+    next_pc = pc_relative_target
+elsif branch_taken = '1':
+    next_pc = pc_relative_target
+else:
+    next_pc = sequential_target
+```
+
+Thus:
+
+1. JALR has the highest selector priority.
+2. JAL-style `jump` has the next priority.
+3. `branch_taken` has the next priority.
+4. Sequential `pc + 4` is used when no selector is asserted.
+
+`jalr` qualifies `jump`: if both are `'1'`, the JALR target is selected. This permits a caller to assert `jump` as a general redirect indication while asserting `jalr` to qualify it as register-indirect.
+
+Input semantics:
+
+- `imm` is a raw 32-bit immediate supplied by the caller. `pc_unit` does not decode its format, sign-extend it, align it, or mask it.
+- For a JAL-style jump, `imm` is normally the already formed J-type immediate.
+- For a taken branch, `imm` is normally the already formed B-type immediate.
+- For JALR, `imm` is normally the already formed I-type immediate.
+- `rs1_data` is the raw 32-bit value supplied as the JALR base. It has no register-file or `x0` semantics in this component.
+- `branch_taken` is an already resolved branch decision. `pc_unit` does not compare operands or decode branch type.
+- `jump` and `branch_taken` use the same PC-relative target equation.
+- `pc_plus4` is always `add32(current_pc, 0x00000004)`, including during reset and while a redirect is selected.
+
+## Operations
+
+There is no opcode, `funct3`, `funct7`, or immediate-format encoding at this interface. The complete selector encoding, valid when `rst = '0'`, is:
+
+| `jump` | `jalr` | `branch_taken` | Selected next PC |
+|---:|---:|---:|---|
+| `0` | `0` | `0` | `add32(pc, 0x00000004)` |
+| `0` | `0` | `1` | `add32(pc, imm)` |
+| `0` | `1` | `0` | `clear_bit0(add32(rs1_data, imm))` |
+| `0` | `1` | `1` | `clear_bit0(add32(rs1_data, imm))` |
+| `1` | `0` | `0` | `add32(pc, imm)` |
+| `1` | `0` | `1` | `add32(pc, imm)` |
+| `1` | `1` | `0` | `clear_bit0(add32(rs1_data, imm))` |
+| `1` | `1` | `1` | `clear_bit0(add32(rs1_data, imm))` |
+
+Operation details:
+
+- **Sequential:** advances to `pc + 4`.
+- **JAL-style jump:** advances to `pc + imm`; no target bit is cleared.
+- **Taken branch:** advances to `pc + imm`; no target bit is cleared.
+- **JALR:** advances to `(rs1_data + imm) mod 2^32`, then clears bit 0. Bits `31 downto 1` are preserved.
+- **PC-plus-four output:** exposes the current `pc + 4` for every operation and is not affected by the selected next-PC operation.
+
+## Edge cases
+
+- All additions wrap modulo \(2^{32}\). For example, `0xFFFFFFFC + 4 = 0x00000000`.
+- JALR overflow is discarded before the bit-0 result is exposed; bit 0 is then forced to zero.
+- JALR clears only bit 0. It does not clear bits 1 or 2 and does not otherwise align the target.
+- JAL and branch targets are not masked. If `pc + imm` is odd, the resulting PC is odd.
+- JALR does not use the current PC in its target calculation. Changing the current PC while holding `rs1_data` and `imm` constant must not change a JALR target.
+- A zero immediate with `jump = '1'` produces `next_pc = pc`, providing the `JAL x0, 0` halt loop.
+- A zero immediate with `branch_taken = '1'` likewise produces a PC-relative self-loop.
+- If `jalr = '1'`, both `jump` and `branch_taken` are ignored.
+- If `jalr = '0'` and `jump = '1'`, `branch_taken` is ignored. Since JAL and branch targets use the same equation, their simultaneous assertion has the same observable PC result as either selector alone.
+- If no selector is asserted, `imm` and `rs1_data` are ignored.
+- If `jump` or `branch_taken` is the selected operation, `rs1_data` is ignored.
+- If `jalr` is selected, the current `pc` is ignored for target formation.
+- A pulse on a selector that begins and ends between rising edges has no effect.
+- Reset clears any current PC immediately; no redirect condition is retained through reset.
+- No alignment exception, overflow exception, or invalid-target handling is defined.
+
+## Test strategy
+
+**Common executable protocol**
+
+- Use a 10 ns clock starting low.
+- Drive synchronous inputs 1 ns after a falling edge, leaving at least 4 ns before the next rising edge.
+- After each rising edge, wait 1 ns and then sample `pc` and `pc_plus4`.
+- For asynchronous reset checks, wait 1 ns after changing `rst` without requiring a clock edge.
+- Never change `rst` or synchronous inputs at the same simulation instant as a rising clock edge.
+- Every vector must use resolved binary controls and fully resolved 32-bit data.
+- Every assertion must compare exact 32-bit values on the public ports.
+- After every observed PC value, also assert:
+  `pc_plus4 == (pc + 4) mod 2^32`.
+- Re-establish the required starting PC before each independent vector; do not rely on the result of an earlier test vector.
+- To establish an arbitrary starting PC `P`, reset to zero, release reset, and apply one rising edge with `jump = '1'`, `jalr = '0'`, `branch_taken = '0'`, `imm = P`, and `rs1_data = 0xDEADBEEF`. Check that the resulting PC is exactly `P`.
+
+**1. Asynchronous reset and release**
+
+1. With `clk = '0'`, drive `rst = '1'`, all selectors low, and all data zero. After 1 ns, require `pc = 0x00000000` and `pc_plus4 = 0x00000004`.
+2. Generate a rising and falling clock edge while reset remains high. Require the same outputs.
+3. Release reset away from a clock edge and establish `pc = 0x12345678`.
+4. While the clock is high, first drive `jump = '1'`, `jalr = '1'`, `branch_taken = '1'`, `imm = 0x11111111`, and `rs1_data = 0x22222222`. Wait 1 ns and require the PC to remain `0x12345678`.
+5. Assert `rst = '1'` without changing any other input. After 1 ns, require `pc = 0x00000000` and `pc_plus4 = 0x00000004`.
+6. Keep reset high through another rising edge. Require the reset values.
+7. Deassert reset while all selectors remain high. After 1 ns, require the PC still to be zero.
+8. Clear all selectors before the next rising edge. That edge must produce `pc = 0x00000004`, proving that controls present during reset are not remembered.
+
+**2. Sequential PC and `pc_plus4`**
+
+For each row, establish the stated current PC, drive all selectors low, and apply one rising edge. Hold `imm = 0xFFFFFFFF` and `rs1_data = 0x80000000` as unused-source poison values.
+
+| Current PC | Required `pc_plus4` before edge | Required PC after edge |
+|---:|---:|---:|
+| `0x00000000` | `0x00000004` | `0x00000004` |
+| `0x00000004` | `0x00000008` | `0x00000008` |
+| `0xFFFFFFFC` | `0x00000000` | `0x00000000` |
+| `0xFFFFFFFF` | `0x00000003` | `0x00000003` |
+| `0x00000001` | `0x00000005` | `0x00000005` |
+| `0x7FFFFFFF` | `0x80000003` | `0x80000003` |
+
+This proves sequential advancement, wraparound, operation on odd PCs, and that `pc_plus4` tracks the current rather than next PC.
+
+**3. Exhaustive selector routing and priority**
+
+Use a fresh starting PC of `0x00001000`, with fixed:
+
+- `imm = 0x00000011`;
+- `rs1_data = 0x20000002`.
+
+The possible source results are deliberately distinguishable:
+
+- sequential: `0x00001004`;
+- PC-relative: `0x00001011`;
+- JALR: `0x20000012`.
+
+The odd PC-relative result detects an erroneous target mask. The JALR result has bit 1 set, detecting an overly broad low-bit mask.
+
+Run every selector combination from the same starting state:
+
+| `jump` | `jalr` | `branch_taken` | Required PC |
+|---:|---:|---:|---:|
+| `0` | `0` | `0` | `0x00001004` |
+| `0` | `0` | `1` | `0x00001011` |
+| `0` | `1` | `0` | `0x20000012` |
+| `0` | `1` | `1` | `0x20000012` |
+| `1` | `0` | `0` | `0x00001011` |
+| `1` | `0` | `1` | `0x00001011` |
+| `1` | `1` | `0` | `0x20000012` |
+| `1` | `1` | `1` | `0x20000012` |
+
+Before each edge, require `pc_plus4 = 0x00001004`. After each edge, check `pc_plus4` against the resulting PC.
+
+**4. JAL and taken-branch arithmetic**
+
+Run each of the following two tables twice:
+
+- once with `jump = '1'`, `jalr = '0'`, `branch_taken = '0'`;
+- once with `jump = '0'`, `jalr = '0'`, `branch_taken = '1'`.
+
+Hold `rs1_data = 0xA5A5A5A5` as poison. Re-establish the PC before every row.
+
+Immediate sweep with PC fixed at `0x00001000`:
+
+| `imm` | Required PC |
+|---:|---:|
+| `0x00000000` | `0x00001000` |
+| `0xFFFFFFE0` | `0x00000FE0` |
+| `0x7FFFFFFF` | `0x80000FFF` |
+| `0xFFFFFFFF` | `0x00000FFF` |
+| `0xFFFFF000` | `0x00000000` |
+| `0x00000001` | `0x00001001` |
+
+PC sweep with `imm` fixed at `0x00000020`:
+
+| Starting PC | Required PC |
+|---:|---:|
+| `0x00000000` | `0x00000020` |
+| `0x00001000` | `0x00001020` |
+| `0xFFFFFFF0` | `0x00000010` |
+| `0xFFFFFFFC` | `0x0000001C` |
+| `0x00000001` | `0x00000021` |
+| `0x7FFFFFFF` | `0x8000001F` |
+
+These vectors separately vary only `imm` or only the current PC. They detect use of `pc + 4 + imm`, use of `rs1_data`, saturation, accidental masking, and failure to wrap.
+
+**5. JALR target and bit-zero masking**
+
+Use `jump = '0'`, `branch_taken = '0'`, and re-establish `pc = 0x00001000` before each vector.
+
+Mask sweep with `imm = 0x00000000`:
+
+| `rs1_data` | Required PC |
+|---:|---:|
+| `0x00000000` | `0x00000000` |
+| `0x00000001` | `0x00000000` |
+| `0x00000002` | `0x00000002` |
+| `0x00000003` | `0x00000002` |
+| `0x12345679` | `0x12345678` |
+| `0xFFFFFFFE` | `0xFFFFFFFE` |
+| `0xFFFFFFFF` | `0xFFFFFFFE` |
+
+This proves that exactly bit 0 is cleared; bit 1 and upper bits remain unchanged.
+
+Immediate sweep with `rs1_data = 0x00001000`:
+
+| `imm` | Required PC |
+|---:|---:|
+| `0x00000001` | `0x00001000` |
+| `0xFFFFFFFF` | `0x00000FFE` |
+| `0x7FFFFFFF` | `0x80000FFE` |
+| `0x80000000` | `0x80001000` |
+| `0xFFFFF000` | `0x00000000` |
+
+Overflow sweep with `imm = 0x80000001`:
+
+| `rs1_data` | Required PC |
+|---:|---:|
+| `0x80000000` | `0x00000000` |
+| `0x7FFFFFFF` | `0x00000000` |
+| `0xFFFFFFFF` | `0x80000000` |
+| `0x00000000` | `0x80000000` |
+
+For PC independence, hold `rs1_data = 0x12345679` and `imm = 0x00000000`, then run the same JALR vector from starting PCs `0x00000000`, `0x00001000`, and `0xFFFFFFF0`. Every result must be `0x12345678`.
+
+**6. Unused-source isolation**
+
+Use distinguishable values so accidental source selection cannot pass:
+
+- Sequential:
+  - At `pc = 0x00001000`, hold `rs1_data = 0x13579BDF` and vary only `imm` among `0x00000000`, `0xFFFFFFFF`, and `0x80000000`. Every next PC must be `0x00001004`.
+  - Hold `imm = 0x00000020` and vary only `rs1_data` among `0x00000000`, `0xFFFFFFFF`, and `0x80000000`. Every next PC must be `0x00001004`.
+- JAL:
+  - At `pc = 0x00001000`, hold `imm = 0x00000020` and vary only `rs1_data` among `0x00000000`, `0xFFFFFFFF`, and `0x80000000`. Every next PC must be `0x00001020`.
+- Taken branch:
+  - Repeat the JAL source-isolation vectors with `branch_taken = '1'` and `jump = '0'`. Every next PC must be `0x00001020`.
+- JALR:
+  - Hold `rs1_data = 0x20000003` and `imm = 0x00000000`, and vary only the starting PC among `0x00000000`, `0x00001000`, and `0xFFFFFFF0`. Every next PC must be `0x20000002`.
+
+**7. Synchronous sampling**
+
+1. Establish `pc = 0x00001000`.
+2. During the low clock phase, drive `jump = '1'`, `jalr = '0'`, `branch_taken = '0'`, `imm = 0x00000020`, and `rs1_data = 0xAAAAAAAA`. Wait 1 ns; require `pc = 0x00001000` and `pc_plus4 = 0x00001004`.
+3. Change only `imm` to `0x00000030`; require no output change.
+4. Change only `rs1_data` to `0x55555555`; require no output change.
+5. Change the selector to `jalr = '1'`, `jump = '0'`; require no output change.
+6. Change the selector to `branch_taken = '1'`, `jalr = '0'`; require no output change.
+7. Clear all selectors; require no output change.
+8. Assert only `branch_taken` and apply the rising edge. Require `pc = 0x00001030`, proving that only the values present at the edge are used.
+9. While the clock is high, change to `jalr = '1'` and `branch_taken = '0'`; require no output change.
+10. During the next low phase, change only `imm` to `0x00000001`, then only `rs1_data` to `0x20000001`; require no output change.
+11. At the next rising edge, require `pc = 0x20000000`.
+
+**8. Redirect self-loops**
+
+- Establish `pc = 0x00001000`.
+- Drive `jump = '1'`, `jalr = '0'`, `branch_taken = '0'`, `imm = 0x00000000`, and `rs1_data = 0xDEADBEEF`.
+- Apply two consecutive rising edges.
+- After both edges, require `pc = 0x00001000` and `pc_plus4 = 0x00001004`.
+- Repeat from a fresh `pc = 0x00001000` with `branch_taken = '1'`, `jump = '0'`, and `imm = 0x00000000`; one rising edge must leave the PC at `0x00001000`.
+
+This explicitly verifies the `JAL x0, 0` halt behavior and the corresponding PC-relative branch self-loop.

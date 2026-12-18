@@ -1,0 +1,435 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        alu_op : out std_logic_vector(5 downto 0);
+        alu_src_a : out std_logic;
+        alu_src_b : out std_logic_vector(1 downto 0);
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        load_unsigned : out std_logic;
+        branch_op : out std_logic_vector(2 downto 0);
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        fp_reg_write : out std_logic;
+        is_fp : out std_logic;
+        fpu_unit_sel : out std_logic_vector(1 downto 0);
+        fpu_op : out std_logic_vector(3 downto 0);
+        fp_uses_rm : out std_logic;
+        fp_sets_flags : out std_logic;
+        uses_rs1 : out std_logic;
+        uses_rs2 : out std_logic;
+        uses_fs1 : out std_logic;
+        uses_fs2 : out std_logic;
+        uses_fs3 : out std_logic;
+        is_csr : out std_logic;
+        csr_op : out std_logic_vector(2 downto 0);
+        is_ecall : out std_logic;
+        is_ebreak : out std_logic;
+        is_mret : out std_logic;
+        is_illegal : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Full combinational instruction decoder for all 32-bit canonical RV32IMFCB_Zicond_Zicsr instructions and FENCE NOPs, producing integer/FP/CSR/system control signals, source usage flags, and illegal-instruction detection.
+
+## Timing
+
+`control_unit` is purely combinational. It has no clock input and maintains no internal sequential state. Every output (`alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `data_write`, `data_width`, `load_unsigned`, `branch_op`, `is_branch`, `is_jal`, `is_jalr`, `fp_reg_write`, `is_fp`, `fpu_unit_sel`, `fpu_op`, `fp_uses_rm`, `fp_sets_flags`, `uses_rs1`, `uses_rs2`, `uses_fs1`, `uses_fs2`, `uses_fs3`, `is_csr`, `csr_op`, `is_ecall`, `is_ebreak`, `is_mret`, `is_illegal`) is solely a combinational function of the current `instr` input and updates with combinational propagation delay whenever `instr` changes.
+
+## Reset
+
+`none` (combinational entity with no reset port and no internal state).
+
+## Behavior
+
+`control_unit` decodes a canonical 32-bit RISC-V instruction word `instr(31 downto 0)` covering all 111 non-compressed instructions of RV32I (37 instructions), RV32M (8 instructions), Zba (3 instructions), Zbb (18 instructions), Zbs (8 instructions), Zicond (2 instructions), Zicsr + M-mode system (9 instructions: 6 `CSRR*`, `ECALL`, `EBREAK`, `MRET`), and RV32F (26 instructions), plus `FENCE` (`opcode = "0001111"`, `funct3 = "000"`) as an architectural NOP. Compressed 16-bit RV32C (`Zca` + `Zcf`, 31 instructions) are expanded into canonical 32-bit instructions upstream before reaching `control_unit`.
+
+### Instruction Field Partitioning
+
+- `opcode`: `instr(6 downto 0)`
+- `rd` / `fd`: `instr(11 downto 7)`
+- `funct3` / `rm`: `instr(14 downto 12)`
+- `rs1` / `fs1` / `zimm`: `instr(19 downto 15)`
+- `rs2` / `fs2` / `shamt` / unary sub-opcode: `instr(24 downto 20)`
+- `fmt` (FP precision): `instr(26 downto 25)`
+- `rs3` / `fs3` (R4-type FMA): `instr(31 downto 27)`
+- `funct7`: `instr(31 downto 25)`
+- `funct12` / `csr`: `instr(31 downto 20)`
+
+### Output Port Semantics
+
+- `alu_op(5 downto 0)`: Selects one of the 45 integer ALU operations defined in `## Operations`; defaults to `"000000"` (`ALU_ADD`) for non-ALU and illegal instructions.
+- `alu_src_a`: Selects ALU operand A (`'0'` = `rs1`, `'1'` = current `pc`).
+- `alu_src_b(1 downto 0)`: Selects ALU operand B (`"00"` = `rs2`, `"01"` = I-immediate, `"10"` = S-immediate, `"11"` = U-immediate).
+- `reg_write`: `'1'` when the decoded instruction writes an integer destination register `x[rd]` (`OP`, `OP-IMM`, integer `LOAD`, `LUI`, `AUIPC`, `JAL`, `JALR`, `Zicsr` instructions, and integer-destination RV32F instructions `FEQ.S`, `FLT.S`, `FLE.S`, `FCVT.W.S`, `FCVT.WU.S`, `FMV.X.W`, `FCLASS.S`), regardless of the value of `rd`; `'0'` for `STORE`, `FSW`, `BRANCH`, `FENCE`, `ECALL`, `EBREAK`, `MRET`, FP-destination instructions (`FLW`, `FMADD*`/`FMSUB*`/`FNMSUB*`/`FNMADD*`, `FADD.S`..`FMAX.S`, `FCVT.S.*`, `FMV.W.X`), and illegal encodings. Enforcing that writes to `x0` are ignored is outside `control_unit`.
+- `wb_sel(1 downto 0)`: Selects the writeback data source (`"00"` = EX-stage result: ALU result when `is_fp = '0'` or FPU result when `is_fp = '1'`; `"01"` = memory load data for integer `LOAD` and `FLW`; `"10"` = link return address `pc + 4` / `pc + 2`; `"11"` = CSR read data for `CSRR*`).
+- `data_write`: `'1'` for valid `STORE` (`SB`, `SH`, `SW`) and `FSW` instructions; `'0'` for all other instructions (including `FENCE`, system instructions, and illegal encodings).
+- `data_width(1 downto 0)`: Selects the memory access width (`"00"` = byte, `"01"` = halfword, `"10"` = word) for `LOAD`, `STORE`, `FLW`, and `FSW` instructions; defaults to `"00"` otherwise.
+- `load_unsigned`: `'1'` for zero-extended integer loads (`LBU`, `LHU`); `'0'` for sign-extended/full-word loads (`LB`, `LH`, `LW`, `FLW`) and all non-load instructions.
+- `branch_op(2 downto 0)`: Carries the branch comparison selector (`funct3`) for valid `BRANCH` instructions; defaults to `"000"` otherwise.
+- `is_branch`: `'1'` for valid `BRANCH` instructions (`BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`); `'0'` otherwise.
+- `is_jal`: `'1'` for `JAL`; `'0'` otherwise.
+- `is_jalr`: `'1'` for valid `JALR` (`opcode = "1100111"`, `funct3 = "000"`); `'0'` otherwise.
+- `fp_reg_write`: `'1'` for valid RV32F instructions that write a floating-point register `f[rd]` (`FLW`, `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S`, `FADD.S`, `FSUB.S`, `FMUL.S`, `FDIV.S`, `FSQRT.S`, `FSGNJ.S`, `FSGNJN.S`, `FSGNJX.S`, `FMIN.S`, `FMAX.S`, `FCVT.S.W`, `FCVT.S.WU`, `FMV.W.X`), regardless of whether `rd = "00000"` (`f0` is writable); `'0'` otherwise.
+- `is_fp`: `'1'` for all 26 valid RV32F instructions (`FLW`, `FSW`, `FMADD*`/`FMSUB*`/`FNMSUB*`/`FNMADD*`, and all 20 valid `OP-FP` instructions) so downstream M-mode logic can trap when `mstatus.FS = "00"`; `'0'` otherwise.
+- `fpu_unit_sel(1 downto 0)`: Routes FP compute operations to dedicated FPU sub-units (`"00"` = none / non-compute / `FLW` / `FSW`, `"01"` = `fpu_add_mul`, `"10"` = `fpu_div_sqrt`, `"11"` = `fpu_conv_cmp`).
+- `fpu_op(3 downto 0)`: Selects the operation within the chosen `fpu_unit_sel` sub-unit as defined in `## Operations`; defaults to `"0000"` when `fpu_unit_sel = "00"`.
+- `fp_uses_rm`: `'1'` for the 13 valid RV32F instructions that select rounding mode via `instr(14 downto 12)` (`FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S`, `FADD.S`, `FSUB.S`, `FMUL.S`, `FDIV.S`, `FSQRT.S`, `FCVT.W.S`, `FCVT.WU.S`, `FCVT.S.W`, `FCVT.S.WU`); `'0'` otherwise.
+- `fp_sets_flags`: `'1'` for the 18 valid RV32F instructions that can update `fflags` (`FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S`, `FADD.S`, `FSUB.S`, `FMUL.S`, `FDIV.S`, `FSQRT.S`, `FMIN.S`, `FMAX.S`, `FEQ.S`, `FLT.S`, `FLE.S`, `FCVT.W.S`, `FCVT.WU.S`, `FCVT.S.W`, `FCVT.S.WU`); `'0'` for `FLW`, `FSW`, `FSGNJ*`, `FMV.*`, `FCLASS.S`, and all non-FP/illegal instructions.
+- `uses_rs1`: `'1'` when the valid decoded instruction reads integer register `x[rs1]` (`OP`, `OP-IMM`, `LOAD`, `STORE`, `FLW`, `FSW`, `BRANCH`, `JALR`, `CSRRW`, `CSRRS`, `CSRRC`, `FCVT.S.W`, `FCVT.S.WU`, `FMV.W.X`); `'0'` otherwise.
+- `uses_rs2`: `'1'` when the valid decoded instruction reads integer register `x[rs2]` (`OP` except `ZEXT.H`, `STORE`, `BRANCH`); `'0'` otherwise.
+- `uses_fs1`: `'1'` when the valid decoded instruction reads FP register `f[rs1]` (`FMADD*`, `FMSUB*`, `FNMSUB*`, `FNMADD*`, and all `OP-FP` instructions except `FCVT.S.W`, `FCVT.S.WU`, `FMV.W.X`); `'0'` otherwise.
+- `uses_fs2`: `'1'` when the valid decoded instruction reads FP register `f[rs2]` (`FSW`, `FMADD*`, `FMSUB*`, `FNMSUB*`, `FNMADD*`, `FADD.S`, `FSUB.S`, `FMUL.S`, `FDIV.S`, `FSGNJ*`, `FMIN.S`, `FMAX.S`, `FEQ.S`, `FLT.S`, `FLE.S`); `'0'` otherwise.
+- `uses_fs3`: `'1'` when the valid decoded instruction reads FP register `f[rs3]` (`FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S`); `'0'` otherwise.
+- `is_csr`: `'1'` for valid `Zicsr` instructions (`opcode = "1110011"`, `funct3 in {"001","010","011","101","110","111"}`); `'0'` otherwise.
+- `csr_op(2 downto 0)`: Carries `funct3` for valid `Zicsr` instructions; defaults to `"000"` otherwise.
+- `is_ecall`: `'1'` when `instr = x"00000073"`; `'0'` otherwise.
+- `is_ebreak`: `'1'` when `instr = x"00100073"`; `'0'` otherwise.
+- `is_mret`: `'1'` when `instr = x"30200073"`; `'0'` otherwise.
+- `is_illegal`: `'1'` whenever `instr` does not match a valid instruction encoding in `## Operations` (including invalid `OP-FP` / `FMA` `fmt /= "00"`, invalid FP rounding modes `rm in {"101","110"}`, non-zero reserved `rs2`/`rd`/`rs1` fields, invalid `funct3` on `LOAD`/`STORE`/`FLW`/`FSW`/`BRANCH`/`JALR`/`SYSTEM`/`FENCE`, and unrecognized opcodes/funct7s); `'0'` for all valid instructions and `FENCE` NOPs.
+
+### Address and Special Datapath Rules
+
+- For `JALR`: `alu_op = "000000"` (`ALU_ADD`), `alu_src_a = '0'`, `alu_src_b = "01"`, `wb_sel = "10"`, `reg_write = '1'`, `is_jalr = '1'`, `uses_rs1 = '1'`.
+- For `LUI`: `alu_op = "001010"` (`ALU_PASS_B`), `alu_src_a = '0'`, `alu_src_b = "11"`, `wb_sel = "00"`, `reg_write = '1'`.
+- For `AUIPC`: `alu_op = "000000"` (`ALU_ADD`), `alu_src_a = '1'`, `alu_src_b = "11"`, `wb_sel = "00"`, `reg_write = '1'`.
+- For `FLW`: `alu_op = "000000"` (`ALU_ADD`), `alu_src_a = '0'`, `alu_src_b = "01"`, `wb_sel = "01"`, `data_width = "10"`, `fp_reg_write = '1'`, `is_fp = '1'`, `uses_rs1 = '1'`, `reg_write = '0'`.
+- For `FSW`: `alu_op = "000000"` (`ALU_ADD`), `alu_src_a = '0'`, `alu_src_b = "10"`, `data_write = '1'`, `data_width = "10"`, `is_fp = '1'`, `uses_rs1 = '1'`, `uses_fs2 = '1'`, `reg_write = '0'`, `fp_reg_write = '0'`.
+- For `FENCE` (`opcode = "0001111"`, `funct3 = "000"`): treated as a legal NOP (`is_illegal = '0'`, all control/write/usage flags `'0'`).
+- Checking CSR address validity, read-only CSR write traps, `frm` validity when `rm = "111"`, and `mstatus.FS = "00"` FP-disabled traps requires pipeline/CSR state not present in `control_unit` and is performed downstream.
+
+## Operations
+
+### Selector Encodings
+
+#### `alu_src_a`
+| Value | Selected Source |
+|---|---|
+| `'0'` | `rs1` |
+| `'1'` | `pc` |
+
+#### `alu_src_b`
+| Value | Selected Source |
+|---|---|
+| `"00"` | `rs2` |
+| `"01"` | I-type immediate |
+| `"10"` | S-type immediate |
+| `"11"` | U-type immediate |
+
+#### `wb_sel`
+| Value | Selected Source |
+|---|---|
+| `"00"` | EX result (ALU result when `is_fp = '0'`, FPU result when `is_fp = '1'`) |
+| `"01"` | Load data from memory (`LOAD` and `FLW`) |
+| `"10"` | Link address (`pc + 4` / `pc + 2` for `JAL` and `JALR`) |
+| `"11"` | CSR read data (`CSRRW`, `CSRRS`, `CSRRC`, `CSRRWI`, `CSRRSI`, `CSRRCI`) |
+
+#### `data_width`
+| Value | Access Width |
+|---|---|
+| `"00"` | Byte (8-bit) / default |
+| `"01"` | Halfword (16-bit) |
+| `"10"` | Word (32-bit, including `FLW` and `FSW`) |
+| `"11"` | Reserved (never emitted) |
+
+#### `branch_op` (when `is_branch = '1'`)
+| Value | Condition |
+|---|---|
+| `"000"` | `BEQ` (equal) |
+| `"001"` | `BNE` (not equal) |
+| `"100"` | `BLT` (signed less than) |
+| `"101"` | `BGE` (signed greater or equal) |
+| `"110"` | `BLTU` (unsigned less than) |
+| `"111"` | `BGEU` (unsigned greater or equal) |
+
+#### `csr_op` (when `is_csr = '1'`)
+| Value | Instruction |
+|---|---|
+| `"001"` | `CSRRW` |
+| `"010"` | `CSRRS` |
+| `"011"` | `CSRRC` |
+| `"101"` | `CSRRWI` |
+| `"110"` | `CSRRSI` |
+| `"111"` | `CSRRCI` |
+
+#### `fpu_unit_sel` and `fpu_op`
+| `fpu_unit_sel` | Target Unit | `fpu_op` (bin / hex) | Instruction |
+|---|---|---|---|
+| `"00"` | None | `"0000"` (`0x0`) | All non-FP instructions, `FLW`, `FSW`, illegal |
+| `"01"` | `fpu_add_mul` | `"0000"` (`0x0`) | `FADD.S` |
+| `"01"` | `fpu_add_mul` | `"0001"` (`0x1`) | `FSUB.S` |
+| `"01"` | `fpu_add_mul` | `"0010"` (`0x2`) | `FMUL.S` |
+| `"01"` | `fpu_add_mul` | `"0011"` (`0x3`) | `FMADD.S` |
+| `"01"` | `fpu_add_mul` | `"0100"` (`0x4`) | `FMSUB.S` |
+| `"01"` | `fpu_add_mul` | `"0101"` (`0x5`) | `FNMSUB.S` |
+| `"01"` | `fpu_add_mul` | `"0110"` (`0x6`) | `FNMADD.S` |
+| `"10"` | `fpu_div_sqrt` | `"0000"` (`0x0`) | `FDIV.S` |
+| `"10"` | `fpu_div_sqrt` | `"0001"` (`0x1`) | `FSQRT.S` |
+| `"11"` | `fpu_conv_cmp` | `"0000"` (`0x0`) | `FSGNJ.S` |
+| `"11"` | `fpu_conv_cmp` | `"0001"` (`0x1`) | `FSGNJN.S` |
+| `"11"` | `fpu_conv_cmp` | `"0010"` (`0x2`) | `FSGNJX.S` |
+| `"11"` | `fpu_conv_cmp` | `"0011"` (`0x3`) | `FMIN.S` |
+| `"11"` | `fpu_conv_cmp` | `"0100"` (`0x4`) | `FMAX.S` |
+| `"11"` | `fpu_conv_cmp` | `"0101"` (`0x5`) | `FEQ.S` |
+| `"11"` | `fpu_conv_cmp` | `"0110"` (`0x6`) | `FLT.S` |
+| `"11"` | `fpu_conv_cmp` | `"0111"` (`0x7`) | `FLE.S` |
+| `"11"` | `fpu_conv_cmp` | `"1000"` (`0x8`) | `FCVT.W.S` |
+| `"11"` | `fpu_conv_cmp` | `"1001"` (`0x9`) | `FCVT.WU.S` |
+| `"11"` | `fpu_conv_cmp` | `"1010"` (`0xA`) | `FCVT.S.W` |
+| `"11"` | `fpu_conv_cmp` | `"1011"` (`0xB`) | `FCVT.S.WU` |
+| `"11"` | `fpu_conv_cmp` | `"1100"` (`0xC`) | `FMV.X.W` |
+| `"11"` | `fpu_conv_cmp` | `"1101"` (`0xD`) | `FMV.W.X` |
+| `"11"` | `fpu_conv_cmp` | `"1110"` (`0xE`) | `FCLASS.S` |
+
+#### `alu_op`
+| Code (bin) | Code (hex) | Operation | Instructions Using Code |
+|---|---|---|---|
+| `"000000"` | `0x00` | `ALU_ADD` | `ADD`, `ADDI`, `AUIPC`, `LB`, `LH`, `LW`, `LBU`, `LHU`, `SB`, `SH`, `SW`, `FLW`, `FSW`, `JALR`, `JAL`, branches, FP/CSR/system/NOP/illegal default |
+| `"000001"` | `0x01` | `ALU_SUB` | `SUB` |
+| `"000010"` | `0x02` | `ALU_SLL` | `SLL`, `SLLI` |
+| `"000011"` | `0x03` | `ALU_SLT` | `SLT`, `SLTI` |
+| `"000100"` | `0x04` | `ALU_SLTU` | `SLTU`, `SLTIU` |
+| `"000101"` | `0x05` | `ALU_XOR` | `XOR`, `XORI` |
+| `"000110"` | `0x06` | `ALU_SRL` | `SRL`, `SRLI` |
+| `"000111"` | `0x07` | `ALU_SRA` | `SRA`, `SRAI` |
+| `"001000"` | `0x08` | `ALU_OR` | `OR`, `ORI` |
+| `"001001"` | `0x09` | `ALU_AND` | `AND`, `ANDI` |
+| `"001010"` | `0x0A` | `ALU_PASS_B` | `LUI` |
+| `"001011"` | `0x0B` | `ALU_MUL` | `MUL` |
+| `"001100"` | `0x0C` | `ALU_MULH` | `MULH` |
+| `"001101"` | `0x0D` | `ALU_MULHSU` | `MULHSU` |
+| `"001110"` | `0x0E` | `ALU_MULHU` | `MULHU` |
+| `"001111"` | `0x0F` | `ALU_DIV` | `DIV` |
+| `"010000"` | `0x10` | `ALU_DIVU` | `DIVU` |
+| `"010001"` | `0x11` | `ALU_REM` | `REM` |
+| `"010010"` | `0x12` | `ALU_REMU` | `REMU` |
+| `"010011"` | `0x13` | `ALU_SH1ADD` | `SH1ADD` |
+| `"010100"` | `0x14` | `ALU_SH2ADD` | `SH2ADD` |
+| `"010101"` | `0x15` | `ALU_SH3ADD` | `SH3ADD` |
+| `"010110"` | `0x16` | `ALU_ANDN` | `ANDN` |
+| `"010111"` | `0x17` | `ALU_ORN` | `ORN` |
+| `"011000"` | `0x18` | `ALU_XNOR` | `XNOR` |
+| `"011001"` | `0x19` | `ALU_MIN` | `MIN` |
+| `"011010"` | `0x1A` | `ALU_MINU` | `MINU` |
+| `"011011"` | `0x1B` | `ALU_MAX` | `MAX` |
+| `"011100"` | `0x1C` | `ALU_MAXU` | `MAXU` |
+| `"011101"` | `0x1D` | `ALU_ZEXT_H` | `ZEXT.H` |
+| `"011110"` | `0x1E` | `ALU_ROL` | `ROL` |
+| `"011111"` | `0x1F` | `ALU_ROR` | `ROR`, `RORI` |
+| `"100000"` | `0x20` | `ALU_CLZ` | `CLZ` |
+| `"100001"` | `0x21` | `ALU_CTZ` | `CTZ` |
+| `"100010"` | `0x22` | `ALU_CPOP` | `CPOP` |
+| `"100011"` | `0x23` | `ALU_SEXT_B` | `SEXT.B` |
+| `"100100"` | `0x24` | `ALU_SEXT_H` | `SEXT.H` |
+| `"100101"` | `0x25` | `ALU_ORC_B` | `ORC.B` |
+| `"100110"` | `0x26` | `ALU_REV8` | `REV8` |
+| `"100111"` | `0x27` | `ALU_BCLR` | `BCLR`, `BCLRI` |
+| `"101000"` | `0x28` | `ALU_BEXT` | `BEXT`, `BEXTI` |
+| `"101001"` | `0x29` | `ALU_BINV` | `BINV`, `BINVI` |
+| `"101010"` | `0x2A` | `ALU_BSET` | `BSET`, `BSETI` |
+| `"101011"` | `0x2B` | `ALU_CZERO_EQZ` | `CZERO.EQZ` |
+| `"101100"` | `0x2C` | `ALU_CZERO_NEZ` | `CZERO.NEZ` |
+
+### Complete Instruction Decode Tables (111 Instructions + `FENCE` NOP)
+
+For every row below, all unmentioned output ports take their safe defaults: `alu_op = "000000"`, `alu_src_a = '0'`, `alu_src_b = "00"`, `reg_write = '0'`, `wb_sel = "00"`, `data_write = '0'`, `data_width = "00"`, `load_unsigned = '0'`, `branch_op = "000"`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `fp_reg_write = '0'`, `is_fp = '0'`, `fpu_unit_sel = "00"`, `fpu_op = "0000"`, `fp_uses_rm = '0'`, `fp_sets_flags = '0'`, `uses_rs1 = '0'`, `uses_rs2 = '0'`, `uses_fs1 = '0'`, `uses_fs2 = '0'`, `uses_fs3 = '0'`, `is_csr = '0'`, `csr_op = "000"`, `is_ecall = '0'`, `is_ebreak = '0'`, `is_mret = '0'`, `is_illegal = '0'`.
+
+#### U-Type, J-Type, JALR, Branch, Load, Store, and FENCE (19 instructions)
+| Instruction | `opcode` | `funct3` | `alu_op` | `alu_src_a` | `alu_src_b` | `reg_write` | `wb_sel` | `data_write` | `data_width` | `load_unsigned` | `branch_op` | `is_branch` | `is_jal` | `is_jalr` | `uses_rs1` | `uses_rs2` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LUI` | `"0110111"` | `---` | `0x0A` | `'0'` | `"11"` | `'1'` | `"00"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` |
+| `AUIPC` | `"0010111"` | `---` | `0x00` | `'1'` | `"11"` | `'1'` | `"00"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` |
+| `JAL` | `"1101111"` | `---` | `0x00` | `'0'` | `"00"` | `'1'` | `"10"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'1'` | `'0'` | `'0'` | `'0'` |
+| `JALR` | `"1100111"` | `"000"` | `0x00` | `'0'` | `"01"` | `'1'` | `"10"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `BEQ` | `"1100011"` | `"000"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"000"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `BNE` | `"1100011"` | `"001"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"001"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `BLT` | `"1100011"` | `"100"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"100"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `BGE` | `"1100011"` | `"101"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"101"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `BLTU` | `"1100011"` | `"110"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"110"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `BGEU` | `"1100011"` | `"111"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"111"` | `'1'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `LB` | `"0000011"` | `"000"` | `0x00` | `'0'` | `"01"` | `'1'` | `"01"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` |
+| `LH` | `"0000011"` | `"001"` | `0x00` | `'0'` | `"01"` | `'1'` | `"01"` | `'0'` | `"01"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` |
+| `LW` | `"0000011"` | `"010"` | `0x00` | `'0'` | `"01"` | `'1'` | `"01"` | `'0'` | `"10"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` |
+| `LBU` | `"0000011"` | `"100"` | `0x00` | `'0'` | `"01"` | `'1'` | `"01"` | `'0'` | `"00"` | `'1'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` |
+| `LHU` | `"0000011"` | `"101"` | `0x00` | `'0'` | `"01"` | `'1'` | `"01"` | `'0'` | `"01"` | `'1'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` |
+| `SB` | `"0100011"` | `"000"` | `0x00` | `'0'` | `"10"` | `'0'` | `"00"` | `'1'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `SH` | `"0100011"` | `"001"` | `0x00` | `'0'` | `"10"` | `'0'` | `"00"` | `'1'` | `"01"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `SW` | `"0100011"` | `"010"` | `0x00` | `'0'` | `"10"` | `'0'` | `"00"` | `'1'` | `"10"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` |
+| `FENCE` | `"0001111"` | `"000"` | `0x00` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"00"` | `'0'` | `"000"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` |
+
+#### `OP-IMM` (`opcode = "0010011"`, 21 instructions)
+For all valid `OP-IMM` instructions: `alu_src_a = '0'`, `alu_src_b = "01"`, `reg_write = '1'`, `wb_sel = "00"`, `uses_rs1 = '1'`, `uses_rs2 = '0'`, and all FP/CSR/system/memory/branch/illegal flags are `'0'`.
+
+| Instruction | `funct3` | `instr(31 downto 25)` | `instr(24 downto 20)` | `alu_op` |
+|---|---|---|---|---|
+| `ADDI` | `"000"` | `-------` | `-----` | `0x00` (`ALU_ADD`) |
+| `SLTI` | `"010"` | `-------` | `-----` | `0x03` (`ALU_SLT`) |
+| `SLTIU` | `"011"` | `-------` | `-----` | `0x04` (`ALU_SLTU`) |
+| `XORI` | `"100"` | `-------` | `-----` | `0x05` (`ALU_XOR`) |
+| `ORI` | `"110"` | `-------` | `-----` | `0x08` (`ALU_OR`) |
+| `ANDI` | `"111"` | `-------` | `-----` | `0x09` (`ALU_AND`) |
+| `SLLI` | `"001"` | `"0000000"` | `-----` | `0x02` (`ALU_SLL`) |
+| `BSETI` | `"001"` | `"0010100"` | `-----` | `0x2A` (`ALU_BSET`) |
+| `BCLRI` | `"001"` | `"0100100"` | `-----` | `0x27` (`ALU_BCLR`) |
+| `BINVI` | `"001"` | `"0110100"` | `-----` | `0x29` (`ALU_BINV`) |
+| `CLZ` | `"001"` | `"0110000"` | `"00000"` | `0x20` (`ALU_CLZ`) |
+| `CTZ` | `"001"` | `"0110000"` | `"00001"` | `0x21` (`ALU_CTZ`) |
+| `CPOP` | `"001"` | `"0110000"` | `"00010"` | `0x22` (`ALU_CPOP`) |
+| `SEXT.B` | `"001"` | `"0110000"` | `"00100"` | `0x23` (`ALU_SEXT_B`) |
+| `SEXT.H` | `"001"` | `"0110000"` | `"00101"` | `0x24` (`ALU_SEXT_H`) |
+| `SRLI` | `"101"` | `"0000000"` | `-----` | `0x06` (`ALU_SRL`) |
+| `SRAI` | `"101"` | `"0100000"` | `-----` | `0x07` (`ALU_SRA`) |
+| `RORI` | `"101"` | `"0110000"` | `-----` | `0x1F` (`ALU_ROR`) |
+| `BEXTI` | `"101"` | `"0100100"` | `-----` | `0x28` (`ALU_BEXT`) |
+| `ORC.B` | `"101"` | `"0010100"` | `"00111"` | `0x25` (`ALU_ORC_B`) |
+| `REV8` | `"101"` | `"0110100"` | `"11000"` | `0x26` (`ALU_REV8`) |
+
+#### `OP` (`opcode = "0110011"`, 37 instructions)
+For all valid `OP` instructions: `alu_src_a = '0'`, `alu_src_b = "00"`, `reg_write = '1'`, `wb_sel = "00"`, `uses_rs1 = '1'`, `uses_rs2 = '1'` (`'0'` for `ZEXT.H`), and all FP/CSR/system/memory/branch/illegal flags are `'0'`.
+
+| Instruction | `funct7` | `funct3` | `rs2` | `alu_op` | `uses_rs2` |
+|---|---|---|---|---|---|
+| `ADD` | `"0000000"` | `"000"` | `-----` | `0x00` (`ALU_ADD`) | `'1'` |
+| `SLL` | `"0000000"` | `"001"` | `-----` | `0x02` (`ALU_SLL`) | `'1'` |
+| `SLT` | `"0000000"` | `"010"` | `-----` | `0x03` (`ALU_SLT`) | `'1'` |
+| `SLTU` | `"0000000"` | `"011"` | `-----` | `0x04` (`ALU_SLTU`) | `'1'` |
+| `XOR` | `"0000000"` | `"100"` | `-----` | `0x05` (`ALU_XOR`) | `'1'` |
+| `SRL` | `"0000000"` | `"101"` | `-----` | `0x06` (`ALU_SRL`) | `'1'` |
+| `OR` | `"0000000"` | `"110"` | `-----` | `0x08` (`ALU_OR`) | `'1'` |
+| `AND` | `"0000000"` | `"111"` | `-----` | `0x09` (`ALU_AND`) | `'1'` |
+| `SUB` | `"0100000"` | `"000"` | `-----` | `0x01` (`ALU_SUB`) | `'1'` |
+| `XNOR` | `"0100000"` | `"100"` | `-----` | `0x18` (`ALU_XNOR`) | `'1'` |
+| `SRA` | `"0100000"` | `"101"` | `-----` | `0x07` (`ALU_SRA`) | `'1'` |
+| `ORN` | `"0100000"` | `"110"` | `-----` | `0x17` (`ALU_ORN`) | `'1'` |
+| `ANDN` | `"0100000"` | `"111"` | `-----` | `0x16` (`ALU_ANDN`) | `'1'` |
+| `MUL` | `"0000001"` | `"000"` | `-----` | `0x0B` (`ALU_MUL`) | `'1'` |
+| `MULH` | `"0000001"` | `"001"` | `-----` | `0x0C` (`ALU_MULH`) | `'1'` |
+| `MULHSU` | `"0000001"` | `"010"` | `-----` | `0x0D` (`ALU_MULHSU`) | `'1'` |
+| `MULHU` | `"0000001"` | `"011"` | `-----` | `0x0E` (`ALU_MULHU`) | `'1'` |
+| `DIV` | `"0000001"` | `"100"` | `-----` | `0x0F` (`ALU_DIV`) | `'1'` |
+| `DIVU` | `"0000001"` | `"101"` | `-----` | `0x10` (`ALU_DIVU`) | `'1'` |
+| `REM` | `"0000001"` | `"110"` | `-----` | `0x11` (`ALU_REM`) | `'1'` |
+| `REMU` | `"0000001"` | `"111"` | `-----` | `0x12` (`ALU_REMU`) | `'1'` |
+| `SH1ADD` | `"0010000"` | `"010"` | `-----` | `0x13` (`ALU_SH1ADD`) | `'1'` |
+| `SH2ADD` | `"0010000"` | `"100"` | `-----` | `0x14` (`ALU_SH2ADD`) | `'1'` |
+| `SH3ADD` | `"0010000"` | `"110"` | `-----` | `0x15` (`ALU_SH3ADD`) | `'1'` |
+| `MIN` | `"0000101"` | `"100"` | `-----` | `0x19` (`ALU_MIN`) | `'1'` |
+| `MINU` | `"0000101"` | `"101"` | `-----` | `0x1A` (`ALU_MINU`) | `'1'` |
+| `MAX` | `"0000101"` | `"110"` | `-----` | `0x1B` (`ALU_MAX`) | `'1'` |
+| `MAXU` | `"0000101"` | `"111"` | `-----` | `0x1C` (`ALU_MAXU`) | `'1'` |
+| `ZEXT.H` | `"0000100"` | `"100"` | `"00000"` | `0x1D` (`ALU_ZEXT_H`) | `'0'` |
+| `ROL` | `"0110000"` | `"001"` | `-----` | `0x1E` (`ALU_ROL`) | `'1'` |
+| `ROR` | `"0110000"` | `"101"` | `-----` | `0x1F` (`ALU_ROR`) | `'1'` |
+| `BCLR` | `"0100100"` | `"001"` | `-----` | `0x27` (`ALU_BCLR`) | `'1'` |
+| `BEXT` | `"0100100"` | `"101"` | `-----` | `0x28` (`ALU_BEXT`) | `'1'` |
+| `BINV` | `"0110100"` | `"001"` | `-----` | `0x29` (`ALU_BINV`) | `'1'` |
+| `BSET` | `"0010100"` | `"001"` | `-----` | `0x2A` (`ALU_BSET`) | `'1'` |
+| `CZERO.EQZ` | `"0000111"` | `"101"` | `-----` | `0x2B` (`ALU_CZERO_EQZ`) | `'1'` |
+| `CZERO.NEZ` | `"0000111"` | `"111"` | `-----` | `0x2C` (`ALU_CZERO_NEZ`) | `'1'` |
+
+#### `SYSTEM` (`opcode = "1110011"`, 9 instructions)
+| Instruction | `instr(31 downto 20)` | `rs1` | `funct3` | `rd` | `reg_write` | `wb_sel` | `uses_rs1` | `is_csr` | `csr_op` | `is_ecall` | `is_ebreak` | `is_mret` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CSRRW` | `csr` | `-----` | `"001"` | `-----` | `'1'` | `"11"` | `'1'` | `'1'` | `"001"` | `'0'` | `'0'` | `'0'` |
+| `CSRRS` | `csr` | `-----` | `"010"` | `-----` | `'1'` | `"11"` | `'1'` | `'1'` | `"010"` | `'0'` | `'0'` | `'0'` |
+| `CSRRC` | `csr` | `-----` | `"011"` | `-----` | `'1'` | `"11"` | `'1'` | `'1'` | `"011"` | `'0'` | `'0'` | `'0'` |
+| `CSRRWI` | `csr` | `zimm` | `"101"` | `-----` | `'1'` | `"11"` | `'0'` | `'1'` | `"101"` | `'0'` | `'0'` | `'0'` |
+| `CSRRSI` | `csr` | `zimm` | `"110"` | `-----` | `'1'` | `"11"` | `'0'` | `'1'` | `"110"` | `'0'` | `'0'` | `'0'` |
+| `CSRRCI` | `csr` | `zimm` | `"111"` | `-----` | `'1'` | `"11"` | `'0'` | `'1'` | `"111"` | `'0'` | `'0'` | `'0'` |
+| `ECALL` | `"000000000000"` | `"00000"` | `"000"` | `"00000"` | `'0'` | `"00"` | `'0'` | `'0'` | `"000"` | `'1'` | `'0'` | `'0'` |
+| `EBREAK` | `"000000000001"` | `"00000"` | `"000"` | `"00000"` | `'0'` | `"00"` | `'0'` | `'0'` | `"000"` | `'0'` | `'1'` | `'0'` |
+| `MRET` | `"001100000010"` | `"00000"` | `"000"` | `"00000"` | `'0'` | `"00"` | `'0'` | `'0'` | `"000"` | `'0'` | `'0'` | `'1'` |
+
+#### `RV32F` (`LOAD-FP`, `STORE-FP`, `MADD`/`MSUB`/`NMSUB`/`NMADD`, and `OP-FP`, 26 instructions)
+For all 26 valid RV32F instructions: `is_fp = '1'` and `is_illegal = '0'`. Where `rm_ok` is listed, `rm = instr(14 downto 12)` must not be `"101"` or `"110"`.
+
+| Instruction | `opcode` | `funct7` | `rs2` | `funct3` / `rm` | `alu_src_b` | `wb_sel` | `reg_write` | `fp_reg_write` | `data_write` | `data_width` | `fpu_unit_sel` | `fpu_op` | `fp_uses_rm` | `fp_sets_flags` | `uses_rs1` | `uses_fs1` | `uses_fs2` | `uses_fs3` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FLW` | `"0000111"` | `-------` | `-----` | `"010"` | `"01"` | `"01"` | `'0'` | `'1'` | `'0'` | `"10"` | `"00"` | `0x0` | `'0'` | `'0'` | `'1'` | `'0'` | `'0'` | `'0'` |
+| `FSW` | `"0100111"` | `-------` | `-----` | `"010"` | `"10"` | `"00"` | `'0'` | `'0'` | `'1'` | `"10"` | `"00"` | `0x0` | `'0'` | `'0'` | `'1'` | `'0'` | `'1'` | `'0'` |
+| `FMADD.S` | `"1000011"` | `-----00` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x3` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'1'` |
+| `FMSUB.S` | `"1000111"` | `-----00` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x4` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'1'` |
+| `FNMSUB.S` | `"1001011"` | `-----00` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x5` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'1'` |
+| `FNMADD.S` | `"1001111"` | `-----00` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x6` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'1'` |
+| `FADD.S` | `"1010011"` | `"0000000"` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x0` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FSUB.S` | `"1010011"` | `"0000100"` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x1` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FMUL.S` | `"1010011"` | `"0001000"` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"01"` | `0x2` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FDIV.S` | `"1010011"` | `"0001100"` | `-----` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"10"` | `0x0` | `'1'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FSQRT.S` | `"1010011"` | `"0101100"` | `"00000"` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"10"` | `0x1` | `'1'` | `'1'` | `'0'` | `'1'` | `'0'` | `'0'` |
+| `FSGNJ.S` | `"1010011"` | `"0010000"` | `-----` | `"000"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0x0` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FSGNJN.S` | `"1010011"` | `"0010000"` | `-----` | `"001"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0x1` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FSGNJX.S` | `"1010011"` | `"0010000"` | `-----` | `"010"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0x2` | `'0'` | `'0'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FMIN.S` | `"1010011"` | `"0010100"` | `-----` | `"000"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0x3` | `'0'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FMAX.S` | `"1010011"` | `"0010100"` | `-----` | `"001"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0x4` | `'0'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FLE.S` | `"1010011"` | `"1010000"` | `-----` | `"000"` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0x7` | `'0'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FLT.S` | `"1010011"` | `"1010000"` | `-----` | `"001"` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0x6` | `'0'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FEQ.S` | `"1010011"` | `"1010000"` | `-----` | `"010"` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0x5` | `'0'` | `'1'` | `'0'` | `'1'` | `'1'` | `'0'` |
+| `FCVT.W.S` | `"1010011"` | `"1100000"` | `"00000"` | `rm_ok` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0x8` | `'1'` | `'1'` | `'0'` | `'1'` | `'0'` | `'0'` |
+| `FCVT.WU.S` | `"1010011"` | `"1100000"` | `"00001"` | `rm_ok` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0x9` | `'1'` | `'1'` | `'0'` | `'1'` | `'0'` | `'0'` |
+| `FCVT.S.W` | `"1010011"` | `"1101000"` | `"00000"` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0xA` | `'1'` | `'1'` | `'1'` | `'0'` | `'0'` | `'0'` |
+| `FCVT.S.WU` | `"1010011"` | `"1101000"` | `"00001"` | `rm_ok` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0xB` | `'1'` | `'1'` | `'1'` | `'0'` | `'0'` | `'0'` |
+| `FMV.X.W` | `"1010011"` | `"1110000"` | `"00000"` | `"000"` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0xC` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` | `'0'` |
+| `FCLASS.S` | `"1010011"` | `"1110000"` | `"00000"` | `"001"` | `"00"` | `"00"` | `'1'` | `'0'` | `'0'` | `"00"` | `"11"` | `0xE` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` | `'0'` |
+| `FMV.W.X` | `"1010011"` | `"1111000"` | `"00000"` | `"000"` | `"00"` | `"00"` | `'0'` | `'1'` | `'0'` | `"00"` | `"11"` | `0xD` | `'0'` | `'0'` | `'1'` | `'0'` | `'0'` | `'0'` |
+
+## Edge cases
+
+- **Illegal instruction detection (`is_illegal = '1'`)**: Triggered by any unrecognized `opcode` (including `0x00000000`, `0xFFFFFFFF`, and 16-bit compressed encodings with `instr(1 downto 0) /= "11"` passed unexpanded), `FENCE` with `funct3 /= "000"` (such as `FENCE.I`), `JALR` with `funct3 /= "000"`, `BRANCH` with `funct3 in {"010","011"}`, `LOAD` with `funct3 in {"011","110","111"}`, `STORE` with `funct3 not in {"000","001","010"}`, `FLW`/`FSW` with `funct3 /= "010"`, `ZEXT.H` with `rs2 /= "00000"`, `ORC.B` with `instr(24 downto 20) /= "00111"`, `REV8` with `instr(24 downto 20) /= "11000"`, `OP-IMM` `funct7 = "0110000"` `funct3 = "001"` with `instr(24 downto 20)` not in `{"00000","00001","00010","00100","00101"}`, `SYSTEM` (`"1110011"`) with `funct3 = "100"`, `SYSTEM` with `funct3 = "000"` not exactly matching `0x00000073` (`ECALL`), `0x00100073` (`EBREAK`), or `0x30200073` (`MRET`), `FMADD*`/`FMSUB*`/`FNMSUB*`/`FNMADD*` or `OP-FP` with `fmt = instr(26 downto 25) /= "00"`, `OP-FP` with unrecognized `funct7`/`funct3` or invalid `rs2` on unary/conversion ops (`FSQRT.S`, `FCVT.*`, `FMV.*`, `FCLASS.S`), and any `fp_uses_rm = '1'` instruction with `instr(14 downto 12) in {"101","110"}`. Whenever `is_illegal = '1'`, all state-modifying, control-transfer, FP, CSR, system, and register-usage outputs are `'0'`, and all selector outputs take their safe defaults.
+- **`FENCE` and HINT encodings (`is_illegal = '0'`)**: `FENCE` (`opcode = "0001111"`, `funct3 = "000"`), including `FENCE.TSO` (`0x8330000F`) and `FENCE` HINTs with non-zero `fm`, `pred`, `succ`, `rs1`, or `rd`, must assert `is_illegal = '0'` and execute as a NOP (all write, branch/jump, FP, CSR, system, and register-usage flags `'0'`). RV32I/RV32C integer HINTs (e.g., `ADDI x0, x0, imm` with `imm /= 0`) assert `is_illegal = '0'` and `reg_write = '1'` (writes to `x0` are discarded downstream).
+- **Destination `rd = "00000"` (`x0` vs `f0`)**: `reg_write` remains `'1'` for all integer-destination instructions even when `rd = "00000"`, and `fp_reg_write` remains `'1'` for all FP-destination instructions even when `rd = "00000"` (`f0` is a writable architectural register).
+- **Dynamic rounding mode (`rm = "111"`)**: `fp_uses_rm = '1'` instructions with `instr(14 downto 12) = "111"` (`DYN`) assert `is_illegal = '0'`; checking whether `frm` contains `"101"`, `"110"`, or `"111"` is performed downstream.
+- **FP instructions writing `x[rd]` vs `f[rd]`**: `FEQ.S`, `FLT.S`, `FLE.S`, `FCVT.W.S`, `FCVT.WU.S`, `FMV.X.W`, and `FCLASS.S` assert `reg_write = '1'`, `fp_reg_write = '0'`, `is_fp = '1'`, and `wb_sel = "00"`. Conversely, `FCVT.S.W`, `FCVT.S.WU`, and `FMV.W.X` assert `reg_write = '0'`, `fp_reg_write = '1'`, `is_fp = '1'`, and `uses_rs1 = '1'` (`uses_fs1 = '0'`).
+- **`OP-IMM` immediate-bit insensitivity**: For `ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, and `ANDI`, `instr(31 downto 20)` may take any 12-bit pattern (including patterns matching `Zbb`/`Zbs` `funct7` values such as `0x30`, `0x14`, `0x24`, `0x34`) without changing `alu_op` or any control output.
+- **`Zbb` unary vs. shift/bit-op disambiguation and RV32 encodings**: In `OP-IMM` with `funct3 = "101"`, `RORI` (`funct7 = "0110000"`) accepts any 5-bit `shamt` (`0..31`), whereas `ORC.B` (`funct7 = "0010100"`) requires `instr(24 downto 20) = "00111"` and `REV8` (`funct7 = "0110100"`) requires `instr(24 downto 20) = "11000"`. Only RV32 encodings (`REV8`: `instr(31 downto 20) = 0x698`, `ZEXT.H`: `opcode = 0x33, funct7 = 0x04, rs2 = 0x00, funct3 = 0x4`) are valid; RV64 encodings (such as `0x6B8` for `REV8`) assert `is_illegal = '1'`.
+- **Control-transfer and writeback mutual exclusivity**: At most one of `is_branch`, `is_jal`, `is_jalr`, `is_csr`, `is_ecall`, `is_ebreak`, `is_mret`, `is_illegal` is `'1'` for any input `instr`. `reg_write`, `fp_reg_write`, and `data_write` are mutually exclusive (at most one is `'1'` for any input `instr`).
+
+## Test strategy
+
+Every test vector drives `instr(31 downto 0)`, allows combinational settling, and asserts exact equality on all 29 output ports (`alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `data_write`, `data_width`, `load_unsigned`, `branch_op`, `is_branch`, `is_jal`, `is_jalr`, `fp_reg_write`, `is_fp`, `fpu_unit_sel`, `fpu_op`, `fp_uses_rm`, `fp_sets_flags`, `uses_rs1`, `uses_rs2`, `uses_fs1`, `uses_fs2`, `uses_fs3`, `is_csr`, `csr_op`, `is_ecall`, `is_ebreak`, `is_mret`, `is_illegal`).
+
+### 1. Exhaustive Instruction-Class Matrix (All 111 Canonical Instructions + `FENCE`)
+For each of the 111 valid 32-bit instructions across RV32I (37), `FENCE` (1), RV32M (8), Zba (3), Zbb (18), Zbs (8), Zicond (2), Zicsr/M-mode system (9), and RV32F (26):
+- Apply a canonical encoding with non-zero, mutually distinguishable unconstrained register/immediate fields (e.g., `rd = 0x05`, `rs1 = 0x0A`, `rs2 = 0x13`, `rs3 = 0x1B`, `imm /= 0`) to expose accidental coupling to `rd`/`rs1`/`rs2`/`rs3` or don't-care bits.
+- Verify the complete 29-port output signature matches the normative decode tables (including `is_illegal = '0'`, `uses_*`, `fp_*`, `is_csr`/`csr_op`, `is_ecall`/`is_ebreak`/`is_mret`, and `wb_sel`).
+- Verify pairwise distinctness of `(alu_op)` across integer ALU instructions and `(fpu_unit_sel, fpu_op)` across all 24 FPU-compute instructions.
+
+### 2. Single-Factor Causal Variation Across Shared `opcode`, `funct7`, `funct3`, and `rs2`
+Vary one decoding field at a time while holding all other fields constant:
+- **`OP` (`opcode = "0110011"`), varying `funct7` at fixed `funct3`**:
+  - `funct3 = "000"`: `"0000000"` (`ADD`), `"0100000"` (`SUB`), `"0000001"` (`MUL`).
+  - `funct3 = "001"`: `"0000000"` (`SLL`), `"0000001"` (`MULH`), `"0110000"` (`ROL`), `"0100100"` (`BCLR`), `"0110100"` (`BINV`), `"0010100"` (`BSET`).
+  - `funct3 = "100"`: `"0000000"` (`XOR`), `"0100000"` (`XNOR`), `"0000001"` (`DIV`), `"0010000"` (`SH2ADD`), `"0000101"` (`MIN`), `"0000100"` (`ZEXT.H` with `rs2 = "00000"`).
+  - `funct3 = "101"`: `"0000000"` (`SRL`), `"0100000"` (`SRA`), `"0000001"` (`DIVU`), `"0000101"` (`MINU`), `"0110000"` (`ROR`), `"0100100"` (`BEXT`), `"0000111"` (`CZERO.EQZ`).
+  - `funct3 = "110"`: `"0000000"` (`OR`), `"0100000"` (`ORN`), `"0000001"` (`REM`), `"0010000"` (`SH3ADD`), `"0000101"` (`MAX`).
+  - `funct3 = "111"`: `"0000000"` (`AND`), `"0100000"` (`ANDN`), `"0000001"` (`REMU`), `"0000101"` (`MAXU`), `"0000111"` (`CZERO.NEZ`).
+- **`OP-IMM` (`opcode = "0010011"`), varying `funct7` and `instr(24 downto 20)` at fixed `funct3`**:
+  - `funct3 = "001"`: `"0000000"` (`SLLI`), `"0010100"` (`BSETI`), `"0100100"` (`BCLRI`), `"0110100"` (`BINVI`), and `"0110000"` with `instr(24 downto 20)` in `{"00000".."00101"}` vs illegal `"00011"`, `"00110"`, `"11111"`.
+  - `funct3 = "101"`: `"0000000"` (`SRLI`), `"0100000"` (`SRAI`), `"0110000"` (`RORI`), `"0100100"` (`BEXTI`), `"0010100"` (`"00111"` `ORC.B` vs `"00000"`/`"11111"` illegal), `"0110100"` (`"11000"` `REV8` vs `"00000"`/`"11111"` illegal).
+  - `funct3 in {"000","010","011","100","110","111"}`: test `instr(31 downto 20) = 0x000`, `0xFFF`, and `0x698` to prove `instr(31 downto 20)` does not alter `alu_op` or `is_illegal`.
+- **`OP-FP` (`opcode = "1010011"`) and `FMA` (`"1000011"`, `"1000111"`, `"1001011"`, `"1001111"`), varying `fmt`, `funct7`, `funct3`/`rm`, and `rs2`**:
+  - Sweep `fmt = instr(26 downto 25)` across `"00"`, `"01"`, `"10"`, `"11"` on `FMADD.S` and `FADD.S`, confirming `"00"` is valid and `"01"`/`"10"`/`"11"` assert `is_illegal = '1'`.
+  - Sweep `rm = instr(14 downto 12)` across all 8 values (`"000"`..`"111"`) on `FADD.S`, `FMADD.S`, `FSQRT.S`, `FCVT.W.S`, and `FCVT.S.W`, confirming `"000"`..`"100"` and `"111"` (`DYN`) yield `is_illegal = '0'` with `fp_uses_rm = '1'`, while `"101"` and `"110"` yield `is_illegal = '1'` and deassert `fp_reg_write`/`reg_write`/`is_fp`.
+  - At `funct7 = "0010000"` (`FSGNJ*`), `funct7 = "0010100"` (`FMIN`/`FMAX`), `funct7 = "1010000"` (`FEQ`/`FLT`/`FLE`), `funct7 = "1110000"` (`FMV.X.W`/`FCLASS.S`), and `funct7 = "1111000"` (`FMV.W.X`), sweep all 8 `funct3` values to confirm valid codes vs illegal rejection (`is_illegal = '1'`), and verify `fp_sets_flags` (`'0'` for `FSGNJ*`, `FMV.*`, `FCLASS.S`; `'1'` for `FMIN`/`FMAX`, `FEQ`/`FLT`/`FLE`) and `reg_write` vs `fp_reg_write`.
+  - Sweep `rs2` on `FSQRT.S`, `FMV.X.W`, `FCLASS.S`, `FMV.W.X` (`"00000"` valid vs `"00001"`, `"11111"` illegal) and on `FCVT.W.S`/`FCVT.WU.S`/`FCVT.S.W`/`FCVT.S.WU` (`"00000"`, `"00001"` valid vs `"00010"`, `"11111"` illegal).
+- **Control-transfer, memory, `FENCE`, and `SYSTEM` sweeps**:
+  - `LUI` vs `AUIPC`: toggle `opcode`, verifying `alu_src_a`, `alu_op`, and `uses_* = '0'`.
+  - `JAL` vs `JALR`: sweep `JALR` `funct3` `"000"`..`"111"` to verify `is_illegal = '1'` on `funct3 /= "000"`.
+  - `LOAD` (`"0000011"`), `STORE` (`"0100011"`), `BRANCH` (`"1100011"`): sweep all 8 `funct3` values; verify `uses_rs1`/`uses_rs2` and `is_illegal = '1'` on invalid `funct3`.
+  - `LOAD-FP` (`"0000111"`) and `STORE-FP` (`"0100111"`): sweep all 8 `funct3` values, verifying only `"010"` (`FLW`/`FSW`) is legal (`is_fp = '1'`, `data_width = "10"`, `uses_rs1 = '1'`, `uses_fs2 = '1'` only on `FSW`), and all other `funct3` values assert `is_illegal = '1'`.
+  - `FENCE` (`"0001111"`): sweep `funct3` `"000"`..`"111"` and vary `fm`/`pred`/`succ`/`rs1`/`rd` (including `FENCE.TSO = 0x8330000F` and `0xFFFFFFFF` upper fields with `opcode="0001111"`, `funct3="000"`), confirming `funct3 = "000"` always yields `is_illegal = '0'` with all action/usage flags `'0'`, while `funct3 /= "000"` asserts `is_illegal = '1'`.
+  - `SYSTEM` (`"1110011"`): sweep `funct3` `"000"`..`"111"`, verifying `is_csr` and `uses_rs1` (`'1'` for `"001"`..`"011"`, `'0'` for `"101"`..`"111"`), `wb_sel = "11"`, `is_illegal = '1'` on `funct3 = "100"`, and exact-match decoding for `ECALL`, `EBREAK`, `MRET` vs illegal variants with non-zero `rd`/`rs1` or other `funct12` (`WFI = 0x10500073`, `SRET = 0x10200073`).
+
+### 3. Don't-Care Field Invariance & Boundary Checks
+- **`rd = 0` (`x0` and `f0`) vs `rd /= 0`**: Test `ADDI x0, x0, 0` (`0x00000013`), `ADDI x0, x0, 1` (`0x00100013` HINT), `JAL x0, 0` (`0x0000006F`), `FLW f0, 0(x1)`, and `FADD.S f0, f1, f2` against `rd = 1`, verifying `reg_write = '1'` / `fp_reg_write = '1'` and `is_illegal = '0'` in both cases.
+- **Shift / bit-index sweeps**: Test `SLLI`, `SRLI`, `SRAI`, `RORI`, `BCLRI`, `BEXTI`, `BINVI`, `BSETI` at `shamt = 0` and `shamt = 31` for identical control outputs.
+- **`ZEXT.H` `rs2` and `uses_rs2` guard**: Hold `opcode = "0110011"`, `funct7 = "0000100"`, `funct3 = "100"` constant and vary `rs2` between `"00000"` (valid `ZEXT.H`, `uses_rs2 = '0'`, `is_illegal = '0'`) and `"00001"`, `"10000"`, `"11111"` (all `is_illegal = '1'`, `reg_write = '0'`).
+- **Illegal opcode, unexpanded 16-bit pattern, and mutual-exclusivity invariants**: Drive `0x00000000`, `0xFFFFFFFF`, unexpanded compressed encodings (`0x00000001`, `0x0000A001`), RV64-only `REV8` (`0x6B805093`), and unused `funct7` values on `OP`/`OP-FP`; assert `is_illegal = '1'`, all control/write/usage flags `'0'`, safe defaults on all selectors, and mutual exclusivity across `{is_branch, is_jal, is_jalr, is_csr, is_ecall, is_ebreak, is_mret, is_illegal}` and `{reg_write, fp_reg_write, data_write}`.

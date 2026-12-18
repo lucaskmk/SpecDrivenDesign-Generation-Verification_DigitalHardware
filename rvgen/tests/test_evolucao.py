@@ -318,6 +318,30 @@ class TestAplicarPlano(unittest.TestCase):
         self.assertEqual(motivo, "")
         self.assertEqual(arq["blocks"][1]["ports"], ["w : in bit", "x : out bit"])
 
+    def test_portas_como_entidade_vhdl_completa_valem_em_keep(self):
+        # rodada real (16/12/2026, qwen4-35b-a3b): devolveu `entity ... port(...); end ...;`
+        arq, _, _, motivo = self.aplicar(
+            {"name": "alu", "action": "keep",
+             "ports": "entity alu is\n    port(\n        a: in bit\n    );\nend alu;"},
+            {"name": "regs", "action": "change",
+             "ports": "entity regs is\n    port(\n        w : in std_logic_vector(31 downto 0);\n        x : out bit\n    );\nend regs;"},
+            MANTER("cpu"))
+        self.assertEqual(motivo, "")
+        self.assertEqual(arq["blocks"][1]["ports"],
+                         ["w : in std_logic_vector(31 downto 0)", "x : out bit"])
+
+    def test_topo_cpu_com_change_normaliza_from_para_cpu(self):
+        # rodada real (16/12/2026, gpt-6-luna Etapa 5): colocou depends_on dentro de `from` de `cpu`
+        arq, acoes, _, motivo = self.aplicar(
+            MANTER("alu"),
+            MANTER("regs"),
+            {"name": "fpu", "action": "new", "responsibility": "fpu", "ports": ["a : in bit"]},
+            {"name": "cpu", "action": "change", "from": ["alu", "regs", "fpu"],
+             "depends_on": ["alu", "regs", "fpu"]})
+        self.assertEqual(motivo, "")
+        self.assertEqual(acoes["cpu"]["de"], ["cpu"])
+        self.assertEqual([b["name"] for b in arq["blocks"]], ["alu", "regs", "fpu", "cpu"])
+
     def test_portas_do_topo_sao_do_contrato(self):
         arq, _, _, motivo = self.aplicar(
             {"name": "alu", "action": "change"}, MANTER("regs"),

@@ -14,6 +14,7 @@
     python -m rvgen telemetria            chamadas, tokens, tempo e falhas por fase
     python -m rvgen interfaces [cpu...]   codigos combinados entre blocos (sem IA)
     python -m rvgen oraculo-m <cpu...>    as 8 operacoes do M em 256 pares de borda (GHDL)
+    python -m rvgen act <cpu...>          ultima camada ACT4 (riscv-arch-test, sem IA)
     python -m rvgen mutacao <cpu> --bloco muldiv
                                           mutation score dos testes gerados (GHDL)
 
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 import tempfile
@@ -42,9 +44,10 @@ from . import contrato as ct
 from . import evolucao as evo
 from . import executor as ex
 from . import ollama as ol
-from .agente import Agente, ErroGeracao, ErroIntegridade
+from .agente import (PAPEIS_ORQUESTRADOR, Agente, ErroGeracao, ErroIntegridade,
+                     placar_de)
 from .config import GEMINI_URL, PROVEDORES, REPO_ROOT, ErroConfig, ler_config
-from .llm import ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
+from .llm import ClienteAzure, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
 
 VERDE = "\033[32m"
 VERMELHO = "\033[31m"
@@ -416,13 +419,22 @@ def cmd_telemetria(args: argparse.Namespace) -> int:
     precos = None if (args.sem_rede or not externos) else cmp.precos_openrouter()
     tels = [tel.telemetria_de(s, precos) for s in sessoes]
     precos_ok = precos is not None or not externos
-    print(tel.tabela_texto(tels, precos_ok, detalhado=args.detalhado), end="")
+    print(tel.tabela_texto(tels, precos_ok, detalhado=args.detalhado,
+                           decisoes=args.decisoes), end="")
     if args.markdown:
         destino = Path(args.markdown)
         destino.parent.mkdir(parents=True, exist_ok=True)
-        destino.write_text(tel.tabela_markdown(tels, precos_ok, detalhado=args.detalhado),
+        destino.write_text(tel.tabela_markdown(tels, precos_ok, detalhado=args.detalhado,
+                                               decisoes=args.decisoes),
                            encoding="utf-8")
         print(f"\ntabela em Markdown: {destino}")
+    if args.json:
+        destino_json = Path(args.json)
+        destino_json.parent.mkdir(parents=True, exist_ok=True)
+        destino_json.write_text(json.dumps(tel.como_json(tels), indent=2,
+                                           ensure_ascii=False) + "\n",
+                                encoding="utf-8")
+        print(f"\ntelemetria em JSON: {destino_json}")
     return 0
 
 
@@ -464,6 +476,57 @@ def cmd_oraculo_m(args: argparse.Namespace) -> int:
         reprovadas += not passou
         detalhe = "" if passou else " " + str(rel.get("diagnostico") or rel.get("detail") or r.saida)[-400:]
         print(f"{cpu.name}: {'PASSOU' if passou else 'REPROVOU'} ({r.segundos:.0f} s){detalhe}")
+    return 1 if reprovadas else 0
+
+
+def _resolver_act(args: argparse.Namespace) -> tuple[Path | None, list[str] | None, Path | None, bool]:
+    act_blind = bool(getattr(args, "act_blind", False))
+    act_no_loop_flag = bool(getattr(args, "act_no_loop", False))
+    if act_blind and act_no_loop_flag:
+        raise ErroConfig("--act-blind e --act-no-loop sao mutuamente exclusivos.")
+    ativado = bool(getattr(args, "act", False) or act_no_loop_flag or act_blind)
+    bruto = getattr(args, "act_elfs", None) or (
+        os.environ.get("RVGEN_ACT_ELFS") if ativado else None
+    )
+    if ativado and not bruto:
+        flag = "--act-blind" if act_blind else ("--act-no-loop" if act_no_loop_flag else "--act")
+        raise ErroConfig(f"{flag} exige --act-elfs DIR ou a variavel de ambiente RVGEN_ACT_ELFS.")
+    act_elfs = Path(bruto).resolve() if bruto else None
+    ext_csv = getattr(args, "act_extensoes", None)
+    extensoes = ([x.strip() for x in ext_csv.split(",") if x.strip()]
+                 if ext_csv else None)
+    ref_raw = getattr(args, "act_referencias", None)
+    referencias = Path(ref_raw).resolve() if ref_raw else None
+    act_no_loop = (not act_blind) if act_elfs is not None else False
+    return act_elfs, extensoes, referencias, act_no_loop
+
+
+def cmd_act(args: argparse.Namespace) -> int:
+    """Roda a ultima camada ACT4 (spec-riscv-act) sobre uma ou mais CPUs, sem IA."""
+    act_elfs = Path(args.act_elfs or os.environ.get("RVGEN_ACT_ELFS") or "").resolve() \
+        if (args.act_elfs or os.environ.get("RVGEN_ACT_ELFS")) else None
+    if act_elfs is None:
+        print("ERRO: informe --act-elfs DIR ou defina RVGEN_ACT_ELFS.", file=sys.stderr)
+        return 2
+    extensoes = [x.strip() for x in args.extensoes.split(",") if x.strip()] if args.extensoes else None
+    casos = [x.strip() for x in args.testes.split(",") if x.strip()] if args.testes else None
+    referencias = Path(args.referencias).resolve() if args.referencias else None
+    executor = ex.ExecutorLocal()
+    reprovadas = 0
+    for nome in args.cpus:
+        cpu = resolver_pasta(nome)
+        out_dir = Path(args.out).resolve() if args.out else (REPO_ROOT / "out" / "act4" / cpu.name)
+        r = executor.rodar_act(
+            cpu, act_elfs=act_elfs, json_saida=out_dir / "report.json",
+            workdir=out_dir / "sim", build_root=out_dir / "build",
+            extensoes=extensoes, casos=casos, referencias=referencias,
+            max_ciclos=args.max_ciclos, ondas=args.waves,
+            traco_completo=args.full_trace)
+        p = placar_de(r)
+        passou = p.veredito == "aprovado"
+        reprovadas += not passou
+        veredito_txt = (p.veredito or "erro").upper()
+        print(f"{cpu.name}: {veredito_txt} ({p.texto()}, {r.segundos:.1f} s) -> {r.json_path}")
     return 1 if reprovadas else 0
 
 
@@ -559,6 +622,11 @@ def cmd_gerar(args: argparse.Namespace) -> int:
         args.gates_componentes = bool(inicio_sessao.get("gates_componentes"))
         args.exemplo = inicio_sessao.get("exemplo")
         args.rotulos = bool(inicio_sessao.get("rotulos"))
+        if not getattr(args, "act_elfs", None) and inicio_sessao.get("act_elfs"):
+            args.act_elfs = inicio_sessao["act_elfs"]
+        if not getattr(args, "act_extensoes", None) and inicio_sessao.get("act_extensoes"):
+            ext_ini = inicio_sessao["act_extensoes"]
+            args.act_extensoes = ",".join(ext_ini) if isinstance(ext_ini, list) else str(ext_ini)
         args.forcar = True
         for nome, herdado in herdar.items():
             if herdado and isinstance(inicio_sessao.get(nome), int):
@@ -615,44 +683,84 @@ def cmd_gerar(args: argparse.Namespace) -> int:
 
     relator = Relator(sys.stdout.isatty())
     provedor = args.provedor or cfg.provedor
-    if provedor == "ollama":
-        servidor = ol.localizar_servidor(ol.hosts_candidatos())
-        if servidor is None:
-            return erro("nenhum servidor Ollama respondeu. Rode `python -m rvgen preparar`.")
-        try:
-            modelo, origem = ol.resolver_modelo(args.modelo, args.perfil, cfg.modelo)
-            instalados = ol.modelos_instalados(servidor[0])
-        except ol.ErroOllama as e:
-            return erro(str(e))
-        if not ol.tem_modelo(instalados, modelo):
-            return erro(f"o modelo {modelo} ({origem}) nao esta baixado. Rode "
-                        f"`python -m rvgen preparar --modelo {modelo}`.")
-        cliente = ClienteOllama(servidor[0], modelo, num_ctx=cfg.num_ctx,
+
+    def _construir_cliente(modelo_arg: str | None, *, usar_perfil: bool = False):
+        if provedor == "ollama":
+            servidor = ol.localizar_servidor(ol.hosts_candidatos())
+            if servidor is None:
+                raise ErroConfig("nenhum servidor Ollama respondeu. Rode `python -m rvgen preparar`.")
+            try:
+                m, orig = ol.resolver_modelo(modelo_arg, args.perfil if usar_perfil else None, cfg.modelo)
+                instalados = ol.modelos_instalados(servidor[0])
+            except ol.ErroOllama as e:
+                raise ErroConfig(str(e)) from e
+            if not ol.tem_modelo(instalados, m):
+                raise ErroConfig(f"o modelo {m} ({orig}) nao esta baixado. Rode "
+                                 f"`python -m rvgen preparar --modelo {m}`.")
+            cli = ClienteOllama(servidor[0], m, num_ctx=cfg.num_ctx,
                                 temperatura=cfg.temperatura, timeout=cfg.timeout_s,
                                 ao_progredir=relator.progresso)
-        onde = f"ollama {modelo} ({origem}) em {servidor[0]}, num_ctx {cfg.num_ctx}"
-    elif provedor == "vllm":
-        modelo = args.modelo or cfg.modelo_externo
-        cliente = ClienteOpenAI(cfg.vllm_url, cfg.vllm_key, modelo,
+            return cli, m, f"ollama {m} ({orig}) em {servidor[0]}, num_ctx {cfg.num_ctx}"
+        if provedor == "vllm":
+            m = modelo_arg or cfg.modelo_externo
+            cli = ClienteOpenAI(cfg.vllm_url, cfg.vllm_key, m,
                                 provedor="vllm",
                                 temperatura=cfg.temperatura, timeout=cfg.timeout_s,
                                 reasoning_effort=cfg.vllm_reasoning_effort)
-        onde = f"vllm {modelo} em {cfg.vllm_url}"
-        if cfg.vllm_reasoning_effort:
-            onde += f", reasoning_effort {cfg.vllm_reasoning_effort}"
-    elif provedor == "google":
-        if not cfg.gemini_key:
-            return erro("GEMINI_API_KEY nao definida (.env ou ambiente).")
-        modelo = args.modelo or cfg.gemini_modelo
-        cliente = ClienteGemini(cfg.gemini_key, modelo, temperatura=cfg.temperatura, timeout=cfg.timeout_s)
-        onde = f"google Gemini {modelo}"
-    else:
+            desc = f"vllm {m} em {cfg.vllm_url}"
+            if cfg.vllm_reasoning_effort:
+                desc += f", reasoning_effort {cfg.vllm_reasoning_effort}"
+            return cli, m, desc
+        if provedor == "azure":
+            if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
+                raise ErroConfig("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e "
+                                 "LUNA6_API_KEY devem estar definidas (.env ou ambiente).")
+            m = cfg.azure_deployment
+            cli = ClienteAzure(cfg.azure_endpoint, cfg.azure_key, m, cfg.azure_api_version,
+                               temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+            return cli, m, f"azure {m} (api-version {cfg.azure_api_version})"
+        if provedor == "google":
+            if not cfg.gemini_key:
+                raise ErroConfig("GEMINI_API_KEY nao definida (.env ou ambiente).")
+            m = modelo_arg or cfg.gemini_modelo
+            cli = ClienteGemini(cfg.gemini_key, m, temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+            return cli, m, f"google Gemini {m}"
         if not cfg.openrouter_key:
-            return erro("OPENROUTER_API_KEY nao definida (.env ou ambiente).")
-        modelo = args.modelo or cfg.modelo_externo
-        cliente = ClienteOpenAI(cfg.openrouter_url, cfg.openrouter_key, modelo,
-                                temperatura=cfg.temperatura, timeout=cfg.timeout_s)
-        onde = f"openrouter {modelo}"
+            raise ErroConfig("OPENROUTER_API_KEY nao definida (.env ou ambiente).")
+        m = modelo_arg or cfg.modelo_externo
+        cli = ClienteOpenAI(cfg.openrouter_url, cfg.openrouter_key, m,
+                            temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+        return cli, m, f"openrouter {m}"
+
+    try:
+        cliente, modelo, onde = _construir_cliente(args.modelo, usar_perfil=True)
+        cache_clientes = {modelo: cliente}
+        clientes_por_papel: dict[str, object] = {}
+
+        def _cliente_de(nome_modelo: str):
+            if nome_modelo not in cache_clientes:
+                cli_extra, _, _ = _construir_cliente(nome_modelo)
+                cache_clientes[nome_modelo] = cli_extra
+            return cache_clientes[nome_modelo]
+
+        orq_modelo = getattr(args, "modelo_orquestrador", None)
+        if orq_modelo:
+            cli_orq = _cliente_de(orq_modelo)
+            for papel in PAPEIS_ORQUESTRADOR:
+                clientes_por_papel[papel] = cli_orq
+        for papel, flag_attr in (
+            ("arquiteto", "modelo_arquiteto"),
+            ("revisor", "modelo_revisor"),
+            ("orquestrador_testes", "modelo_orquestrador_testes"),
+            ("testes", "modelo_testes"),
+            ("depurador", "modelo_depurador"),
+            ("rtl", "modelo_rtl"),
+        ):
+            m_papel = getattr(args, flag_attr, None)
+            if m_papel:
+                clientes_por_papel[papel] = _cliente_de(m_papel)
+    except ErroConfig as e:
+        return erro(str(e))
 
     rel_pasta = pasta.relative_to(REPO_ROOT).as_posix()
     acao = "retomar" if sessao_existente else "gerar"
@@ -666,6 +774,9 @@ def cmd_gerar(args: argparse.Namespace) -> int:
     if ct.pasta_specs_alterada():
         print(f"  specs   : {ct.descrever_pasta_specs()}  ({ct.VAR_SPECS})")
     print(f"  modelo  : {onde}")
+    if clientes_por_papel:
+        resumo_rot = ", ".join(f"{p}={c.modelo}" for p, c in sorted(clientes_por_papel.items()))
+        print(f"  hibrido : {resumo_rot}")
     print(f"  executor: {executor.nome}; ate {args.iteracoes} iteracoes de correcao"
           + (f"; exemplo: {args.exemplo}" if args.exemplo else ""))
     print(f"  revisao : ate {args.tentativas_revisao_semantica} tentativas semanticas por componente")
@@ -692,9 +803,28 @@ def cmd_gerar(args: argparse.Namespace) -> int:
     if descricao:
         print(f"  descricao: {len(descricao.strip())} caracteres, orienta o modelo abaixo "
                f"do contrato; NAO verificada pelo spec-riscv-test (vai para descricao.md)")
+    try:
+        act_elfs, act_extensoes, act_referencias, act_no_loop = _resolver_act(args)
+    except ErroConfig as e:
+        return erro(str(e))
+    if act_elfs is not None:
+        ext_txt = ",".join(act_extensoes) if act_extensoes else "todas"
+        modo_act = ("realimentacao no loop apos spec-riscv-test (padrao; --act-blind desativa)"
+                    if act_no_loop else "ultima camada cega apos spec-riscv-test (--act-blind)")
+        print(f"  ACT4    : {modo_act} ({act_elfs}, extensoes: {ext_txt})")
+    quartus_ativo = bool(getattr(args, "quartus", False) or getattr(args, "quartus_blind", False))
+    quartus_no_loop = not bool(getattr(args, "quartus_blind", False))
+    quartus_disp = getattr(args, "quartus_dispositivo", None) or "5CEBA4F23C7"
+    quartus_iters = int(getattr(args, "quartus_iteracoes", None) or 6)
+    quartus_rel_ini = getattr(args, "quartus_relatorio_inicial", None)
+    if quartus_ativo:
+        modo_q = ("sintese + Fitter + loop de correcao" if quartus_no_loop else "sintese + Fitter (blind)")
+        print(f"  Quartus : {modo_q} (Cyclone V {quartus_disp}, ate {quartus_iters} it.)")
     print("  fases    : [1/5] decomposicao  [2/5] escrita"
           + ("  [3/5] testbenches" if args.testes_componentes else "")
-          + "  [4/5] validacao e correcao  [5/5] veredito")
+          + "  [4/5] validacao e correcao  [5/5] veredito"
+          + (" + ACT4" if act_elfs is not None else "")
+          + (" + Quartus" if quartus_ativo else ""))
     if provedor == "ollama":
         # tempos medidos nas execucoes reais (16,9, 17,0 e 18,3 min)
         print("  duracao  : com modelo local de 14B, as execucoes reais levaram de 17 a 18 min;"
@@ -723,6 +853,19 @@ def cmd_gerar(args: argparse.Namespace) -> int:
                        max_blocos=max_blocos,
                        topo_sem_conta=bool(getattr(args, "proibir_conta_no_topo", False)),
                        rotulos=bool(getattr(args, "rotulos", False)),
+                       act_elfs=act_elfs,
+                       act_extensoes=act_extensoes,
+                       act_referencias=act_referencias,
+                       act_no_loop=act_no_loop,
+                       quartus=quartus_ativo,
+                       quartus_no_loop=quartus_no_loop,
+                       quartus_dispositivo=quartus_disp,
+                       quartus_max_iteracoes=quartus_iters,
+                       quartus_relatorio_inicial=quartus_rel_ini,
+                       clientes_por_papel=clientes_por_papel or None,
+                       contratos_dependencias_na_correcao=bool(
+                           getattr(args, "contratos_dependencias_na_correcao", False)
+                       ),
                        relatar=relator.linha)
     try:
         if sessao_existente:
@@ -758,6 +901,25 @@ def cmd_gerar(args: argparse.Namespace) -> int:
     print(f"{rel_pasta}   {r.veredito.upper()}   ({selo})")
     print("=" * 66)
     print(f"  placar final   : {r.placar.texto()}")
+    if r.act is not None:
+        modo = r.act.get("modo") or "blind"
+        if modo == "closed_loop":
+            print(f"  ACT4 (loop)    : {r.act['veredito'].upper()} (blind {r.act.get('placar_blind', '?')} -> "
+                  f"{r.act['placar']}, {r.act.get('iteracoes_act', 0)} it. ACT4, "
+                  f"{r.act['segundos']:.1f} s) -> {r.act['relatorio']}")
+        else:
+            print(f"  ACT4 (ultima)  : {r.act['veredito'].upper()} ({r.act['placar']}, "
+                  f"{r.act['segundos']:.1f} s) -> {r.act['relatorio']}")
+    if r.quartus is not None:
+        q = r.quartus
+        if q.get("aprovado"):
+            print(f"  Quartus FPGA   : APROVADO (Fmax={q.get('fmax_mhz')} MHz, "
+                  f"ALMs={q.get('alms')} [{q.get('alms_percent')}%], Regs={q.get('registers')}, "
+                  f"DSPs={q.get('dsp_blocks')}, {q.get('iteracoes_quartus', 0)} it. Quartus, "
+                  f"{q.get('segundos', 0.0):.1f} s) -> {q.get('relatorio')}")
+        else:
+            print(f"  Quartus FPGA   : REPROVADO ({q.get('iteracoes_quartus', 0)} it. Quartus, "
+                  f"{q.get('segundos', 0.0):.1f} s) -> {q.get('relatorio')}")
     print(f"  iteracoes      : {r.iteracoes} de correcao, {r.chamadas} chamadas ao modelo")
     print(f"  tokens         : {r.tokens_entrada} de entrada, {r.tokens_saida} de saida")
     print(f"  tempo          : {r.segundos / 60:.1f} min")
@@ -784,6 +946,97 @@ def cmd_retomar(args: argparse.Namespace) -> int:
     args.regressoes_componentes = False
     args.gates_componentes = False
     return cmd_gerar(args)
+
+
+def cmd_otimizar(args: argparse.Namespace) -> int:
+    """Etapa de otimizacao PPA (Performance, Power, Area) guiada por Quartus STA + CoreMark."""
+    from . import otimizacao as opt
+
+    try:
+        cfg = ler_config()
+        cpu = ct.ler_configuracao_cpu()
+        ct.validar_isa(cpu["isa"])
+        executor = ex.escolher_executor("local", cfg.imagem_docker)
+    except (ErroConfig, ct.ErroContrato, ex.ErroExecutor) as e:
+        return erro(str(e))
+
+    origem = resolver_pasta(args.cpu)
+    destino = (origem if args.in_place else
+               resolver_pasta(args.saida) if args.saida else
+               origem.parent / f"{origem.name}_opt")
+
+    provedor = args.provedor or cfg.provedor
+    if provedor == "openrouter":
+        if not cfg.openrouter_key:
+            return erro("OPENROUTER_API_KEY nao definida (.env ou ambiente).")
+        modelo = args.modelo or cfg.modelo_externo
+        cliente = ClienteOpenAI(cfg.openrouter_url, cfg.openrouter_key, modelo,
+                                temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+    elif provedor == "google":
+        if not cfg.gemini_key:
+            return erro("GEMINI_API_KEY nao definida (.env ou ambiente).")
+        modelo = args.modelo or cfg.gemini_modelo
+        cliente = ClienteGemini(cfg.gemini_key, modelo, temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+    elif provedor == "vllm":
+        modelo = args.modelo or cfg.modelo_externo
+        cliente = ClienteOpenAI(cfg.vllm_url, cfg.vllm_key, modelo, provedor="vllm",
+                                temperatura=cfg.temperatura, timeout=cfg.timeout_s,
+                                reasoning_effort=cfg.vllm_reasoning_effort)
+    elif provedor == "azure":
+        if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
+            return erro("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e LUNA6_API_KEY devem estar definidas (.env ou ambiente).")
+        modelo = cfg.azure_deployment
+        cliente = ClienteAzure(cfg.azure_endpoint, cfg.azure_key, modelo, cfg.azure_api_version,
+                               temperatura=cfg.temperatura, timeout=cfg.timeout_s)
+    else:
+        return erro(f"provedor {provedor!r} nao suportado em otimizar; use openrouter, google, vllm ou azure.")
+
+    act_elfs = Path(args.act_elfs).resolve() if args.act_elfs else None
+    act_ext = [x.strip() for x in args.act_extensoes.split(",") if x.strip()] if args.act_extensoes else None
+    coremark_elf = Path(args.coremark_elf).resolve() if args.coremark_elf else None
+    objetivo = args.objetivo or ("coremark" if coremark_elf else "fmax")
+
+    print(f"rvgen otimizar -> {destino.relative_to(REPO_ROOT).as_posix()}  (de {origem.name})")
+    print(f"  objetivo : {objetivo} | dispositivo: Cyclone V {args.dispositivo} | rodadas: {args.iteracoes}")
+    print(f"  modelo   : {provedor} {modelo}")
+    if act_elfs:
+        print(f"  ACT4     : {act_elfs} (extensoes: {','.join(act_ext or ['todas'])})")
+    if coremark_elf:
+        print(f"  CoreMark : {coremark_elf}")
+
+    relator = Relator(sys.stdout.isatty())
+    try:
+        r = opt.otimizar_cpu(
+            pasta_origem=origem,
+            pasta_destino=destino,
+            cliente=cliente,
+            executor=executor,
+            isa=cpu["isa"],
+            microarquitetura=cpu["microarquitetura"],
+            objetivo=objetivo,
+            iteracoes=args.iteracoes,
+            dispositivo=args.dispositivo,
+            act_elfs=act_elfs,
+            act_extensoes=act_ext,
+            coremark_elf=coremark_elf,
+            in_place=args.in_place,
+            relatar=relator.linha,
+        )
+    except (ErroGeracao, ErroLLM, ErroConfig, RuntimeError) as e:
+        relator.fechar()
+        return erro(str(e))
+    relator.fechar()
+    print(f"\n{'=' * 66}")
+    print(f"{destino.relative_to(REPO_ROOT).as_posix()}   OTIMIZACAO CONCLUIDA ({r.aceitas}/{r.iteracoes_executadas} aceitas)")
+    print("=" * 66)
+    print(f"  Fmax           : {r.baseline.get('fmax_mhz')} -> {r.melhor.get('fmax_mhz')} MHz")
+    print(f"  ALMs / Latches : {r.baseline.get('alms')} ({r.baseline.get('latches')} latches) -> "
+          f"{r.melhor.get('alms')} ({r.melhor.get('latches')} latches)")
+    if r.melhor.get("coremark_at_fmax") is not None:
+        print(f"  CoreMark@Fmax  : {r.baseline.get('coremark_at_fmax')} -> {r.melhor.get('coremark_at_fmax')}")
+    print(f"  relatorio MD   : {r.relatorio_md.relative_to(REPO_ROOT).as_posix()}")
+    print(f"  historico JSON : {r.historico_json.relative_to(REPO_ROOT).as_posix()}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -816,6 +1069,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="ollama (local), vllm (local, API OpenAI), openrouter ou google (Gemini)")
     g.add_argument("--modelo", help="modelo (padrao: perfil pela VRAM, SPECHDL_LLM_MODEL "
                                     "ou RVGEN_MODELO)")
+    g.add_argument("--modelo-orquestrador", default=None, metavar="ID",
+                   help="hibrido: modelo para arquiteto, revisor, testes e depurador (tudo exceto RTL)")
+    g.add_argument("--modelo-rtl", default=None, metavar="ID",
+                   help="hibrido: modelo dedicado a escrita e correcao de VHDL (src/*.vhd)")
+    g.add_argument("--modelo-arquiteto", default=None, metavar="ID",
+                   help="hibrido: modelo para decomposicao, plano de evolucao e especificacoes")
+    g.add_argument("--modelo-revisor", default=None, metavar="ID",
+                   help="hibrido: modelo para revisao estrutural e semantica de contratos")
+    g.add_argument("--modelo-orquestrador-testes", default=None, metavar="ID",
+                   help="hibrido: modelo para planejamento/orquestracao de expansao dos testbenches")
+    g.add_argument("--modelo-testes", default=None, metavar="ID",
+                   help="hibrido: modelo para escrita e correcao de codigo Cocotb")
+    g.add_argument("--modelo-depurador", default=None, metavar="ID",
+                   help="hibrido: modelo para triagem, diagnostico e selecao de causa raiz")
     g.add_argument("--perfil", choices=["auto", *ol.PERFIS], default=None,
                    help="perfil de modelo local")
     g.add_argument("--iteracoes", type=int, default=12,
@@ -831,10 +1098,39 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--rotulos", action="store_true",
                    help="rastreabilidade: contratos e testes citam os rotulos CK-* de "
                         "specs/rotulos.md, conferidos sem IA; mede a cobertura de rotulos")
+    g.add_argument("--act", action="store_true",
+                   help="ativa ACT4 (riscv-arch-test) como ultima camada apos spec-riscv-test "
+                        "(usa --act-elfs ou RVGEN_ACT_ELFS)")
+    g.add_argument("--act-elfs", metavar="DIR", default=None,
+                   help="diretorio com ELFs compilados do ACT4; ativa a ultima camada ACT4")
+    g.add_argument("--act-extensoes", metavar="CSV", default=None,
+                   help="filtra extensoes ACT4 (ex.: I,M)")
+    g.add_argument("--act-referencias", metavar="DIR", default=None,
+                   help="diretorio opcional com assinaturas de referencia Sail para o ACT4")
+    g.add_argument("--act-no-loop", action="store_true",
+                   help="padrao quando --act/--act-elfs esta ativo: realimenta falhas do ACT4 "
+                        "no laco de correcao (preserva placar blind inicial e usa foco rapido)")
+    g.add_argument("--act-blind", action="store_true",
+                   help="desativa a realimentacao do ACT4: executa ACT4 apenas como camada "
+                        "cega ao final, sem corrigir falhas do ACT4")
+    g.add_argument("--quartus", action="store_true",
+                   help="ativa validacao nativa Quartus Prime Lite (Sintese + Fitter + Timing/Power) "
+                        "com laco de correcao apos spec-riscv-test/ACT4")
+    g.add_argument("--quartus-blind", action="store_true",
+                   help="ativa Quartus apenas como verificacao final, sem laco de correcao")
+    g.add_argument("--quartus-dispositivo", metavar="PART", default="5CEBA4F23C7",
+                   help="dispositivo Cyclone V alvo do Quartus (padrao: 5CEBA4F23C7)")
+    g.add_argument("--quartus-iteracoes", type=int, default=6, metavar="N",
+                   help="maximo de iteracoes de correcao guiadas pelo Quartus (padrao: 6)")
+    g.add_argument("--quartus-relatorio-inicial", metavar="JSON", default=None,
+                   help="opcional: reutiliza um relatorio JSON Quartus ja existente na rodada 0")
     g.add_argument("--proibir-conta-no-topo", action="store_true",
                    help="recusa multiplicacao, divisao e resto (*, /, rem, mod) no topo cpu "
                         "(padrao: permite; a decomposicao livre ja levou o M para um bloco "
                         "proprio sem essa regra)")
+    g.add_argument("--contratos-dependencias-na-correcao", action="store_true",
+                   help="opcional (padrao: desligado): inclui os contratos semanticos das "
+                        "dependencias diretas ao corrigir um arquivo VHDL pai")
     # aceito para reproduzir o comando de luna6_evolui_im_5; hoje e o padrao
     g.add_argument("--permitir-conta-no-topo", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--max-blocos", type=int, default=None, metavar="N",
@@ -884,6 +1180,20 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("sessao", help="id da sessao, com ou sem o prefixo sessao-")
     r.add_argument("--provedor", choices=list(PROVEDORES), default=None)
     r.add_argument("--modelo", help="modelo a usar nas novas chamadas")
+    r.add_argument("--modelo-orquestrador", default=None, metavar="ID",
+                   help="hibrido: modelo para arquiteto, revisor, testes e depurador (tudo exceto RTL)")
+    r.add_argument("--modelo-rtl", default=None, metavar="ID",
+                   help="hibrido: modelo dedicado a escrita e correcao de VHDL (src/*.vhd)")
+    r.add_argument("--modelo-arquiteto", default=None, metavar="ID",
+                   help="hibrido: modelo para decomposicao, plano de evolucao e especificacoes")
+    r.add_argument("--modelo-revisor", default=None, metavar="ID",
+                   help="hibrido: modelo para revisao estrutural e semantica de contratos")
+    r.add_argument("--modelo-orquestrador-testes", default=None, metavar="ID",
+                   help="hibrido: modelo para planejamento/orquestracao de expansao dos testbenches")
+    r.add_argument("--modelo-testes", default=None, metavar="ID",
+                   help="hibrido: modelo para escrita e correcao de codigo Cocotb")
+    r.add_argument("--modelo-depurador", default=None, metavar="ID",
+                   help="hibrido: modelo para triagem, diagnostico e selecao de causa raiz")
     r.add_argument("--perfil", choices=["auto", *ol.PERFIS], default=None)
     r.add_argument("--iteracoes", type=int, default=12,
                     help="maximo de correcoes restantes (padrao: 12)")
@@ -904,6 +1214,33 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--parallel-testes", type=int, default=1,
                    help="candidatos incrementais independentes por lote (padrao: 1)")
     r.add_argument("--executor", choices=["auto", "local", "docker"], default=None)
+    r.add_argument("--act", action="store_true",
+                   help="ativa ACT4 (riscv-arch-test) como ultima camada apos spec-riscv-test")
+    r.add_argument("--act-elfs", metavar="DIR", default=None,
+                   help="diretorio com ELFs compilados do ACT4; ativa a ultima camada ACT4")
+    r.add_argument("--act-extensoes", metavar="CSV", default=None,
+                   help="filtra extensoes ACT4 (ex.: I,M)")
+    r.add_argument("--act-referencias", metavar="DIR", default=None,
+                   help="diretorio opcional com assinaturas de referencia Sail para o ACT4")
+    r.add_argument("--act-no-loop", action="store_true",
+                   help="padrao quando --act/--act-elfs esta ativo: realimenta falhas do ACT4 "
+                        "no laco de correcao (permite retomar sessao reprovada no ACT4)")
+    r.add_argument("--act-blind", action="store_true",
+                   help="desativa a realimentacao do ACT4 na retomada (apenas camada cega)")
+    r.add_argument("--quartus", action="store_true",
+                   help="ativa validacao/correcao Quartus FPGA (permite retomar sessao ja aprovada "
+                        "no ACT4 ou reprovada no Quartus)")
+    r.add_argument("--quartus-blind", action="store_true",
+                   help="ativa Quartus apenas como verificacao final na retomada, sem correcao")
+    r.add_argument("--quartus-dispositivo", metavar="PART", default="5CEBA4F23C7",
+                   help="dispositivo Cyclone V alvo do Quartus (padrao: 5CEBA4F23C7)")
+    r.add_argument("--quartus-iteracoes", type=int, default=6, metavar="N",
+                   help="maximo de iteracoes de correcao guiadas pelo Quartus (padrao: 6)")
+    r.add_argument("--quartus-relatorio-inicial", metavar="JSON", default=None,
+                   help="opcional: reutiliza um relatorio JSON Quartus ja existente na rodada 0")
+    r.add_argument("--contratos-dependencias-na-correcao", action="store_true",
+                   help="opcional (padrao: desligado): inclui os contratos semanticos das "
+                        "dependencias diretas ao corrigir um arquivo VHDL pai")
     r.set_defaults(func=cmd_retomar)
 
     c = sub.add_parser("comparar", help="experimentos lado a lado: veredito, custo, tokens")
@@ -925,8 +1262,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="todas as sessoes de cada experimento, nao so a mais recente")
     t.add_argument("--detalhado", action="store_true",
                    help="uma linha por fase do rvgen em vez de grupos de fases")
+    t.add_argument("--decisoes", action="store_true",
+                   help="inclui tabela de decisores, desvios e sobrescritas deterministicas")
     t.add_argument("--markdown", metavar="ARQUIVO",
                    help="grava as mesmas tabelas em Markdown")
+    t.add_argument("--json", metavar="ARQUIVO",
+                   help="exporta telemetria completa (fases, decisoes e transicoes) em JSON")
     t.add_argument("--sem-rede", action="store_true",
                    help="nao busca precos no OpenRouter; custo externo sai como ?")
     t.set_defaults(func=cmd_telemetria)
@@ -941,6 +1282,47 @@ def main(argv: list[str] | None = None) -> int:
                        help="as 8 operacoes do M nos 256 pares de borda, na entidade cpu (sem IA)")
     o.add_argument("cpus", nargs="+", help="CPUs RV32IM (pasta ou nome em experimentos/)")
     o.set_defaults(func=cmd_oraculo_m)
+
+    a = sub.add_parser("act",
+                       help="roda a ultima camada ACT4 (riscv-arch-test) sobre CPUs, sem IA")
+    a.add_argument("cpus", nargs="+", help="CPUs (pasta ou nome em experimentos/)")
+    a.add_argument("--act-elfs", default=None, metavar="DIR",
+                   help="diretorio com ELFs compilados do ACT4 (ou RVGEN_ACT_ELFS)")
+    a.add_argument("--extensoes", default=None, metavar="CSV",
+                   help="lista CSV de extensoes para filtrar (ex.: I,M)")
+    a.add_argument("--testes", default=None, metavar="CSV",
+                   help="lista CSV de nomes/stems de ELFs especificos")
+    a.add_argument("--referencias", default=None, metavar="DIR",
+                   help="diretorio opcional com assinaturas Sail (.reference_output/.sig)")
+    a.add_argument("--max-ciclos", type=int, default=100_000,
+                   help="limite de ciclos por ELF (padrao: 100000)")
+    a.add_argument("--out", default=None, help="diretorio de saida (padrao: out/act4/<cpu>)")
+    a.add_argument("--waves", action="store_true", help="grava VCD")
+    a.add_argument("--full-trace", action="store_true", help="grava traco completo")
+    a.set_defaults(func=cmd_act)
+
+    op = sub.add_parser("otimizar",
+                        help="otimizacao PPA guiada por Quartus STA (caminhos criticos/ALMs/latches) + CoreMark")
+    op.add_argument("cpu", help="CPU ja aprovada (pasta ou nome em experimentos/)")
+    op.add_argument("--saida", default=None, metavar="PASTA",
+                    help="pasta destino para a CPU otimizada (padrao: <cpu>_opt)")
+    op.add_argument("--in-place", action="store_true",
+                    help="edita a CPU diretamente no lugar (sem copiar para <cpu>_opt)")
+    op.add_argument("--provedor", choices=list(PROVEDORES), default=None)
+    op.add_argument("--modelo", default=None, help="modelo LLM para planejar e reescrever RTL")
+    op.add_argument("--objetivo", choices=["coremark", "fmax", "area", "eficiencia"], default=None,
+                    help="alvo PPA (padrao: coremark se --coremark-elf informado, senao fmax)")
+    op.add_argument("--iteracoes", type=int, default=5,
+                    help="numero de rodadas de otimizacao hill-climbing (padrao: 5)")
+    op.add_argument("--dispositivo", default="5CEBA4F23C7", metavar="PART",
+                    help="dispositivo Cyclone V do Quartus (padrao: 5CEBA4F23C7)")
+    op.add_argument("--act-elfs", default=None, metavar="DIR",
+                    help="ELFs ACT4 para certificar zero regressao ISA em cada rodada")
+    op.add_argument("--act-extensoes", default=None, metavar="CSV",
+                    help="extensoes ACT4 (ex.: I,M,F,Zca,Zcf,Zba,Zbb,Zbs,Zicond,Zicsr)")
+    op.add_argument("--coremark-elf", default=None, metavar="ELF",
+                    help="ELF CoreMark para medir CoreMark/MHz e CoreMark@Fmax em cada rodada")
+    op.set_defaults(func=cmd_otimizar)
 
     m = sub.add_parser("mutacao",
                        help="mutantes de um bloco: quantos os testes de componente e o juiz pegam")

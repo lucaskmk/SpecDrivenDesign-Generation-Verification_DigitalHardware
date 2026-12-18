@@ -1,0 +1,103 @@
+# Component semantic contract: iterative_divider
+
+## Public interface
+```vhdl
+entity iterative_divider is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        signed_mode : in std_logic;
+        remainder_mode : in std_logic;
+        dividend : in std_logic_vector(31 downto 0);
+        divisor : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end iterative_divider;
+```
+
+## Responsibility
+Accept one valid division request, iterate to completion, and report busy, done, and the ISA-defined quotient or remainder. Handle signed truncation toward zero, remainder sign, divisor zero, and signed overflow.
+
+## Timing
+
+- `start` is sampled on the rising edge of `clk`. A request is accepted only when `rst = '0'`, `busy = '0'`, and `start = '1'` on that edge.
+- On the acceptance edge, `busy` becomes `'1'`, `done` becomes `'0'`, and the values of `signed_mode`, `remainder_mode`, `dividend`, and `divisor` are captured as that request. Changes to those inputs afterward do not affect the request.
+- Every accepted request completes exactly 32 clock periods after its acceptance edge. On the completion edge, `busy` becomes `'0'`, `done` becomes `'1'`, and `result` becomes the request’s result.
+- `done` is asserted for one clock period only. It returns to `'0'` on the next rising edge unless reset is asserted. The result remains unchanged until another request completes or reset is asserted.
+- A `start` asserted while `busy = '1'` is ignored. A `start` held high is accepted on the first rising edge at which the divider is idle; it may therefore initiate another request after the preceding request completes.
+- A request is not accepted on the edge that completes a preceding request. If `start` is high on that edge, it can be accepted on the next rising edge.
+- Reset has priority over request acceptance and completion.
+
+## Reset
+
+- `rst` is active-high and asynchronous.
+- While `rst = '1'`, `busy = '0'`, `done = '0'`, and `result` is `x"00000000"`. Any pending request is aborted.
+- Requests presented while reset is asserted are ignored. After reset is deasserted, a request can be accepted on the next rising edge satisfying the acceptance conditions.
+
+## Behavior
+
+- The component performs one 32-bit division or remainder request per accepted `start`.
+- `dividend` is the numerator and `divisor` is the denominator. Both are interpreted according to `signed_mode`.
+- The operation mode and operands are those sampled on the acceptance edge. Inputs may change while the divider is busy without changing the accepted request’s result.
+- For signed division, the quotient is rounded toward zero. For signed remainder, a nonzero remainder has the sign of the dividend.
+- `result` is a 32-bit two’s-complement bit pattern for signed results and a 32-bit unsigned bit pattern for unsigned results.
+- `result` holds its previous value while idle and while a request is in progress; it changes only on reset or request completion.
+
+## Operations
+
+The two selector inputs encode the operation as follows:
+
+| `signed_mode` | `remainder_mode` | Operation |
+|---|---|---|
+| `'0'` | `'0'` | Unsigned quotient (`DIVU`) |
+| `'0'` | `'1'` | Unsigned remainder (`REMU`) |
+| `'1'` | `'0'` | Signed quotient (`DIV`) |
+| `'1'` | `'1'` | Signed remainder (`REM`) |
+
+## Edge cases
+
+- For any `dividend` and either value of `signed_mode`, a zero `divisor` produces:
+  - `x"FFFFFFFF"` for quotient operations.
+  - The original `dividend` bit pattern for remainder operations.
+- For signed quotient with `dividend = x"80000000"` and `divisor = x"FFFFFFFF"`, the result is `x"80000000"`.
+- For signed remainder with `dividend = x"80000000"` and `divisor = x"FFFFFFFF"`, the result is `x"00000000"`.
+- For signed non-overflowing division, the quotient magnitude is the integer quotient of the operand magnitudes, with its sign determined by the operand signs and with fractional magnitude discarded. For signed remainder, `dividend = quotient × divisor + result`, and any nonzero result has the dividend’s sign.
+- Zero dividend with a nonzero divisor produces zero for both quotient and remainder operations.
+- No division or remainder result raises an exception or changes state other than the specified outputs and timing.
+
+## Test strategy
+
+The following tests are normative. Check outputs after each rising edge, allowing signal updates to settle. Use the timing and reset requirements above as exact pass/fail criteria.
+
+1. **Acceptance, completion, and output timing**
+   - From reset, present `start = '1'` with a nonzero divisor and distinguishable operands, such as `dividend = x"FFFFFFF9"` and `divisor = x"00000002"`.
+   - Verify acceptance on the first eligible rising edge: `busy = '1'`, `done = '0'`, and `result` remains its prior value.
+   - Verify `busy = '1'` and `done = '0'` through the first 31 clock periods after acceptance. Verify that the 32nd clock period ends with `busy = '0'`, `done = '1'`, and the correct result.
+   - Verify `done` returns low on the next rising edge and that `result` holds its completed value while idle.
+   - Repeat with each of the four selector encodings in `Operations`, using the same operands so a change in selector alone must produce the corresponding operation.
+
+2. **Selector decoding and data transformation**
+   - For `dividend = x"FFFFFFF9"` and `divisor = x"00000002"`, run all four selector encodings and require these results respectively: `x"7FFFFFFC"`, `x"00000001"`, `x"FFFFFFFD"`, and `x"FFFFFFFF"`.
+   - Change only `remainder_mode` between paired quotient and remainder requests; require the result to change from quotient to remainder without changing signedness or operands.
+   - Change only `signed_mode` between paired signed and unsigned requests; require the result to reflect the selected interpretation without changing the operands or remainder selection.
+   - Use operands with distinct values and signs so swapping numerator and denominator, or using the wrong operand’s sign, cannot pass. Include `dividend = x"FFFFFFF9"` and `divisor = x"FFFFFFFE"` in signed quotient and remainder tests; require quotient `x"00000003"` and remainder `x"FFFFFFFF"`.
+
+3. **Boundary and special-case results**
+   - For each selector encoding, set `divisor = x"00000000"` and test at least two distinct dividends, including zero and a nonzero value. Require the quotient or remainder result specified in `Edge cases`.
+   - For signed quotient and signed remainder, test `dividend = x"80000000"` with `divisor = x"FFFFFFFF"` and require the respective specified overflow results.
+   - Test zero dividend with a nonzero divisor in all four modes; require zero.
+   - Test unsigned quotient and remainder with a nonzero dividend smaller than the divisor; require quotient zero and remainder equal to the dividend.
+   - Test positive and negative signed operands independently, including a negative dividend with positive divisor and a positive dividend with negative divisor. Require truncation toward zero and the dividend-sign rule for nonzero remainders.
+
+4. **Input capture and ignored requests**
+   - Accept a request with operands and selectors that produce a nonzero result. While `busy = '1'`, change `dividend`, `divisor`, `signed_mode`, and `remainder_mode` to different values. Require the completed result to match only the values present at acceptance.
+   - While busy, assert `start` with different operands. Require no new request to be accepted and no change to the current request’s completion time or result.
+   - Hold `start` high through completion. Require no acceptance on the completion edge and acceptance on the next rising edge while idle, with the newly presented inputs determining the next result.
+
+5. **Reset behavior**
+   - Assert reset asynchronously while idle and verify `busy = '0'`, `done = '0'`, and `result = x"00000000"` without waiting for a rising edge.
+   - Accept a request, then assert reset before its completion edge. Verify the same reset outputs asynchronously and verify that the aborted request does not later assert `done`.
+   - Keep `start` high during reset, deassert reset, and verify that a request is accepted only on the first eligible rising edge after deassertion.

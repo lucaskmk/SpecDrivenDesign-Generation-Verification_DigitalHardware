@@ -1,0 +1,94 @@
+# Component semantic contract: memory_stage
+
+## Public interface
+```vhdl
+entity memory_stage is
+    port(
+        valid : in std_logic;
+        is_load : in std_logic;
+        mem_write_in : in std_logic;
+        mem_width_in : in std_logic_vector(1 downto 0);
+        mem_addr_in : in std_logic_vector(31 downto 0);
+        store_data_in : in std_logic_vector(31 downto 0);
+        alu_result_in : in std_logic_vector(31 downto 0);
+        instr_funct3 : in std_logic_vector(2 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_result : out std_logic_vector(31 downto 0)
+    );
+end memory_stage;
+```
+
+## Responsibility
+Drive data_addr, data_write, data_width, and data_write_data from a valid EX/MEM instruction. Select the addressed byte or halfword from data_read_data, perform signed or unsigned extension as required, and provide the value to MEM/WB.
+
+## Timing
+
+- `memory_stage` has no clock input and no sampling edge. Its outputs are combinational functions of its current inputs.
+- A change to any input, including `data_read_data`, must be reflected at the outputs after combinational propagation; no prior input value may be retained.
+- `data_read_data` is the asynchronously supplied, little-endian 32-bit word aligned to `mem_addr_in(31 downto 2)`.
+- A downstream stage may capture `load_result` at its own clock edge. This component does not perform that capture.
+
+## Reset
+
+- None. The interface has no reset input and the component has no reset behavior.
+- When `valid = '0'`, outputs take the inactive values specified below, regardless of the other inputs.
+
+## Behavior
+
+- When `valid = '1'`, `data_addr` equals `mem_addr_in` exactly, including its two least-significant bits. When `valid = '0'`, `data_addr` is zero.
+- A well-formed load or store passes its width encoding to `data_width`. Otherwise, `data_width` is `"00"`.
+- `data_write` is `'1'` only for a valid, well-formed store: `mem_write_in = '1'`, `is_load = '0'`, and the store selector and width agree. It is `'0'` in all other cases.
+- For a valid, well-formed store, `data_write_data` equals `store_data_in` in full; it is not shifted or masked. In all other cases, it is zero.
+- For a valid, well-formed load, `load_result` is the selected and extended value from `data_read_data`.
+- For a valid instruction that is not a load, `load_result` equals `alu_result_in`. For `valid = '0'` or a malformed load, `load_result` is zero.
+- A load or store is well-formed only when its width agrees with its `instr_funct3` encoding as specified under **Operations**. A malformed memory operation does not assert `data_write` and does not produce a load value.
+- `is_load = '1'` takes precedence over `mem_write_in` for classifying the operation; if both are asserted, the operation is not a store and `data_write` is `'0'`.
+
+## Operations
+
+- `mem_width_in` and `data_width` use these encodings:
+  - `"00"`: byte.
+  - `"01"`: halfword.
+  - `"10"`: word.
+  - `"11"`: reserved; it does not describe a well-formed load or store.
+- Load selectors (`is_load = '1'`):
+  - `instr_funct3 = "000"`: LB; requires width `"00"`, selects a byte, and sign-extends it to 32 bits.
+  - `instr_funct3 = "100"`: LBU; requires width `"00"`, selects a byte, and zero-extends it to 32 bits.
+  - `instr_funct3 = "001"`: LH; requires width `"01"`, selects a halfword, and sign-extends it to 32 bits.
+  - `instr_funct3 = "101"`: LHU; requires width `"01"`, selects a halfword, and zero-extends it to 32 bits.
+  - `instr_funct3 = "010"`: LW; requires width `"10"` and returns all 32 bits of `data_read_data`.
+  - All other load selectors, and any selector paired with a different width, are malformed.
+- Store selectors (`is_load = '0'`, `mem_write_in = '1'`):
+  - `instr_funct3 = "000"`: SB; requires width `"00"`.
+  - `instr_funct3 = "001"`: SH; requires width `"01"`.
+  - `instr_funct3 = "010"`: SW; requires width `"10"`.
+  - All other store selectors, and any selector paired with a different width, are malformed.
+- For byte loads, `mem_addr_in(1 downto 0)` selects the byte: `"00"` selects bits `7 downto 0`, `"01"` selects `15 downto 8`, `"10"` selects `23 downto 16`, and `"11"` selects `31 downto 24`.
+- For halfword loads, address bit 1 selects the halfword: `mem_addr_in(1) = '0'` selects bits `15 downto 0`; `mem_addr_in(1) = '1'` selects bits `31 downto 16`.
+- Word loads return the entire `data_read_data` word. The low address bits do not alter that value.
+- The supported execution profile assumes naturally aligned halfword and word accesses. If a misaligned halfword address is nevertheless supplied, selection follows address bit 1 as specified above; no cross-word data is assembled.
+
+## Edge cases
+
+- `valid = '0'` forces `data_addr`, `data_width`, `data_write_data`, and `load_result` to zero and `data_write` to `'0'`, regardless of other inputs.
+- A valid non-load instruction with `mem_write_in = '0'` produces `load_result = alu_result_in` and does not assert `data_write`.
+- An invalid width, an unsupported load/store selector, or a selector-width mismatch is malformed: it does not assert `data_write`; a malformed load produces `load_result = 0`.
+- Signed loads extend the selected field’s most-significant bit through bits 31 down to the field width. Unsigned loads set all higher bits to zero.
+- Store output data remains the complete `store_data_in` value for byte, halfword, and word stores; the width identifies which low-order portion is meaningful to the receiver.
+
+## Test strategy
+
+- **Validity and inactive outputs:** Set `valid = '0'`; vary each other input individually, including `mem_write_in`, `is_load`, width, address, data, selector, and read word. Require zero `data_addr`, `data_width`, `data_write_data`, and `load_result`, and `data_write = '0'` for every case.
+- **Address routing:** With `valid = '1'`, vary only `mem_addr_in` through values with distinct low bits and high bits. Require `data_addr` to equal each full input value, including the low bits. Then set `valid = '0'` with the same address and require zero.
+- **Store decode and width:** For SB, SH, and SW, test respectively `(instr_funct3, mem_width_in) = ("000","00"), ("001","01"), ("010","10")`, with `valid = '1'`, `is_load = '0'`, and `mem_write_in = '1'`. Use distinct nonzero address and store-data patterns. Require `data_write = '1'`, the matching `data_width`, the exact unmodified address, and the complete unmodified store-data value.
+- **Store suppression:** Starting from each valid store case, vary one factor at a time: clear `valid`, set `is_load`, clear `mem_write_in`, change the selector to each unsupported store selector, change the width to each nonmatching encoding, and use width `"11"`. Require `data_write = '0'` and zero `data_write_data` in every suppressed case.
+- **Byte selection:** For LB and LBU separately, use one `data_read_data` word with four distinct byte values and test each address offset `"00"` through `"11"`, changing only the address offset between cases. Require the corresponding byte to be selected. Choose values whose high bits differ so sign extension is distinguishable from zero extension.
+- **Halfword selection:** For LH and LHU separately, use a read word whose lower and upper halfwords are distinct, and test address bit 1 at both values while holding all other inputs fixed. Require the selected halfword to match the address. Use halfwords with bit 15 set in one case and clear in another to distinguish signed from unsigned extension.
+- **Word load:** For LW, use a read word with all four bytes distinct and vary only `data_read_data`; require `load_result` to equal the entire word for each case, independent of address low bits.
+- **Load decoding and width agreement:** Test each supported load selector with its matching width. Then, for each selector, vary only `mem_width_in` through the other encodings, including `"11"`. Require mismatches to produce `load_result = 0`. Test unsupported `instr_funct3` values with `is_load = '1'` and require zero load result.
+- **Non-load result routing:** With `valid = '1'` and `is_load = '0'`, vary only `alu_result_in` across distinct patterns while holding the remaining inputs fixed. Require `load_result` to equal `alu_result_in` and require changes to `data_read_data` not to change `load_result`.
+- **Combinational response:** For a valid load, hold the selector, address, and width fixed while changing only `data_read_data`; require `load_result` to reflect each new selected and extended value without requiring a clock or a change to another input.

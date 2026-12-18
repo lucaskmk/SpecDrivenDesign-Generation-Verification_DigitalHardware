@@ -1,0 +1,178 @@
+# Component semantic contract: fpu_div_sqrt
+
+## Public interface
+```vhdl
+entity fpu_div_sqrt is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        is_sqrt : in std_logic;
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        fflags : out std_logic_vector(4 downto 0);
+        busy : out std_logic;
+        done : out std_logic
+    );
+end fpu_div_sqrt;
+```
+
+## Responsibility
+Sequential iterative IEEE-754 binary32 division and square-root unit (FDIV.S, FSQRT.S) with start/busy/done handshaking, asynchronous reset, bit-by-bit mantissa recurrence, subnormal normalization, exact G/R/S rounding across all 5 modes, canonical qNaN 0x7FC00000, and NV/DZ/OF/UF/NX flags.
+
+## Timing
+
+- **Clocking:** All state transitions and output updates (outside asynchronous reset) occur synchronously on the rising edge of `clk`.
+- **Idle state:** When no operation is in progress and no completion pulse is active, `busy = '0'` and `done = '0'`.
+- **Operation start:** When `rst = '0'`, `busy = '0'`, and `start = '1'` is sampled on a rising edge of `clk`, the unit captures `is_sqrt`, `a`, `b`, and `rm`, and transitions to active execution (`busy` becomes `'1'`, `done` remains `'0'`).
+- **Input stability:** `is_sqrt`, `a`, `b`, and `rm` are required to be valid only at the rising edge of `clk` when `start = '1'` and `busy = '0'`. Changes to `is_sqrt`, `a`, `b`, or `rm` while `busy = '1'` do not affect the in-progress operation.
+- **Busy window and multi-cycle execution:** After accepting `start = '1'`, `busy` remains `'1'` and `done` remains `'0'` for at least one full clock cycle and completes within a finite, bounded number of clock cycles. While `busy = '1'`, assertions of `start` are ignored (they do not abort, restart, or queue an operation).
+- **Completion pulse:** On the rising edge of `clk` that concludes the operation, `result` and `fflags` update to their computed IEEE-754 binary32 outputs, `done` transitions to `'1'`, and `busy` transitions to `'0'`.
+- **Done duration and back-to-back start:** `done` stays `'1'` for one clock cycle.
+  - If `start = '0'` at the next rising edge of `clk` (with `rst = '0'`), `done` returns to `'0'`, `busy` stays `'0'`, and `result` and `fflags` remain held unchanged until a subsequent operation completes or `rst` is asserted.
+  - If `start = '1'` at the next rising edge of `clk` while `done = '1'` and `busy = '0'` (with `rst = '0'`), the unit immediately accepts the new operation: `busy` transitions to `'1'` and `done` returns to `'0'`.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`rst = '1'`).
+- Whenever `rst = '1'`, without waiting for a rising edge of `clk`:
+  - `busy` is `'0'`;
+  - `done` is `'0'`;
+  - `result` is `0x00000000`;
+  - `fflags` is `"00000"`.
+- While `rst = '1'`, rising edges of `clk` and assertions of `start` have no effect.
+- Once `rst` returns to `'0'`, the unit is idle (`busy = '0'`, `done = '0'`) and ready to accept `start = '1'` on the next rising edge of `clk`.
+
+## Behavior
+
+`fpu_div_sqrt` executes single-precision IEEE-754-2008 binary32 division (`FDIV.S`) and square root (`FSQRT.S`) with full support for subnormal operands and results (no flush-to-zero), exact rounding with guard/round/sticky precision, canonical quiet NaN generation, and standard floating-point exception reporting.
+
+- **Binary32 operand format:** For any 32-bit operand `x`:
+  - `x(31)` is the sign bit (`0` = positive, `1` = negative).
+  - `x(30 downto 23)` is the 8-bit biased exponent `e` (bias `127`).
+  - `x(22 downto 0)` is the 23-bit significand fraction `f`.
+  - Value classes:
+    - `e = 0, f = 0`: signed zero (`+0.0 = 0x00000000`, `-0.0 = 0x80000000`).
+    - `e = 0, f /= 0`: subnormal `(-1)^s * (f * 2^(-23)) * 2^(-126)`.
+    - `1 <= e <= 254`: normal `(-1)^s * (1 + f * 2^(-23)) * 2^(e - 127)`.
+    - `e = 255, f = 0`: infinity (`+Inf = 0x7F800000`, `-Inf = 0xFF800000`).
+    - `e = 255, f /= 0`: NaN (`sNaN` when `f(22) = '0'`, `qNaN` when `f(22) = '1'`).
+- **Canonical qNaN:** Whenever the IEEE-754 result is a NaN, `result` is `0x7FC00000` regardless of input NaN sign or payload.
+- **Exception flags (`fflags(4 downto 0)`):** Flags represent the exceptions raised by the single completed operation (not accumulated across operations):
+  - `fflags(4)` (`NV`): Invalid Operation.
+  - `fflags(3)` (`DZ`): Divide by Zero.
+  - `fflags(2)` (`OF`): Overflow.
+  - `fflags(1)` (`UF`): Underflow (tininess detected **after rounding**, raised only when the rounded result with unbounded exponent is nonzero and strictly smaller in magnitude than `2^(-126)` and the operation is inexact).
+  - `fflags(0)` (`NX`): Inexact (exact mathematical value differs from the rounded binary32 result, or overflow occurs).
+- **Rounding:** Finite results (and overflow saturation behavior) are rounded strictly according to `rm` using the exact mathematical quotient or square root.
+
+## Operations
+
+### Operation selector (`is_sqrt`)
+
+| `is_sqrt` | Operation | Operands used | Mathematical semantics |
+|---:|---|---|---|
+| `'0'` | `FDIV.S` | `a`, `b` | `round_rm(a / b)` |
+| `'1'` | `FSQRT.S` | `a` (`b` ignored) | `round_rm(sqrt(a))` |
+
+For `FSQRT.S` (`is_sqrt = '1'`), `b` has no effect on `result`, `fflags`, `busy`, or `done` (even if `b` is zero, infinity, or `sNaN`).
+
+### Rounding mode selector (`rm`)
+
+| `rm` | Mode | Rule |
+|---|---|---|
+| `"000"` | `RNE` | Round to nearest, ties to even least-significant significand bit |
+| `"001"` | `RTZ` | Round toward zero (truncate magnitude) |
+| `"010"` | `RDN` | Round down toward `-Inf` |
+| `"011"` | `RUP` | Round up toward `+Inf` |
+| `"100"` | `RMM` | Round to nearest, ties to maximum magnitude (away from zero) |
+| `"101"`, `"110"`, `"111"` | Reserved | Callers must provide a resolved valid mode `"000"`–`"100"` (dynamic `DYN` and illegal modes are handled outside this unit) |
+
+## Edge cases
+
+### `FDIV.S` (`is_sqrt = '0'`) special values and exceptions
+
+Let `s_res = a(31) xor b(31)`. Precedence is ordered from highest to lowest:
+
+1. **NaN input:** If `a` is NaN or `b` is NaN:
+   - `result = 0x7FC00000`.
+   - `fflags = "10000"` (`NV = '1'`) if either `a` or `b` is `sNaN`; otherwise `fflags = "00000"` (for `qNaN` without `sNaN`).
+2. **Invalid indeterminate (`Inf / Inf` or `0 / 0`):** If both `a` and `b` are infinity, or both `a` and `b` are zero:
+   - `result = 0x7FC00000`, `fflags = "10000"` (`NV = '1'`).
+3. **Division by zero (`finite_nonzero / ±0.0`):** If `a` is finite non-zero (normal or subnormal) and `b` is `±0.0`:
+   - `result = s_res & "11111111" & (22 downto 0 => '0')` (`+Inf` or `-Inf`), `fflags = "01000"` (`DZ = '1'`).
+4. **Infinity dividend (`±Inf / finite`):** If `a` is `±Inf` and `b` is finite (including `±0.0`):
+   - `result = s_res & "11111111" & (22 downto 0 => '0')` (`+Inf` or `-Inf`), `fflags = "00000"`.
+5. **Zero dividend (`±0.0 / non_zero`) or infinity divisor (`finite / ±Inf`):**
+   - `result = s_res & (30 downto 0 => '0')` (`+0.0` or `-0.0`), `fflags = "00000"`.
+6. **Overflow (finite non-zero quotient exceeding `(2 - 2^(-23)) * 2^127` after rounding):**
+   - `fflags = "00101"` (`OF = '1'`, `NX = '1'`).
+   - `result` depends on `rm` and `s_res`:
+     - `RNE` or `RMM`: signed infinity (`s_res & "11111111" & 0`).
+     - `RTZ`: signed maximum finite (`0x7F7FFFFF` if `s_res = '0'`, `0xFF7FFFFF` if `s_res = '1'`).
+     - `RDN`: `-Inf` (`0xFF800000`) if `s_res = '1'`, `+max_finite` (`0x7F7FFFFF`) if `s_res = '0'`.
+     - `RUP`: `+Inf` (`0x7F800000`) if `s_res = '0'`, `-max_finite` (`0xFF7FFFFF`) if `s_res = '1'`.
+7. **Underflow and subnormal boundary (tininess after rounding):**
+   - Exact subnormal quotient (e.g., `2^(-127) / 2.0 = 2^(-128)`): subnormal `result`, `UF = '0'`, `NX = '0'`.
+   - Inexact subnormal quotient or nonzero quotient rounded to `±0.0`: `UF = '1'`, `NX = '1'`; when rounded to zero, `result` preserves `s_res` (`+0.0` or `-0.0`).
+   - Tiny inexact quotient strictly smaller in magnitude than `2^(-126)` whose rounded value equals `±2^(-126)` (`0x00800000` / `0x80800000`, e.g., `(2^(-125) - 2^(-149)) / 2.0` under `RNE`, `RUP`, or `RMM`): `UF = '0'`, `NX = '1'`.
+8. **Rounding carry-out:** If rounding increments a normal significand of all ones (`1.111...1`), the significand becomes `1.000...0` and the exponent increments by `1` (triggering overflow if the pre-increment biased exponent was `254`).
+
+### `FSQRT.S` (`is_sqrt = '1'`) special values and exceptions
+
+Precedence is ordered from highest to lowest:
+
+1. **NaN input:** If `a` is NaN:
+   - `result = 0x7FC00000`.
+   - `fflags = "10000"` (`NV = '1'`) if `a` is `sNaN`; otherwise `fflags = "00000"`.
+2. **Signed zero (`±0.0`):**
+   - `sqrt(+0.0) = +0.0` (`0x00000000`), `fflags = "00000"`.
+   - `sqrt(-0.0) = -0.0` (`0x80000000`), `fflags = "00000"`.
+3. **Negative operand (`a < 0`, including `-Inf`, negative normal, and negative subnormal):**
+   - `result = 0x7FC00000`, `fflags = "10000"` (`NV = '1'`).
+4. **Positive infinity (`+Inf`, `0x7F800000`):**
+   - `result = 0x7F800000`, `fflags = "00000"`.
+5. **Positive finite operand (normal or subnormal):**
+   - Result is always a positive normal binary32 (`OF = '0'`, `UF = '0'`, `NV = '0'`, `DZ = '0'`).
+   - `NX = '0'` when the mathematical square root is exactly representable in binary32 (e.g., `1.0`, `4.0`, `2^(-148)`); `NX = '1'` otherwise.
+
+## Test strategy
+
+Every test below varies one semantic factor at a time against an exact IEEE-754 binary32 mathematical reference model and observes outputs at `done = '1'` (or asynchronously under `rst = '1'`).
+
+1. **Asynchronous reset and handshake control (`rst`, `start`, `busy`, `done`):**
+   - *Control classes:* Reset while idle; reset mid-operation (while `busy = '1'`); normal start-to-done sequence; `start = '1'` ignored while `busy = '1'`; input mutation (`a`, `b`, `is_sqrt`, `rm`) after `start` acceptance; result/fflags hold after `done` with `start = '0'`; immediate restart with `start = '1'` on the `done = '1'` cycle.
+   - *Causal relation & distinguishability:* Assert `rst = '1'` mid-flight during a long division with non-zero inputs and check immediately (before any `clk` edge) that `busy = '0'`, `done = '0'`, `result = 0x00000000`, and `fflags = "00000"`. Drive `is_sqrt = '0', a = 6.0, b = 2.0` (`result = 3.0`) on `start = '1'`, then on the next cycle change `a = 16.0, b = 1.0, is_sqrt = '1', start = '1'` while `busy = '1'`, proving the unit still completes with `result = 3.0`. After `done = '1'` with `start = '0'`, hold for 3 cycles to verify `done = '0'` and `result = 3.0` persists, then assert `start = '1'` on a `done = '1'` cycle for `9.0 / 3.0` vs `12.0 / 3.0` (`4.0`) to confirm back-to-back acceptance.
+
+2. **Operation decoding and operand routing (`is_sqrt`, `b` isolation):**
+   - *Control classes:* `FDIV.S` (`is_sqrt = '0'`) vs `FSQRT.S` (`is_sqrt = '1'`).
+   - *Causal relation & distinguishability:* Use `a = 4.0` (`0x40800000`) and `b = 8.0` (`0x41000000`), where `a / b = 0.5` (`0x3F000000`) and `sqrt(a) = 2.0` (`0x40000000`) are distinct (avoiding pairs like `a = 4.0, b = 2.0` where both yield `2.0`). Also run `is_sqrt = '1'` with `a = 4.0` and `b = 0x7F800001` (`sNaN`) and `b = 0x00000000` (`+0.0`) to confirm `b` cannot cause `NV` or `DZ` during `FSQRT.S`.
+
+3. **Sign, exponent, and significand field extraction/packing (`a`, `b`, `result`):**
+   - *Control classes:* All 4 sign combinations (`+ / +`, `- / +`, `+ / -`, `- / -`); odd vs even unbiased exponents in `FSQRT.S`; exponent extremes (`e = 1`, `e = 127`, `e = 254`); significands exercising both bit `22` (fraction MSB) and bit `0` (fraction LSB).
+   - *Causal relation & distinguishability:* Hold magnitudes fixed and flip only `a(31)` and `b(31)` to verify `result(31) = a(31) xor b(31)`. Run `FSQRT.S` on `2.0` (`e = 128`, odd unbiased `1`) and `4.0` (`e = 129`, even unbiased `2`) to verify exponent parity adjustment. Run exact divisions `1.0000001192092896 / 1.0` (`0x3F800001 / 0x3F800000`) and `1.5 / 1.0` (`0x3FC00000 / 0x3F800000`) to detect single-bit slice or alignment errors at both ends of the 23-bit fraction.
+
+4. **Subnormal normalization and denormalization (no flush-to-zero):**
+   - *Control classes:* Subnormal dividend only; subnormal divisor only; both subnormal yielding normal; normal operands yielding exact subnormal; normal operands yielding inexact subnormal; subnormal `FSQRT.S` with even and odd effective exponents (`2^(-148)` and `2^(-149)`).
+   - *Causal relation & distinguishability:* Test `0x00000001 / 0x00000001 = 1.0` (`0x3F800000`, `fflags = 0`), `0x00800000 / 0x40000000 = 0x00400000` (exact subnormal `2^(-127)`, `UF = '0', NX = '0'`), `0x00800000 / 0x40400000` (inexact subnormal `2^(-126) / 3.0`, `UF = '1', NX = '1'`), `FSQRT(0x00000002)` (`2^(-148) -> 2^(-74)`, exact `0x1A800000`, `NX = '0'`), and `FSQRT(0x00000001)` (`2^(-149)`, inexact `NX = '1'`). Each distinguishes subnormal handling from flush-to-zero (`0x00000000`).
+
+5. **Rounding modes and G/R/S precision (`rm = "000".."100"`):**
+   - *Control classes:* Hold valid binary32 operands fixed and sweep `rm` across all 5 encodings `"000"`, `"001"`, `"010"`, `"011"`, `"100"` for each rounding boundary class, in both positive and negative signs (for `FDIV.S`) and positive sign (for `FSQRT.S`):
+     - Exact tie with even LSB (`L = 0, G = 1, R = 0, S = 0`, e.g., `0x00FFFFFD / 0x40000000`, `0x80FFFFFD / 0x40000000`, and `0x00000001 / 0x40000000`): distinguishes `RMM` (rounds away) from `RNE` (stays even).
+     - Exact tie with odd LSB (`L = 1, G = 1, R = 0, S = 0`, e.g., `0x00FFFFFF / 0x40000000`, `0x80FFFFFF / 0x40000000`, and `0x00000003 / 0x40000000`): distinguishes `RNE` (rounds away) from `RTZ` (truncates).
+     - Sticky-only remainder (`G = 0, R = 0, S = 1`, e.g., `0x3F800000 / 0x3F800001` (`1.0 / (1.0 + 2^(-23)) = 1 - 2^(-23) + 2^(-46) - ...`), `0xBF800000 / 0x3F800001`, and `FSQRT(0x40000000)` (`sqrt(2.0)`)): distinguishes `RDN`/`RUP` (which round away on any nonzero remainder in the target direction) from `RNE`/`RMM`/`RTZ` and confirms sticky bit `S` is not dropped.
+     - Rounding carry-out into next exponent (`FSQRT(0x407FFFFF)` (`sqrt(4.0 - 2^(-22))`), where `0x3FFFFFFF` rounds up to `0x40000000` under `RUP` (`"011"`), and `FSQRT(0x3F7FFFFF)` (`sqrt(1.0 - 2^(-24))`), where `0x3F7FFFFF` rounds up to `0x3F800000` under `RUP`).
+     - Subnormal-to-normal rounding threshold (`0x00FFFFFF / 0x40000000` and `0x80FFFFFF / 0x40000000`, i.e., `±(2^(-126) - 2^(-150))`, which rounds from `±0x007FFFFF` to `±0x00800000` under `RNE`/`RMM` and `RUP` for positive / `RDN` for negative), verifying `UF = '0'` and `NX = '1'` per tininess-after-rounding (vs `UF = '1'`, `NX = '1'` when truncated to `±0x007FFFFF`).
+
+6. **Exception flags and IEEE-754 boundary cases (`NV`, `DZ`, `OF`, `UF`, `NX`):**
+   - *Control classes:*
+     - `NV` vs non-signaling `NaN`: `sNaN` (`0x7F800001`, `0xFF800001`) vs `qNaN` (`0x7FC00001`, `0xFFC00001`) in `a` alone, `b` alone, and both; `0.0 / 0.0` (`+0/+0`, `-0/+0`); `Inf / Inf`; `FSQRT(-1.0)` (`0xBF800000`), `FSQRT(-0x00000001)` (`0x80000001`, negative subnormal), `FSQRT(-Inf)`. Verify `result = 0x7FC00000` in every case and `NV = '1'` except for pure `qNaN` inputs (`NV = '0'`).
+     - `DZ`: `+1.0 / +0.0` (`+Inf`), `+1.0 / -0.0` (`-Inf`), `-0x00000001 / -0.0` (`+Inf`), vs `+Inf / +0.0` (`+Inf`, `DZ = '0'`).
+     - `OF`: `0x7F7FFFFF / 0x3F000000` (`+max / 0.5`) and `0xFF7FFFFF / 0x3F000000` (`-max / 0.5`) swept across all 5 `rm` modes to distinguish `±Inf` vs `±0x7F7FFFFF` saturation and verify `OF = '1', NX = '1'`.
+     - `UF` to zero and `±min_subnormal`:
+       - `0x00000001 / 0x41000000` (`+min_subnormal / 8.0 = +2^(-152)`): yields `+0.0` (`0x00000000`) under `rm in {"000" (RNE), "001" (RTZ), "010" (RDN), "100" (RMM)}`, and `+min_subnormal` (`0x00000001`) under `rm = "011"` (`RUP`), with `UF = '1'`, `NX = '1'` in all 5 modes.
+       - `0x80000001 / 0x41000000` (`-min_subnormal / 8.0 = -2^(-152)`): yields `-0.0` (`0x80000000`) under `rm in {"000" (RNE), "001" (RTZ), "011" (RUP), "100" (RMM)}`, and `-min_subnormal` (`0x80000001`) under `rm = "010"` (`RDN`), with `UF = '1'`, `NX = '1'` in all 5 modes.
+     - Zero signs: `FSQRT(+0.0) = +0.0`, `FSQRT(-0.0) = -0.0` (`fflags = "00000"`), `-0.0 / +3.0 = -0.0`, `+0.0 / -Inf = -0.0`.
+   - *Differential verification:* Execute directed corner-case combinations plus constrained-random binary32 pairs across all `is_sqrt` and `rm` combinations, comparing `(result, fflags)` bit-for-bit against an exact rational/integer IEEE-754 binary32 reference model.

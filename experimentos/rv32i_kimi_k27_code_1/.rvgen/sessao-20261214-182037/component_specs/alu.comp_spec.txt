@@ -1,0 +1,138 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_control : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Performs the integer arithmetic, shift and bitwise operations required by OP and OP-IMM instructions (add, sub, shifts, slt/sltu, xor/or/and). It is also reused by the top-level for auipc and branch/jump target calculations when operands are routed appropriately.
+
+## Timing
+
+`alu` is purely combinational. `result` reflects the current values of `a`, `b`, and `alu_control` after the component's propagation delay. There is no clock, no registered state, and no handshake.
+
+## Reset
+
+None. The component has no reset input. `result` is defined solely by the present values of `a`, `b`, and `alu_control`.
+
+## Behavior
+
+`a` and `b` are 32-bit two's-complement operands. `alu_control` is a 4-bit private selector that chooses the operation applied to `a` and `b`. `result` is a 32-bit vector.
+
+All arithmetic is performed modulo 2³². Integer overflow is silent. For shift operations, only the five least-significant bits of `b` are used as the shift amount; bits `b(31 downto 5)` are ignored. Vacated bits are filled with `'0'` for left shifts and logical right shifts, and with a copy of `a(31)` for arithmetic right shifts.
+
+The `ADD` operation is used by the parent for PC-relative branch/jump target calculation and for `auipc` address calculation when the parent routes the appropriate operands to `a` and `b`. **The ALU does not clear the least-significant bit for `JALR`; the parent must force `result(0)` to `'0'` after the ALU produces `rs1 + I`**, because the CPU contract requires target `(rs1 + I) AND 0xFFFFFFFE`. The ALU result for that addition is the raw sum.
+
+Any `alu_control` value not listed in the Operations table is reserved. For reserved encodings, `result` is `0x00000000`.
+
+The selector encoding defined in the Operations table is private to the ALU. The CPU parent may map its own internal control signals to this encoding, and CPU public-port tests do not observe this internal selector.
+
+## Operations
+
+| `alu_control` | Operation | Semantic of `result` |
+|---|---|---|
+| `0000` | `ADD` | `a + b` modulo 2³² |
+| `0001` | `SUB` | `a - b` modulo 2³² |
+| `0010` | `SLL` | `a` logically shifted left by `b(4 downto 0)`, zeros shifted in |
+| `0011` | `SLT` | `0x00000001` if `a` interpreted as signed is less than `b` interpreted as signed, else `0x00000000` |
+| `0100` | `SLTU` | `0x00000001` if `a` interpreted as unsigned is less than `b` interpreted as unsigned, else `0x00000000` |
+| `0101` | `XOR` | bitwise `a XOR b` |
+| `0110` | `SRL` | `a` logically shifted right by `b(4 downto 0)`, zeros shifted in |
+| `0111` | `SRA` | `a` arithmetically shifted right by `b(4 downto 0)`, `a(31)` shifted in |
+| `1000` | `OR` | bitwise `a OR b` |
+| `1001` | `AND` | bitwise `a AND b` |
+| `1010`–`1111` | reserved | `0x00000000` |
+
+## Edge cases
+
+- **Shift amount zero:** `SLL`, `SRL`, and `SRA` with `b(4 downto 0) = 0` return `a`.
+- **Shift amount ≥ 32:** only `b(4 downto 0)` is used, so `b = 32` behaves the same as `b = 0`.
+- **Shift out all bits:** shifting a non-zero value by 32 positions (effective amount 0) returns the original value; shifting by 31 can move a single bit into or out of the MSB.
+- **Arithmetic right shift of negative value:** `SRA` replicates `a(31)`; for `a = 0x80000000` and shift amount 31, the result is `0xFFFFFFFF`.
+- **Comparison equality:** `SLT` and `SLTU` return `0x00000000` when `a` equals `b`.
+- **Signed vs unsigned comparison:** `0xFFFFFFFF` is less than `0x00000000` for `SLT` but greater for `SLTU`.
+- **Addition/subtraction wrap:** `0x7FFFFFFF + 1` returns `0x80000000`; `0x00000000 - 1` returns `0xFFFFFFFF`.
+- **Reserved control:** all reserved `alu_control` values produce `0x00000000` regardless of `a` and `b`.
+- **`JALR` target LSB:** when the parent uses `ADD` to compute `rs1 + I` for `JALR`, the parent must clear bit 0 of the ALU result; the ALU itself returns the full sum including bit 0.
+
+## Test strategy
+
+The evidence plan below is executable in a cocotb-style testbench: drive `a`, `b`, and `alu_control`, wait for combinational propagation, and assert `result`. Each test isolates one semantic factor. These tests exercise the ALU through its public ports and do not rely on CPU public-port tests observing internal selectors.
+
+### Control selection discrimination
+
+Using a single fixed operand pair, apply every valid `alu_control` and verify that only the operation named by the control produces the expected result. **The operands below replace the previous pair and produce ten distinct results.**
+
+| `alu_control` | `a` | `b` | Expected `result` |
+|---|---|---|---|
+| `ADD` | `0x9ABCDEF0` | `0x12345678` | `0xACF13568` |
+| `SUB` | `0x9ABCDEF0` | `0x12345678` | `0x88888878` |
+| `SLL` | `0x9ABCDEF0` | `0x12345678` | `0xF0000000` |
+| `SLT` | `0x9ABCDEF0` | `0x12345678` | `0x00000001` |
+| `SLTU` | `0x9ABCDEF0` | `0x12345678` | `0x00000000` |
+| `XOR` | `0x9ABCDEF0` | `0x12345678` | `0x88888888` |
+| `OR` | `0x9ABCDEF0` | `0x12345678` | `0x9ABCDEF8` |
+| `AND` | `0x9ABCDEF0` | `0x12345678` | `0x12345670` |
+| `SRL` | `0x9ABCDEF0` | `0x12345678` | `0x0000009A` |
+| `SRA` | `0x9ABCDEF0` | `0x12345678` | `0xFFFFFF9A` |
+
+### Per-operation boundary tests
+
+For each operation, vary one factor at a time while keeping the control constant.
+
+| Operation | `a` | `b` | Expected `result` | Factor exercised |
+|---|---|---|---|---|
+| `ADD` | `0x00000000` | `0x00000000` | `0x00000000` | zero operands |
+| `ADD` | `0x00000001` | `0xFFFFFFFF` | `0x00000000` | wrap to zero |
+| `ADD` | `0x7FFFFFFF` | `0x00000001` | `0x80000000` | positive overflow |
+| `ADD` | `0x80000000` | `0xFFFFFFFF` | `0x7FFFFFFF` | negative wrap |
+| `SUB` | `0x00000005` | `0x00000005` | `0x00000000` | equal operands |
+| `SUB` | `0x00000000` | `0x00000001` | `0xFFFFFFFF` | zero minus one |
+| `SUB` | `0x80000000` | `0x00000001` | `0x7FFFFFFF` | signed minimum wrap |
+| `SLL` | `0x00000001` | `0x00000000` | `0x00000001` | shift amount zero |
+| `SLL` | `0x00000001` | `0x0000001F` | `0x80000000` | shift to MSB |
+| `SLL` | `0x80000000` | `0x00000001` | `0x00000000` | bit shifted out |
+| `SLL` | `0x12345678` | `0x00000020` | `0x12345678` | amount modulo 32 |
+| `SRL` | `0x80000000` | `0x00000000` | `0x80000000` | shift amount zero |
+| `SRL` | `0x80000000` | `0x0000001F` | `0x00000001` | shift to LSB |
+| `SRL` | `0x80000000` | `0x00000020` | `0x80000000` | amount modulo 32 |
+| `SRL` | `0xFFFFFFFF` | `0x00000010` | `0x0000FFFF` | large logical shift |
+| `SRA` | `0x80000000` | `0x00000001` | `0xC0000000` | negative, shift 1 |
+| `SRA` | `0x80000000` | `0x0000001F` | `0xFFFFFFFF` | negative, shift 31 |
+| `SRA` | `0x80000000` | `0x00000020` | `0x80000000` | amount modulo 32 |
+| `SRA` | `0x40000000` | `0x00000001` | `0x20000000` | positive, zeros shifted in |
+| `SLT` | `0x00000000` | `0x00000001` | `0x00000001` | signed less |
+| `SLT` | `0x00000001` | `0x00000000` | `0x00000000` | signed greater |
+| `SLT` | `0xFFFFFFFF` | `0x00000000` | `0x00000001` | negative less than zero |
+| `SLT` | `0x80000000` | `0x7FFFFFFF` | `0x00000001` | signed extremes |
+| `SLT` | `0x12345678` | `0x12345678` | `0x00000000` | equality |
+| `SLTU` | `0x00000000` | `0x00000001` | `0x00000001` | unsigned less |
+| `SLTU` | `0xFFFFFFFF` | `0x00000000` | `0x00000000` | unsigned greater |
+| `SLTU` | `0x80000000` | `0x7FFFFFFF` | `0x00000000` | unsigned extremes |
+| `SLTU` | `0x12345678` | `0x12345678` | `0x00000000` | equality |
+| `XOR` | `0xFFFFFFFF` | `0x00000000` | `0xFFFFFFFF` | identity |
+| `XOR` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0x00000000` | self-inverse |
+| `XOR` | `0xAAAAAAAA` | `0x55555555` | `0xFFFFFFFF` | alternating patterns |
+| `OR` | `0x00000000` | `0xFFFFFFFF` | `0xFFFFFFFF` | zero OR ones |
+| `OR` | `0xAAAAAAAA` | `0x55555555` | `0xFFFFFFFF` | disjoint patterns |
+| `OR` | `0xF0F0F0F0` | `0x0F0F0F0F` | `0xFFFFFFFF` | complementary nibbles |
+| `AND` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFF` | all ones |
+| `AND` | `0xAAAAAAAA` | `0x55555555` | `0x00000000` | disjoint patterns |
+| `AND` | `0xF0F0F0F0` | `0x0F0F0F0F` | `0x00000000` | complementary nibbles |
+
+### Reserved control tests
+
+| `alu_control` | `a` | `b` | Expected `result` |
+|---|---|---|---|
+| `1010` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0x00000000` |
+| `1111` | `0x12345678` | `0x87654321` | `0x00000000` |
+
+For every test, the testbench must drive the inputs, allow combinational settling, compare `result` against the expected value, and fail if any bit differs.

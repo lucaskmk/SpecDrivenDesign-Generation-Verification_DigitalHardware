@@ -1,0 +1,150 @@
+# Component semantic contract: imm_gen
+
+## Public interface
+```vhdl
+entity imm_gen is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm_sel : in std_logic_vector(2 downto 0);
+        imm : out std_logic_vector(31 downto 0)
+    );
+end imm_gen;
+```
+
+## Responsibility
+Decode the five RV32I immediate formats from the raw 32-bit instruction word and emit one sign-extended 32-bit immediate selected by imm_sel: I=000, S=001, B=010, U=011, J=100. Bit positions follow the ISA table exactly (B and J have an implicit '0' LSB, U has 12 zero LSBs and no sign extension).
+
+## Timing
+
+- Purely combinational. There is no clock port, no enable, and no handshake.
+- Zero-latency in cycles: `imm` is a total function of the *current* values of `instr` and `imm_sel` only. After any input change, `imm` must settle to the value defined by this contract within combinational propagation (delta cycles / simulation settle time); no edge, no wait, no sampling event is required.
+- No history dependence: the output for a given `(instr, imm_sel)` pair is identical regardless of the sequence of input pairs applied before it, and regardless of how long the inputs have been stable.
+- A change on `imm_sel` alone must update `imm`; a change on `instr` alone must update `imm`. Simultaneous changes settle to the function of the final values.
+- For inputs composed only of `'0'`/`'1'`, every bit of `imm` must be a defined `'0'` or `'1'` at all times after settling (never `'X'`, `'Z'`, `'U'`). Behavior for inputs containing metavalue bits is outside this contract; tests drive only binary values.
+- **No operation-class timing.** `imm_gen` has no notion of "funct7-sensitive" versus "funct7-insensitive" instruction slots: it never decodes `funct7`, `funct3`, or `opcode`. Every input pair settles by the same purely positional bit map, with identical timing for all instruction words.
+
+## Reset
+
+`none`. The component has no reset port and no state to initialize. The output is defined by the input values at all times, including at simulation time zero once inputs are driven; no reset sequence, no initialization delay, and no "first-cycle" special case exists or may be assumed by dependents. In particular, `imm` does not depend on register-file contents or on the CPU reset state; the parent's reset behavior is a separate contract.
+
+## Behavior
+
+`imm = f(instr, imm_sel)` where `imm_sel` chooses one of the five RV32I immediate formats and `instr` is the raw 32-bit instruction word. Bit indices below are indices of the **raw instruction word**, not of any pre-extracted field.
+
+**Format bit maps (normative source of truth):**
+
+| Format (`imm_sel`) | `imm` bits | Source |
+|---|---|---|
+| I (`000`) | `imm[11:0]` | `instr[31:20]` |
+| I | `imm[31:12]` | sign extension of `instr[31]` |
+| S (`001`) | `imm[4:0]` | `instr[11:7]` |
+| S | `imm[11:5]` | `instr[31:25]` |
+| S | `imm[31:12]` | sign extension of `instr[31]` |
+| B (`010`) | `imm[0]` | constant `0` |
+| B | `imm[4:1]` | `instr[11:8]` |
+| B | `imm[10:5]` | `instr[30:25]` |
+| B | `imm[11]` | `instr[7]` |
+| B | `imm[12]`, `imm[31:13]` | `instr[31]` and its sign extension |
+| U (`011`) | `imm[11:0]` | constant `0` |
+| U | `imm[31:12]` | `instr[31:12]` (copied, **no** sign extension) |
+| J (`100`) | `imm[0]` | constant `0` |
+| J | `imm[10:1]` | `instr[30:21]` |
+| J | `imm[11]` | `instr[20]` |
+| J | `imm[19:12]` | `instr[19:12]` |
+| J | `imm[20]`, `imm[31:21]` | `instr[31]` and its sign extension |
+
+**Additional rules:**
+
+1. **Sign extension.** For I, S, B, J the value formed by the mapped low bits is sign-extended to 32 bits from `instr[31]`; equivalently `imm[31] = instr[31]` and all bits above the format's highest mapped bit equal `instr[31]`. For U there is no sign extension: `imm[31:12]` is a positional copy of `instr[31:12]`, so `imm[31] = instr[31]` but `imm[31:12]` is not a replicated sign.
+2. **Constant-zero bits.** `imm[0] = 0` for B and J for every instruction word. `imm[11:0] = 0` for U for every instruction word. No instruction bit may influence these positions.
+3. **Non-participating bits are don't-cares.** Bits of `instr` not listed for the selected format must have zero influence on `imm`: I → `instr[19:0]`; S → `instr[24:12]`; B → `instr[24:12]`; U → `instr[11:0]`; J → `instr[11:0]`. This independence is **unconditional at these ports**: `imm_gen` has no register file and no architectural state, so changing bits that happen to encode `rs1`, `rs2`, `rd`, `funct3`, or `opcode` cannot change `imm` for the selected format. (Result-level invariance of a *whole instruction* in the parent is a different property: there, changing `instr[19:15]` changes which register is read. That parent-level property is not claimed here and must not be inferred from this rule.)
+4. **No opcode/legality gating.** `imm_sel` is the only selector. The component must not inspect `instr[6:0]`, `funct3`, `funct7`, or register fields to qualify, suppress, or alter the result. Illegal or non-canonical instruction words still produce the immediate defined by the selected format's bit map.
+5. **`instr[30]` is always a payload/sign bit, never an operation selector.** `imm_gen` contains **zero** `instr[30]`-conditional (funct7-style) decode slots. The "exactly three `instr[30]`-sensitive slots" rule (OP/`000`, OP/`101`, OP-IMM/`101`) is a property of the parent's `control` decoder and is explicitly *out of scope* for `imm_gen`; it must not be implemented here as any conditional behavior. Within `imm_gen`, `instr[30]` maps positionally as follows, for every instruction word:
+
+   | `imm_sel` | Destination of `instr[30]` | Effect of toggling `instr[30]` alone |
+   |---|---|---|
+   | I (`000`) | `imm[10]` (since `imm[11:0] = instr[31:20]`) | `imm` changes by `±0x00000400` |
+   | S (`001`) | `imm[10]` (via `imm[11:5] = instr[31:25]`) | `imm` changes by `±0x00000400` |
+   | B (`010`) | `imm[10]` (via `imm[10:5] = instr[30:25]`) | `imm` changes by `±0x00000400` |
+   | U (`011`) | `imm[30]` (positional copy) | `imm` changes by `±0x40000000` |
+   | J (`100`) | `imm[10]` (via `imm[10:1] = instr[30:21]`) | `imm` changes by `±0x00000400` |
+   | `101`/`110`/`111` | none | no change (`0x00000000`) |
+
+   Consequently, for the I format an ADDI-style word's immediate **must change** when `instr[30]` toggles; "funct7 insensitivity of OP-IMM/`000`" is a decode-level statement about the parent's control outputs and is *not* immediate invariance.
+6. **Reserved selectors.** `imm_sel` values `101`, `110`, `111` produce `imm = 0x00000000` for every `instr`. This is a defined, deterministic result, not an unspecified/hold condition.
+7. **Width.** `imm` is exactly 32 bits; all five formats deliver a full 32-bit result (no partial or truncated outputs, no side-channel flags, no validity output).
+8. **Selector encoding is private to `imm_gen`.** The codes `000`=I, `001`=S, `010`=B, `011`=U, `100`=J are this component's own contract and carry no obligation for any other component (e.g. an ALU operation selector or a control-block format selector) to use the same numeric values. The parent is responsible for producing `imm_sel`, either by deriving it directly from `instr[6:0]` (LOAD/OP-IMM/JALR → I, STORE → S, BRANCH → B, LUI/AUIPC → U, JAL → J) or by explicitly remapping another block's selector code to the codes above. `imm_gen` performs no such adaptation and must not accept alternative encodings. No CPU public-port test observes `imm_sel`; selector coverage is established only by this component's own port-level testbench.
+
+## Operations
+
+Encoded selector `imm_sel` (3 bits, MSB-first as written):
+
+| `imm_sel` | Operation | Result definition |
+|---|---|---|
+| `000` | I-format immediate | `sext32(instr[31:20])` |
+| `001` | S-format immediate | `sext32(instr[31:25] & instr[11:7])` |
+| `010` | B-format immediate | `sext32(instr[31] & instr[7] & instr[30:25] & instr[11:8] & '0')` |
+| `011` | U-format immediate | `instr[31:12] & x"000"` (no sign extension) |
+| `100` | J-format immediate | `sext32(instr[31] & instr[19:12] & instr[20] & instr[30:21] & '0')` |
+| `101` | reserved | `0x00000000` |
+| `110` | reserved | `0x00000000` |
+| `111` | reserved | `0x00000000` |
+
+(`&` denotes concatenation, MSB first; `sext32` replicates the leftmost bit — which is always `instr[31]` — into the upper bits.)
+
+No row of this table is conditioned on `instr[30]`, `funct3`, `funct7`, or `opcode`; the only condition is `imm_sel`. There is no "sensitive slot" subset of these eight rows.
+
+## Edge cases
+
+- **All-zero word:** `instr = 0x00000000` yields `0x00000000` for all eight selectors.
+- **All-ones word:** `instr = 0xFFFFFFFF` yields I `0xFFFFFFFF`, S `0xFFFFFFFF`, B `0xFFFFFFFE`, U `0xFFFFF000`, J `0xFFFFFFFE`, reserved `0x00000000`.
+- **Only sign bit set:** `instr = 0x80000000` yields I `0xFFFFF800`, S `0xFFFFF800`, B `0xFFFFF000`, U `0x80000000`, J `0xFFF00000`. This is the minimum representable immediate of each signed format and the U bit-31 positional case.
+- **Maximum positive signed immediates:** I `0x000007FF`, S `0x000007FF`, B `0x00000FFE`, J `0x000FFFFE`; U maximum `0xFFFFF000`.
+- **Value `-1` vs `-2`:** I/S can produce `0xFFFFFFFF`; B and J can never produce an odd value, their most-negative-magnitude nonzero step is `0xFFFFFFFE`.
+- **U with nonzero low 12 bits:** `instr = 0x12345678` → `0x12345000`; `instr = 0x00000FFF` → `0x00000000`.
+- **B/J LSB invariance:** toggling `instr[7]` under B changes `imm[11]`, never `imm[0]`; under J, `instr[11:7]` (including `instr[7]`) has no effect at all.
+- **Field-boundary swaps:** B must not be computed as S (`instr[7]` and `instr[11:8]` are immediate bits, not register bits); J must not be computed as U (`instr[20]`, `instr[30:21]` are relocated, and bit 0 is inserted).
+- **`instr[30]` is an I-immediate operand bit (ADDI witness).** With `imm_sel = 000` and `instr[31:20] = 0xFFC` (e.g. `instr = 0xFFC00000`, the immediate of `addi x3, x1, -4`), `imm = 0xFFFFFFFC`. Clearing only `instr[30]` gives `instr[31:20] = 0xBFC`, hence `imm = 0xFFFFFBFC` — a change of `-0x400`. An implementation or a test that expects the I result to be *unchanged* under an `instr[30]` toggle is wrong. Symmetrically, `instr[31:20] = 0x004` → `0x00000004`, and setting only `instr[30]` → `0x00000404`.
+- **`instr[30]` under the other formats.** With all other bits zero: `instr = 0x40000000` yields I `0x00000400`, S `0x00000400`, B `0x00000400`, J `0x00000400`, U `0x40000000`, reserved `0x00000000`.
+- **Reserved selectors with "loud" words:** `0xFFFFFFFF`, `0x80000000`, `0xFEDCBA98` under `101/110/111` must still give `0x00000000`, never a stale or format-derived value.
+- **Selector-only transitions:** with `instr` held at `0xFEDCBA98`, walking `imm_sel` through `000→001→010→011→100→101→110→111→000` must produce the corresponding distinct values each time, with the return to `000` reproducing the first result exactly.
+
+## Test strategy
+
+The testbench is clockless and drives **only** the `imm_gen` ports `instr` and `imm_sel`: drive, await a fixed settle time (e.g. 1 ns), then compare `imm` against the expected 32-bit value. Every check is an exact full-word equality; no bit is exempt. A **reference model** built directly from the format bit map table above (independent bit extraction, concatenation, and `resize(signed(...),32)`-equivalent extension) is the oracle for all randomized checks. No register-file, control, or ALU state is involved in any check here, and no CPU public-port observation of `imm_sel` is claimed or required.
+
+**T1 — Selector routing / format discrimination (control classes: the 8 `imm_sel` codes).**
+Causal relation: with `instr` fixed, `imm_sel` alone determines which bit map is applied. Apply the two golden words below across all eight selectors; the five format outputs are pairwise distinct for each word, so any mis-routing, off-by-one selector decode, or format substitution fails.
+
+| `instr` | `000` (I) | `001` (S) | `010` (B) | `011` (U) | `100` (J) | `101/110/111` |
+|---|---|---|---|---|---|---|
+| `0xFEDCBA98` | `0xFFFFFFED` | `0xFFFFFFF5` | `0xFFFFFFF4` | `0xFEDCB000` | `0xFFFCBFEC` | `0x00000000` |
+| `0x7EDCBA98` | `0x000007ED` | `0x000007F5` | `0x00000FF4` | `0x7EDCB000` | `0x000CBFEC` | `0x00000000` |
+
+Vary one factor: only `imm_sel` changes within each row.
+
+**T2 — Exact bit mapping by walking-one (control classes: 5 formats × each participating instruction bit).**
+For each format, for every instruction bit `b` in its participating set with `b ≠ 31`, drive `instr = 1 << b` (all other bits 0) and require `imm = 1 << t(b)`, where `t(b)` is the destination index from the bit map: I `20+k→k`; S `7+k→k` (k≤4), `25+k→5+k` (k≤6); B `8+k→1+k` (k≤3), `25+k→5+k` (k≤5), `7→11`; U `12+k→12+k` (k≤19); J `21+k→1+k` (k≤9), `20→11`, `12+k→12+k` (k≤7). Each stimulus has exactly one nonzero source bit, so a wrong source-bit selection cannot alias into a pass. Additionally drive `instr = 1 << b` for every **non-participating** bit and require `imm = 0x00000000`; this proves the constant-zero positions (`imm[0]` for B/J, `imm[11:0]` for U) and the don't-care sets. Vary one factor: one bit position per stimulus.
+
+**T3 — Sign extension vs. positional copy (control classes: `instr[31]=0`, `instr[31]=1`, per format).**
+For each of I, S, B, J: hold all non-sign participating bits at 0 and toggle only `instr[31]`; require the positive result `0x00000000` and, respectively, `0xFFFFF800`, `0xFFFFF800`, `0xFFFFF000`, `0xFFF00000`. Then set all participating bits to 1 with `instr[31]=0` (I `0x7FF00000` → `0x000007FF`; S `0x7E000F80` → `0x000007FF`; B `0x7E000F80` → `0x00000FFE`; J `0x7FFFF000` → `0x000FFFFE`) and with `instr[31]=1` (I `0xFFF00000` → `0xFFFFFFFF`; S `0xFE000F80` → `0xFFFFFFFF`; B `0xFE000F80` → `0xFFFFFFFE`; J `0xFFFFF000` → `0xFFFFFFFE`). For U, toggle only `instr[31]` with `instr[30:12]=0`: require `0x00000000` then `0x80000000` — a sign-replicating U implementation fails immediately. Note `0x7E000F80` and `0xFE000F80` are shared S/B stimuli with different expected results, so S/B confusion is detectable with identical data. Vary one factor: sign bit only, then payload only.
+
+**T4 — Non-participating-bit independence at the component ports (control classes: 5 formats × don't-care region).**
+Fix a nonzero participating payload per format (use the T1 word masked to the participating set). Then, one at a time, set each bit of that format's don't-care region (I `instr[19:0]`; S/B `instr[24:12]`; U/J `instr[11:0]`) and require `imm` to remain bit-identical to the baseline. Finally set the entire don't-care region to 1 and require the same baseline. **Precondition/scope:** this invariance is asserted on `imm` only, with no register state in the loop; for the I format the swept region includes the `rs1`/`funct3`/`rd`/`opcode` fields, and the expected `imm` is still unchanged because `imm_gen` never reads a register. This test makes **no** claim about a parent-level `addi` write-back result, which would legitimately change when `instr[19:15]` selects a different register. Vary one factor: one don't-care bit per stimulus.
+
+**T5 — Reserved-selector containment (control classes: `101`, `110`, `111`).**
+For each reserved code, apply `instr ∈ {0x00000000, 0xFFFFFFFF, 0x80000000, 0xFEDCBA98, 0x7EDCBA98}` plus 32 walking-one words; require `0x00000000` in every case. Immediately before each reserved case, apply a valid selector with a nonzero result so a stale/hold behavior would be exposed. Vary one factor: selector code, then instruction word.
+
+**T6 — Combinational purity and no-history evidence.**
+(a) With `instr = 0xFEDCBA98` fixed, apply the selector sequence `000,001,010,011,100,101,110,111,000,100,001` and check each expected value, including exact reproduction on revisits. (b) With `imm_sel` fixed per format, apply `instr` sequence `A, B, A, 0x00000000, A` (A = T1 word, B = its bitwise complement) and check exact reproduction of A's result on each revisit. (c) Change both inputs in the same simulation delta and check the settled result equals the model for the final pair. No clock is driven at any point; a registered or latched implementation cannot pass. Vary one factor per step except in (c), which is explicitly the simultaneous-change case.
+
+**T7 — Boundary vector set (directed, exact).**
+Apply and check every value listed in **Edge cases**, for each applicable selector, including the all-zero and all-ones words across all eight codes. These are the min/max/−1/−2 and LSB-invariance witnesses.
+
+**T8 — Randomized model equivalence.**
+Apply ≥ 2000 pseudo-random 32-bit `instr` values (fixed, logged seed for reproducibility) crossed with all 8 `imm_sel` codes, comparing against the reference model with full 32-bit equality. Include a biased sub-stream where `instr[31]` is forced to 0 and to 1 equally, and a sub-stream of walking-one and walking-zero words, so sparse and dense payloads are both exercised. Any mismatch must report `instr`, `imm_sel`, expected, and actual.
+
+**T9 — `instr[30]` is payload, not a decode switch (control classes: 5 formats + 3 reserved codes).**
+For each of the eight selectors, take at least three baselines (`0x00000000`, the T1 word, and a random word) and toggle **only** `instr[30]`. Require exactly the delta given by the `instr[30]` destination table in **Behavior** rule 5: `±0x00000400` for I/S/B/J, `±0x40000000` for U, and no change for `101/110/111`. Include the directed ADDI-immediate pair `0xFFC00000 → 0xFFFFFFFC` and `0xBFC00000 → 0xFFFFFBFC` under `imm_sel = 000`, and the single-bit word `0x40000000` across all eight codes. This test explicitly forbids any `instr[30]`-conditional suppression, zeroing, or format substitution inside `imm_gen`; the parent's three funct7-sensitive decode slots are not exercised here and impose no requirement on this component. Vary one factor: `instr[30]` only.
+
+**Pass criterion:** all of T1–T9 pass with zero mismatches and no undefined output bit observed on any binary stimulus. Any single failing vector invalidates the implementation; no tolerance or partial-credit comparison is permitted.

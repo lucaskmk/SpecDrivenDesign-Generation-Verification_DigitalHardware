@@ -1,0 +1,193 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        reg_write : out std_logic;
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_src_a : out std_logic_vector(1 downto 0);
+        alu_src_imm : out std_logic;
+        imm_sel : out std_logic_vector(2 downto 0);
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        branch : out std_logic;
+        jal : out std_logic;
+        jalr : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0)
+    );
+end control_unit;
+```
+
+## Responsibility
+Combinational main decoder: maps opcode, funct3 and funct7 to reg_write, alu_op, ALU operand-source selects (rs1/pc/zero for A, rs2/immediate for B), immediate select, mem_write, mem_width, branch/jal/jalr strobes and the writeback source (ALU, load data, or pc+4).
+
+## Timing
+
+- The entity is purely combinational. It has no clock port and no internal state.
+- At every instant, each output equals the function of the current input values defined in `## Behavior` and `## Operations`, valid after the design's propagation delay.
+- Inputs may change in any order at any time; outputs follow without any clock edge. Stable inputs imply stable outputs.
+- There is no latency: within the enclosing single-cycle CPU, the outputs corresponding to the instruction currently present on the decoder inputs are valid in the same cycle, before the next rising clock edge.
+
+## Reset
+
+`none` — the entity has no reset port and holds no state; there is nothing to reset.
+
+## Behavior
+
+The unit is a total combinational mapping from `(opcode, funct3, funct7)` to the **eleven** outputs of the entity: `reg_write`, `alu_op`, `alu_src_a`, `alu_src_imm`, `imm_sel`, `mem_write`, `mem_width`, `branch`, `jal`, `jalr`, `wb_sel`. Every possible input combination produces exactly one output vector: either a canonical row of `## Operations` or the safe default defined there.
+
+The mapping is total but intentionally **not injective**: five canonical pairs — (BEQ, BNE), (BLT, BGE), (BLTU, BGEU), (LB, LBU), (LH, LHU) — produce bit-identical vectors on all eleven outputs, because the members of each pair differ only in `funct3`. The distinguishing `funct3` is consumed directly by external logic: by the branch decision logic for branch polarity and by the load path for sign versus zero extension (see `## Edge cases`). No output of this unit encodes those distinctions, by design.
+
+**Input semantics**
+
+| Port | Meaning |
+|---|---|
+| `opcode` | `instr(6 downto 0)` |
+| `funct3` | `instr(14 downto 12)` |
+| `funct7` | `instr(31 downto 25)`; index 6 corresponds to `instr(31)`, index 0 to `instr(25)` |
+
+**Output semantics (the eleven outputs)**
+
+| Port | Semantics |
+|---|---|
+| `reg_write` | `'1'` iff the instruction writes `rd` |
+| `alu_op` | 4-bit ALU operation code (table below) |
+| `alu_src_a` | ALU operand A source: `"00"` = `rs1`, `"01"` = `pc`, `"10"` = 32-bit zero, `"11"` = never produced |
+| `alu_src_imm` | `'0'` = ALU operand B is `rs2`; `'1'` = ALU operand B is the immediate selected by `imm_sel` |
+| `imm_sel` | `"000"` = I, `"001"` = S, `"010"` = B, `"011"` = U, `"100"` = J; `"101"`–`"111"` never produced |
+| `mem_write` | `'1'` iff the instruction is a canonical store |
+| `mem_width` | `"00"` = byte, `"01"` = half word, `"10"` = word, `"11"` = never produced; `"00"` for every non-memory instruction |
+| `branch` | `'1'` iff the instruction is a canonical conditional branch; the taken/not-taken decision is made outside this unit from the ALU comparison result **and** from `funct3` (see "Branch polarity is external" below) |
+| `jal` | `'1'` iff opcode is `1101111` |
+| `jalr` | `'1'` iff the instruction is a canonical JALR |
+| `wb_sel` | `"00"` = ALU result, `"01"` = load data, `"10"` = `pc + 4`, `"11"` = never produced |
+
+**ALU operation codes (`alu_op`)**
+
+| `alu_op` | Operation | `alu_op` | Operation |
+|---|---|---|---|
+| `"0000"` | ADD | `"0101"` | SRL |
+| `"1000"` | SUB | `"1101"` | SRA |
+| `"0001"` | SLL | `"0110"` | OR |
+| `"0010"` | SLT (signed) | `"0111"` | AND |
+| `"0011"` | SLTU (unsigned) | `"0100"` | XOR |
+
+Codes `"1001"`, `"1010"`, `"1011"`, `"1100"`, `"1110"`, `"1111"` are never produced.
+
+**Immediate routing (normative)**
+
+The immediate selected by `imm_sel` is applied to ALU operand B only when `alu_src_imm = '1'`. That holds exactly for JAL/JALR and the I/S/U datapath instructions (LUI, AUIPC, LOAD, STORE, OP-IMM). For JAL the ALU forms `pc + J`; for JALR it forms `rs1 + I` (target LSB clearing is external). For conditional branches `alu_src_imm = '0'`: the ALU compares `rs1` (operand A) against `rs2` (operand B), and the B-immediate selected by `imm_sel = "010"` is consumed only by the external branch-target adder, never by the ALU.
+
+**Branch polarity is external (normative)**
+
+BEQ/BNE, BLT/BGE and BLTU/BGEU emit identical `alu_op` values and strobes within each pair, so the ALU comparison result alone cannot distinguish taken from not-taken for opposite-polarity branches. The external branch decision logic must therefore consume `funct3` directly from the instruction, in addition to the ALU comparison result: `funct3="000"` (BEQ) branches on equality, `"001"` (BNE) on inequality, `"100"` (BLT) on signed `rs1 < rs2`, `"101"` (BGE) on signed `rs1 >= rs2`, `"110"` (BLTU) on unsigned `rs1 < rs2`, `"111"` (BGEU) on unsigned `rs1 >= rs2`. This mirrors the load path, which consumes `funct3` directly to choose sign versus zero extension.
+
+**Branch-cycle ALU result (normative)**
+
+The `alu_op` emitted on each branch row fixes the numeric value the ALU produces during that cycle, and every consumer of that value must use exactly these semantics:
+
+| Branch pair | `alu_op` | ALU result during the cycle |
+|---|---|---|
+| BEQ / BNE | `"1000"` (SUB) | `rs1 − rs2` (32-bit wraparound) |
+| BLT / BGE | `"0010"` (SLT) | `0x00000001` if signed `rs1 < rs2`, else `0x00000000` |
+| BLTU / BGEU | `"0011"` (SLTU) | `0x00000001` if unsigned `rs1 < rs2`, else `0x00000000` |
+
+Consequently, the current-cycle ALU result on a branch cycle equals `rs1 − rs2` **only** on BEQ/BNE cycles; on BLT/BGE/BLTU/BGEU cycles it is `0x00000000` or `0x00000001`. Any consumer or per-cycle golden model that exposes or predicts the ALU result during branch cycles — including a CPU-level `data_addr` defined as the unmasked 32-bit ALU result of the current cycle — must expect these values. A per-class rule "branch cycle ⇒ `rs1 − rs2`" is incorrect for the four ordering branches and must not appear in any per-class table or test distinguisher; where such a conflict existed, the "ALU result" definition stands and the `rs1 − rs2` claim is corrected to this table. On every branch row `mem_write = '0'`, so the exposed comparison value has no memory side effect.
+
+**Global invariants (must hold for every input combination)**
+
+1. At most one of `branch`, `jal`, `jalr` is `'1'`.
+2. `mem_write = '1'` only for canonical stores (opcode `0100011`, `funct3` ∈ {`000`,`001`,`010`}).
+3. `reg_write = '1'` only for canonical LUI, AUIPC, JAL, JALR, LOAD, OP-IMM, and OP encodings.
+4. `alu_src_imm = '1'` exactly on the canonical LUI, AUIPC, JAL, JALR, LOAD, STORE, and OP-IMM rows; it is `'0'` on every BRANCH and OP row and on the safe default.
+5. Forbidden codes never appear: `alu_src_a ≠ "11"`, `imm_sel ∉ {"101","110","111"}`, `mem_width ≠ "11"`, `wb_sel ≠ "11"`, `alu_op` not in the unused set above.
+6. Outputs depend on nothing except the three input ports.
+7. The mapping is intentionally non-injective: the canonical pairs (BEQ, BNE), (BLT, BGE), (BLTU, BGEU), (LB, LBU), (LH, LHU) produce bit-identical vectors on all eleven outputs; no output of this unit distinguishes the members of these pairs.
+8. On the six branch rows, `alu_op` is exactly `"1000"` for BEQ/BNE, `"0010"` for BLT/BGE and `"0011"` for BLTU/BGEU, fixing the branch-cycle ALU result per the table above.
+
+## Operations
+
+`any` in a field column means every value of that field yields the same output row (the field carries immediate bits and must be ignored). Rows with an explicit `funct7` value are canonical only for that value.
+
+| Instr | opcode | funct3 | funct7 | reg_write | alu_op | alu_src_a | alu_src_imm | imm_sel | mem_write | mem_width | branch | jal | jalr | wb_sel |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | 0110111 | any | any | 1 | 0000 | 10 | 1 | 011 | 0 | 00 | 0 | 0 | 0 | 00 |
+| AUIPC | 0010111 | any | any | 1 | 0000 | 01 | 1 | 011 | 0 | 00 | 0 | 0 | 0 | 00 |
+| JAL | 1101111 | any | any | 1 | 0000 | 01 | 1 | 100 | 0 | 00 | 0 | 1 | 0 | 10 |
+| JALR | 1100111 | 000 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 1 | 10 |
+| BEQ | 1100011 | 000 | any | 0 | 1000 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| BNE | 1100011 | 001 | any | 0 | 1000 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| BLT | 1100011 | 100 | any | 0 | 0010 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| BGE | 1100011 | 101 | any | 0 | 0010 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| BLTU | 1100011 | 110 | any | 0 | 0011 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| BGEU | 1100011 | 111 | any | 0 | 0011 | 00 | 0 | 010 | 0 | 00 | 1 | 0 | 0 | 00 |
+| LB | 0000011 | 000 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 01 |
+| LH | 0000011 | 001 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 01 | 0 | 0 | 0 | 01 |
+| LW | 0000011 | 010 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 10 | 0 | 0 | 0 | 01 |
+| LBU | 0000011 | 100 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 01 |
+| LHU | 0000011 | 101 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 01 | 0 | 0 | 0 | 01 |
+| SB | 0100011 | 000 | any | 0 | 0000 | 00 | 1 | 001 | 1 | 00 | 0 | 0 | 0 | 00 |
+| SH | 0100011 | 001 | any | 0 | 0000 | 00 | 1 | 001 | 1 | 01 | 0 | 0 | 0 | 00 |
+| SW | 0100011 | 010 | any | 0 | 0000 | 00 | 1 | 001 | 1 | 10 | 0 | 0 | 0 | 00 |
+| ADDI | 0010011 | 000 | any | 1 | 0000 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLLI | 0010011 | 001 | 0000000 | 1 | 0001 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLTI | 0010011 | 010 | any | 1 | 0010 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLTIU | 0010011 | 011 | any | 1 | 0011 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| XORI | 0010011 | 100 | any | 1 | 0100 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SRLI | 0010011 | 101 | 0000000 | 1 | 0101 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SRAI | 0010011 | 101 | 0100000 | 1 | 1101 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| ORI | 0010011 | 110 | any | 1 | 0110 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| ANDI | 0010011 | 111 | any | 1 | 0111 | 00 | 1 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| ADD | 0110011 | 000 | 0000000 | 1 | 0000 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SUB | 0110011 | 000 | 0100000 | 1 | 1000 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLL | 0110011 | 001 | 0000000 | 1 | 0001 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLT | 0110011 | 010 | 0000000 | 1 | 0010 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SLTU | 0110011 | 011 | 0000000 | 1 | 0011 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| XOR | 0110011 | 100 | 0000000 | 1 | 0100 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SRL | 0110011 | 101 | 0000000 | 1 | 0101 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| SRA | 0110011 | 101 | 0100000 | 1 | 1101 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| OR | 0110011 | 110 | 0000000 | 1 | 0110 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+| AND | 0110011 | 111 | 0000000 | 1 | 0111 | 00 | 0 | 000 | 0 | 00 | 0 | 0 | 0 | 00 |
+
+The pairs BEQ/BNE, BLT/BGE, BLTU/BGEU, LB/LBU and LH/LHU are intentionally bit-identical on all eleven outputs; only `funct3` distinguishes them, and that field is consumed directly by external logic (branch polarity for the branch pairs; sign versus zero extension for the load pairs).
+
+**Safe default** — every input combination not matching a row above (unrecognized opcodes, including FENCE `0001111` and SYSTEM `1110011`; non-canonical `funct3`/`funct7` values) produces:
+
+`reg_write='0'`, `alu_op="0000"`, `alu_src_a="00"`, `alu_src_imm='0'`, `imm_sel="000"`, `mem_write='0'`, `mem_width="00"`, `branch='0'`, `jal='0'`, `jalr='0'`, `wb_sel="00"`.
+
+## Edge cases
+
+- **`rd = x0` (halt loop `JAL x0, 0`)**: `rd` is not an input of this unit. The canonical JAL row is emitted with `reg_write='1'`; discarding writes to `x0` is the register file's responsibility.
+- **`funct7` carrying immediate bits**: for LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE, and OP-IMM with `funct3` ∈ {`000`,`010`,`011`,`100`,`110`,`111`}, every `funct7` value — including `0100000` — must produce identical outputs.
+- **`funct3` carrying immediate bits**: for LUI, AUIPC, and JAL, every `funct3` value produces the same row.
+- **Single-bit distinctions**: SUB vs ADD, SRA vs SRL, and SRAI vs SRLI are distinguished solely by `funct7 = "0100000"` versus `"0000000"`.
+- **Non-canonical shift/OP encodings**: `funct7 ∉ {"0000000","0100000"}` on OP with `funct3="000"`, and any `funct7` other than the listed value on SLLI, SRLI, SRAI, SLL, SRL, SRA, produce the safe default (no register write).
+- **Non-canonical `funct3`**: JALR with `funct3 ≠ "000"`, BRANCH with `funct3` ∈ {`010`,`011`}, LOAD with `funct3` ∈ {`011`,`110`,`111`}, and STORE with `funct3` ∉ {`000`,`001`,`010`} produce the safe default.
+- **Load extension is not an output**: `mem_width` encodes only the access size; LBU/LHU differ from LB/LH only in `funct3`, which the load path consumes directly for sign versus zero extension.
+- **Branch polarity is not an output**: BEQ/BNE, BLT/BGE and BLTU/BGEU produce bit-identical vectors on all eleven outputs; the external branch decision logic consumes `funct3` directly, together with the ALU comparison result, to decide taken versus not-taken (see "Branch polarity is external" in `## Behavior`). The numeric ALU result on each branch cycle is fixed by `alu_op` per the branch-cycle table in `## Behavior`: `rs1 − rs2` on BEQ/BNE, `0x00000000`/`0x00000001` on BLT/BGE and BLTU/BGEU — never `rs1 − rs2` on the ordering branches.
+- **Target arithmetic is external**: JALR target LSB clearing (`(rs1 + I) & 0xFFFFFFFE`) and the conditional-branch target addition (`pc + B`) are performed outside this unit; this unit only asserts the strobes and selects the operand sources exactly as the Operations table specifies. The immediate selected by `imm_sel` reaches the ALU only when `alu_src_imm = '1'`, which holds for JAL/JALR and the I/S/U datapath instructions (LUI, AUIPC, LOAD, STORE, OP-IMM) — for JAL the ALU forms `pc + J`, for JALR it forms `rs1 + I`. For conditional branches `alu_src_imm = '0'`: the ALU compares `rs1` against `rs2`, and the B-immediate selected by `imm_sel = "010"` feeds only the external branch-target adder, never the ALU. The taken/not-taken decision likewise lives outside this unit and consumes both the ALU comparison result and `funct3`.
+- **Datapath arithmetic is not defined here**: this unit fixes only which operation the ALU performs on each cycle via `alu_op`; the numeric results of those operations (e.g., the sign-fill extent of SRA/SRAI, or any shift amount) are defined by the ALU's own contract, and CPU-level golden models must compute them there, not from this decode table.
+- **Defined defaults, not don't-cares**: `imm_sel="000"` for OP, `mem_width="00"` for non-memory instructions, and `wb_sel="00"` for stores and branches must hold these exact values.
+
+## Test strategy
+
+All tests are unit-level: they instantiate `control_unit` directly, drive the three inputs, wait a fixed settle time (e.g., 1 ns), and compare **all 11 outputs** bit-exactly against this contract. The enclosing CPU's public ports do not expose these control signals, so these selector assertions are made on this entity's own ports in a unit testbench; CPU-level conformance runs exercise them only indirectly through architectural effects and cannot substitute for these assertions. The branch-cycle comparison values that appear on the CPU's `data_addr` during branch cycles are one such architectural consequence of the `alu_op` codes defined here — CPU-level golden models must predict them exactly as the branch-cycle table in `## Behavior` specifies (`rs1 − rs2` only on BEQ/BNE; `0x00000000`/`0x00000001` on the ordering branches), and that prediction is verified at the CPU level, never by direct observation of this unit's selectors on the CPU's public ports. Exact-value assertions are mandatory so a wrong selection with a coincidentally equal code cannot pass. The mapping is intentionally not injective — (BEQ,BNE), (BLT,BGE), (BLTU,BGEU), (LB,LBU), (LH,LHU) are bit-identical on all 11 outputs — so unit-level assertions on this entity cannot and must not attempt to distinguish the members of those pairs: the distinction is carried by `funct3`, which the external branch decision logic and the load path consume directly, and it is verified at those consumers or through CPU-level architectural effects (taken versus not-taken control flow, sign versus zero extension). Every other pair of distinct canonical rows, and every canonical row against the safe default, differs on at least one asserted output, so exact-value comparison distinguishes all remaining rows.
+
+1. **Canonical decode sweep (37 vectors)**: apply every row of the Operations table and assert all 11 outputs. For the five intentionally identical pairs, both members assert the same vector by design. Pass criterion: zero mismatches.
+2. **Intentional output-identity pairs**: for each pair in {(BEQ,BNE), (BLT,BGE), (BLTU,BGEU), (LB,LBU), (LH,LHU)}, drive both members (differing only in `funct3`) and assert all 11 outputs are bit-identical between them; this pins the identity as required behavior rather than an accident.
+3. **Ignored-field sweeps (one field varied at a time)**: for each class with `any` fields, hold the fixed fields at their canonical values and sweep the ignored field — `funct3` over all 8 values, `funct7` over {`0000000`, `0100000`, `1010101`, `1111111`} — asserting outputs identical to the canonical row. `funct7 = "0100000"` is mandatory in the ADDI sweep: a decoder that wrongly consults `funct7` would emit SUB (`"1000"`) and fail.
+4. **Selector distinguishability (exactly one input factor differs per assertion)**:
+   - `alu_src_a`: three vectors differing only in opcode — `0110111` → `"10"`, `0010111` → `"01"`, `0110011` (funct3 `000`, funct7 `0000000`) → `"00"`; the three codes must be pairwise distinct.
+   - `alu_src_imm`: (`0010011`,`000`,`0000000`) → `'1'` versus (`0110011`,`000`,`0000000`) → `'0'`, with `alu_op="0000"` in both.
+   - `imm_sel`: LUI → `"011"`, JAL → `"100"`, BEQ → `"010"`, SW → `"001"`, LW → `"000"`; five pairwise-distinct exact codes.
+   - `wb_sel`: LW → `"01"`, JAL → `"10"`, JALR → `"10"`, ADDI → `"00"`, SW → `"00"` with `reg_write='0'`.
+   - `mem_width`: SB/SH/SW → `"00"/"01"/"10"`; LB/LH/LW → `"00"/"01"/"10"`; LBU → `"00"`, LHU → `"01"`; ADDI → `"00"`.
+5. **Strobe identity and exclusivity**: over the 37 canonical vectors, assert `branch='1'` exactly on the six branch rows, `jal='1'` exactly on JAL, `jalr='1'` exactly on JALR, all three `'0'` elsewhere, and at most one strobe high in every vector.
+6. **Immediate-routing and branch-comparison classes**: over the 37 canonical vectors, assert `alu_src_imm='1'` exactly on the LUI, AUIPC, JAL, JALR, LOAD, STORE, and OP-IMM rows, and `'0'` on every BRANCH and OP row; on each BRANCH row assert `imm_sel="010"` together with `alu_src_imm='0'` and `alu_src_a="00"` (the B-immediate feeds only the external branch-target adder, never the ALU). Additionally assert the exact `alu_op` per branch pair — `"1000"` on BEQ/BNE, `"0010"` on BLT/BGE, `"0011"` on BLTU/BGEU — because these codes fix the comparison value (`rs1 − rs2` versus `0x00000000`/`0x00000001`) that CPU-level golden models must predict on the `data_addr` bus during branch cycles; a model expecting `rs1 − rs2` on an ordering-branch cycle contradicts this contract. Branch polarity itself is not asserted here because it is not an output of this unit (see item 2).
+7. **Safe-default vectors**: apply (`0000000`,`000`,`0000000`), (`0001111`, any), (`1110011`, any), (`1110111`, any), (`0110011`,`000`,`0000001`), (`0110011`,`001`,`0100000`), (`0010011`,`001`,`0100000`), (`0010011`,`101`,`0000001`), (`1100111`,`001`,`0000000`), (`1100011`,`010`,`0000000`), (`1100011`,`011`,`0000000`), (`0000011`,`011`,`0000000`), (`0100011`,`011`,`0000000`) and assert the exact safe-default vector on all 11 outputs.
+8. **Exhaustive invariant sweep (2^17 = 131072 vectors)**: iterate every `(opcode, funct3, funct7)` combination and assert the Behavior invariants: at most one of `branch`/`jal`/`jalr` is `'1'`; `mem_write='1'` ⇒ canonical store; `branch/jal/jalr='1'` ⇒ their opcodes; `branch='1'` ⇒ `alu_op` ∈ {`"1000"`,`"0010"`,`"0011"`} exactly as paired in the Operations table; `jalr='1'` ⇒ `funct3="000"`; `reg_write='1'` ⇒ write-class opcode; `alu_src_imm='1'` ⇒ immediate-consuming class (LUI, AUIPC, JAL, JALR, LOAD, STORE, OP-IMM); no forbidden codes (`alu_src_a="11"`, `imm_sel > "100"`, `mem_width="11"`, `wb_sel="11"`, unused `alu_op`).
+9. **Combinational order-independence**: apply the canonical vectors in shuffled order, interleaving each with an unrelated vector before re-asserting; hold inputs static across a wait interval and assert no output changes (evidence of no state and no latching).

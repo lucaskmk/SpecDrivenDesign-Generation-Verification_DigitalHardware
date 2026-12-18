@@ -1,0 +1,101 @@
+# Component semantic contract: fp_execute_unit
+
+## Public interface
+```vhdl
+entity fp_execute_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        valid : in std_logic;
+        fs_enabled : in std_logic;
+        frm : in std_logic_vector(2 downto 0);
+        fs1_data : in std_logic_vector(31 downto 0);
+        fs2_data : in std_logic_vector(31 downto 0);
+        fs3_data : in std_logic_vector(31 downto 0);
+        x_rs1_data : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        writes_fp : out std_logic;
+        writes_x : out std_logic;
+        rd_addr : out std_logic_vector(4 downto 0);
+        flags : out std_logic_vector(4 downto 0);
+        flags_valid : out std_logic;
+        illegal : out std_logic
+    );
+end fp_execute_unit;
+```
+
+## Responsibility
+Decode and execute RV32F operations other than FDIV.S and FSQRT.S, producing destination bank/write controls, result, accrued exception flags, and illegal status.
+
+## Timing
+
+`fp_execute_unit` is a stateless combinational component. After inputs change, outputs shall settle to their specified values; the component has no clock, handshake, or multi-cycle latency.
+
+When `valid = '0'`, outputs are neutral regardless of the other inputs.
+
+## Reset
+
+None. The component has no reset input and retains no state.
+
+## Behavior
+
+The component decodes and executes its owned RV32F arithmetic, comparison, conversion, sign-injection, move, and classification instructions, except `FDIV.S` and `FSQRT.S`. It does not execute memory instructions or other non-FP instructions.
+
+For a valid, recognized, legal instruction with `fs_enabled = '1'`:
+
+- `result` is the 32-bit result.
+- An instruction with a register destination asserts exactly one of `writes_fp` and `writes_x`; `rd_addr` is `instr[11:7]`. Instructions without a register destination assert neither write control.
+- `flags` is the newly raised exception mask, not a cumulative CSR value: bit 4 is NV, bit 3 DZ, bit 2 OF, bit 1 UF, and bit 0 NX.
+- `flags_valid` is asserted for a legal instruction that architecturally updates floating-point flags, even when `flags` is zero. It is deasserted for instructions that do not update flags.
+- `illegal` is deasserted.
+
+For a valid, owned FP instruction that is malformed, uses a reserved rounding mode, or executes with `fs_enabled = '0'`, assert `illegal` and suppress all effects: `result = 0`, both write controls low, `rd_addr = 0`, `flags = 0`, and `flags_valid = '0'`.
+
+When `valid = '0'` or an instruction is outside this component’s responsibility, outputs are neutral: `result = 0`, `writes_fp = '0'`, `writes_x = '0'`, `rd_addr = 0`, `flags = 0`, `flags_valid = '0'`, and `illegal = '0'`. Legal `FDIV.S` and `FSQRT.S` encodings are outside this component’s responsibility and produce neutral outputs; their execution and legality are handled outside this component. `FLW` and `FSW` are also outside its responsibility.
+
+A rounding-mode field is valid when `instr[14:12]` is `000` (RNE), `001` (RTZ), `010` (RDN), `011` (RUP), `100` (RMM), or `111` (DYN). For DYN, use `frm`; `frm` values `000` through `100` are valid. A static rounding mode of `101` or `110`, or DYN with `frm` of `101`, `110`, or `111`, makes an owned rounding-mode instruction illegal. Instructions without a rounding-mode field are not rejected based on `frm`.
+
+## Operations
+
+All fields below refer to `instr[31:0]`. Unless stated otherwise, `opcode = 0x53` and the format is single precision (`instr[26:25] = 00`). Register indices are the encoded five-bit fields; `f0` is an ordinary writable floating-point register.
+
+- **Fused multiply-add**, with opcodes `0x43` (FMADD.S), `0x47` (FMSUB.S), `0x4B` (FNMSUB.S), and `0x4F` (FNMADD.S): use `fs1_data`, `fs2_data`, and `fs3_data` as `f[rs1]`, `f[rs2]`, and `f[rs3]`. Compute, respectively, `a×b+c`, `a×b−c`, `−(a×b)+c`, and `−(a×b)−c`, with one final rounding using `instr[14:12]` and, for DYN, `frm`. Write `f[rd]`; flags are valid.
+- **FADD.S**, **FSUB.S**, and **FMUL.S**, with `funct7` respectively `0x00`, `0x04`, and `0x08`: use `fs1_data` and `fs2_data`, perform the named operation, and round using `instr[14:12]` and, for DYN, `frm`. Write `f[rd]`; flags are valid.
+- **FSGNJ.S**, **FSGNJN.S**, and **FSGNJX.S**, with `funct7 = 0x10` and `funct3` respectively `000`, `001`, and `010`: copy the magnitude bits `fs1_data[30:0]` and set the result sign bit to `fs2_data[31]`, its inverse, or `fs1_data[31] XOR fs2_data[31]`, respectively. Write `f[rd]`; flags are not valid.
+- **FMIN.S** and **FMAX.S**, with `funct7 = 0x14` and `funct3` respectively `000` and `001`: return the IEEE 754-2008 `minNum` or `maxNum` result for `fs1_data` and `fs2_data`. Write `f[rd]`; flags are valid.
+- **FEQ.S**, **FLT.S**, and **FLE.S**, with `funct7 = 0x50` and `funct3` respectively `010`, `001`, and `000`: compare `fs1_data` and `fs2_data`, return integer `1` or `0` in `result`, and write `x[rd]`. Flags are valid.
+- **FCVT.W.S** and **FCVT.WU.S**, with `funct7 = 0x60` and `rs2 = 0` and `rs2 = 1` respectively: round `fs1_data` to a signed or unsigned 32-bit integer using `instr[14:12]` and, for DYN, `frm`; write `x[rd]`. Flags are valid.
+- **FCVT.S.W** and **FCVT.S.WU**, with `funct7 = 0x68` and `rs2 = 0` and `rs2 = 1` respectively: convert `x_rs1_data` from signed or unsigned 32-bit integer to binary32, rounding using `instr[14:12]` and, for DYN, `frm`; write `f[rd]`. Flags are valid.
+- **FMV.X.W**, with `funct7 = 0x70`, `rs2 = 0`, and `funct3 = 000`: copy `fs1_data` bit-for-bit to `result` and write `x[rd]`. Flags are not valid.
+- **FCLASS.S**, with `funct7 = 0x70`, `rs2 = 0`, and `funct3 = 001`: classify `fs1_data`, return the one-hot mask in `result`, and write `x[rd]`. Mask bits `[9:0]` correspond, from bit 0 to bit 9, to negative infinity, negative normal, negative subnormal, negative zero, positive zero, positive subnormal, positive normal, positive infinity, signaling NaN, and quiet NaN. Bits `[31:10]` are zero. Flags are not valid.
+- **FMV.W.X**, with `funct7 = 0x78`, `rs2 = 0`, and `funct3 = 000`: copy `x_rs1_data` bit-for-bit to `result` and write `f[rd]`. Flags are not valid.
+
+All other encodings within an owned instruction family are illegal when `valid = '1'` and `fs_enabled = '1'`. This includes unsupported format values, reserved function fields, invalid fixed fields such as required `rs2` values, and invalid rounding modes. Legal `FDIV.S` and `FSQRT.S` encodings remain outside this component’s responsibility as specified above.
+
+## Edge cases
+
+- Arithmetic uses IEEE 754 binary32, including subnormal operands and results, signed zeros, infinities, signaling NaNs, and quiet NaNs. Subnormals must not be flushed to zero.
+- An arithmetic operation that produces a NaN returns the canonical quiet NaN `0x7FC00000`. Sign-injection and move operations preserve the specified input bits and do not canonicalize NaNs. `FCLASS.S` classifies the original bit pattern.
+- **FMA NaN and invalid-operation flags:** a quiet NaN operand alone does not raise NV. A signaling NaN operand raises NV. An invalid operation also raises NV, including `0 × infinity`; this remains true when another operand is a quiet NaN. Thus `0 × infinity + qNaN` raises NV and returns canonical `0x7FC00000`. Other invalid fused operations, such as adding opposite-signed infinities in the exact fused sum, also raise NV. Whenever the FMA result is NaN, return canonical `0x7FC00000`.
+- **FMIN.S and FMAX.S:** if exactly one operand is NaN, return the numeric operand; if both are NaNs, return `0x7FC00000`. Raise NV only if at least one operand is a signaling NaN. For zeros, FMIN returns `−0.0` if either operand is `−0.0`; FMAX returns `+0.0` if either operand is `+0.0`.
+- **Comparisons:** any NaN makes the result `0`. FEQ raises NV only for a signaling NaN. FLT and FLE raise NV for any NaN. `−0.0` and `+0.0` compare equal; neither is less than the other.
+- **FCVT.W.S and FCVT.WU.S:** NaN and out-of-range rounded values raise NV and return the specified saturation endpoint: signed conversion returns `0x7FFFFFFF` for NaN or positive overflow and `0x80000000` for negative overflow; unsigned conversion returns `0xFFFFFFFF` for NaN or positive overflow and `0x00000000` for negative overflow. A conversion that raises NV does not raise NX. Otherwise, NX is raised exactly when the rounded integer differs from the input value. Apply the selected rounding mode before determining whether the rounded integer is representable.
+- **FCVT.S.W and FCVT.S.WU:** raise NX exactly when the integer cannot be represented exactly as binary32. Other exception flags reflect IEEE 754 binary32 operation semantics. Flags are per-operation newly raised flags; cumulative accumulation is performed by the consuming component.
+- FMA operations must round once after the exact fused operation.
+- `f0` is writable. No operation suppresses a floating-point write merely because `rd = 0`.
+- For every legal operation writing a register, `rd_addr` equals `instr[11:7]`, including when that field is zero. For neutral or illegal outcomes, `rd_addr` is zero.
+
+## Test strategy
+
+Use an independent IEEE 754 binary32 reference oracle for arithmetic, rounding, conversions, comparisons, and flags. Compare every public output in each test, including neutral outputs and write controls. Change one semantic factor at a time unless a test explicitly compares alternatives.
+
+1. **Validity, enable, and neutral behavior:** For each owned instruction class, apply a legal encoding with `valid = '0'`; require neutral outputs regardless of operands, `frm`, and `fs_enabled`. Then set `valid = '1'` and toggle only `fs_enabled` from enabled to disabled; require the enabled result and the disabled illegal response with all effects suppressed. Apply representative non-FP opcodes, memory opcodes, and legal delegated `FDIV.S`/`FSQRT.S` encodings with `valid = '1'`; require neutral outputs and no illegal indication.
+2. **Encoding and field decoding:** For each listed operation, use a canonical legal encoding and distinct operands. Check result, destination bank, `rd_addr`, flag validity, flags, and legality. Change only the opcode, format, function field, fixed field, or rounding-mode field to test malformed encodings. Test every legal static rounding mode, each reserved static mode, DYN with each legal `frm`, and DYN with each reserved `frm`.
+3. **Destination routing and source selection:** Set `rd` to distinct values, including `0` and `31`, and require `rd_addr` to match. Check FP and integer destination routing for each operation. Use distinct `fs1_data`, `fs2_data`, `fs3_data`, and `x_rs1_data` values to expose incorrect source selection. For each FMADD-family operation, vary only `rs3` and `fs3_data` while holding other fields and values fixed.
+4. **Sign injection and bit-preserving operations:** Test each FSGNJ selector with different sign and magnitude bits, varying only the relevant sign bit to distinguish copy, inversion, and XOR behavior. For FMV.X.W and FMV.W.X, verify exact bit-for-bit identity for patterns containing zeros and ones in every byte, including NaN patterns and destination `f0`. These operations must report zero flags and `flags_valid = '0'`.
+5. **Arithmetic and rounding:** For FADD, FSUB, FMUL, and each FMA opcode, test exact results, halfway cases that distinguish RNE from RMM, inexact cases that distinguish RTZ/RDN/RUP, cancellation, overflow, underflow, signed zero, subnormal inputs, infinities, quiet NaNs, and signaling NaNs. For FMA, explicitly test a quiet NaN without another invalid condition (no NV), a signaling NaN (NV), `0 × infinity` (NV), and `0 × infinity` with a quiet NaN addend (NV and canonical NaN). Check result bits and all five flags against the oracle. For each rounding test, hold operands and opcode fixed and change only the effective rounding mode.
+6. **Min/max and comparisons:** For FMIN and FMAX, test ordered values, equal values, both zero signs, one NaN and one number, two NaNs, and signaling NaNs; check result bits and flags. For FEQ, FLT, and FLE, test less-than, greater-than, equality, both zero signs, quiet NaNs, and signaling NaNs. Require integer destination routing and exact `0`/`1` results.
+7. **Classification:** Test one value from each of the ten classes, including both zero signs, both subnormal signs, both normal signs, both infinities, and both NaN kinds. Require exactly the corresponding one-hot bit, zero in all other result bits, integer destination routing, and no valid flags.
+8. **Float-to-integer conversions:** For signed and unsigned variants, test positive and negative values, exact integers, fractions, halfway values, values adjacent to each representable endpoint, infinities, quiet NaNs, and signaling NaNs. Vary only the conversion selector, rounding mode, or operand at a time. Check saturation, result bits, and NV/NX behavior against the oracle.
+9. **Integer-to-float conversions:** For signed and unsigned variants, test `x_rs1_data` patterns that distinguish signed from unsigned interpretation, exact and inexact values, values near binary32 precision boundaries, zero, and the most-negative signed value. Vary only the conversion selector or effective rounding mode at a time; check result bits and flags against the oracle.
+10. **Flags and flag validity:** For every flag-producing operation class, include a case with no raised flags and cases raising each applicable flag. Require `flags_valid = '1'` even when `flags = 0`. For sign injection, moves, and classification, require `flags_valid = '0'` and `flags = 0`. For illegal and neutral cases, require `flags_valid = '0'` and `flags = 0`.
+11. **Malformed encodings:** For every owned opcode family, test reserved format, function, fixed-field, and rounding-mode encodings one field at a time. With `valid = '1'` and FP enabled, require `illegal = '1'` and all other outputs suppressed. Repeat representative malformed encodings with `valid = '0'` and require neutral outputs.

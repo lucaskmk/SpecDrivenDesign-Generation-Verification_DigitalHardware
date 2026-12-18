@@ -1,0 +1,196 @@
+# Component semantic contract: imm_gen
+
+## Public interface
+```vhdl
+entity imm_gen is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm_sel : in std_logic_vector(2 downto 0);
+        imm : out std_logic_vector(31 downto 0)
+    );
+end imm_gen;
+```
+
+## Responsibility
+Pure combinational immediate extraction for RV32I. From instr[31:0] and imm_sel it produces the 32-bit immediate: I = sext(instr[31:20]); S = sext(instr[31:25] & instr[11:7]); B = sext(instr[31] & instr[7] & instr[30:25] & instr[11:8] & '0'); U = instr[31:12] & x"000" (no sign extension); J = sext(instr[31] & instr[19:12] & instr[20] & instr[30:21] & '0'). Sign extension is done with resize(signed(...), 32).
+
+## Timing
+
+- Purely combinational. There is no clock port, no enable, no handshake, and no internal state.
+- `imm` is a total function of the *current* values of `instr` and `imm_sel` only. It carries no history: re-applying an earlier input pair must reproduce the earlier output exactly.
+- Latency is zero clock cycles. After any change on `instr` or `imm_sel`, `imm` must be stable and correct once signal propagation settles (delta cycles). Observers must sample after settlement (e.g. cocotb `await Timer(1, "ns")` or `await ReadOnly()`), never in the same delta as the drive.
+- No output is ever held, latched, or tri-stated: for binary inputs, every bit of `imm` is `'0'` or `'1'`; `'X'`, `'Z'`, `'U'` on `imm` is a contract violation.
+- The component never waits for an edge and never requires a stimulus sequence to become valid.
+
+## Reset
+
+`none`. There is no reset port and no reset-dependent behavior. Output validity does not depend on any prior reset, initialization, or elapsed simulation time. Behavior while the surrounding system is in reset is defined solely by the input values present at that moment.
+
+## Behavior
+
+Interface:
+
+| Port | Dir | Width | Semantics |
+|---|---|---|---|
+| `instr` | in | 32 | Full 32-bit instruction word, bit indices exactly as in the RV32I word (`instr(31)` is the sign source for I/S/B/J). |
+| `imm_sel` | in | 3 | Format selector. Sole control input; chooses which immediate layout is extracted. |
+| `imm` | out | 32 | Extracted immediate, always a full 32-bit value. |
+
+Rules:
+
+1. **Selection is exclusive.** `imm_sel` alone determines the layout. `instr(6 downto 0)` (opcode), `funct3`, `funct7`, and register fields are *not* decoded and never influence the choice. The component performs no legality check: any bit pattern on `instr` yields the positional extraction defined below, even for encodings that are not a legal RV32I instruction of that format.
+2. **Positional extraction.** Bits are taken from the original instruction word indices listed in `## Operations`. Field-relative indices (e.g. a 7-bit `funct7` slice) are never reinterpreted as whole-word indices.
+3. **Sign extension.** For I, S, B, J the assembled immediate is sign-extended to 32 bits from its own most significant defined bit (bit 11 for I and S, bit 12 for B, bit 20 for J), which is always `instr(31)`. Extension is performed with `resize(signed(...), 32)`; the sign bit is never manually replicated in a concatenation.
+4. **No extension for U.** U places `instr(31 downto 12)` in `imm(31 downto 12)` and forces `imm(11 downto 0)` to zero. `instr(31)` is data, not a sign, for U.
+5. **Forced zeros.** `imm(0)` is `'0'` for B and J regardless of any instruction bit. `imm(11 downto 0)` is zero for U regardless of `instr(11 downto 0)`.
+6. **Reserved selectors.** Codes `"101"`, `"110"`, `"111"` produce `imm = x"00000000"` for every `instr`. This is deterministic, not "don't care".
+7. **Independence.** Instruction bits not listed as sources for the active selector must have zero effect on `imm`.
+8. **Numeric ranges** (as signed 32-bit interpretations): I and S ∈ [−2048, 2047]; B ∈ [−4096, 4094], always even; J ∈ [−1048576, 1048574], always even; U ∈ {0, 4096, 8192, …, 4294963200}, always a multiple of 4096 and covering the full unsigned 32-bit span.
+9. **Metavalues.** The contract is defined only for inputs whose bits are all `'0'`/`'1'`. Behavior with `'X'`/`'Z'`/`'U'`/`'-'` on any input bit is unspecified and is not tested.
+
+## Operations
+
+Selector encoding (normative; dependents must use exactly these codes):
+
+| `imm_sel` | Format | Used by |
+|---|---|---|
+| `"000"` | I | OP-IMM, loads, JALR |
+| `"001"` | S | SB, SH, SW |
+| `"010"` | B | BEQ, BNE, BLT, BGE, BLTU, BGEU |
+| `"011"` | U | LUI, AUIPC |
+| `"100"` | J | JAL |
+| `"101"`, `"110"`, `"111"` | reserved | output `x"00000000"` |
+
+Exact bit mapping (`instr[y]` = whole-word bit index):
+
+**I — `imm_sel = "000"`**
+
+| `imm` bits | Source |
+|---|---|
+| `imm[11:0]` | `instr[31:20]` |
+| `imm[31:12]` | sign extension of `instr[31]` |
+
+**S — `imm_sel = "001"`**
+
+| `imm` bits | Source |
+|---|---|
+| `imm[4:0]` | `instr[11:7]` |
+| `imm[11:5]` | `instr[31:25]` |
+| `imm[31:12]` | sign extension of `instr[31]` |
+
+**B — `imm_sel = "010"`**
+
+| `imm` bits | Source |
+|---|---|
+| `imm[0]` | constant `0` |
+| `imm[4:1]` | `instr[11:8]` |
+| `imm[10:5]` | `instr[30:25]` |
+| `imm[11]` | `instr[7]` |
+| `imm[12]` | `instr[31]` |
+| `imm[31:13]` | sign extension of `instr[31]` |
+
+**U — `imm_sel = "011"`**
+
+| `imm` bits | Source |
+|---|---|
+| `imm[11:0]` | constant `0` |
+| `imm[31:12]` | `instr[31:12]` (no sign extension) |
+
+**J — `imm_sel = "100"`**
+
+| `imm` bits | Source |
+|---|---|
+| `imm[0]` | constant `0` |
+| `imm[10:1]` | `instr[30:21]` |
+| `imm[11]` | `instr[20]` |
+| `imm[19:12]` | `instr[19:12]` |
+| `imm[20]` | `instr[31]` |
+| `imm[31:21]` | sign extension of `instr[31]` |
+
+Single-bit source→destination index map (used by the walking-bit evidence plan), for `k ≠ 31`:
+
+| Selector | `instr[k]` → `imm` bit | Unmapped `k` (output unaffected) |
+|---|---|---|
+| I | `k ∈ 20..30` → `k−20` | `0..19` |
+| S | `k ∈ 25..30` → `k−20`; `k ∈ 7..11` → `k−7` | `0..6`, `12..24` |
+| B | `k = 7` → `11`; `k ∈ 8..11` → `k−7`; `k ∈ 25..30` → `k−20` | `0..6`, `12..24` |
+| U | `k ∈ 12..31` → `k` | `0..11` |
+| J | `k ∈ 21..30` → `k−20`; `k = 20` → `11`; `k ∈ 12..19` → `k` | `0..11` |
+
+For `k = 31` the output is the sign mask: I → `x"FFFFF800"`, S → `x"FFFFF800"`, B → `x"FFFFF000"`, J → `x"FFF00000"`, U → `x"80000000"`.
+
+## Edge cases
+
+- **All-zero instruction** (`x"00000000"`): every selector, including reserved ones, yields `x"00000000"`.
+- **All-ones instruction** (`x"FFFFFFFF"`): I → `x"FFFFFFFF"`, S → `x"FFFFFFFF"`, B → `x"FFFFFFFE"`, J → `x"FFFFFFFE"`, U → `x"FFFFF000"`, reserved → `x"00000000"`.
+- **Sign boundaries.** I/S: field `0x7FF` → `x"000007FF"` (+2047); field `0x800` → `x"FFFFF800"` (−2048); field `0xFFF` → `x"FFFFFFFF"` (−1). B: `x"00000FFE"` (+4094) and `x"FFFFF000"` (−4096). J: `x"000FFFFE"` (+1048574) and `x"FFF00000"` (−1048576).
+- **Sign bit isolation.** Flipping only `instr(31)` must change *all* extension bits above the format's MSB and nothing else; for U it must change only `imm(31)`.
+- **U must not sign-extend.** `instr = x"80000000"`, `imm_sel = "011"` → `x"80000000"`, never `x"FFFFF000"`.
+- **Forced zero bit 0.** For B and J, `imm(0) = '0'` even when `instr(7)`, `instr(20)`, `instr(11 downto 8)` and `instr(30 downto 21)` are all ones. `instr(7)` routes to `imm(11)` for B; `instr(20)` routes to `imm(11)` for J; neither is bit 0.
+- **B ≠ S.** B and S agree on `instr[30:25]` and `instr[11:8]`; they differ only in the routing of `instr(7)` (B: `imm(11)`; S: `imm(0)`) and in the extension width (B extends from bit 12, S from bit 11). Any test corpus that never sets `instr(7) = 1` or never sets `instr(31) = 1` cannot distinguish them and is non-conforming.
+- **J ≠ U.** They share `instr[19:12]`; they differ at `instr(20)` (J: `imm(11)`; U: `imm(20)`), at `instr[30:21]` (J: `imm(10:1)`; U: `imm(30:21)`), and at `instr(31)` (sign vs data).
+- **Field overlap is irrelevant.** Bits that are `rd`/`funct3`/`rs2` in some other format are still immediate bits when the active selector says so; e.g. for B, `instr(11 downto 8)` and `instr(7)` are consumed even though they are `rd`/`imm` in S.
+- **Opcode independence.** Two instructions differing only in `instr(6 downto 0)` must produce identical `imm` for every selector.
+- **Reserved codes are not aliases.** `"101"`, `"110"`, `"111"` must output zero even for `instr = x"FFFFFFFF"` or any discriminating vector; they must not fall through to I, S, B, U, or J.
+
+## Test strategy
+
+All experiments are cocotb tests against `imm_gen` alone. Each drive is followed by settlement (`await Timer(1, "ns")`) and then a full 32-bit equality check on `imm` (`assert dut.imm.value == expected`), with the failing message reporting `instr`, `imm_sel`, expected and observed hex. A shared reference model implements the `## Operations` bit tables using integer mask/shift/sign-extend arithmetic; it is written from the tables, not from any implementation.
+
+**E1 — Selector routing with a discriminating word (control classes: I, S, B, U, J, reserved).**
+Hold `instr` fixed and sweep `imm_sel` over all eight codes, one code changed per step. Use `instr = x"ABCD1234"`; required outputs:
+
+| `imm_sel` | `imm` |
+|---|---|
+| `000` | `xFFFFFABC` |
+| `001` | `xFFFFFAA4` |
+| `010` | `xFFFFF2A4` |
+| `011` | `xABCD1000` |
+| `100` | `xFFFD12BC` |
+| `101`/`110`/`111` | `x00000000` |
+
+Repeat with `instr = x"2BCD12B4"` (sign bit clear, `instr(7) = 1`); required outputs: `000`→`x000002BC`, `001`→`x000002A5`, `010`→`x00000AA4`, `011`→`x2BCD1000`, `100`→`x000D12BC`, reserved→`x00000000`.
+Distinguishability requirement: before asserting, the test itself checks that the five non-reserved expected values are pairwise distinct and that none equals zero; a corpus violating this is rejected. These two words are chosen because they set `instr(7)`, `instr(20)`, `instr(31)` to opposite values across the pair, so no cross-format misrouting (B↔S, J↔U, I↔S) can pass.
+
+**E2 — Walking-one source-bit map (control classes: each selector; factor varied: single instruction bit).**
+For each selector in {I, S, B, U, J} and each `k` in `0..31`, drive `instr = 1 << k` with all other bits zero. Expected `imm` is exactly the single destination bit from the index map, or the sign mask for `k = 31`, or `x00000000` for unmapped `k`. This is 160 vectors; each differs from the previous by exactly one instruction bit. Pass criterion: exact 32-bit match, so a shifted, swapped, or dropped bit (notably B `instr(7)`→`imm(11)`, J `instr(20)`→`imm(11)`, J `instr[30:21]`→`imm[10:1]`) fails on a named vector.
+
+**E3 — Walking-zero / independence (factor varied: one non-source bit).**
+Baseline `instr = x"FFFFFFFF"`. For each selector, for every `k` listed as unmapped in the index table, clear only bit `k` and require `imm` to equal the all-ones baseline result for that selector (I/S `xFFFFFFFF`, B/J `xFFFFFFFE`, U `xFFFFF000`). Additionally, for each selector, sweep `instr(6 downto 0)` over `0x00, 0x01, 0x3F, 0x7F` with the upper 25 bits held at a fixed non-trivial pattern and require `imm` unchanged. This proves opcode/unused-field independence.
+
+**E4 — Sign-extension boundaries (factor varied: sign bit only, then field magnitude).**
+For each of I, S, B, J: construct a pair of instructions identical except in `instr(31)`, with all other mapped field bits set to a fixed non-zero, non-all-ones pattern; require the two outputs to differ exactly in the extension region above the format MSB (bit 12 for I/S, bit 13 for B, bit 21 for J) plus the MSB itself, and to agree elsewhere. Then drive the directed extremes:
+
+| Selector | `instr` | `imm` |
+|---|---|---|
+| I | `x"7FF00000"` | `x000007FF` |
+| I | `x"80000000"` | `xFFFFF800` |
+| I | `xFFF00000"` | `xFFFFFFFF` |
+| S | `x"7E000F80"` | `x000007FF` |
+| S | `x"80000000"` | `xFFFFF800` |
+| B | `x"7E000F80"` | `x00000FFE` |
+| B | `x"80000000"` | `xFFFFF000` |
+| J | `x"7FFFF000"` | `x000FFFFE` |
+| J | `x"80000000"` | `xFFF00000` |
+| U | `x"80000000"` | `x80000000` |
+| U | `x"00000FFF"` | `x00000000` |
+| U | `x"DEADBFFF"` | `xDEADB000` |
+
+The U rows are the explicit anti-sign-extension evidence: `x80000000` must not become `xFFFFF000`, and `x00000FFF` must not leak `instr(11 downto 0)`.
+
+**E5 — Forced-zero and packing checks (factor varied: bit-0 source candidates).**
+For B and J, hold all mapped fields at all-ones and toggle, one at a time, `instr(7)`, `instr(20)`, `instr(8)`, `instr(21)`, `instr(11 downto 8)` LSB; require `imm(0)` to remain `'0'` in every case while the correct destination bit changes. For U, hold `instr(31 downto 12)` at `x"ABCDE"` and sweep `instr(11 downto 0)` over `0x000, 0x001, 0x800, 0xFFF`; require `imm = xABCDE000` in all four cases.
+
+**E6 — Reserved-code containment (control classes: `101`, `110`, `111`).**
+For each reserved code, drive `instr ∈ {x00000000, xFFFFFFFF, xABCD1234, x2BCD12B4, x80000000, x7FFFF000}` and require `imm = x00000000`. Because these words produce five distinct non-zero values under E1, any fall-through to a valid format is detected.
+
+**E7 — Randomized differential (factors varied independently).**
+Run 2000 iterations. Each iteration draws a uniformly random 32-bit `instr` and a random `imm_sel` from all eight codes; compare against the reference model. Then run two constrained batches of 500 each with `instr(31)` forced to `0` and to `1`, and a batch of 500 with `instr(7) = 1` and `instr(20) = 1`, so the B/S and J/U discriminating conditions are exercised with random magnitudes. Seed the generator with a fixed, logged value so failures are reproducible.
+
+**E8 — Statelessness and repeatability (factor varied: input history).**
+Apply the sequence: `x00000000`/`000`, `xABCD1234`/`010`, `xFFFFFFFF`/`100`, `x2BCD12B4`/`011`, then re-apply the first three pairs in the same order, then in reverse order. Every observation must equal the value recorded for that pair in E1/E4 regardless of position in the sequence. Also drive the same pair twice consecutively and require identical output. This is the evidence that no latch or history dependence exists.
+
+**E9 — Output drive quality.**
+In every experiment above, additionally assert that `imm` resolves to a fully binary 32-bit value (no `X`/`Z`/`U` bits) after settlement, for all eight selector codes.
+
+Coverage closure is declared only when E1–E9 all pass, every selector code has been exercised with both `instr(31)` values, and every source bit listed in the index map has been toggled in isolation (E2) and in a non-trivial multi-bit context (E1, E7).

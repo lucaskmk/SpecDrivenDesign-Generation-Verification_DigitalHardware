@@ -1,0 +1,101 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit ALU selected by a 4-bit op code: ADD, SUB, AND, OR, XOR, SLL, SRL, SRA (shift amount from b(4 downto 0)), SLT and SLTU producing 0/1; also reused for branch comparison, effective-address and JALR target addition.
+
+## Timing
+
+- The entity is purely combinational. It has no clock port and no sequential behavior.
+- `result` is a pure function of the current values of `a`, `b`, and `op`, produced after propagation delay only. There is no latency, no buffering, and no dependence on any prior input value.
+- Whenever any input changes, `result` may change only in response to that change; when all inputs are stable, `result` is stable. No clock edge is required for `result` to become valid.
+- Observers must sample `result` only after allowing the combinational path to settle following the last input change.
+
+## Reset
+
+None. The entity has no reset port, holds no state, and requires no initialization. The same input triple (`a`, `b`, `op`) always produces the same `result`, regardless of what was applied before.
+
+## Behavior
+
+- Inputs `a` and `b` are 32-bit operands; `op` is a 4-bit operation selector. The output `result` is 32 bits wide.
+- `result` is determined solely by (`op`, `a`, `b`) per the encoding in Operations. All arithmetic is performed modulo 2³² with no overflow, carry, or zero flags; `result` is the only output.
+- For the shift operations, the shift amount is `b(4 downto 0)` interpreted as an unsigned value in 0..31. Bits `b(31 downto 5)` are ignored for shifts and never affect `result`.
+- For `SLT` and `SLTU`, `result` is the 32-bit constant `0x00000001` when the comparison is true and `0x00000000` when false; no other value is produced.
+- The CPU reuses this entity for effective-address computation, JALR target addition, and branch comparison, using only the encodings defined below. These reuses add no semantics to this entity: in particular, ADD is always the unmodified sum modulo 2³², and any instruction-level adjustment of a sum (such as clearing bit 0 of a JALR target) happens outside this entity.
+- Only `'0'` and `'1'` input values are within this contract; behavior under `'X'`, `'U'`, `'Z'`, `'-'`, or `'H'`/`'L'` inputs is undefined.
+
+## Operations
+
+`op` selects exactly one transformation of (`a`, `b`):
+
+| `op` | Operation | `result` |
+|---|---|---|
+| `0000` | ADD | `(a + b) mod 2³²` |
+| `0001` | SUB | `(a − b) mod 2³²` |
+| `0010` | AND | bitwise `a AND b` |
+| `0011` | OR | bitwise `a OR b` |
+| `0100` | XOR | bitwise `a XOR b` |
+| `0101` | SLL | `a` shifted left by `b(4 downto 0)`; vacated bits filled with `'0'` |
+| `0110` | SRL | `a` shifted right logically by `b(4 downto 0)`; vacated bits filled with `'0'` |
+| `0111` | SRA | `a` shifted right arithmetically by `b(4 downto 0)`; vacated bits filled with `a(31)` |
+| `1000` | SLT | `0x00000001` if signed(`a`) < signed(`b`), else `0x00000000` |
+| `1001` | SLTU | `0x00000001` if unsigned(`a`) < unsigned(`b`), else `0x00000000` |
+| `1010`–`1111` | reserved | `0x00000000` for all `a`, `b` |
+
+Signed comparisons interpret `a` and `b` as two's-complement values; unsigned comparisons interpret them as natural values in 0..2³²−1.
+
+## Edge cases
+
+- Shift by 0 (`b(4 downto 0) = 0`): SLL, SRL, and SRA all return `a` unchanged.
+- Shift by 31: SLL keeps only `a(0)` (at bit 31); SRL keeps only `a(31)` (at bit 0), yielding `0x00000001` when `a(31) = '1'` and `0x00000000` otherwise; SRA sets every one of the 32 result bits to `a(31)`, yielding `0xFFFFFFFF` when `a(31) = '1'` and `0x00000000` when `a(31) = '0'`. In particular, SRA by 31 never produces `0x00000001`: with `a(31) = '0'`, bits 31:1 fill with `'0'` and `result(0) = a(31) = '0'`, so the result is `0x00000000`; the value `0x00000001` at amount 31 belongs exclusively to SRL with `a(31) = '1'`.
+- Upper bits of `b` are ignored for shifts: e.g., `b = 0x00000004` and `b = 0xFFFFFFE4` both specify a shift by 4 and must yield identical `result` for the same `a` and shift `op`.
+- ADD wraps: `0xFFFFFFFF + 0x00000001 = 0x00000000`; `0x7FFFFFFF + 0x00000001 = 0x80000000` with no overflow indication.
+- SUB borrows: `0x00000000 − 0x00000001 = 0xFFFFFFFF`; `0x80000000 − 0x00000001 = 0x7FFFFFFF`.
+- SLT and SLTU diverge exactly when the sign bits of `a` and `b` differ: (`0xFFFFFFFF`, `0x00000000`) gives SLT = 1, SLTU = 0; (`0x00000000`, `0xFFFFFFFF`) gives SLT = 0, SLTU = 1.
+- Equal operands give SLT = SLTU = `0x00000000`.
+- Reserved codes `1010`–`1111` return `0x00000000` for every operand pair, including all-ones operands (operands are never passed through).
+
+## Test strategy
+
+All tests run under GHDL + cocotb against this entity alone, drive only `'0'`/`'1'` values, assign inputs, allow the combinational output to settle (e.g., `await Timer(1, "ns")`), then compare `result` for full 32-bit equality. Each test varies exactly one semantic factor at a time.
+
+1. **Selector distinction (control class: `op`; causal relation: `result = f(op)` with operands fixed).** Hold `a = 0xF0F0F00F`, `b = 0x00000033` and sweep all 16 `op` codes. Expected: ADD `0xF0F0F042`, SUB `0xF0F0EFDC`, AND `0x00000003`, OR `0xF0F0F03F`, XOR `0xF0F0F03C`, SLL `0x80780000`, SRL `0x00001E1E`, SRA `0xFFFFFE1E`, SLT `0x00000001`, SLTU `0x00000000`, and `0x00000000` for `1010`–`1111`. These ten defined outputs are pairwise distinct, so a wrong selection cannot pass: the operand bits overlap (making ADD ≠ OR and SUB ≠ XOR), `a` is negative (making SRL ≠ SRA and SLT ≠ SLTU), and the shift amount is 19 (nonzero, so no shift equals pass-through of `a`).
+
+2. **ADD/SUB wraparound (factor varied: operands; `op` fixed).** ADD: (`0x00000000`,`0x00000000`)→`0x00000000`; (`0x00000001`,`0xFFFFFFFF`)→`0x00000000`; (`0x7FFFFFFF`,`0x00000001`)→`0x80000000`; (`0x00001000`,`0xFFFFFFE4`)→`0x00000FE4` (address-plus-negative-offset shape, evidencing the effective-address/JALR reuse). SUB: (`0x00000000`,`0x00000001`)→`0xFFFFFFFF`; (`0x00000005`,`0x00000003`)→`0x00000002`; (`0x80000000`,`0x00000001`)→`0x7FFFFFFF`.
+
+3. **Bitwise operations (factor varied: `op` over AND/OR/XOR; operands fixed).** With `a = 0xFF00FF00`, `b = 0x0F0F0F0F`: AND→`0x0F000F00`, OR→`0xFF0FFF0F`, XOR→`0xF00FF00F`. The three outputs are pairwise distinct, so confusion between the bitwise operations cannot pass.
+
+4. **Shift amount sweep (factor varied: `b(4 downto 0)`; `a` and `op` fixed).** With `a = 0x80000001` (sign bit set, LSB set — distinguishes left from both right shifts), drive `b ∈ {0x00000000, 0x00000001, 0x00000004, 0x0000001F}`:
+   - SLL: `0x80000001`, `0x00000002`, `0x00000010`, `0x80000000`
+   - SRL: `0x80000001`, `0x40000000`, `0x08000000`, `0x00000001`
+   - SRA: `0x80000001`, `0xC0000000`, `0xF8000000`, `0xFFFFFFFF`
+
+   The zero-amount vector proves the identity boundary; the amount-31 vector proves the extreme boundary for a negative operand; SRL vs SRA differ at every nonzero amount because `a(31) = '1'`.
+
+   Repeat the identical sweep with `a = 0x40000001` (sign bit clear, LSB set):
+   - SLL: `0x40000001`, `0x80000002`, `0x00000010`, `0x80000000`
+   - SRL: `0x40000001`, `0x20000000`, `0x04000000`, `0x00000000`
+   - SRA: `0x40000001`, `0x20000000`, `0x04000000`, `0x00000000`
+
+   This second sweep pins the non-negative branch of the extreme boundary: SRA by 31 with `a(31) = '0'` must be exactly `0x00000000` (all result bits equal `a(31)`), never `0x00000001`; SRL and SRA agree at every amount because the sign bit is `'0'`.
+
+5. **Upper-bit ignorance of `b` (factor varied: `b(31 downto 5)` only).** For each shift `op` with `a = 0x00000001`, compare `b = 0x00000004` against `b = 0xFFFFFFE4` (same `b(4 downto 0) = 4`): both must produce the identical `result` (`0x00000010` for SLL; the corresponding SRL/SRA values). A design consulting `b(31 downto 5)` fails this test.
+
+6. **SLT vs SLTU (factor varied: `op` only, operands identical).** Drive (`0xFFFFFFFF`,`0x00000000`), (`0x00000000`,`0xFFFFFFFF`), (`0x80000000`,`0x7FFFFFFF`), and (`0x00000005`,`0x00000005`) under both `1000` and `1001`. Expected SLT/SLTU pairs: 1/0, 0/1, 1/0, 0/0. Sign-differing operands make a signed/unsigned mix-up observable; the equal-operand vector proves both outputs are exactly 0, and true cases prove the output is exactly 1, never another nonzero value.
+
+7. **Reserved codes (factor varied: `op` over `1010`–`1111`).** For each reserved code, drive (`0x00000000`,`0x00000000`) and (`0xFFFFFFFF`,`0xFFFFFFFF`); `result` must be `0x00000000` in all 12 cases, proving operands are not passed through and no defined operation is aliased.
+
+8. **Extreme-operand sweep (factor varied: `op`; operands at boundaries).** For every code, drive (`0x00000000`,`0x00000000`) and (`0xFFFFFFFF`,`0xFFFFFFFF`) and check: ADD `0x00000000`/`0xFFFFFFFE`; SUB `0x00000000`/`0x00000000`; AND `0x00000000`/`0xFFFFFFFF`; OR `0x00000000`/`0xFFFFFFFF`; XOR `0x00000000`/`0x00000000`; SLL `0x00000000`/`0x80000000`; SRL `0x00000000`/`0x00000001`; SRA `0x00000000`/`0xFFFFFFFF`; SLT and SLTU `0x00000000`/`0x00000000`; reserved `0x00000000`/`0x00000000`.
+
+9. **Combinational timing and statelessness (factor varied: input history only).** Without any clock, change `b` while holding `op` and `a` fixed and verify `result` tracks each change after settling (no latched or stale output). Then apply vector set A, then a different set B, then re-apply A, and verify the A outputs are bit-identical both times, proving the output depends only on current inputs.

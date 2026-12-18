@@ -1,0 +1,80 @@
+# Component semantic contract: memory_access
+
+## Public interface
+```vhdl
+entity memory_access is
+    port(
+        is_store : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        effective_addr : in std_logic_vector(31 downto 0);
+        store_data : in std_logic_vector(31 downto 0);
+        read_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end memory_access;
+```
+
+## Responsibility
+Adapt the effective byte address and memory read word to the external little-endian data bus; select and extend load data, drive access width, and format store controls and data.
+
+## Timing
+
+`memory_access` is combinational and has no clock. Each output reflects the current inputs after combinational propagation delay. It retains no state.
+
+## Reset
+
+None. The component has no reset input and requires no reset sequence.
+
+## Behavior
+
+- `data_addr` equals `effective_addr` exactly, including its low address bits; the component does not align or mask the address.
+- `data_write` is asserted only for a recognized store encoding with `is_store = '1'`; otherwise it is deasserted.
+- `data_width` encodes the access size: `"00"` for byte, `"01"` for halfword, and `"10"` for word. For an invalid mode/selector combination, it is `"10"`.
+- `data_write_data` equals `store_data` exactly. The external memory uses the low 8, 16, or 32 bits according to `data_width`; the component does not shift the store data according to the address offset.
+- For a recognized load, `load_data` is the selected value from `read_data`, extended as specified in **Operations**. For stores and invalid load selectors, `load_data` is all zeroes.
+- `read_data` represents the little-endian word at the aligned base address corresponding to `effective_addr`. Byte offset `00`, `01`, `10`, or `11` selects bits `7:0`, `15:8`, `23:16`, or `31:24`, respectively. Halfword selection uses address bit 1: bit 1 equal to `0` selects bits `15:0`; bit 1 equal to `1` selects bits `31:16`.
+
+## Operations
+
+`funct3` is interpreted together with `is_store`. The following are the recognized encodings:
+
+| `is_store` | `funct3` | Operation | `data_width` | `load_data` |
+|---|---|---|---|---|
+| `0` | `000` | LB | `00` | Select byte by `effective_addr[1:0]`; sign-extend from 8 bits |
+| `0` | `001` | LH | `01` | Select halfword by `effective_addr[1]`; sign-extend from 16 bits |
+| `0` | `010` | LW | `10` | Pass `read_data` through unchanged |
+| `0` | `100` | LBU | `00` | Select byte by `effective_addr[1:0]`; zero-extend from 8 bits |
+| `0` | `101` | LHU | `01` | Select halfword by `effective_addr[1]`; zero-extend from 16 bits |
+| `1` | `000` | SB | `00` | All zeroes |
+| `1` | `001` | SH | `01` | All zeroes |
+| `1` | `010` | SW | `10` | All zeroes |
+
+For recognized stores, `data_write` is `'1'`. For recognized loads, `data_write` is `'0'`.
+
+## Edge cases
+
+- `funct3` values `011`, `110`, and `111` are invalid in either mode. Load mode with `funct3` `100` or `101` is valid; store mode with either encoding is invalid. For every invalid mode/selector combination: `data_write` is `'0'`, `data_width` is `"10"`, and `load_data` is all zeroes.
+- If `is_store` is neither `'0'` nor `'1'`, treat the mode as invalid: `data_write` is `'0'`, `data_width` is `"10"`, and `load_data` is all zeroes.
+- For halfword loads at offsets `01` and `11`, selection is determined by address bit 1, as for offsets `00` and `10`, respectively. No cross-word assembly or alignment exception is performed.
+- Word loads pass through the full `read_data` word regardless of the low address bits. No alignment exception is performed.
+- The component does not shift or mask store data. Only the low bits selected by `data_width` are meaningful to the external memory.
+
+## Test strategy
+
+Use combinational tests: change an input, allow propagation, then check outputs without a clock or reset. Unless a test says otherwise, hold all inputs constant except the semantic factor being tested. Use distinguishable values so an incorrect selection cannot accidentally match the expected result.
+
+- **Address routing:** Hold all inputs except `effective_addr` fixed. Test addresses with distinct upper bits and each low-bit pattern (`00`, `01`, `10`, `11`). Require `data_addr` to equal each full input address exactly, including its low bits.
+- **Store-data routing:** Hold all inputs except `store_data` fixed. For each recognized store size, use a value with distinct bytes, such as `0xE5A17C3B`; require `data_write_data` to equal it unchanged. Change only `store_data` and require only that output to track the change.
+- **Store decode and width:** With `is_store = '1'`, test `funct3` `000`, `001`, and `010` separately. Require `data_write = '1'` and widths `"00"`, `"01"`, and `"10"`, respectively. For each encoding, vary only `funct3` and check the corresponding width and write-enable result.
+- **Load decode and width:** With `is_store = '0'`, test `funct3` `000`, `001`, `010`, `100`, and `101` separately. Require `data_write = '0'` and widths `"00"`, `"01"`, `"10"`, `"00"`, and `"01"`, respectively. Vary only `funct3` between cases.
+- **Byte selection:** For each of LB and LBU, hold `read_data` at `0xD4C3B2A1` and vary only `effective_addr[1:0]` through `00`, `01`, `10`, and `11`. Require selection of `A1`, `B2`, `C3`, and `D4`, respectively. Repeat with a word whose four bytes are all different and whose selected bytes include both values below `0x80` and values at or above `0x80`.
+- **Byte extension:** For LB, select a byte below `0x80` and then a byte at or above `0x80`; require zero extension for the former and sign extension for the latter. Repeat the same selected bytes for LBU and require zero extension in both cases. Keep selector and offset fixed while changing only the selected source byte.
+- **Halfword selection:** For each of LH and LHU, hold `read_data` at `0xD4C3B2A1`. Test offsets `00` and `01` and require `0xB2A1`; test offsets `10` and `11` and require `0xD4C3`. Change only the address offset between cases.
+- **Halfword extension:** For LH, select a halfword below `0x8000` and then one at or above `0x8000`; require zero extension for the former and sign extension for the latter. Repeat for LHU and require zero extension in both cases. Keep selector and halfword selection fixed while changing only the selected source halfword.
+- **Word load:** With `funct3 = 010` and `is_store = '0'`, use a non-symmetric word such as `0xD4C3B2A1`; require `load_data` to equal it exactly. Vary only the low address bits and confirm that the full word remains unchanged.
+- **Store load-output behavior:** For each recognized store selector, use nonzero, distinguishable `read_data` and require `load_data` to be zero.
+- **Invalid selectors and modes:** Test each invalid `funct3` value (`011`, `110`, `111`) with both binary values of `is_store`; also test `funct3` `100` and `101` with `is_store = '1'`. Require `data_write = '0'`, `data_width = "10"`, and `load_data = 0`. Separately test a non-binary `is_store` value with a recognized selector and require the same invalid-mode outputs. Keep address and data inputs fixed during each selector/mode test.

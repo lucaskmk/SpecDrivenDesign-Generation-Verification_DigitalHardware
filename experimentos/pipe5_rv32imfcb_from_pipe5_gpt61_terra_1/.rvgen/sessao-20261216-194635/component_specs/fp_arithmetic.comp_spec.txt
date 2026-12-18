@@ -1,0 +1,105 @@
+# Component semantic contract: fp_arithmetic
+
+## Public interface
+```vhdl
+entity fp_arithmetic is
+    port(
+        operation : in std_logic_vector(7 downto 0);
+        operand1, operand2, operand3 : in std_logic_vector(31 downto 0);
+        rounding_mode : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_arithmetic;
+```
+
+## Responsibility
+Calculate FADD.S, FSUB.S, FMUL.S and all four fused variants. Unpack and classify operands, retain sufficient exact product and alignment information for cancellation, normalize, round once according to the effective mode, and output binary32 plus NV/DZ/OF/UF/NX. Support subnormals, signed zeros, infinities and canonical arithmetic NaNs, including invalid zero-times-infinity with a NaN addend.
+
+## Timing
+
+`fp_arithmetic` is combinational. For stable, binary-valued inputs, `result` and `flags` settle to the specified values after combinational propagation. There is no clock, handshake, or transaction state. Dependent components must sample the outputs only after they have settled.
+
+## Reset
+
+None. The interface has no reset or persistent architectural state.
+
+## Behavior
+
+- `operand1`, `operand2`, and, where used, `operand3` are IEEE 754 binary32 bit patterns. `result` is a binary32 bit pattern.
+- `operation` selects the operation in the table below. These encodings are component-local selectors, not RISC-V instruction encodings.
+- `rounding_mode` is the **effective** rounding mode, not an instruction’s `rm` field:
+
+  | `rounding_mode` | Mode |
+  |---|---|
+  | `"000"` | RNE: nearest, ties to even |
+  | `"001"` | RTZ: toward zero |
+  | `"010"` | RDN: toward negative infinity |
+  | `"011"` | RUP: toward positive infinity |
+  | `"100"` | RMM: nearest, ties to maximum magnitude |
+
+- `flags(4 downto 0)` is `NV, DZ, OF, UF, NX`, respectively. Flags describe only the current operation; this component does not accumulate them. `DZ` is always zero.
+- Arithmetic is evaluated with an exact mathematical result, then rounded **once** to binary32. In particular, fused operations do not round their product separately.
+- `NX` is set when the final rounded result differs from the exact result. `OF` is set when rounding to binary32 precision with an unbounded exponent would produce an exponent beyond the binary32 finite range; overflow also sets `NX`. `UF` is set only when the result is both inexact and tiny **after rounding**. An exact subnormal does not set `UF`.
+- On overflow, return infinity for RNE and RMM; for RTZ return the signed maximum finite value; for RUP return positive infinity for a positive result and negative maximum finite for a negative result; for RDN return positive maximum finite for a positive result and negative infinity for a negative result.
+- For an unsupported `operation` or invalid `rounding_mode` (`"101"`, `"110"`, or `"111"`), return `0x7FC00000` and `flags = "00000"`. The CPU must separately detect an invalid effective rounding mode and raise the required illegal-instruction trap; this component does not signal that trap.
+- Behavior is specified only for inputs whose bits are all `'0'` or `'1'`.
+
+## Operations
+
+Let `a`, `b`, and `c` denote the values represented by `operand1`, `operand2`, and `operand3`.
+
+| `operation` | Operation | Exact expression before rounding | Used operands |
+|---|---|---|---|
+| `0x00` | FADD.S | `a + b` | 1, 2 |
+| `0x01` | FSUB.S | `a - b` | 1, 2 |
+| `0x02` | FMUL.S | `a × b` | 1, 2 |
+| `0x03` | FMADD.S | `(a × b) + c` | 1, 2, 3 |
+| `0x04` | FMSUB.S | `(a × b) - c` | 1, 2, 3 |
+| `0x05` | FNMSUB.S | `-(a × b) + c` | 1, 2, 3 |
+| `0x06` | FNMADD.S | `-(a × b) - c` | 1, 2, 3 |
+
+For the first three operations, `operand3` has no effect on either output, including when it contains a signaling NaN.
+
+## Edge cases
+
+- All arithmetic NaN results are canonical `0x7FC00000`. A signaling NaN in any **used** operand sets `NV`. A quiet NaN alone does not set `NV`.
+- `0 × infinity` or `infinity × 0` is invalid. For a fused operation this sets `NV` and returns canonical NaN even if the addend is a quiet NaN.
+- Adding infinities with opposite effective signs is invalid. This applies to subtraction and fused operations after applying the signs in the operation table. Invalid operations return canonical NaN with `NV = 1` and all other flags zero.
+- Otherwise, an operation with a NaN operand returns canonical NaN; flags are zero unless a signaling NaN or another applicable invalid condition is present.
+- A non-invalid infinity result has the mathematically determined effective sign and sets no flags.
+- Subnormal inputs are supported without flushing to zero. Exact and rounded subnormal outputs are supported.
+- For multiplication, an exact zero result has the XOR of the operand signs. For addition, subtraction, and fused operations, an exact zero formed from terms with the same effective sign retains that sign. Otherwise, an exact zero is negative only under RDN and is positive under all other valid modes. A nonzero exact result that rounds to zero retains its mathematical sign.
+- The rounding mode affects neither NaN classification nor `NV`. Invalid rounding-mode and operation encodings take precedence over arithmetic classification and produce the fixed outputs specified above.
+
+## Test strategy
+
+The following is required executable evidence. Drive each case, wait for combinational settling, and compare **both** outputs. Use an independent binary32 oracle based on exact integer or rational arithmetic, explicit special-value classification, and the specified rounding and flag rules. The oracle must not use host floating-point results as its sole source of expected values.
+
+1. **Selectors and routing**
+   - Test every operation selector with distinct finite `a`, `b`, and `c`, chosen so the seven expressions produce distinguishable results. Compare each result and flags with the oracle.
+   - For each operation, change one operand at a time. Verify the relation in the operation table. For `0x00`–`0x02`, vary `operand3` through finite values, infinity, quiet NaN, and signaling NaN and require unchanged outputs.
+   - Test all 249 unsupported selector values with otherwise valid inputs. Require canonical NaN and zero flags. Repeat with an invalid rounding mode and a signaling-NaN operand to establish precedence.
+   - For each invalid rounding-mode encoding, test every supported selector and require canonical NaN and zero flags. Test all five valid mode encodings against the oracle.
+
+2. **Rounding and flags**
+   - For every operation and valid mode, use exact results and inexact results on both sides of a rounding midpoint, including ties with even and odd retained significands. Repeat for both signs. Vary the rounding mode while holding operands fixed; verify the result and `NX`.
+   - For each mode and sign, test values around the finite overflow boundary and compare result, `OF`, and `NX` with the oracle.
+   - Require `0x00800000 × 0x3F000000 = 0x00400000` with no flags. Require `0x00000001 × 0x3F000000` under RNE to yield positive zero with `UF` and `NX`.
+   - Require `0x00800000 × 0x3F7FFFFF` under RNE to yield `0x00800000` with `NX` set and `UF` clear, demonstrating tininess after rounding.
+   - Check that `DZ` is zero in every test.
+
+3. **Fused expressions and cancellation**
+   - For each fused selector, independently vary the signs of `a`, `b`, and `c`; compare against the corresponding exact expression, using distinct magnitudes so incorrect operand or sign selection cannot pass.
+   - Under RNE, require FMADD.S of `0x3F800001`, `0x3F7FFFFE`, and `0xBF800000` to yield `0xA8800000` with no flags. This distinguishes one final rounding from separately rounded multiplication.
+   - For every fused selector and rounding mode, test exact cancellation, near cancellation, large exponent differences, and subnormal operands against the exact oracle.
+
+4. **Special values and zero signs**
+   - For each used operand position and operation, inject positive and negative infinity, both zeros, quiet NaNs, and signaling NaNs while holding the other operands at distinguishable finite values. Verify canonicalization, `NV`, and the unaffected flags.
+   - Exercise both operand orders of zero-times-infinity for multiplication and all fused selectors. For each fused selector, include a quiet-NaN addend and require canonical NaN with only `NV` set.
+   - Test same-sign and opposite-sign effective infinities for addition, subtraction, and every fused selector. Check the specified infinity or invalid result.
+   - Test all zero-sign combinations for each operation and each valid mode, including exact cancellation of nonzero terms and nonzero values that round to zero.
+
+5. **Broader reproducible evidence**
+   - With a fixed recorded seed, generate at least 10,000 binary operand tuples per operation, biased toward exponent boundaries, subnormals, zeros, infinities, and NaNs. Test each tuple in all five valid modes against the oracle.
+   - Report the seed and every failing input, selector, mode, expected output, and actual output so failures are reproducible.

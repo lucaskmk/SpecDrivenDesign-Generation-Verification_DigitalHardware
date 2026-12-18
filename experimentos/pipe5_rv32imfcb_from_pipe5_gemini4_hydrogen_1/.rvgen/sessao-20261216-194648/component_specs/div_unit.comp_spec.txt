@@ -1,0 +1,141 @@
+# Component semantic contract: div_unit
+
+## Public interface
+```vhdl
+entity div_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        div_op : in std_logic_vector(1 downto 0);
+        dividend : in std_logic_vector(31 downto 0);
+        divisor : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic
+    );
+end div_unit;
+```
+
+## Responsibility
+Sequential 32-cycle bit-by-bit restoring divider and remainder unit implementing RV32M DIV, DIVU, REM, and REMU with operand latching on start, busy/done handshaking, asynchronous active-high reset to idle, and exact ISA-defined handling of division by zero, signed overflow (0x80000000 / -1), and quotient/remainder signs.
+
+## Timing
+
+- **Clocking**: Synchronous to the rising edge of `clk` for all state transitions, input latching, and operation progress. `rst` is asynchronous.
+- **Idle state**: `busy = '0'` and `done = '0'`.
+- **Start acceptance**: A new operation is accepted only on a rising edge of `clk` when the unit is idle (`busy = '0'` and `done = '0'`) and `start = '1'`. On that rising edge, `div_op`, `dividend`, and `divisor` are latched.
+- **Busy duration**: On the rising edge that accepts `start = '1'`, `busy` transitions to `'1'` and `done` remains `'0'`. `busy` remains `'1'` and `done` remains `'0'` for exactly **32 clock cycles**.
+- **Completion pulse**: At the rising edge ending the 32nd busy clock cycle, `busy` transitions to `'0'`, `done` transitions to `'1'`, and `result` presents the 32-bit operation output.
+- **Return to idle**: `done` remains `'1'` for exactly **1 clock cycle**. On the subsequent rising edge of `clk`, `done` transitions to `'0'` (and `busy` remains `'0'`). `result` retains its value until a subsequent operation completes or `rst` is asserted.
+- **Input stability**: `div_op`, `dividend`, `divisor`, and `start` are ignored while `busy = '1'` or `done = '1'`. Holding `start = '1'` through `done = '1'` does not trigger an immediate restart on the edge where `done` clears; a new `start = '1'` is accepted only after the unit has returned to idle (`busy = '0'` and `done = '0'`).
+
+## Reset
+
+- `rst` is asynchronous and active-high (`rst = '1'`).
+- Whenever `rst = '1'`, regardless of `clk` edges or `start`:
+  - Any in-progress operation is immediately aborted and the unit enters the idle state.
+  - `busy` is driven to `'0'`.
+  - `done` is driven to `'0'`.
+  - `result` is driven to `0x00000000`.
+- When `rst` transitions from `'1'` to `'0'`, the unit remains in the idle state (`busy = '0'`, `done = '0'`, `result = 0x00000000`) until `start = '1'` is sampled on a rising edge of `clk`.
+- If `rst = '1'` at a rising edge of `clk` while `start = '1'`, reset takes precedence and the start request is ignored.
+
+## Behavior
+
+- `div_unit` executes the four 32-bit RV32M integer division and remainder operations selected by `div_op` on the latched `dividend` (numerator) and `divisor` (denominator) operands, producing a 32-bit `result` over a fixed 32-cycle execution window after `start` is accepted.
+- Signed operations (`DIV`, `REM`) interpret `dividend` and `divisor` as 32-bit two's-complement signed integers in the range `[-2^31, 2^31 - 1]` and use truncation toward zero.
+- For `REM`, any non-zero remainder has the same sign as `dividend`, independent of the sign of `divisor`, satisfying:
+  `dividend = quotient * divisor + remainder`, with `|remainder| < |divisor|`.
+- Unsigned operations (`DIVU`, `REMU`) interpret `dividend` and `divisor` as 32-bit unsigned integers in the range `[0, 2^32 - 1]`.
+- No traps, exceptions, or status flags beyond `busy` and `done` are generated; all 32-bit input combinations produce a deterministic 32-bit `result` within the 32-cycle busy window.
+
+## Operations
+
+`div_op` (2-bit selector, matching RV32M `funct3[1:0]`):
+
+| `div_op` | Instruction | Operand Interpretation | `result` Semantics (normal case) |
+|---|---|---|---|
+| `"00"` | `DIV` | Signed 32-bit | Signed quotient of `dividend / divisor`, truncated toward zero |
+| `"01"` | `DIVU` | Unsigned 32-bit | Unsigned quotient `floor(dividend / divisor)` |
+| `"10"` | `REM` | Signed 32-bit | Signed remainder of `dividend / divisor` (sign matches `dividend`) |
+| `"11"` | `REMU` | Unsigned 32-bit | Unsigned remainder `dividend mod divisor` |
+
+## Edge cases
+
+- **Division by zero (`divisor = 0x00000000`)**:
+  - `DIV` (`"00"`): `result = 0xFFFFFFFF` (`-1`).
+  - `DIVU` (`"01"`): `result = 0xFFFFFFFF` (`2^32 - 1`).
+  - `REM` (`"10"`): `result = dividend` (original latched 32-bit value).
+  - `REMU` (`"11"`): `result = dividend` (original latched 32-bit value).
+- **Signed overflow (`dividend = 0x80000000` and `divisor = 0xFFFFFFFF`)**:
+  - `DIV` (`"00"`): `result = 0x80000000` (`-2^31`).
+  - `REM` (`"10"`): `result = 0x00000000`.
+  - `DIVU` (`"01"`): Treated as normal unsigned division (`0x80000000 / 0xFFFFFFFF`), yielding `result = 0x00000000`.
+  - `REMU` (`"11"`): Treated as normal unsigned remainder (`0x80000000 mod 0xFFFFFFFF`), yielding `result = 0x80000000`.
+- **Zero dividend (`dividend = 0x00000000`, `divisor /= 0x00000000`)**:
+  - `result = 0x00000000` for all four `div_op` values.
+- **Exact divisibility with negative operands (`REM`)**:
+  - When `dividend` is negative and evenly divisible by `divisor` (positive or negative), `REM` must produce `0x00000000` (never negative zero or `|divisor|`).
+- **Unsigned operands with MSB set (`bit 31 = '1'`)**:
+  - `DIVU` and `REMU` must treat `0x80000000..0xFFFFFFFF` strictly as large positive values (`2^31..2^32 - 1`), never sign-extending or negating them.
+- **Start ignored while active or completing**:
+  - Asserting `start = '1'` or mutating `div_op`, `dividend`, or `divisor` during the 32 `busy = '1'` cycles or during the `done = '1'` cycle has no effect on the active result or cycle count.
+
+## Test strategy
+
+Every test case below isolates one semantic factor at a time and uses distinguishable operand/result pairs so wrong decoding, sign errors, or timing errors cannot alias to a passing value.
+
+1. **Asynchronous reset (`rst`)**:
+   - *Control classes*: reset while idle; reset mid-operation (e.g., at busy cycles 1, 16, and 32); reset during the `done = '1'` cycle; reset asserted simultaneously with `start = '1'` on a rising clock edge.
+   - *Causal relation*: verify without advancing `clk` that asserting `rst = '1'` immediately forces `busy = '0'`, `done = '0'`, and `result = 0x00000000`. After releasing `rst = '0'`, verify the unit stays idle until a fresh rising edge with `start = '1'` produces the new operation's exact result.
+
+2. **Handshake, operand latching, and 32-cycle timing (`start`, `busy`, `done`)**:
+   - *Control classes*: single-cycle `start` pulse from idle; input mutation while `busy = '1'`; `start` held `'1'` across the `done = '1'` cycle; back-to-back operation launched on the first idle cycle after `done = '1'`.
+   - *Causal relation*:
+     - Before launch: `busy = '0'`, `done = '0'`.
+     - After the launch rising edge: verify `busy = '1'` and `done = '0'` for exactly 32 consecutive clock cycles, then `busy = '0'` and `done = '1'` for exactly 1 clock cycle with expected `result`, then `busy = '0'` and `done = '0'` on the following cycle.
+     - While `busy = '1'`, change `div_op`, `dividend`, `divisor`, and `start` to values that would produce a completely different result; verify `result` on `done = '1'` reflects only the values latched at launch.
+     - Hold `start = '1'` through the `done = '1'` cycle, drop `start` to `'0'` after `done` clears, and verify no second operation starts (`busy` stays `'0'`).
+     - Assert `start = '1'` on the cycle immediately following `done = '1'` with new operands and verify the second operation begins cleanly and completes in 32 busy cycles.
+
+3. **Operation decoding (`div_op`)**:
+   - *Control classes*: `"00"` (`DIV`), `"01"` (`DIVU`), `"10"` (`REM`), `"11"` (`REMU`).
+   - *Causal relation & distinguishable values*: Hold inputs fixed at `dividend = 0xFFFFFFF9` (`-7` signed / `4294967289` unsigned) and `divisor = 0x00000002` (`2`) across all four `div_op` values. Verify four mutually distinct outputs:
+     - `DIV` (`"00"`): `0xFFFFFFFD` (`-3`)
+     - `DIVU` (`"01"`): `0x7FFFFFFC`
+     - `REM` (`"10"`): `0xFFFFFFFF` (`-1`)
+     - `REMU` (`"11"`): `0x00000001`
+
+4. **Signed sign combinations and truncation toward zero (`DIV`, `REM`)**:
+   - *Control classes* (varying operand signs one at a time on a pair with non-zero remainder):
+     - `(0x0000000D, 0x00000005)` (`+13, +5`): `DIV = 0x00000002` (`+2`), `REM = 0x00000003` (`+3`)
+     - `(0xFFFFFFF3, 0x00000005)` (`-13, +5`): `DIV = 0xFFFFFFFE` (`-2`), `REM = 0xFFFFFFFD` (`-3`)
+     - `(0x0000000D, 0xFFFFFFFB)` (`+13, -5`): `DIV = 0xFFFFFFFE` (`-2`), `REM = 0x00000003` (`+3`)
+     - `(0xFFFFFFF3, 0xFFFFFFFB)` (`-13, -5`): `DIV = 0x00000002` (`+2`), `REM = 0xFFFFFFFD` (`-3`)
+   - *Zero-remainder negative cases*: `(0xFFFFFFF8, 0x00000002)` (`-8, +2`) -> `DIV = 0xFFFFFFFC`, `REM = 0x00000000`; `(0xFFFFFFF8, 0xFFFFFFFE)` (`-8, -2`) -> `DIV = 0x00000004`, `REM = 0x00000000`.
+
+5. **Unsigned full-range 32-bit boundaries (`DIVU`, `REMU`)**:
+   - *Control classes*: MSB set on `dividend` only, MSB set on `divisor` only (`dividend < divisor`), MSB set on both (`dividend >= divisor`), `divisor = 1`, `dividend = divisor`.
+   - *Causal relation & distinguishable values*:
+     - `(0xFFFFFFFF, 0x00000002)` -> `DIVU = 0x7FFFFFFF`, `REMU = 0x00000001`
+     - `(0x7FFFFFFF, 0x80000000)` -> `DIVU = 0x00000000`, `REMU = 0x7FFFFFFF`
+     - `(0xFFFFFFFF, 0x80000001)` -> `DIVU = 0x00000001`, `REMU = 0x7FFFFFFE`
+     - `(0x80000001, 0x00000001)` -> `DIVU = 0x80000001`, `REMU = 0x00000000`
+     - `(0x80000005, 0x80000005)` -> `DIVU = 0x00000001`, `REMU = 0x00000000`
+
+6. **Division by zero (`divisor = 0x00000000`)**:
+   - *Control classes*: all four `div_op` codes with non-zero distinguishable `dividend` values (`0x12345678`, `0x80000000`, `0xFFFFFFFF`) and `dividend = 0x00000000`.
+   - *Causal relation*: for `dividend = 0x12345678`, `DIV` and `DIVU` produce `0xFFFFFFFF`, while `REM` and `REMU` produce `0x12345678` (distinguishable from both `0` and `-1`); for `dividend = 0x00000000`, `DIV` and `DIVU` produce `0xFFFFFFFF` and `REM` and `REMU` produce `0x00000000`.
+
+7. **Signed overflow and adjacent boundaries (`0x80000000 / -1`)**:
+   - *Control classes*: all four `div_op` codes on `(0x80000000, 0xFFFFFFFF)`, plus single-step neighbors.
+   - *Causal relation*:
+     - `(0x80000000, 0xFFFFFFFF)`: `DIV = 0x80000000`, `REM = 0x00000000`, `DIVU = 0x00000000`, `REMU = 0x80000000`.
+     - `(0x80000001, 0xFFFFFFFF)`: `DIV = 0x7FFFFFFF`, `REM = 0x00000000`.
+     - `(0x80000000, 0xFFFFFFFE)`: `DIV = 0x40000000`, `REM = 0x00000000`.
+     - `(0x80000000, 0x00000001)`: `DIV = 0x80000000`, `REM = 0x00000000`.
+
+8. **32-bit magnitude and bit-position sweep**:
+   - *Control classes*: `dividend = 0x00000000` with non-zero `divisor`; powers-of-two divisors spanning low, middle, and high bit positions (`0x00000001`, `0x00000002`, `0x00008000`, `0x00010000`, `0x40000000`, `0x80000000`); alternating-bit patterns (`0xAAAAAAAA` divided by `0x00000003`, `0xFFFFFFFF` divided by `0x00010001`).
+   - *Causal relation*: verify exact quotient and remainder across all 32 bit positions for both signed and unsigned modes, ensuring MSB and LSB iterations contribute accurately without off-by-one truncation or overflow.

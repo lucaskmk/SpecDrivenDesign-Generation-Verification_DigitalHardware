@@ -1,0 +1,256 @@
+# Component semantic contract: pc_logic
+
+## Public interface
+```vhdl
+entity pc_logic is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        pc : out std_logic_vector(31 downto 0);
+        imm_j : in std_logic_vector(31 downto 0);
+        imm_i : in std_logic_vector(31 downto 0);
+        imm_b : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        branch_taken : in std_logic;
+        jal : in std_logic;
+        jalr : in std_logic
+    );
+end pc_logic;
+```
+
+## Responsibility
+Program counter and next-address selection. Registers pc on the rising edge of clk with asynchronous active-high reset to 0x00000000, and computes the next value with the mandated priority: JAL (pc + J), then JALR ((rs1 + I) and 0xFFFFFFFE), then a taken branch (pc + B), otherwise pc + 4. JAL x0,0 therefore keeps the same address on consecutive edges, forming the halt loop.
+
+## Timing
+
+- **Clock.** `clk` is a single-bit clock. The only active edge is the **rising edge** (`'0'` → `'1'`). The component updates `pc` on no other edge; falling edges are unobservable.
+- **Sampling.** At every rising edge with `rst = '0'`, the component samples `jal`, `jalr`, `branch_taken`, `imm_j`, `imm_i`, `imm_b` and `rs1_data`, and the value appearing on `pc` after that edge is the successor value defined in `## Behavior` for the sampled selector triple.
+- **Pre-edge `pc`.** The successor is computed from the `pc` value present **immediately before** the rising edge (the pre-edge `pc`). No value that appears on `pc` during or after the edge may feed back into that same computation.
+- **Update discipline.** There is **no clock enable, no stall, no hold input and no write-enable**. Every rising edge with `rst = '0'` loads a new value into `pc`; the successor is always recomputed from the *current* `pc`, never accumulated or retained from a previous computation.
+- **Output stability.** Between two rising edges, `pc` is constant regardless of changes on any input. Changing `imm_j`, `imm_i`, `imm_b`, `rs1_data` or any selector while `clk` is not at a rising edge has **no effect** on `pc` until the next rising edge occurs.
+- **Reset timing.** Reset is level-sensitive and asynchronous (see `## Reset`); it does not require a clock edge to take effect or to be released.
+- **Semantics of `pc`.** `pc` is the address of the instruction being fetched in the current cycle. It is a full 32-bit word at all times; it is never truncated, sign-extended or masked on output.
+- **Unspecified timing.** The contract places no requirement on input setup/hold windows beyond "stable at the rising edge", and no requirement on the relationship between reset deassertion and clock edges.
+
+---
+
+## Reset
+
+- **Polarity and activity.** `rst` is **active high** and **asynchronous**. There is no active-low variant and no synchronous reset.
+- **Asserted state.** While `rst = '1'`, `pc` reads `0x00000000` (32 bits, all zero) **immediately and continuously**, without waiting for any rising edge of `clk`. This holds even if `clk` is frozen at `'0'` or at `'1'` for an unbounded time.
+- **No retention across reset.** Reset does **not** preserve, restore or shadow the previous `pc`. Any non-zero value that `pc` held before reset is discarded; it is not recoverable after deassertion except by re-loading it through a computed edge.
+- **Dominance.** Reset dominates every selector and every operand. With `rst = '1'`, the values of `jal`, `jalr`, `branch_taken`, `imm_j`, `imm_i`, `imm_b` and `rs1_data` are irrelevant: `pc` is `0x00000000` regardless of them, including the case `jal = '1'` with a non-zero `imm_j`.
+- **Deassertion.** When `rst` returns to `'0'`, `pc` retains `0x00000000` until the next rising edge of `clk`, at which point the successor of `0x00000000` is loaded according to the sampled selectors. With all selectors `'0'`, that first value is `0x00000004`.
+- **Reset between edges.** A reset pulse that is asserted and deasserted entirely between two rising edges still forces `pc` to `0x00000000` during the pulse; the next rising edge computes its successor from `pc = 0x00000000`, not from the value `pc` held before the pulse.
+- **Consequence for test construction (normative).** Because the asserted state is `0x00000000` *continuously*, no test may require `pc` to hold a non-zero value while `rst = '1'`. A non-zero `pc` must always be established **before** reset is asserted, and observed only **before** the pulse and **after** deassertion-plus-edge.
+- **No reset of anything else.** The component holds no other state; there is no resettable operand, counter or flag besides `pc`.
+
+---
+
+## Behavior
+
+The successor value `pc_next` loaded at a rising edge with `rst = '0'` is determined by the following **strict priority**, evaluated top to bottom; the first matching row wins and all lower rows are ignored:
+
+1. **`jal = '1'`** → `pc_next = (pc + imm_j) mod 2^32`.
+2. **`jal = '0'` and `jalr = '1'`** → `pc_next = ((rs1_data + imm_i) mod 2^32) & 0xFFFFFFFE`.
+3. **`jal = '0'`, `jalr = '0'` and `branch_taken = '1'`** → `pc_next = (pc + imm_b) mod 2^32`.
+4. **`jal = '0'`, `jalr = '0'` and `branch_taken = '0'`** → `pc_next = (pc + 4) mod 2^32`.
+
+Input semantics:
+
+- `imm_j`, `imm_i`, `imm_b` are 32-bit two's-complement values. They are consumed **as given**: the component performs no re-extension, no truncation, no re-alignment and no bit masking on them. A value with bit 31 set is a negative offset and produces a backward target.
+- `rs1_data` is the 32-bit operand supplied for the JALR base register. It is consumed as given, with no masking.
+- `branch_taken` is an already-evaluated branch decision. The component does **not** compare any operands, does not interpret signedness, and does not derive this signal from anything; it is taken at face value.
+- `jal` and `jalr` are single-bit level selectors, `'1'` = asserted, `'0'` = deasserted. There is no multi-bit encoding and no enum.
+
+Output semantics:
+
+- `pc` is the registered current program counter. After the edge, it holds `pc_next` exactly, bit for bit, for all 32 bits.
+- The component never clamps, saturates, aligns or canonicalizes `pc_next`, except for the single mandated bit-0 clear on the JALR path.
+- **Order of operations on the JALR path (normative).** The addition is performed first and reduced modulo 2^32; the bit-0 clear is applied **after** the reduction, to the sum only. Neither operand is pre-masked. Pre-masking an operand is a different function and must not be implemented (see `## Edge cases`, "Operand pre-masking is forbidden").
+
+---
+
+## Operations
+
+The component has an encoded selector set: the three control inputs `jal`, `jalr`, `branch_taken`. Their encoding and the resulting transformation are normative.
+
+`pc_logic` has **no generated dependencies**. These three inputs are the component's own public ports; they are single-bit levels, not an enum and not a packed code. No numeric encoding is shared with, or required to match, any other component's selector. If a parent drives these ports from a decoded instruction word or from another component's selector output, that mapping is the parent's adaptation responsibility and is not observable from this component's ports.
+
+### Selector encoding and priority
+
+| Priority | `jal` | `jalr` | `branch_taken` | `pc_next` |
+|---:|:---:|:---:|:---:|---|
+| 1 | `'1'` | don't care | don't care | `(pc + imm_j) mod 2^32` |
+| 2 | `'0'` | `'1'` | don't care | `((rs1_data + imm_i) mod 2^32) & 0xFFFFFFFE` |
+| 3 | `'0'` | `'0'` | `'1'` | `(pc + imm_b) mod 2^32` |
+| 4 | `'0'` | `'0'` | `'0'` | `(pc + 4) mod 2^32` |
+
+- "don't care" means the lower-priority input is sampled but cannot influence the result.
+- The combination `jal = '1'` **and** `jalr = '1'` is resolved by row 1 (JAL wins). The combination `jal = '0'`, `jalr = '1'`, `branch_taken = '1'` is resolved by row 2 (JALR wins over the branch). These resolutions are normative even though valid instruction decoding does not produce them.
+- All eight combinations of the three selectors are defined; none is illegal, none is a no-op by itself.
+
+### Transformations applied per selector
+
+| Selector | Transformation | Masking applied | Wrap behavior |
+|---|---|---|---|
+| `jal` | `pc + imm_j` | none | modulo 2^32 |
+| `jalr` | `rs1_data + imm_i`, then bit 0 of the **sum** forced to `'0'` | `& 0xFFFFFFFE` (bit 0 only, applied after the sum) | modulo 2^32 on the sum, then mask |
+| `branch_taken` | `pc + imm_b` | none | modulo 2^32 |
+| default | `pc + 4` | none | modulo 2^32 |
+
+- On the JALR path, **only bit 0 of the sum is cleared**. Bits 1 and above are preserved exactly as produced by the sum; bits 1:0 equal to `"10"` are a legal result and must not be forced to `"00"`.
+- No masking, alignment or parity correction is applied on the `jal`, `branch_taken` or default paths. An odd `imm_j` or `imm_b` is added as-is.
+
+---
+
+## Edge cases
+
+- **Wrap-around on the default path.** `pc = 0xFFFF_FFFC` with all selectors `'0'` yields `pc_next = 0x0000_0000`. Carry-out beyond bit 31 is discarded silently.
+- **Wrap-around on `jal` and on taken branch.** `pc = 0xFFFF_FFF8` with `jal = '1'`, `imm_j = 0x0000_0008` yields `0x0000_0000`. The same holds for `pc + imm_b`.
+- **Negative immediates.** `imm_j = 0xFFFF_FFE0` (−32) with `pc = 0x0000_1000` yields `0x0000_0FE0`. `imm_b = 0xFFFF_FFC0` (−64) with `pc = 0x0000_1000` yields `0x0000_0FC0`. `imm_i = 0xFFFF_FFFF` (−1) with `rs1_data = 0x0000_0000` yields sum `0xFFFF_FFFF`, masked to `0xFFFF_FFFE`.
+- **Most-negative immediate.** `imm_j = 0x8000_0000` with `pc = 0x0000_1000` yields `0x8000_1000`.
+- **Zero-offset JAL (halt loop).** `jal = '1'` with `imm_j = 0x0000_0000` yields `pc_next = pc`. Applied repeatedly, `pc` is invariant across consecutive rising edges; if `pc` is `0x0000_0000` it stays `0x0000_0000` forever. This is the mandated stop condition.
+- **Zero-offset taken branch.** `branch_taken = '1'` with `imm_b = 0x0000_0000` yields `pc_next = pc`. The address does not change even though the branch is taken; the component does not treat this as an error or as a no-op override.
+- **JALR bit-0 clearing, odd base.** `rs1_data = 0x0000_2001`, `imm_i = 0x0000_0000` yields sum `0x0000_2001`, masked to `0x0000_2000`.
+- **JALR bit-0 clearing, odd immediate.** `rs1_data = 0x0000_2000`, `imm_i = 0x0000_0001` yields sum `0x0000_2001`, masked to `0x0000_2000`.
+- **JALR bit-1 preservation.** `rs1_data = 0x0000_2001`, `imm_i = 0x0000_0001` yields sum `0x0000_2002`, masked to `0x0000_2002`. Bit 1 survives. Likewise `rs1_data = 0x0000_2002`, `imm_i = 0x0000_0000` yields `0x0000_2002`.
+- **JALR sum wrap.** `rs1_data = 0xFFFF_FFFF`, `imm_i = 0x0000_0001` yields sum `0x0000_0000` (mod 2^32), masked to `0x0000_0000`. **Corrected:** `rs1_data = 0xFFFF_FFFF` with `imm_i = 0x0000_0000` does **not** wrap — the sum is `0xFFFF_FFFF` and the masked result is `0xFFFF_FFFE`. The previous expectation of `0x0000_0000` for that pair was arithmetically false and is withdrawn.
+- **JALR to zero.** `rs1_data = 0x0000_0000`, `imm_i = 0x0000_0000` yields `0x0000_0000`.
+- **Operand pre-masking is forbidden.** The bit-0 clear applies to the sum, never to the operands. `rs1_data = 0x0000_2001`, `imm_i = 0x0000_2001` yields sum `0x0000_4002`, masked to `0x0000_4002`. A design that clears bit 0 of each operand before adding would report `0x0000_4000` and must fail.
+- **Simultaneous `jal` and `jalr`.** Both `'1'` with distinct non-zero immediates: the JAL result is produced and the JALR result is not observable.
+- **Simultaneous `jal` and `branch_taken`.** Both `'1'`: the JAL result is produced.
+- **All selectors deasserted.** This is the only path that produces `pc + 4`; it is also the path taken immediately after reset release.
+- **No alignment assumption on `pc`.** The component computes correctly for arbitrary 32-bit values of `pc`, including odd values and values with bits 31:30 set. It does not assume `pc` is a multiple of 4 and does not enforce it.
+- **Unknown levels.** If any input carries `'U'`, `'X'` or `'Z'`, the resulting `pc` is unspecified. Conformance stimuli must drive defined `'0'`/`'1'` levels on every input before every rising edge.
+
+---
+
+## Test strategy
+
+All tests are driven through the public ports of `pc_logic` only. Every vector logs the full stimulus tuple `(rst, jal, jalr, branch_taken, imm_j, imm_i, imm_b, rs1_data, edge_index)` together with the observed 32-bit `pc`. A vector **passes only on exact 32-bit equality** with the expected value; no tolerance, no masking of the observed value, no partial comparison.
+
+**Observation scope.** The only observable of this component is the registered output `pc`. The three selector inputs are *driven*, never *observed*: no test may claim to read a selector value back, and no test may claim that a CPU-level instruction/data-port observation reveals this component's internal selector state. Selector values enter this contract solely as driven stimulus.
+
+**Common driver rules (normative for every vector below).**
+- `clk` is toggled by the harness with a fixed period; each vector names the number of rising edges it applies.
+- All inputs are driven to defined `'0'`/`'1'` levels and are stable before each rising edge. No `'U'`/`'X'`/`'Z'` is ever driven.
+- Reset is deasserted while `clk` is held at a stable level, so that no edge coincides with reset release.
+- A helper `apply_and_step` sets the stimulus, optionally applies *N* rising edges, and returns the observed `pc`.
+
+### Normative base-state procedure `set_pc(base)`
+
+The only public ways to place a value in `pc` are (a) reset, which forces `0x00000000`, and (b) a computed rising edge. Therefore every vector that requires a pre-loaded `pc` must use the following procedure. `base` must be an even 32-bit value.
+
+1. Assert `rst = '1'` with `clk` held at a stable level and **no rising edge applied**; all selectors `'0'`, all immediates `0x0000_0000`, `rs1_data = 0x0000_0000`. Confirm `pc = 0x0000_0000`.
+2. Deassert `rst` while `clk` remains at that stable level (no edge coincides with the release).
+3. Drive the JALR row: `jal = '0'`, `jalr = '1'`, `branch_taken = '0'`, `rs1_data = base`, `imm_i = 0x0000_0000`, `imm_j = 0x0000_0000`, `imm_b = 0x0000_0000`.
+4. Apply **exactly one** rising edge. Because `base` is even, `base & 0xFFFFFFFE = base`, so `pc = base`. Confirm the observation.
+5. Return all selectors to `'0'` (they are irrelevant until the next edge) and leave `clk` at a stable level. The vector's own stimulus is then applied and stepped.
+
+`set_pc` is the **only** sanctioned way to establish a non-zero base state. In particular, a single JAL edge from `pc = 0x0000_0000` with `imm_j = 0x0000_0020` produces `0x0000_0020`, **not** `0x0000_1000`, and is therefore never a substitute for `set_pc(0x0000_1000)`.
+
+### Class 1 — Discriminating selector/priority vectors
+
+Control classes exercised: all eight combinations of `(jal, jalr, branch_taken)`.
+
+Fix a single base state so that **all four candidate results are pairwise distinct**, which makes every wrong selection or wrong priority observable:
+
+`pc = 0x0000_1000`, `imm_j = 0x0000_0020`, `imm_i = 0x0000_0008`, `rs1_data = 0x0000_2000`, `imm_b = 0x0000_0040`.
+
+Candidate values: JAL → `0x0000_1020`; JALR → `0x0000_2008`; branch → `0x0000_1040`; default → `0x0000_1004`.
+
+| ID | `jal` | `jalr` | `branch_taken` | Expected `pc` |
+|---|:---:|:---:|:---:|---|
+| P1 | 1 | 0 | 0 | `0x0000_1020` |
+| P2 | 1 | 0 | 1 | `0x0000_1020` |
+| P3 | 1 | 1 | 0 | `0x0000_1020` |
+| P4 | 1 | 1 | 1 | `0x0000_1020` |
+| P5 | 0 | 1 | 0 | `0x0000_2008` |
+| P6 | 0 | 1 | 1 | `0x0000_2008` |
+| P7 | 0 | 0 | 1 | `0x0000_1040` |
+| P8 | 0 | 0 | 0 | `0x0000_1004` |
+
+**Base-state rule (normative).** Each P-vector is applied from a state re-established by `set_pc(0x0000_1000)` immediately before the vector, with the full procedure of steps 1–5 above. Re-establishment is mandatory before **every** P-vector, because a P-vector's own edge leaves `pc` at a non-`0x0000_1000` value.
+
+**Additional assertion per vector:** the observed `pc` must differ from each of the three candidate values not selected by that row. A vector whose observed value coincides with a non-selected candidate is a failed test, not a pass.
+
+### Class 2 — Reset vectors
+
+| ID | Stimulus | Required observation |
+|---|---|---|
+| R1 | `rst = '1'`, `clk` held stable (zero rising edges), all selectors `'0'`, all immediates `'0'`, `rs1_data = 0xDEAD_BEEF` | `pc = 0x0000_0000` observed with **no** rising edge applied |
+| R2 | `rst = '1'`, `jal = '1'`, `imm_j = 0x0000_1000`, `clk` held stable | `pc = 0x0000_0000` (reset dominates the highest-priority selector) |
+| R3 | `rst = '1'`, `branch_taken = '1'`, `imm_b = 0x0000_0040`, `clk` held stable | `pc = 0x0000_0000` |
+| R4 | **Restated.** First establish `pc = 0x0000_1000` by `set_pc(0x0000_1000)` and confirm the observation. **Then** assert `rst = '1'` for one full clock period with `clk` toggling normally, and confirm `pc = 0x0000_0000` at both the start and the end of the pulse. Deassert `rst` with no intervening rising edge and confirm `pc` is still `0x0000_0000` immediately after deassertion. | `pc = 0x0000_0000` during the pulse and still `0x0000_0000` immediately after deassertion |
+| R5 | Continue R4: deassert `rst`, all selectors `'0'`, apply one rising edge | `pc = 0x0000_0004` (successor computed from the reset value, not from `0x0000_1000`) |
+| R6 | Continue R5: apply a second rising edge, all selectors `'0'` | `pc = 0x0000_0008` (successor chains from the new `pc`) |
+
+R1 is the discriminating reset test: a design that only resets synchronously will still show `0x0000_0000` if it was previously reset, so R1 must be run **after** `pc` has been loaded with a non-zero value and with `clk` provably edge-free during the pulse.
+
+R4 must **not** be written as "assert reset while `pc` holds `0x0000_1000`": `## Reset` mandates `pc = 0x0000_0000` continuously while `rst = '1'`, so `0x0000_1000` cannot be held during the pulse. The pre-reset value is established before the pulse and is only used to prove that reset discards it.
+
+### Class 3 — Registration / no-combinational-passthrough vectors
+
+| ID | Stimulus | Required observation |
+|---|---|---|
+| S1 | `set_pc(0x0000_1000)`. With `clk` held low, set `jal = '1'`, `imm_j = 0x0000_0077` | `pc` remains `0x0000_1000` (no edge, no change) |
+| S2 | Continue S1, apply one rising edge | `pc = 0x0000_1077` |
+| S3 | `set_pc(0x0000_1000)`, `jal = '1'`, `imm_j = 0x0000_0020`. Apply a **falling** edge only | `pc` remains `0x0000_1000` |
+| S4 | Continue S3, apply two consecutive rising edges | `pc = 0x0000_1020` after the first, `0x0000_1040` after the second (each edge recomputes from the current `pc`; no accumulation of the offset) |
+| S5 | `set_pc(0x0000_1000)`, all selectors `'0'`. Change `rs1_data` from `0x0000_2000` to `0x0000_3000` with `clk` low | `pc` remains `0x0000_1000` |
+
+### Class 4 — Halt-loop invariance vectors
+
+| ID | Stimulus | Required observation |
+|---|---|---|
+| H1 | `rst` pulse to establish `pc = 0x0000_0000`; then `jal = '1'`, `imm_j = 0x0000_0000`, all other inputs `'0'`; apply 5 consecutive rising edges | `pc = 0x0000_0000` after **every** one of the 5 edges (check after each edge, not only at the end) |
+| H2 | `set_pc(0x0000_2000)`; then `jal = '1'`, `imm_j = 0x0000_0000`; apply 3 consecutive rising edges | `pc = 0x0000_2000` after every edge |
+| H3 | From H2, deassert `jal` (all selectors `'0'`), apply one rising edge | `pc = 0x0000_2004` (the loop is exited only by a selector change, and the successor chains from the held address) |
+
+### Class 5 — JALR bit-0 masking vectors (vary exactly one factor at a time, except M10/M11 which are order-of-operations probes)
+
+Hold `jal = '0'`, `jalr = '1'`, `branch_taken = '0'`, `pc = 0x0000_1000` fixed (via `set_pc(0x0000_1000)`); vary only the named factor. The "unmasked sum" column is the arithmetic value produced **before** the bit-0 clear and is used only for the bit-1 assertions below; it is never compared against `pc`.
+
+| ID | `rs1_data` | `imm_i` | Unmasked sum | Expected `pc` | Factor isolated |
+|---|---|---|---|---|---|
+| M1 | `0x0000_2000` | `0x0000_0000` | `0x0000_2000` | `0x0000_2000` | even base, zero offset (identity) |
+| M2 | `0x0000_2001` | `0x0000_0000` | `0x0000_2001` | `0x0000_2000` | odd base only |
+| M3 | `0x0000_2000` | `0x0000_0001` | `0x0000_2001` | `0x0000_2000` | odd immediate only |
+| M4 | `0x0000_2001` | `0x0000_0001` | `0x0000_2002` | `0x0000_2002` | both odd → sum even, bit 1 preserved |
+| M5 | `0x0000_2002` | `0x0000_0000` | `0x0000_2002` | `0x0000_2002` | bits 1:0 = `"10"` must survive |
+| M6 | `0x0000_2004` | `0x0000_0000` | `0x0000_2004` | `0x0000_2004` | higher bits untouched by the mask |
+| M7 | `0xFFFF_FFFF` | `0x0000_0001` | `0x0000_0000` | `0x0000_0000` | **corrected stimulus**: sum wraps mod 2^32, then mask |
+| M8 | `0x0000_0000` | `0xFFFF_FFFF` | `0xFFFF_FFFF` | `0xFFFF_FFFE` | negative immediate, mask applied last |
+| M9 | `0x0000_2000` | `0xFFFF_FFF8` | `0x0000_1FF8` | `0x0000_1FF8` | negative immediate, even result |
+| M10 | `0xFFFF_FFFF` | `0x0000_0000` | `0xFFFF_FFFF` | `0xFFFF_FFFE` | **new**: all-ones base with zero offset — no wrap occurs; mask still applied |
+| M11 | `0x0000_2001` | `0x0000_2001` | `0x0000_4002` | `0x0000_4002` | **new**: operands must not be pre-masked |
+
+M4, M5, M10 and M11 are the mandatory discriminators:
+- M4 and M5 defeat an over-broad mask: a design that clears bits 1:0 would report `0x0000_2000` for both and must fail. For M4 and M5 additionally assert that observed `pc(1)` equals bit 1 of the corresponding unmasked sum.
+- M10 defeats the false arithmetic that motivated this revision: a design (or expectation) that treats `0xFFFF_FFFF + 0x0000_0000` as a wrap would report `0x0000_0000` and must fail.
+- M11 defeats operand pre-masking: a design that clears bit 0 of `rs1_data` and `imm_i` before adding would report `0x0000_4000` and must fail.
+
+### Class 6 — Wrap-around and negative-offset vectors (vary exactly one factor at a time)
+
+| ID | Selector | `pc` | Immediate | Expected `pc` | Factor isolated |
+|---|---|---|---|---|---|
+| W1 | default | `0xFFFF_FFFC` | — | `0x0000_0000` | `pc + 4` carry-out |
+| W2 | `jal` | `0xFFFF_FFF8` | `imm_j = 0x0000_0008` | `0x0000_0000` | JAL carry-out |
+| W3 | `branch_taken` | `0xFFFF_FFF8` | `imm_b = 0x0000_0008` | `0x0000_0000` | branch carry-out |
+| W4 | `jal` | `0x0000_1000` | `imm_j = 0xFFFF_FFE0` | `0x0000_0FE0` | negative JAL offset |
+| W5 | `branch_taken` | `0x0000_1000` | `imm_b = 0xFFFF_FFC0` | `0x0000_0FC0` | negative branch offset |
+| W6 | `jal` | `0x0000_1000` | `imm_j = 0x8000_0000` | `0x8000_1000` | most-negative immediate |
+| W7 | `branch_taken` | `0x0000_1000` | `imm_b = 0x0000_0000` | `0x0000_1000` | taken branch, zero offset |
+| W8 | `jal` | `0x0000_1000` | `imm_j = 0x0000_0000` | `0x0000_1000` | JAL, zero offset |
+| W9 | default | `0x0000_0000` | — | `0x0000_0004` | lowest address |
+
+Every W-vector whose `pc` is not `0x0000_0000` is established by `set_pc(pc)` before the vector. W7 and W8 must produce identical observed values from different selector rows; they are paired so that a design conflating "taken branch" with "not taken" is caught by W7 alone.
+
+### Class 7 — Cross-path independence
+
+For each of the four rows in `## Operations`, run the row twice from the same `set_pc(0x0000_1000)` base state, with the two non-participating operand inputs set to two **different** distinguishable values (e.g. `imm_i = 0x0000_0008` vs `imm_i = 0xFFFF_FFF8`, `rs1_data = 0x0000_2000` vs `rs1_data = 0x0000_3000`, `imm_b = 0x0000_0040` vs `imm_b = 0xFFFF_FFC0`). The observed `pc` must be identical across the two runs of the same row. This proves that a lower-priority operand cannot leak into a higher-priority result.
+
+### Coverage obligation
+
+The suite is complete only when: (a) all eight selector combinations of Class 1 have been executed at least once, each from a fresh `set_pc(0x0000_1000)`; (b) every vector in Classes 2–6, including M10 and M11, has been executed and passed; (c) every Class 7 pair has been executed and passed; (d) the Class 1 discriminating assertion (observed value differs from all non-selected candidates) held for every P-vector; (e) the bit-1 assertions on M4 and M5 held. Any vector whose expected value coincides with a value producible by a plausible wrong selection must be re-chosen with more distinguishable operands before the suite is accepted.

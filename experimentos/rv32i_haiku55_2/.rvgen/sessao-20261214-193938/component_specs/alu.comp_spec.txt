@@ -1,0 +1,172 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        operand_a : in std_logic_vector(31 downto 0);
+        operand_b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Compute the 32-bit integer result for add, sub, sll, slt, sltu, xor, srl, sra, or and, using a 4-bit operation code. The same unit also serves address generation and the LUI/AUIPC pass-through through operand selection done by the top level.
+
+## Timing
+
+- `alu` is purely combinational. It has no clock input and no sequential state.
+- `result` is a function of `operand_a`, `operand_b`, and `alu_op` only. It is valid after those inputs settle, with zero clock cycles of latency.
+- Any change on `operand_a`, `operand_b`, or `alu_op` is reflected in `result` without waiting for an edge.
+- For a given input combination, `result` is identical at every simulation time once the inputs are stable.
+
+## Reset
+
+None. `alu` has no reset input and holds no state. Its output is defined solely by its current inputs, so no reset sequence is required or observable.
+
+## Behavior
+
+- `operand_a` and `operand_b` are 32-bit operands. Bit 31 is the most significant bit and bit 0 the least significant, under the `(31 downto 0)` convention.
+- `operand_a` and `operand_b` are interpreted as unsigned 32-bit values for SLTU, and as two's-complement signed 32-bit values for SLT and SRA. For ADD, SUB, SLL, SRL, XOR, OR, and AND, the bit pattern is operated on directly.
+- `alu_op` selects exactly one operation from the table in `## Operations`.
+- `result` is always exactly 32 bits wide and carries the full result of the selected operation. It has no width or sign-extension ambiguity.
+- For SLT and SLTU, `result` is `0x00000001` when the comparison is true and `0x00000000` otherwise. Bits 31 down to 1 are always zero.
+- For shifts (SLL, SRL, SRA), only `operand_b[4:0]` is used as the shift amount. `operand_b[31:5]` has no effect on the result.
+- The unit does not know whether it is computing an address, a branch comparison, or a pass-through. It applies only the operation selected by `alu_op` to the two operands. Operand selection is the caller's responsibility.
+- The unit produces no flags, overflow indication, or exceptions. Arithmetic wraps modulo 2^32.
+- The contract covers inputs that are only `'0'` or `'1'`. Behavior for inputs containing `'U'`, `'X'`, `'Z'`, `'W'`, `'L'`, `'H'`, or `'-'` is unspecified, and no test may depend on it.
+
+### Caller mappings (non-normative for `alu`, normative for the parent that instantiates it)
+
+The `alu` has no pass-through code. LUI and AUIPC are performed as ADD with operand selection done by the caller:
+
+| Use | `operand_a` | `operand_b` | `alu_op` | `result` |
+|---|---|---|---|---|
+| LUI `rd, U` | `U` | `0x00000000` | `0000` (ADD) | `U` |
+| AUIPC `rd, U` | `pc` | `U` | `0000` (ADD) | `pc + U` |
+| Load/store effective address | `rs1` | `I` or `S` | `0000` (ADD) | `rs1 + I` or `rs1 + S` |
+
+The `alu_op` codes in `## Operations` are private to `alu`. They are not shared with any other entity. The parent derives `alu_op` from the instruction fields (`funct3`, `funct7`, and opcode) and must not assume that the RV32I `funct3` encoding equals the `alu_op` encoding. The mapping from instruction to `alu_op` is the parent's adaptation. It is verified only through the CPU public ports, and no CPU-port test observes `alu_op` directly.
+
+## Operations
+
+`alu_op` is a 4-bit unsigned selector. Each code is a distinct, mutually exclusive operation.
+
+| `alu_op` | Operation | `result` |
+|---|---|---|
+| `0000` | ADD | `(operand_a + operand_b) mod 2^32` |
+| `0001` | SUB | `(operand_a - operand_b) mod 2^32` |
+| `0010` | SLL | `operand_a` shifted left (logical) by `operand_b[4:0]`, zero-filled from bit 0 |
+| `0011` | SLT | `0x00000001` if `signed(operand_a) < signed(operand_b)`, else `0x00000000` |
+| `0100` | SLTU | `0x00000001` if `unsigned(operand_a) < unsigned(operand_b)`, else `0x00000000` |
+| `0101` | XOR | bitwise `operand_a XOR operand_b` |
+| `0110` | SRL | `operand_a` shifted right (logical) by `operand_b[4:0]`, zero-filled from bit 31 |
+| `0111` | SRA | `operand_a` shifted right (arithmetic) by `operand_b[4:0]`, filled with `operand_a[31]` |
+| `1000` | OR | bitwise `operand_a OR operand_b` |
+| `1001` | AND | bitwise `operand_a AND operand_b` |
+| `1010` to `1111` | undefined | `0x00000000` for any operands |
+
+Codes `1010` through `1111` are not operations of this unit. Their result is defined as `0x00000000` so that the output is deterministic. Callers must not rely on any other value for them.
+
+## Edge cases
+
+- **ADD wraparound:** `0xFFFFFFFF + 0x00000001` yields `0x00000000`. `0x7FFFFFFF + 0x00000001` yields `0x80000000`, with no exception or flag.
+- **SUB borrow:** `0x00000000 - 0x00000001` yields `0xFFFFFFFF`. `0x80000000 - 0x00000001` yields `0x7FFFFFFF`.
+- **Signed/unsigned divergence:**
+  - `0x80000000` vs `0x7FFFFFFF`: SLT gives `1` (−2^31 < 2^31−1); SLTU gives `0`.
+  - `0xFFFFFFFF` vs `0x00000000`: SLT gives `1` (signed −1 < 0); SLTU gives `0` (unsigned 0xFFFFFFFF is not less than 0).
+  - `0x00000000` vs `0xFFFFFFFF`: SLT gives `0` (signed 0 is not less than −1); SLTU gives `1`.
+- **Equal operands:** SLT and SLTU return `0` for any equal pair, including `0x80000000` vs `0x80000000`.
+- **Adjacent values:** `0x7FFFFFFE` vs `0x7FFFFFFF` gives `1` for both SLT and SLTU.
+- **Shift amount zero:** SLL, SRL, and SRA with `operand_b[4:0] = 0` return `operand_a` unchanged, including when `operand_b` is `0xFFFFFFE0` or `0x00000020`.
+- **Shift amount 31:** the maximum shift. SLL by 31 leaves only bit 0 of `operand_a` in bit 31. SRL by 31 yields `0x00000001` if `operand_a[31] = 1`, else `0x00000000`. SRA by 31 yields `0xFFFFFFFF` if `operand_a[31] = 1`, else `0x00000000`.
+- **Shift amount masking:** `operand_b = 0xFFFFFFE3` shifts by 3. `operand_b = 0x00000023` shifts by 3. The upper 27 bits of `operand_b` never affect a shift.
+- **Shift bits shifted out:** bits shifted past bit 31 (SLL) or past bit 0 (SRL, SRA) are discarded and do not wrap.
+- **SRA sign fill:** `0x80000000` SRA 1 yields `0xC0000000`. `0x7FFFFFFF` SRA 1 yields `0x3FFFFFFF`.
+- **SRL zero fill:** `0x80000000` SRL 1 yields `0x40000000`, even though the sign bit is set.
+- **Bitwise identities:** `0xFFFFFFFF` AND `0x00000000` is `0x00000000`. `0xAAAAAAAA` XOR `0x55555555` is `0xFFFFFFFF`. `0xAAAAAAAA` OR `0x55555555` is `0xFFFFFFFF`. `X XOR X` is `0x00000000` for any `X`.
+- **Undefined codes:** each of `1010`, `1011`, `1100`, `1101`, `1110`, `1111` yields `0x00000000` for every operand pair, including pairs for which the defined operations give non-zero results (for example `0xFFFFFFFF` and `0x00000001`, shown in Test strategy section 1).
+
+## Test strategy
+
+Every test is a cocotb drive-and-sample check. Inputs are applied, the simulator is allowed to settle with no clock edge, and `result` is compared with the expected value. Only `'0'` and `'1'` are driven.
+
+**1. Operation selection (decode of `alu_op`)**
+
+- Control class: all 16 `alu_op` codes, with the 10 defined codes and the 6 undefined codes as separate classes.
+- Causal relation: for fixed operands, the output equals the value in the Operations table for the code applied.
+- Distinguishable source values: `operand_a = 0x80000006` and `operand_b = 0x00000003`. The 10 expected results are pairwise distinct:
+
+  | Code | Expected `result` |
+  |---|---|
+  | ADD `0000` | `0x80000009` |
+  | SUB `0001` | `0x80000003` |
+  | SLL `0010` | `0x00000030` |
+  | SLT `0011` | `0x00000001` |
+  | SLTU `0100` | `0x00000000` |
+  | XOR `0101` | `0x80000005` |
+  | SRL `0110` | `0x10000000` |
+  | SRA `0111` | `0xF0000000` |
+  | OR `1000` | `0x80000007` |
+  | AND `1001` | `0x00000002` |
+
+  Any mis-decoded code produces a different value, so a swapped or aliased selector is caught.
+- Vary one factor at a time: hold the operands fixed and sweep all 16 codes. Then hold the code fixed for each defined operation and apply a second operand pair from the Edge cases section.
+- Undefined codes: for each of `1010` through `1111`, apply the same operands (`0x80000006`, `0x00000003`) and require `0x00000000`. Also apply `operand_a = 0xFFFFFFFF` and `operand_b = 0x00000001`, and require `0x00000000`. This pair is chosen because the defined operations give non-zero results for it: SUB gives `0xFFFFFFFE`, SLL gives `0xFFFFFFFE`, SLT gives `0x00000001`, XOR gives `0xFFFFFFFE`, SRL gives `0x7FFFFFFF`, SRA gives `0xFFFFFFFF`, OR gives `0xFFFFFFFF`, and AND gives `0x00000001`. An undefined code that aliases to any of these operations is therefore detected. ADD is not used as the discriminator for this pair, because ADD gives `0x00000000` for it.
+
+**2. Shift-amount indexing (`operand_b[4:0]`)**
+
+- Control class: shift code (SLL, SRL, SRA) × shift amount `s` in `0..31` × upper-bit pattern of `operand_b`.
+- Causal relation: `result` depends only on `operand_a` and `s = operand_b[4:0]`. Expected values are computed from `(operand_a << s) mod 2^32` for SLL, `operand_a >> s` (zero-fill) for SRL, and the sign-filled right shift for SRA.
+- Distinguishable source values: `operand_a = 0x80000001`, so bit 31 (sign) and bit 0 (shifted-out bit) both affect the result under every shift amount.
+- Sweep: for each shift code, run `s = 0` through `31` with `operand_b = s` (upper bits zero). Then, for each `s`, rerun with `operand_b = 0xFFFFFF00 | s` and `operand_b = 0x00000020 | s`. Each row must match the single-factor expectation, so only the upper-bit pattern varies between runs.
+
+**3. Shift direction and fill**
+
+- Control class: SLL, SRL, SRA × operand sign bit (`operand_a[31] = 0` or `1`).
+- Causal relation: SLL moves bits toward bit 31 with zero fill. SRL moves bits toward bit 0 with zero fill. SRA moves bits toward bit 0 with `operand_a[31]` fill.
+- Distinguishable source values, each with `operand_b = 1`:
+  - `operand_a = 0x80000000`: SLL `0x00000000`, SRL `0x40000000`, SRA `0xC0000000`.
+  - `operand_a = 0x7FFFFFFF`: SLL `0xFFFFFFFE`, SRL `0x3FFFFFFF`, SRA `0x3FFFFFFF`.
+
+  A swapped fill or swapped direction changes at least one value.
+- Vary one factor at a time: keep the shift amount at 1 and change only the operation code, then change only the sign bit of `operand_a`.
+
+**4. Signed and unsigned comparison (SLT, SLTU)**
+
+- Control class: relation between operands (less, equal, greater) × sign relation (same sign, different sign) × operation (SLT, SLTU).
+- Causal relation: `result` is `1` exactly when the selected comparison is true, `0` otherwise, with bits 31 to 1 always zero.
+- Distinguishable source values, each applied under both SLT and SLTU:
+  - `(0x80000000, 0x7FFFFFFF)`: SLT `1`, SLTU `0`.
+  - `(0x7FFFFFFF, 0x80000000)`: SLT `0`, SLTU `1`.
+  - `(0xFFFFFFFF, 0x00000000)`: SLT `1`, SLTU `0`.
+  - `(0x00000000, 0xFFFFFFFF)`: SLT `0`, SLTU `1`.
+  - `(0x7FFFFFFE, 0x7FFFFFFF)`: SLT `1`, SLTU `1`.
+  - `(0x80000000, 0x80000000)`: SLT `0`, SLTU `0`.
+- Vary one factor at a time: keep the operand pair fixed and switch only between SLT and SLTU. Then keep the operation fixed and swap the operand order, which must invert the result for unequal pairs.
+
+**5. Arithmetic wraparound (ADD, SUB)**
+
+- Control class: carry into bit 31 (yes or no) × borrow out of bit 31 (yes or no) × operation.
+- Causal relation: `result` equals the 32-bit modular sum or difference, with no flag or saturation.
+- Distinguishable source values:
+  - `(0xFFFFFFFF, 0x00000001)` ADD gives `0x00000000`.
+  - `(0x7FFFFFFF, 0x00000001)` ADD gives `0x80000000`.
+  - `(0x00000000, 0x00000001)` SUB gives `0xFFFFFFFF`.
+  - `(0x80000000, 0x00000001)` SUB gives `0x7FFFFFFF`.
+- Vary one factor at a time: keep the operand values fixed and switch the operation code. Then keep the code fixed and vary only the carry-producing bit.
+
+**6. Bitwise operations (XOR, OR, AND)**
+
+- Control class: per-bit operand pattern (both 0, one 1, both 1) for each of the three operations.
+- Causal relation: each result bit depends only on the corresponding bits of `operand_a` and `operand_b`.
+- Distinguishable source values: `0xAAAAAAAA` and `0x55555555` (complementary), `0xFFFFFFFF` with `0x00000000`, and `0x00000006` with `0x00000003`. Each operation yields a different pattern for these pairs.
+- Vary one factor at a time: fix the operand pair and change only the operation code. For each code, also check that a single-bit change in one operand toggles only the matching result bit under XOR, and does not change any bit under AND when the other operand bit is `0`.
+
+**7. Output width and zero-extension of comparisons**
+
+- Control class: comparison operations (SLT, SLTU) × operand pairs with the result true and false.
+- Causal relation: the output is exactly `0x00000001` or `0x00000000`. Bits 31 to 1 are never set.
+- Check: every comparison vector in section 4 must have `result[31:1] = 0`, checked in addition to the value of `result[0]`.

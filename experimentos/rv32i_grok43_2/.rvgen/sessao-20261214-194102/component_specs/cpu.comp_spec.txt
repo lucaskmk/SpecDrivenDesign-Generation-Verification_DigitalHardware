@@ -1,0 +1,44 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+top-level single-cycle RV32I CPU wiring all blocks to contract bus ports and PC logic
+
+## Timing
+One complete RV32I instruction executes per rising edge of `clk`. `instr_addr` presents the address of the instruction whose result is committed on that edge. All bus outputs (`instr_addr`, `data_addr`, `data_write`, `data_width`, `data_write_data`) are stable for the full cycle and change only on the rising edge. Reads on `instr_data` and `data_read_data` are combinational with zero clock latency relative to their address inputs. PC update and register write occur on the rising edge; the next `instr_addr` is visible immediately after the edge.
+
+## Reset
+`rst` is asynchronous and active-high. While `rst = '1'`, `instr_addr` is forced to `0x00000000` and every architectural register reads as zero. The reset condition takes precedence over any concurrent write on the rising edge of `clk`. Deassertion of `rst` begins execution at address 0 on the next rising edge.
+
+## Behavior
+The component executes every RV32I instruction supplied on `instr_data` at the address driven on `instr_addr`. It computes the next PC (pc+4, branch target, or jump target) and drives the data bus for loads and stores exactly as required by the instruction. It wires `regfile`, `alu`, `immgen`, and `decoder` each exactly once and routes their ports to satisfy the bus contract and PC logic; it does not reimplement any of their defined behaviors.
+
+## Operations
+none
+
+## Edge cases
+- `JAL x0, 0` produces an infinite loop at the same `instr_addr` on successive rising edges.
+- Store instructions assert `data_write = '1'` for exactly one cycle with `data_write_data` containing the full `rs2` value; `data_width` selects the low 8/16/32 bits.
+- Load instructions never assert `data_write`; sign extension occurs for LB/LH and zero extension for LBU/LHU using the byte offset present in `data_addr`.
+- All memory addresses are presented unmasked; the caller guarantees alignment.
+- Writes to register 0 are ignored; reads of register 0 always return zero.
+- `pc_src` and branch condition together determine whether the next PC is the computed target or `pc + 4`.
+
+## Test strategy
+For each public behavior that selects, indexes, routes, packs, slices, extends, decodes, or transforms data, apply the following executable plan. Drive `instr_data` with one canonical encoding per RV32I opcode class while holding all other bits constant; capture `instr_addr`, `data_addr`, `data_write`, `data_width`, `data_write_data`, and the implied next-PC relation. Repeat with a second distinguishable source value differing only in the bit that selects the opposite polarity (e.g., `funct3(0)` for BEQ vs BNE, `opcode` bit that distinguishes JAL from JALR). Assert that exactly one observable output or next-PC choice flips while all others remain identical. For each data-width selector, present SB/SH/SW and LB/LH/LW/LBU/LHU instructions whose only differing field is `funct3`; verify `data_width` and the selected bits of `data_write_data`/`data_read_data` match the expected width and extension rule. For PC-source selection, present JAL, JALR, taken/not-taken BEQ/BNE/BLT/BGE/BLTU/BGEU, and sequential instructions; require the next `instr_addr` to equal the correct target in each case. For register-0 suppression, present every write-producing opcode once with `rd = 5` and once with `rd = 0`; require that only the `rd = 0` case leaves the observable register file state unchanged. For each of the four reserved major opcodes, drive the corresponding `instr_data` value and require `data_write = '0'`, `instr_addr` advances by 4, and no data-bus side effect occurs. Vary only one semantic factor (`opcode`, `funct3`, `rd`, immediate sign bit, or byte offset) between successive stimulus steps while holding the others constant, using source values that differ in every bit position. Each test vector is supplied as a single-cycle stimulus with no prior state; every assertion is performed after the rising edge that commits the instruction.

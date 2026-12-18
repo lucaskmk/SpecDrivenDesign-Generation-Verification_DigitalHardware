@@ -1,0 +1,168 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        csr_req : in std_logic;
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_funct3 : in std_logic_vector(2 downto 0);
+        csr_rs1_data : in std_logic_vector(31 downto 0);
+        csr_zimm : in std_logic_vector(4 downto 0);
+        csr_read_data : out std_logic_vector(31 downto 0);
+        csr_illegal : out std_logic;
+        trap_enter : in std_logic;
+        trap_pc : in std_logic_vector(31 downto 0);
+        trap_cause : in std_logic_vector(31 downto 0);
+        trap_tval : in std_logic_vector(31 downto 0);
+        mret : in std_logic;
+        retire : in std_logic;
+        mtvec_base : out std_logic_vector(31 downto 0);
+        mepc_value : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+Implement combinational CSR reads and synchronous writes for mstatus, misa, mtvec, mscratch, mepc, mcause, mtval, mcycle/mcycleh, minstret/minstreth, cycle/cycleh, instret/instreth and mhartid. Apply CSRRS/CSRRC and immediate variants with the required omitted-write rules; report nonexistent CSR access and effective writes to read-only CSRs as illegal. Increment mcycle every non-reset clock edge and minstret for completed non-trapping instructions, with explicit counter writes taking priority over increments. On trap entry save PC/cause/tval, update MIE/MPIE/MPP and expose the aligned mtvec base. On MRET restore MIE from MPIE and set MPIE. Enforce WARL behavior, including mepc bit 0 clearing while preserving bit 1 for IALIGN=16.
+
+## Timing
+
+- CSR reads and legality reporting are combinational. With `csr_req = '1'`, `csr_read_data` reflects the addressed CSR’s current value before any active clock edge; a CSR instruction that also writes receives this old value. A write takes effect only at a rising edge.
+- With `csr_req = '0'`, `csr_read_data = 0` and `csr_illegal = '0'`.
+- State updates occur on each rising edge of `clk`. `rst` is asynchronous and active high; while asserted, it overrides clocked updates.
+- `mtvec_base` and `mepc_value` continuously expose the current aligned `mtvec` base and current WARL-adjusted `mepc`, respectively.
+- All state and outputs use 32-bit values unless explicitly described as 64-bit counters. Counter low and high CSR accesses address bits `[31:0]` and `[63:32]`, respectively.
+
+## Reset
+
+- Assertion of `rst` immediately sets all CSR state to its reset value, without waiting for a clock edge:
+  - `mstatus`: `MIE = 0`, `MPIE = 0`, `MPP = "11"`; all other bits read as zero.
+  - `misa`: its fixed value as specified under **Behavior**.
+  - `mtvec`, `mscratch`, `mepc`, `mcause`, and `mtval`: zero.
+  - `mcycle` and `minstret`: zero.
+- While reset is asserted, rising edges do not increment counters, retire instructions, apply CSR writes, enter traps, or apply MRET.
+- Combinational read and legality outputs continue to follow their inputs and the reset CSR values while reset is asserted.
+
+## Behavior
+
+- `csr_req` indicates that `csr_addr` and `csr_funct3` describe a CSR instruction. When no request is active, the CSR outputs have the inactive values specified under **Timing**.
+- For a supported CSR and valid CSR operation, `csr_read_data` is that CSR’s current value. For an unsupported address or invalid operation, `csr_read_data = 0`.
+- `csr_illegal = '1'` exactly when an active request addresses a nonexistent CSR, uses an invalid CSR operation encoding, or attempts an effective write to a read-only CSR. Otherwise it is `'0'`. An illegal request does not change CSR state.
+- `mstatus` exposes only `MIE` at bit 3, `MPIE` at bit 7, and fixed `MPP = "11"` at bits `[12:11]`; every other bit reads as zero. Writes may change `MIE` and `MPIE`; `MPP` remains `"11"` and all other bits remain zero.
+- `misa` is a fixed WARL value: `MXL = "01"` at bits `[31:30]`; the `I`, `M`, `C`, and `B` extension bits are set at bits 8, 12, 2, and 1, respectively; all other bits are zero. Writes to `misa` are legal but have no effect.
+- `mtvec` stores its base and mode. Bits `[31:2]` are writable. Mode `"00"` (direct) and `"01"` (vectored) are supported; reserved modes are WARL-adjusted to `"00"`. `mtvec_base` is always `mtvec[31:2] || "00"`. Synchronous trap entry always targets this base, regardless of mode.
+- `mscratch` stores and reads all 32 bits.
+- `mepc` stores and reads its address with bit 0 forced to zero and bit 1 preserved, implementing `IALIGN = 16`. `mepc_value` is this adjusted value.
+- `mcause` stores and reads bits `[30:0]`; bit 31 always reads as zero.
+- `mtval` stores and reads all 32 bits.
+- `mcycle` and `minstret` are 64-bit counters. Their low and high halves are independently accessible through their corresponding CSR addresses. `cycle`/`cycleh` read the corresponding `mcycle` halves; `instret`/`instreth` read the corresponding `minstret` halves. `mhartid` always reads zero.
+- `mcycle` increments by one on every rising edge outside reset. An effective explicit write to either `mcycle` half on that edge takes priority: the addressed half is written with the CSR operation’s computed value, and the other half retains its pre-edge value; no increment or carry is applied to the other half on that edge.
+- `minstret` increments by one on a rising edge outside reset when `retire = '1'` and `trap_enter = '0'`. An effective explicit write to either `minstret` half on that edge takes priority: the addressed half is written with the CSR operation’s computed value, and the other half retains its pre-edge value; no increment or carry is applied to the other half on that edge. A trapping edge never increments `minstret`, even if `retire = '1'`.
+- On `trap_enter = '1'` at a rising edge:
+  - `mepc` receives `trap_pc` with bit 0 cleared and bit 1 preserved.
+  - `mcause` receives `trap_cause` with bit 31 cleared.
+  - `mtval` receives `trap_tval`.
+  - `MPIE` receives the pre-edge `MIE`; `MIE` becomes zero; `MPP` remains `"11"`.
+  - Trap entry takes priority over simultaneous CSR writes to these trap-updated CSRs and over MRET. Counter behavior remains as specified above.
+- On `mret = '1'` at a rising edge without trap entry, `MIE` receives the pre-edge `MPIE`, `MPIE` becomes one, and `MPP` remains `"11"`. MRET does not change `mepc` or the other CSRs.
+- CSR writes on a rising edge without trap entry or reset update the addressed writable CSR. For `mstatus`, `mtvec`, `mepc`, and `mcause`, the WARL rules above apply. `misa` writes are ignored. An MRET edge takes priority over a simultaneous CSR write to `mstatus`; other non-trap CSR writes may take effect on an MRET edge.
+- The supported CSR address map is:
+  - `0x300` `mstatus` — read/write, WARL.
+  - `0x301` `misa` — read/write, WARL; writes ignored.
+  - `0x305` `mtvec` — read/write, WARL.
+  - `0x340` `mscratch` — read/write.
+  - `0x341` `mepc` — read/write, WARL.
+  - `0x342` `mcause` — read/write, WARL.
+  - `0x343` `mtval` — read/write.
+  - `0xB00` / `0xB80` `mcycle` / `mcycleh` — read/write counter halves.
+  - `0xB02` / `0xB82` `minstret` / `minstreth` — read/write counter halves.
+  - `0xC00` / `0xC80` `cycle` / `cycleh` — read-only aliases of `mcycle` halves.
+  - `0xC02` / `0xC82` `instret` / `instreth` — read-only aliases of `minstret` halves.
+  - `0xF14` `mhartid` — read-only, constant zero.
+- Every address not listed above is nonexistent and illegal when requested.
+
+## Operations
+
+For `csr_funct3`, the valid encodings and effects are:
+
+| `csr_funct3` | Operation | Read value | Write source / update |
+|---|---|---|---|
+| `"001"` | CSRRW | Old addressed CSR value | Write `csr_rs1_data`, including when it is zero. |
+| `"010"` | CSRRS | Old addressed CSR value | If `csr_rs1_data /= 0`, write `old_value OR csr_rs1_data`; otherwise omit the write. |
+| `"011"` | CSRRC | Old addressed CSR value | If `csr_rs1_data /= 0`, write `old_value AND NOT csr_rs1_data`; otherwise omit the write. |
+| `"101"` | CSRRWI | Old addressed CSR value | Write zero-extended `csr_zimm`, including when it is zero. |
+| `"110"` | CSRRSI | Old addressed CSR value | If `csr_zimm /= 0`, write `old_value OR zero_extend(csr_zimm)`; otherwise omit the write. |
+| `"111"` | CSRRCI | Old addressed CSR value | If `csr_zimm /= 0`, write `old_value AND NOT zero_extend(csr_zimm)`; otherwise omit the write. |
+
+- An encoding with `csr_funct3` equal to `"000"` or `"100"` is invalid and is illegal when `csr_req = '1'`.
+- An omitted write is not an effective write. Therefore CSRRS/CSRRC with a zero register source and CSRRSI/CSRRCI with `csr_zimm = 0` may legally read a read-only CSR.
+- Any effective write to `cycle`, `cycleh`, `instret`, `instreth`, or `mhartid` is illegal. A CSRRS/CSRRC or immediate variant whose write is omitted remains legal for these addresses.
+- The operation’s computed write value is formed from the addressed CSR’s pre-edge value. For counter CSRs, it applies to the addressed 32-bit half only.
+
+## Edge cases
+
+- CSR reads are combinational and expose the pre-edge value even when the same request writes that CSR at the next rising edge.
+- `CSRRW` and `CSRRWI` always request a write, including for a zero source. Thus, they are illegal on a read-only CSR even when their source is zero.
+- CSRRS/CSRRC and their immediate variants omit writes only for an all-zero source; any nonzero bit, including bit 31 of `csr_rs1_data`, makes the write effective.
+- A nonexistent CSR remains illegal for every valid operation encoding, including operations whose write would otherwise be omitted.
+- An invalid `csr_funct3` remains illegal even when the address is supported.
+- `mepc` values ending in binary `01` are stored and exposed with bit 0 cleared; values ending in `10` retain bit 1.
+- `mcause` values with bit 31 set are stored and exposed with bit 31 cleared.
+- A trap edge with `trap_pc`, `trap_cause`, or `trap_tval` equal to zero still performs all trap-entry status updates.
+- Counter increments wrap modulo 64 bits. An increment from `0x00000000_FFFFFFFF` produces `0x00000001_00000000`; an increment from `0xFFFFFFFF_FFFFFFFF` produces zero.
+- An explicit counter-half write suppresses the entire counter increment for that edge, including a carry into the other half.
+- A trap edge increments `mcycle` but not `minstret`. A non-trapping edge increments `minstret` only when `retire = '1'`.
+- `mtvec_base` ignores mode bits and is always four-byte aligned. A synchronous trap uses this base for either supported mode.
+
+## Test strategy
+
+1. **Reset and asynchronous outputs**
+   - Assert reset between clock edges and check the specified reset CSR values through reads of every writable CSR and counter half; check `mtvec_base = 0` and `mepc_value = 0` without waiting for a rising edge.
+   - While reset remains asserted, vary `csr_addr`, `csr_funct3`, `csr_req`, `trap_enter`, `mret`, and `retire`; verify no state changes and that inactive requests still return the inactive outputs.
+   - Deassert reset without a clock edge and check that state remains at its reset values until subsequent clocked activity.
+
+2. **Address decode, read routing, aliases, and constants**
+   - For each supported address in the map, write a distinct recognizable value where writable, then request a read and compare `csr_read_data` with the expected value. Use different values in each CSR and in each counter half so that selecting the wrong address or half cannot pass.
+   - Independently check `cycle`/`cycleh` against `mcycle`/`mcycleh`, and `instret`/`instreth` against `minstret`/`minstreth`; check that `mhartid` always reads zero.
+   - Sweep representative unlisted addresses, including addresses adjacent to supported entries, and verify `csr_illegal = '1'` and `csr_read_data = 0` for each active request.
+   - For each supported address, vary only `csr_req` between zero and one and verify the inactive outputs versus the selected CSR response.
+
+3. **Operation decode, write transforms, and old-value reads**
+   - For each of the six valid `csr_funct3` encodings, choose a writable CSR with a non-symmetric old value and a source containing a different non-symmetric pattern. Check the combinational read is the old value before the edge and the expected write result after the edge.
+   - For CSRRS and CSRRC, use separate tests with zero, a single set bit, and a multi-bit source. For CSRRSI and CSRRCI, test `csr_zimm = 0`, a one-bit value, and a multi-bit value. Verify the exact OR or AND-NOT result.
+   - For CSRRW and CSRRWI, test zero and nonzero sources and verify that zero is still written.
+   - Repeat the transform tests on `mstatus`, `mepc`, and `mcause` with values that exercise their WARL bits; verify the transformed write is then WARL-adjusted as specified.
+   - For each valid operation, test `csr_funct3 = "000"` and `"100"` as invalid encodings on a supported address. Separately vary only the address to verify a valid operation on a nonexistent address is illegal.
+   - Use distinct old and new values and sample before and after the active edge to verify both old-value read behavior and edge-triggered write timing.
+
+4. **Effective-write suppression and read-only legality**
+   - For each read-only CSR address, test CSRRS and CSRRC with `csr_rs1_data = 0`, and CSRRSI and CSRRCI with `csr_zimm = 0`; verify legal reads and unchanged state.
+   - For each read-only CSR address, test CSRRW and CSRRWI with zero sources and every operation class with a nonzero effective source; verify illegal reporting and no state change.
+   - Change only the source from zero to nonzero for CSRRS/CSRRC or their immediate forms and verify that legality changes only when the write becomes effective.
+   - Check `mhartid` stays zero and counter aliases continue reflecting their writable counters after attempted illegal writes.
+
+5. **WARL values and routed outputs**
+   - Write `mstatus` values with each combination of MIE and MPIE and with varied MPP and reserved bits. Verify only MIE and MPIE vary, MPP reads `"11"`, and all other bits read zero.
+   - Write `misa` with zero and all ones; verify the fixed value remains unchanged.
+   - Write `mtvec` with distinct bases and modes `"00"`, `"01"`, `"10"`, and `"11"`. Verify the base is four-byte aligned and exposed correctly; verify reserved modes read back as mode `"00"`. For each mode, assert trap entry and verify the base output corresponds to the synchronous trap target.
+   - Write `mepc` values with low bits `"00"`, `"01"`, `"10"`, and `"11"`; verify bit 0 is always cleared and bit 1 is preserved in both the CSR read and `mepc_value`.
+   - Write `mcause` with bit 31 separately clear and set, using distinct low cause codes; verify bit 31 always reads as zero and the low code is retained.
+
+6. **Counter slices, increments, writes, and priority**
+   - From reset, use controlled rising edges to verify `mcycle` increments on every non-reset edge regardless of `csr_req`, `retire`, `trap_enter`, or `mret`; verify no increment while reset is asserted.
+   - Verify `minstret` increments exactly when `retire = '1'` and `trap_enter = '0'`, and does not increment when either `retire = '0'` or `trap_enter = '1'`.
+   - Initialize each counter to distinct high and low halves, then write each half independently using CSRRW, CSRRS, CSRRC, and immediate variants. Verify the selected half changes according to the operation and the other half is unchanged.
+   - For each counter, test an effective write on an edge that would otherwise increment it. Verify the addressed half receives the computed write value and the other half does not increment or receive a carry.
+   - Test omitted counter writes with zero CSRRS/CSRRC sources and zero immediate sources; verify the normal increment or retirement behavior still occurs.
+   - Set `mcycle` to `0x00000000_FFFFFFFF` and verify the next uninhibited increment carries into the high half. Set it to `0xFFFFFFFF_FFFFFFFF` and verify wraparound. Repeat the carry and wraparound checks for `minstret` using retiring, non-trapping edges.
+
+7. **Trap entry, MRET, and priority**
+   - Set `mtvec`, `mstatus`, and distinct trap inputs; assert `trap_enter` across one rising edge. Verify `mepc`, `mcause`, `mtval`, `MIE`, `MPIE`, `MPP`, `mtvec_base`, `mcycle`, and `minstret` against the specified trap behavior.
+   - Repeat with MIE zero and one to verify `MPIE` receives the pre-edge MIE. Vary `trap_pc` low bits independently to verify `mepc` WARL behavior.
+   - Set MPIE to zero and one in separate cases, assert MRET without trap entry, and verify MIE receives the old MPIE, MPIE becomes one, and `mepc` and unrelated CSRs are unchanged.
+   - Assert `trap_enter` and `mret` together and verify trap-entry status and saved trap values take priority over MRET.
+   - Assert `retire` together with trap entry and verify `mcycle` increments while `minstret` does not. Test `retire` without trap entry to verify the converse retirement condition.
+   - On trap and MRET edges, vary only the relevant control or input value between tests and use distinct pre-edge CSR values and trap fields so that an incorrect source, update, or priority is observable.

@@ -1,0 +1,162 @@
+# Component semantic contract: c_decoder
+
+## Public interface
+```vhdl
+entity c_decoder is
+    port(
+        instr_raw : in std_logic_vector(31 downto 0);
+        instr_32 : out std_logic_vector(31 downto 0);
+        is_compressed : out std_logic;
+        c_illegal : out std_logic
+    );
+end c_decoder;
+```
+
+## Responsibility
+Purely combinational detection and expansion of 16-bit RV32C (Zca) instructions from instr_raw(15 downto 0) into canonical 32-bit RV32I/SYSTEM instructions, emitting is_compressed and c_illegal flags.
+
+## Timing
+
+`c_decoder` is purely combinational. Changes on `instr_raw` propagate to `instr_32`, `is_compressed`, and `c_illegal` within the same combinational evaluation, with zero clock-cycle latency.
+
+## Reset
+
+none
+
+## Behavior
+
+`c_decoder` inspects the low two bits of `instr_raw` (`instr_raw(1 downto 0)`) to determine instruction length and, for 16-bit RV32C (`Zca`) instructions, expands `ci := instr_raw(15 downto 0)` into its canonical 32-bit RV32I or `SYSTEM` encoding:
+
+- **Length detection (`is_compressed`):**
+  - `is_compressed = '0'` when `instr_raw(1 downto 0) = "11"` (standard 32-bit instruction).
+  - `is_compressed = '1'` when `instr_raw(1 downto 0) /= "11"` (16-bit compressed instruction in `instr_raw(15 downto 0)`).
+- **32-bit pass-through (`is_compressed = '0'`):**
+  - `instr_32` equals `instr_raw` bit for bit.
+  - `c_illegal` is `'0'` regardless of the remaining bits of `instr_raw`.
+- **16-bit compressed decoding (`is_compressed = '1'`):**
+  - Only `ci := instr_raw(15 downto 0)` participates in decoding; `instr_raw(31 downto 16)` is ignored and has no effect on `instr_32`, `is_compressed`, or `c_illegal`.
+  - Valid RV32C (`Zca`) encodings and architectural RV32C HINT encodings assert `c_illegal = '0'` and drive `instr_32` with the canonical 32-bit equivalent instruction.
+  - Reserved, unallocated, RV64/RV128-only, and floating-point compressed encodings assert `c_illegal = '1'` and drive `instr_32 = x"00000000"`.
+- **Register field conventions:**
+  - 3-bit compressed register fields (`rd'`, `rs1'`, `rs2'`) expand to 5-bit register indices `"01" & field` (mapping `000..111` to `x8..x15`).
+  - 5-bit register fields (`rd`, `rs1`, `rs2`) map directly to `x0..x31`.
+  - `C.JAL` and `C.JALR` expand to `JAL x1, imm` (`rd = "00001"`) and `JALR x1, 0(rs1)` (`rd = "00001"`), respectively; `is_compressed = '1'` indicates to downstream logic that the link address is `pc + 2` rather than `pc + 4`.
+
+## Operations
+
+Decoding is partitioned by quadrant `op := ci(1 downto 0)` and `funct3 := ci(15 downto 13)` (with `ci := instr_raw(15 downto 0)`):
+
+### 32-bit Pass-Through (`op = "11"`)
+
+| Condition | `is_compressed` | `c_illegal` | `instr_32` |
+|---|---|---|---|
+| `instr_raw(1 downto 0) = "11"` | `'0'` | `'0'` | `instr_raw` |
+
+### Quadrant 0 (`op = "00"`, `is_compressed = '1'`)
+
+| `funct3` | Instruction | Constraint / Discriminator | `c_illegal` | Canonical 32-bit `instr_32` |
+|---|---|---|---|---|
+| `"000"` | `C.ADDI4SPN` | `ci(12 downto 5) /= "00000000"` | `'0'` | `ADDI rd', x2, nzuimm`: `("00" & ci(10 downto 7) & ci(12 downto 11) & ci(5) & ci(6) & "00") & "00010" & "000" & ("01" & ci(4 downto 2)) & "0010011"` |
+| `"000"` | Illegal | `ci(12 downto 5) = "00000000"` | `'1'` | `x"00000000"` |
+| `"010"` | `C.LW` | — | `'0'` | `LW rd', uimm(rs1')`: `("00000" & ci(5) & ci(12 downto 10) & ci(6) & "00") & ("01" & ci(9 downto 7)) & "010" & ("01" & ci(4 downto 2)) & "0000011"` |
+| `"110"` | `C.SW` | — | `'0'` | `SW rs2', uimm(rs1')`: `("00000" & ci(5) & ci(12)) & ("01" & ci(4 downto 2)) & ("01" & ci(9 downto 7)) & "010" & (ci(11 downto 10) & ci(6) & "00") & "0100011"` |
+| `"001"`, `"011"`, `"100"`, `"101"`, `"111"` | Reserved / FP | — | `'1'` | `x"00000000"` |
+
+### Quadrant 1 (`op = "01"`, `is_compressed = '1'`)
+
+Let `s6` denote `ci(12)` replicated 7 times (`"1111111"` when `ci(12) = '1'`, `"0000000"` when `ci(12) = '0'`), forming a 12-bit signed immediate `s6 & ci(6 downto 2)`. Let `s8` denote `ci(12)` replicated 8 times, `s15` denote `ci(12)` replicated 15 times, and `s3` denote `ci(12)` replicated 3 times.
+
+| `funct3` | Instruction | Constraint / Discriminator | `c_illegal` | Canonical 32-bit `instr_32` |
+|---|---|---|---|---|
+| `"000"` | `C.NOP` / `C.ADDI` (incl. HINTs) | — | `'0'` | `ADDI rd, rd, imm`: `(s6 & ci(6 downto 2)) & ci(11 downto 7) & "000" & ci(11 downto 7) & "0010011"` |
+| `"001"` | `C.JAL` | — | `'0'` | `JAL x1, imm`: `ci(12) & (ci(8) & ci(10 downto 9) & ci(6) & ci(7) & ci(2) & ci(11) & ci(5 downto 3)) & ci(12) & s8 & "00001" & "1101111"` |
+| `"010"` | `C.LI` (incl. `rd = x0` HINT) | — | `'0'` | `ADDI rd, x0, imm`: `(s6 & ci(6 downto 2)) & "00000" & "000" & ci(11 downto 7) & "0010011"` |
+| `"011"` | `C.ADDI16SP` | `ci(11 downto 7) = "00010"` and `(ci(12) = '1' or ci(6 downto 2) /= "00000")` | `'0'` | `ADDI x2, x2, nzimm`: `(s3 & ci(4 downto 3) & ci(5) & ci(2) & ci(6) & "0000") & "00010" & "000" & "00010" & "0010011"` |
+| `"011"` | `C.LUI` (incl. `rd = x0` HINT) | `ci(11 downto 7) /= "00010"` and `(ci(12) = '1' or ci(6 downto 2) /= "00000")` | `'0'` | `LUI rd, nzimm`: `(s15 & ci(6 downto 2)) & ci(11 downto 7) & "0110111"` |
+| `"011"` | Illegal (`nzimm = 0`) | `ci(12) = '0' and ci(6 downto 2) = "00000"` | `'1'` | `x"00000000"` |
+| `"100"` | `C.SRLI` (incl. `shamt = 0` HINT) | `ci(11 downto 10) = "00"` and `ci(12) = '0'` | `'0'` | `SRLI rd', rd', shamt`: `"0000000" & ci(6 downto 2) & ("01" & ci(9 downto 7)) & "101" & ("01" & ci(9 downto 7)) & "0010011"` |
+| `"100"` | `C.SRAI` (incl. `shamt = 0` HINT) | `ci(11 downto 10) = "01"` and `ci(12) = '0'` | `'0'` | `SRAI rd', rd', shamt`: `"0100000" & ci(6 downto 2) & ("01" & ci(9 downto 7)) & "101" & ("01" & ci(9 downto 7)) & "0010011"` |
+| `"100"` | Illegal (`SRLI`/`SRAI` `shamt[5]=1`) | `ci(11 downto 10) in {"00", "01"}` and `ci(12) = '1'` | `'1'` | `x"00000000"` |
+| `"100"` | `C.ANDI` | `ci(11 downto 10) = "10"` | `'0'` | `ANDI rd', rd', imm`: `(s6 & ci(6 downto 2)) & ("01" & ci(9 downto 7)) & "111" & ("01" & ci(9 downto 7)) & "0010011"` |
+| `"100"` | `C.SUB` | `ci(12 downto 10) = "011"` and `ci(6 downto 5) = "00"` | `'0'` | `SUB rd', rd', rs2'`: `"0100000" & ("01" & ci(4 downto 2)) & ("01" & ci(9 downto 7)) & "000" & ("01" & ci(9 downto 7)) & "0110011"` |
+| `"100"` | `C.XOR` | `ci(12 downto 10) = "011"` and `ci(6 downto 5) = "01"` | `'0'` | `XOR rd', rd', rs2'`: `"0000000" & ("01" & ci(4 downto 2)) & ("01" & ci(9 downto 7)) & "100" & ("01" & ci(9 downto 7)) & "0110011"` |
+| `"100"` | `C.OR` | `ci(12 downto 10) = "011"` and `ci(6 downto 5) = "10"` | `'0'` | `OR rd', rd', rs2'`: `"0000000" & ("01" & ci(4 downto 2)) & ("01" & ci(9 downto 7)) & "110" & ("01" & ci(9 downto 7)) & "0110011"` |
+| `"100"` | `C.AND` | `ci(12 downto 10) = "011"` and `ci(6 downto 5) = "11"` | `'0'` | `AND rd', rd', rs2'`: `"0000000" & ("01" & ci(4 downto 2)) & ("01" & ci(9 downto 7)) & "111" & ("01" & ci(9 downto 7)) & "0110011"` |
+| `"100"` | Illegal (RV64/reserved ALU) | `ci(12 downto 10) = "111"` | `'1'` | `x"00000000"` |
+| `"101"` | `C.J` | — | `'0'` | `JAL x0, imm`: `ci(12) & (ci(8) & ci(10 downto 9) & ci(6) & ci(7) & ci(2) & ci(11) & ci(5 downto 3)) & ci(12) & s8 & "00000" & "1101111"` |
+| `"110"` | `C.BEQZ` | — | `'0'` | `BEQ rs1', x0, imm`: `ci(12) & (s3 & ci(6 downto 5) & ci(2)) & "00000" & ("01" & ci(9 downto 7)) & "000" & (ci(11 downto 10) & ci(4 downto 3)) & ci(12) & "1100011"` |
+| `"111"` | `C.BNEZ` | — | `'0'` | `BNE rs1', x0, imm`: `ci(12) & (s3 & ci(6 downto 5) & ci(2)) & "00000" & ("01" & ci(9 downto 7)) & "001" & (ci(11 downto 10) & ci(4 downto 3)) & ci(12) & "1100011"` |
+
+### Quadrant 2 (`op = "10"`, `is_compressed = '1'`)
+
+| `funct3` | Instruction | Constraint / Discriminator | `c_illegal` | Canonical 32-bit `instr_32` |
+|---|---|---|---|---|
+| `"000"` | `C.SLLI` (incl. `rd = x0` or `shamt = 0` HINTs) | `ci(12) = '0'` | `'0'` | `SLLI rd, rd, shamt`: `"0000000" & ci(6 downto 2) & ci(11 downto 7) & "001" & ci(11 downto 7) & "0010011"` |
+| `"000"` | Illegal (`C.SLLI` `shamt[5]=1`) | `ci(12) = '1'` | `'1'` | `x"00000000"` |
+| `"010"` | `C.LWSP` | `ci(11 downto 7) /= "00000"` | `'0'` | `LW rd, uimm(x2)`: `("0000" & ci(3 downto 2) & ci(12) & ci(6 downto 4) & "00") & "00010" & "010" & ci(11 downto 7) & "0000011"` |
+| `"010"` | Illegal (`C.LWSP` `rd = x0`) | `ci(11 downto 7) = "00000"` | `'1'` | `x"00000000"` |
+| `"100"` | `C.JR` | `ci(12) = '0'`, `ci(6 downto 2) = "00000"`, `ci(11 downto 7) /= "00000"` | `'0'` | `JALR x0, 0(rs1)`: `x"000" & ci(11 downto 7) & "000" & "00000" & "1100111"` |
+| `"100"` | Illegal (`C.JR` `rs1 = x0`) | `ci(12) = '0'`, `ci(6 downto 2) = "00000"`, `ci(11 downto 7) = "00000"` | `'1'` | `x"00000000"` |
+| `"100"` | `C.MV` (incl. `rd = x0` HINT) | `ci(12) = '0'`, `ci(6 downto 2) /= "00000"` | `'0'` | `ADD rd, x0, rs2`: `"0000000" & ci(6 downto 2) & "00000" & "000" & ci(11 downto 7) & "0110011"` |
+| `"100"` | `C.EBREAK` | `ci(12) = '1'`, `ci(11 downto 7) = "00000"`, `ci(6 downto 2) = "00000"` | `'0'` | `EBREAK`: `x"00100073"` |
+| `"100"` | `C.JALR` | `ci(12) = '1'`, `ci(11 downto 7) /= "00000"`, `ci(6 downto 2) = "00000"` | `'0'` | `JALR x1, 0(rs1)`: `x"000" & ci(11 downto 7) & "000" & "00001" & "1100111"` |
+| `"100"` | `C.ADD` (incl. `rd = x0` HINT) | `ci(12) = '1'`, `ci(6 downto 2) /= "00000"` | `'0'` | `ADD rd, rd, rs2`: `"0000000" & ci(6 downto 2) & ci(11 downto 7) & "000" & ci(11 downto 7) & "0110011"` |
+| `"110"` | `C.SWSP` | — | `'0'` | `SW rs2, uimm(x2)`: `("0000" & ci(8 downto 7) & ci(12)) & ci(6 downto 2) & "00010" & "010" & (ci(11 downto 9) & "00") & "0100011"` |
+| `"001"`, `"011"`, `"101"`, `"111"` | Reserved / FP | — | `'1'` | `x"00000000"` |
+
+## Edge cases
+
+- **All-zero instruction (`instr_raw(15 downto 0) = x"0000"`):** Must assert `is_compressed = '1'`, `c_illegal = '1'`, and `instr_32 = x"00000000"`.
+- **Upper halfword independence on compressed inputs:** When `instr_raw(1 downto 0) /= "11"`, changing `instr_raw(31 downto 16)` from `x"0000"` to non-zero patterns (such as `x"FFFF"` or `x"A55A"`) must not alter `instr_32`, `is_compressed`, or `c_illegal`.
+- **32-bit pass-through boundary:** When `instr_raw(1 downto 0) = "11"` (including illegal 32-bit words such as `x"FFFFFFFF"` or `x"0000007F"`), `is_compressed` must be `'0'`, `c_illegal` must be `'0'`, and `instr_32` must equal `instr_raw`.
+- **Zero immediate boundaries:**
+  - `C.ADDI4SPN` with `ci(12 downto 5) = "00000000"` is illegal (`c_illegal = '1'`), whereas the smallest valid offset `nzuimm = 4` (`ci(6) = '1'`) is legal.
+  - `C.ADDI16SP` (`rd = x2`) and `C.LUI` (`rd /= x2`) are both illegal (`c_illegal = '1'`) when `ci(12) = '0' and ci(6 downto 2) = "00000"`, including `C.LUI` with `rd = x0` and `nzimm = 0`.
+- **Architectural HINTs (must NOT trap, `c_illegal = '0'`):**
+  - `C.NOP` (`0x0001`) and `C.NOP` with nonzero immediate (`op = "01", funct3 = "000", rd = "00000", imm /= 0`).
+  - `C.ADDI` with `rd /= x0, imm = 0`.
+  - `C.LI` with `rd = x0`.
+  - `C.LUI` with `rd = x0` and `nzimm /= 0`.
+  - `C.SRLI`, `C.SRAI`, `C.SLLI` with `ci(12) = '0'` and `shamt = "00000"`.
+  - `C.SLLI`, `C.MV`, `C.ADD` with `rd = x0` (and `ci(12) = '0'` for `C.SLLI`; `rs2 /= x0` for `C.MV`/`C.ADD`).
+- **`C.LUI` vs `C.ADDI16SP` split:** Both share `op = "01", funct3 = "011"`; only `ci(11 downto 7) = "00010"` (`x2`) selects `C.ADDI16SP`, while adjacent indices (`x1 = "00001"`, `x3 = "00011"`) select `C.LUI`.
+- **Signed immediate sign extension:** `C.ADDI`, `C.LI`, `C.ANDI`, `C.LUI`, `C.ADDI16SP`, `C.J`, `C.JAL`, `C.BEQZ`, and `C.BNEZ` must replicate `ci(12)` into all upper bits of the target 32-bit immediate, producing distinct negative and non-negative expansions when only `ci(12)` flips.
+- **`shamt[5] = 1` in RV32 shifts:** `C.SRLI`, `C.SRAI`, and `C.SLLI` with `ci(12) = '1'` must assert `c_illegal = '1'` regardless of `shamt` or `rd`/`rd'`.
+- **`C.SUB`/`C.XOR`/`C.OR`/`C.AND` with `ci(12) = '1'`:** All four `ci(6 downto 5)` combinations under `op = "01", funct3 = "100", ci(12 downto 10) = "111"` must assert `c_illegal = '1'`.
+- **`C.LWSP` with `rd = x0` and `C.JR` with `rs1 = x0`:** Both must assert `c_illegal = '1'`.
+- **Quadrant 2 `funct3 = "100"` boundary between `C.EBREAK`, `C.JR`, `C.JALR`, `C.MV`, and `C.ADD`:** Varying only `ci(12)`, `ci(11 downto 7)`, or `ci(6 downto 2)` transitions cleanly between `C.JR`, `C.JALR`, `C.EBREAK`, `C.MV`, `C.ADD`, and illegal `C.JR x0`.
+
+## Test strategy
+
+The test plan verifies every control class, bit-routing transformation, register expansion, immediate assembly, HINT, and illegal condition by driving `instr_raw` and checking `(instr_32, is_compressed, c_illegal)` while varying one semantic factor at a time and using distinguishable source bit patterns so swapped or dropped bits fail immediately.
+
+1. **Length detection and 32-bit pass-through (Control class: `instr_raw(1 downto 0)`)**
+   - *Causal relation:* `instr_raw(1 downto 0) = "11"` produces `is_compressed = '0'`, `c_illegal = '0'`, `instr_32 = instr_raw`; `instr_raw(1 downto 0) /= "11"` produces `is_compressed = '1'`.
+   - *Distinguishable vectors:* Drive distinct 32-bit words with low bits `"11"` (e.g., `0x12345673`, `0xA5A55A5B`, `0xFFFFFFFF`, `0x0000007F`) and verify exact bit-for-bit equality on `instr_32` and `c_illegal = '0'`.
+   - *Single-factor variation:* Hold valid 16-bit compressed instructions in `instr_raw(15 downto 0)` and vary `instr_raw(31 downto 16)` between `0x0000` and `0xFFFF` / `0xA55A`, verifying `instr_32`, `is_compressed`, and `c_illegal` remain invariant.
+
+2. **Compressed 3-bit vs 5-bit register mapping (Control classes: `rd'`, `rs1'`, `rs2'`, `rd`, `rs1`, `rs2`, fixed `x0`/`x1`/`x2`)**
+   - *Causal relation:* 3-bit fields expand to `"01" & field` (`x8..x15`), whereas 5-bit fields pass unchanged (`x0..x31`), and implicit registers emit fixed indices (`x0`, `x1`, `x2`).
+   - *Distinguishable vectors:* In register-using instructions (`C.ADDI4SPN`, `C.LW`, `C.SW`, `C.SUB`..`C.AND`, `C.BEQZ`, `C.BNEZ`, `C.MV`, `C.ADD`, `C.JR`, `C.JALR`, `C.LWSP`, `C.SWSP`), assign distinct non-equal register indices to every source/destination field (e.g., `rd' = 3'b001` (`x9`), `rs1' = 3'b010` (`x10`), `rs2' = 3'b100` (`x12`); `rd = 5'b01011` (`x11`), `rs2 = 5'b10101` (`x21`)) so swapping `rs1`/`rs2`/`rd` or omitting `"01"` prefix produces a mismatch.
+   - *Single-factor variation:* Sweep each 3-bit field across `0..7` and verify `x8..x15`; sweep 5-bit fields across boundary indices (`x1`, `x2`, `x3`, `x15`, `x16`, `x31`).
+
+3. **Immediate bit-permutation and sign/zero extension (All immediate-bearing formats)**
+   - *Causal relation:* Each compressed immediate bit routes to its exact target position in `instr_32`, with zero-extension for `C.ADDI4SPN`, `C.LW`, `C.SW`, `C.LWSP`, `C.SWSP`, and sign-extension from `ci(12)` for `C.ADDI`, `C.LI`, `C.ANDI`, `C.LUI`, `C.ADDI16SP`, `C.J`, `C.JAL`, `C.BEQZ`, `C.BNEZ`.
+   - *Distinguishable vectors:* Run single-bit walking tests across every input immediate bit of every format (`C.ADDI4SPN` `ci(12 downto 5)`, `C.LW`/`C.SW` `ci(12 downto 10, 6, 5)`, `C.LWSP` `ci(12, 6 downto 2)`, `C.SWSP` `ci(12 downto 7)`, `C.ADDI16SP` `ci(6 downto 2)`, `C.J`/`C.JAL` `ci(11 downto 2)`, `C.BEQZ`/`C.BNEZ` `ci(11 downto 10, 6 downto 2)`) while keeping other immediate bits `0` (and nonzero registers fixed), verifying each bit lands in the exact RV32I immediate bit position.
+   - *Single-factor variation:* Toggle only `ci(12)` from `'0'` to `'1'` on every sign-extended instruction to verify upper sign-extension bits flip from all `0`s to all `1`s while lower bits remain unchanged.
+
+4. **Opcode / `funct3` / sub-selector decoding across Q0, Q1, Q2**
+   - *Causal relation:* Each valid `(op, funct3, sub-selector)` tuple emits the exact canonical RV32I/SYSTEM `opcode`, `funct3`, `funct7`, and operand fields with `c_illegal = '0'`.
+   - *Distinguishable vectors:* Execute at least one canonical vector for each of the 27 RV32C instructions (including reference vectors `0x0001`, `0x0505`, `0x157D`, `0x6105`, `0x717D`, `0x6505`, `0x757D`, `0xA001`, `0x8082`, `0x9502`, `0x9002`), varying only the sub-selector bits (`ci(11 downto 10)` and `ci(6 downto 5)` in Q1 `funct3 = "100"`; `ci(12)` and `rs2 == 0` in Q2 `funct3 = "100"`; `rd == x2` vs `x1`/`x3` in Q1 `funct3 = "011"`).
+
+5. **HINTs vs illegal encodings (Control class: `c_illegal`)**
+   - *Causal relation:* All architectural HINTs yield `c_illegal = '0'` and their corresponding RV32I NOP-equivalent encoding; all reserved/FP/invalid-zero/invalid-`shamt[5]`/invalid-`x0` encodings yield `c_illegal = '1'` and `instr_32 = x"00000000"`.
+   - *Single-factor variation:*
+     - `C.ADDI4SPN`: transition `ci(12 downto 5)` from `0x00` (`c_illegal = '1'`) to `ci(6) = '1'` (`nzuimm = 4`, `c_illegal = '0'`), plus `0x0000` (`c_illegal = '1'`).
+     - `C.ADDI16SP` (`rd = x2`) and `C.LUI` (`rd = x0` and `rd = x1`): transition `(ci(12), ci(6 downto 2))` from `"000000"` (`c_illegal = '1'`) to `"000001"` and `"100000"` (`c_illegal = '0'`).
+     - `C.SRLI`, `C.SRAI`, `C.SLLI`: hold `shamt` fixed and flip `ci(12)` from `'0'` (`c_illegal = '0'`) to `'1'` (`c_illegal = '1'`); hold `ci(12) = '0'` and test `shamt = "00000"` (`c_illegal = '0'`).
+     - `C.SUB`/`C.XOR`/`C.OR`/`C.AND`: hold `rd'`, `rs2'`, `ci(6 downto 5)` and flip `ci(12)` from `'0'` (`c_illegal = '0'`) to `'1'` (`c_illegal = '1'`) for all four `ci(6 downto 5)` values.
+     - `C.LWSP`: transition `rd` from `"00000"` (`c_illegal = '1'`) to `"00001"` (`c_illegal = '0'`).
+     - Q2 `funct3 = "100"`: test `(ci(12), r1, r2)` at `('0', x0, 0)` (`c_illegal = '1'`), `('0', x1, 0)` (`C.JR`, `c_illegal = '0'`), `('1', x0, 0)` (`C.EBREAK`, `c_illegal = '0'`), `('1', x1, 0)` (`C.JALR`, `c_illegal = '0'`), `('0', x0, x5)` (`C.MV` HINT, `c_illegal = '0'`), and `('1', x0, x5)` (`C.ADD` HINT, `c_illegal = '0'`).
+     - `C.NOP`/`C.ADDI`/`C.LI`/`C.SLLI`: test `rd = x0` and `imm = 0` HINT variants (`c_illegal = '0'`).
+     - Reserved/FP `funct3` in Q0 (`"001"`, `"011"`, `"100"`, `"101"`, `"111"`) and Q2 (`"001"`, `"011"`, `"101"`, `"111"`): verify `c_illegal = '1'` and `instr_32 = x"00000000"`.

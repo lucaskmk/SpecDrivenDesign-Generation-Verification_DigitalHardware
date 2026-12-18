@@ -1,0 +1,216 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end entity cpu;
+```
+
+## Responsibility
+Own the asynchronously reset IF PC and IF/ID, ID/EX, EX/MEM and MEM/WB state. Capture PC and instruction in IF/ID; latch decoded controls, operands, indices, PC, immediate and instruction into ID/EX; select EX ALU, divider or execute-control results and capture forwarded store data into EX/MEM; drive the external memory ports from EX/MEM; format asynchronous loads and capture final writeback values into MEM/WB. Write the register file from valid MEM/WB entries. Generate divider start only for a valid, undiscarded ID/EX division when ready, and consume its done result once. Apply hazard_control holds and flushes, preserve the redirecting instruction, and gate data_write with valid, mem_write and not rst.
+
+## Timing
+
+- `cpu` implements a five-stage `IF / ID / EX / MEM / WB` pipeline with `IF/ID`, `ID/EX`, `EX/MEM`, and `MEM/WB` registers. State changes on rising edges, except for asynchronous reset. Falling edges do not advance the pipeline or change architectural state.
+- `instr_addr` continuously exposes the IF PC. `instr_data` is the asynchronous ROM word at that address. On an unstalled rising edge, IF/ID captures the PC and instruction, and the IF PC advances by four unless redirected.
+- ID decodes IF/ID and reads the register file. ID/EX captures the decoded controls, operands, register indices, PC, immediate, instruction, and validity.
+- EX selects the ALU, completed divider, or execute-control result. EX/MEM captures that result, the forwarded store operand, destination, memory controls, and validity.
+- MEM drives the external data bus from EX/MEM. Loads consume the asynchronous aligned word on `data_read_data`; the formatted load value or non-load result is captured in MEM/WB. External memory commits a valid store on the rising edge.
+- WB writes a valid, enabled MEM/WB result to the register file on the rising edge, except that writes to x0 have no effect. MEM/WB advances outside reset even while earlier stages are stalled.
+- DIV, DIVU, REM, and REMU use the iterative divider. From the launch cycle until `done`, hold PC, IF/ID, and ID/EX and insert bubbles into EX/MEM; earlier instructions drain normally. On the edge consuming `done`, the result enters EX/MEM exactly once and the pipeline resumes.
+- The divider accepts a request only when ready. Completion occurs 1–64 rising edges after acceptance; `done` and the result remain valid through the following consuming edge. No new request is accepted on that edge. Multiplications execute in one EX cycle through `integer_alu`.
+- Pipeline fill, hazards, redirects, and division prevent any one-instruction-per-edge completion guarantee. Allow asynchronous signals to settle and keep inputs stable around relevant rising edges.
+
+## Reset
+
+- `rst` is asynchronous and active high. While asserted, without waiting for a clock edge:
+  - IF PC and `instr_addr` are `0x00000000`;
+  - all architectural registers read zero;
+  - all four pipeline registers are bubbles with `valid`, `reg_write`, `mem_read`, and `mem_write` clear;
+  - the divider is idle, with `busy = '0'` and `done = '0'`;
+  - `data_write = '0'`.
+- Reset takes priority over every pipeline event, register write, store, divider request, computation, and result consumption, including at a coincident rising edge. A canceled division cannot later complete.
+- Deasserting reset does not itself advance execution or write a register. Fetch starts from PC zero on the next rising edge.
+- Before the first reset, PC and registers other than x0 are unspecified.
+
+## Behavior
+
+- `cpu` **shall instantiate exactly one each** of `register_file`, `integer_alu`, `instruction_decoder`, `forwarding_unit`, `hazard_control`, `iterative_divider`, `execute_control`, and `load_formatter`. It shall not reimplement their behavior.
+- Connect each dependency according to its own contract. Private selector encodings are not presumed common: adapt between dependency encodings if needed, or derive each selector from the instruction fields. In particular, supply the divider’s `funct3` directly from the division instruction and use the decoder’s memory-width and unsigned-load outputs for the load formatter. These are internal connections, not CPU public-port observables.
+- The entity has no generics and contains no ROM or RAM. The environment supplies asynchronous instruction and data memory.
+- The register file contains 32 32-bit registers x0–x31. x0 always reads zero and ignores writes. Instruction fields are `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`.
+- The decoder forms these 32-bit immediates:
+  - `I = sext(instr[31:20])`
+  - `S = sext(instr[31:25] || instr[11:7])`
+  - `B = sext(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`
+  - `U = instr[31:12] || 12'b0`
+  - `J = sext(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`
+- WB-to-ID bypass is required independently for both sources: a valid MEM/WB write to a matching nonzero destination supplies its writeback value instead of the register-file read. The register file itself does not provide this bypass.
+- EX forwarding independently selects each source in this order: valid EX/MEM non-load register result with matching nonzero `rd`, valid MEM/WB register result with matching nonzero `rd`, then the captured ID/EX operand. An x0 source is always zero. Forwarded values feed the ALU, multiplier, divider, branch comparisons, JALR and memory address bases, and store data.
+- A valid ID/EX load with nonzero `rd` causes a one-cycle load-use stall when a valid IF/ID instruction actually uses a matching source. Hold PC and IF/ID and inject a bubble into ID/EX.
+- Apply `hazard_control` outputs with this priority:
+  1. asynchronous reset;
+  2. valid EX division not yet done: hold PC, IF/ID, and ID/EX; bubble EX/MEM;
+  3. valid taken EX branch, JAL, or JALR: redirect PC and flush IF/ID and ID/EX, preserving the redirecting instruction into EX/MEM;
+  4. load-use hazard: hold PC and IF/ID and bubble ID/EX;
+  5. normal advance.
+- Generate divider `start` only for a valid, undiscarded ID/EX division when the divider is ready. Supply its forwarded operands and instruction `funct3`. Do not start for a bubble or flushed instruction, restart an outstanding transaction, or consume a result more than once. The ALU’s zero output for division is not the architectural result. No 32-bit combinational division or remainder path is permitted.
+- `data_addr`, `data_width`, and `data_write_data` are driven from EX/MEM. For loads the effective byte address is `rs1 + I`; for stores it is `rs1 + S`. Do not mask the low address bits.
+- `data_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word. `data_read_data` is the aligned little-endian word at `data_addr & 0xFFFFFFFC`. The load formatter selects the addressed lane and applies the required extension before MEM/WB captures it.
+- `data_write` is asserted exactly for a valid EX/MEM store outside reset: `valid AND mem_write AND NOT rst`. `data_write_data` is the complete, unshifted forwarded 32-bit `rs2` value; memory uses its low 8, 16, or 32 bits according to width. Non-stores, bubbles, flushed instructions, and reset must not request a store.
+- Arithmetic and address results wrap modulo 2³²; signed values are two’s complement and Boolean register results are exactly zero or one.
+- Bus values other than `data_write` are unspecified when their respective memory meanings do not apply. The contract covers binary inputs and supported aligned execution. Non-binary inputs, unsupported encodings, misaligned accesses and instruction targets are unspecified. No trap, exception, interrupt, CSR, FENCE, ECALL, or EBREAK behavior is required.
+
+## Operations
+
+The fixed ISA is RV32I, M, Zba, Zbb, Zbs, and Zicond: all 76 listed instructions are required. Hexadecimal selectors below are **instruction-field values**, not dependency-private selectors. `a` and `b` are the instruction’s correctly forwarded `rs1` and `rs2` values; `pc` is that instruction’s PC. `—` means the field does not select the operation.
+
+**Control flow and upper immediates**
+
+| Opcode | Selector | Operation | Effect |
+|---:|---|---|---|
+| `0x37` | — | LUI | `rd = U` |
+| `0x17` | — | AUIPC | `rd = pc + U` |
+| `0x6F` | — | JAL | `rd = pc + 4`; redirect to `pc + J` |
+| `0x67` | `funct3=0` | JALR | `rd = pc + 4`; redirect to `(a + I) & 0xFFFFFFFE` |
+| `0x63` | `funct3=0` | BEQ | Branch if `a = b` |
+| `0x63` | `funct3=1` | BNE | Branch if `a ≠ b` |
+| `0x63` | `funct3=4` | BLT | Branch if signed `a < b` |
+| `0x63` | `funct3=5` | BGE | Branch if signed `a ≥ b` |
+| `0x63` | `funct3=6` | BLTU | Branch if unsigned `a < b` |
+| `0x63` | `funct3=7` | BGEU | Branch if unsigned `a ≥ b` |
+
+Taken branches redirect to `pc + B`; untaken branches continue sequentially. Branches do not write a register.
+
+**Loads and stores**
+
+| Opcode | `funct3` | Operation | Effect |
+|---:|---:|---|---|
+| `0x03` | `0` | LB | Load addressed byte, sign-extended |
+| `0x03` | `1` | LH | Load addressed halfword, sign-extended |
+| `0x03` | `2` | LW | Load the complete word |
+| `0x03` | `4` | LBU | Load addressed byte, zero-extended |
+| `0x03` | `5` | LHU | Load addressed halfword, zero-extended |
+| `0x23` | `0` | SB | Store low 8 bits of `b` |
+| `0x23` | `1` | SH | Store low 16 bits of `b` |
+| `0x23` | `2` | SW | Store all 32 bits of `b` |
+
+Byte offsets 0, 1, 2, and 3 select bits `7:0`, `15:8`, `23:16`, and `31:24`. Aligned halfword offsets 0 and 2 select bits `15:0` and `31:16`. Stores do not write a register.
+
+**OP: opcode `0x33`**
+
+`instr[24:20]` names `rs2`, except ZEXT.H requires that field to be zero.
+
+| `funct7` | `funct3` | Operation | Result in `rd` |
+|---:|---:|---|---|
+| `0x00` | `0` | ADD | `a + b` |
+| `0x00` | `1` | SLL | `a` logically left by `b[4:0]` |
+| `0x00` | `2` | SLT | signed `a < b` |
+| `0x00` | `3` | SLTU | unsigned `a < b` |
+| `0x00` | `4` | XOR | `a XOR b` |
+| `0x00` | `5` | SRL | `a` logically right by `b[4:0]` |
+| `0x00` | `6` | OR | `a OR b` |
+| `0x00` | `7` | AND | `a AND b` |
+| `0x20` | `0` | SUB | `a - b` |
+| `0x20` | `4` | XNOR | `NOT (a XOR b)` |
+| `0x20` | `5` | SRA | `a` arithmetically right by `b[4:0]` |
+| `0x20` | `6` | ORN | `a OR NOT b` |
+| `0x20` | `7` | ANDN | `a AND NOT b` |
+| `0x01` | `0` | MUL | Low 32 bits of `a × b` |
+| `0x01` | `1` | MULH | Bits 63:32 of signed `a ×` signed `b` |
+| `0x01` | `2` | MULHSU | Bits 63:32 of signed `a ×` unsigned `b` |
+| `0x01` | `3` | MULHU | Bits 63:32 of unsigned `a ×` unsigned `b` |
+| `0x01` | `4` | DIV | Signed quotient, truncated toward zero |
+| `0x01` | `5` | DIVU | Unsigned quotient |
+| `0x01` | `6` | REM | Signed remainder, with the dividend’s sign when nonzero |
+| `0x01` | `7` | REMU | Unsigned remainder |
+| `0x10` | `2` | SH1ADD | `(a << 1) + b` |
+| `0x10` | `4` | SH2ADD | `(a << 2) + b` |
+| `0x10` | `6` | SH3ADD | `(a << 3) + b` |
+| `0x05` | `4` | MIN | Signed minimum |
+| `0x05` | `5` | MINU | Unsigned minimum |
+| `0x05` | `6` | MAX | Signed maximum |
+| `0x05` | `7` | MAXU | Unsigned maximum |
+| `0x04` | `4` | ZEXT.H | Zero-extend `a[15:0]`; encoded `rs2 = 0` |
+| `0x30` | `1` | ROL | Rotate `a` left by `b[4:0]` |
+| `0x30` | `5` | ROR | Rotate `a` right by `b[4:0]` |
+| `0x24` | `1` | BCLR | Clear bit `b[4:0]` of `a` |
+| `0x24` | `5` | BEXT | Put bit `b[4:0]` of `a` in bit 0; clear other bits |
+| `0x34` | `1` | BINV | Invert bit `b[4:0]` of `a` |
+| `0x14` | `1` | BSET | Set bit `b[4:0]` of `a` |
+| `0x07` | `5` | CZERO.EQZ | Zero if `b = 0`, otherwise `a` |
+| `0x07` | `7` | CZERO.NEZ | Zero if `b ≠ 0`, otherwise `a` |
+
+**OP-IMM: opcode `0x13`**
+
+For the first six rows, all 12 immediate bits form `I` and `funct7` does not select the operation. In other rows `n = instr[24:20]`.
+
+| `funct3` | `funct7` | `instr[24:20]` | Operation | Result in `rd` |
+|---:|---:|---:|---|---|
+| `0` | — | — | ADDI | `a + I` |
+| `2` | — | — | SLTI | signed `a < I` |
+| `3` | — | — | SLTIU | unsigned `a <` unsigned bit pattern of `I` |
+| `4` | — | — | XORI | `a XOR I` |
+| `6` | — | — | ORI | `a OR I` |
+| `7` | — | — | ANDI | `a AND I` |
+| `1` | `0x00` | `n` | SLLI | `a` logically left by `n` |
+| `5` | `0x00` | `n` | SRLI | `a` logically right by `n` |
+| `5` | `0x20` | `n` | SRAI | `a` arithmetically right by `n` |
+| `1` | `0x30` | `0x00` | CLZ | Count leading zero bits |
+| `1` | `0x30` | `0x01` | CTZ | Count trailing zero bits |
+| `1` | `0x30` | `0x02` | CPOP | Count one bits |
+| `1` | `0x30` | `0x04` | SEXT.B | Sign-extend `a[7:0]` |
+| `1` | `0x30` | `0x05` | SEXT.H | Sign-extend `a[15:0]` |
+| `5` | `0x30` | `n` | RORI | Rotate `a` right by `n` |
+| `5` | `0x14` | `0x07` | ORC.B | Each output byte is `0xFF` if its input byte is nonzero, otherwise `0x00` |
+| `5` | `0x34` | `0x18` | REV8 | Reverse the four bytes; RV32 immediate is `0x698` |
+| `1` | `0x24` | `n` | BCLRI | Clear bit `n` of `a` |
+| `5` | `0x24` | `n` | BEXTI | Put bit `n` of `a` in bit 0; clear other bits |
+| `1` | `0x34` | `n` | BINVI | Invert bit `n` of `a` |
+| `1` | `0x14` | `n` | BSETI | Set bit `n` of `a` |
+
+## Edge cases
+
+- DIV and DIVU by zero return `0xFFFFFFFF`; REM and REMU by zero return the original dividend. Signed `0x80000000 / 0xFFFFFFFF` returns `0x80000000`; its remainder is zero. Signed division truncates toward zero.
+- A division targeting x0 still follows the divider protocol; its eventual register write is ignored. Back-to-back divisions must each launch and complete once, including across the divider’s consuming edge.
+- A load to x0 still presents its specified memory address and width but cannot change x0 or cause an x0 load-use dependency.
+- JALR clears target bit 0 **after** addition, not bit 1. Jump links use the redirecting instruction’s `pc + 4`, including source/destination collisions and `rd = x0`.
+- `JAL x0, 0` is a halt loop. The IF PC may advance speculatively between redirects; the architectural loop must not execute or store from the wrong path.
+- Register shifts, rotations, and indexed-bit operations use only `b[4:0]`. Shift or rotation by zero returns `a`; shifted-out bits are discarded and arithmetic right shift fills with the sign bit.
+- CLZ and CTZ return 32 for zero; CPOP returns 0–32. CZERO tests all 32 bits of `b`. Signed and unsigned extrema and comparisons interpret the same bit patterns differently.
+- Address arithmetic wraps modulo 2³². Store data is the correctly forwarded source value, including when a prior instruction produces the store base or data.
+
+## Test strategy
+
+This is a required executable evidence plan. Use binary inputs, allow asynchronous settling, supply ROM from `instr_addr` and the aligned RAM word from `data_addr & 0xFFFFFFFC`, and commit valid stores on rising edges using the specified width and low source bits. Compare architectural results and memory signatures with an independent ISA oracle; account for pipeline latency rather than assuming one instruction per edge. Observe registers through stores. CPU public-port tests observe architectural effects and buses, not private selectors. Use distinguishable competing values, representative semantic boundaries, and recorded deterministic random seeds; avoid Cartesian products of all registers, immediates, and operands.
+
+1. **Reset and timing:** Populate registers, then assert reset between edges during normal execution, a pending store, and divider computation or result availability. Immediately check PC zero and `data_write = 0`; verify no canceled division or store commits later. Hold reset over an edge, including a coincident store edge. Deassert between edges and check no advance until a rising edge. Verify cleared registers and x0 through subsequent stores, and check that falling edges do not advance state.
+
+2. **Register selection and writeback:** Exercise x0 and representative x1, x15, and x31, both sources, destination/source collisions, preservation of unrelated registers, and attempted x0 writes. Distinguish ALU, load, LUI, AUIPC, JAL, JALR, and divider writeback values. Check WB-to-ID bypass for either source and both together, including a producer separated by two independent instructions, nonmatches, non-writing producers, and x0.
+
+3. **Forwarding and hazards:** Test EX/MEM and MEM/WB forwarding separately to both operands, simultaneous matches with EX/MEM priority, and different producers for each operand. Cover ALU, B, Zicond, MUL, division, branch, JALR, load/store base, and store data. Exercise load-use dependencies on each used source, including load-to-store data and base; verify the one-cycle hold and correct result. Include unused fields and x0 to ensure they do not create the specified hazard. Verify older MEM/WB writes and stores drain during divider wait without repetition.
+
+4. **Divider integration:** Test all four encodings with forwarded operands, mixed signs, exact and inexact results, zero divisors, signed overflow, and back-to-back divisions. Check the bounded completion protocol, holding and resumption of the pipeline, one result per request, and the correct result rather than the ALU’s division zero. Place a division on a flushed path and verify it cannot commit or delay the correct path. Inspect implementation and synthesized structure for absence of 32-bit combinational division or remainder.
+
+5. **Control flow and priority:** Through CPU public ports, test each branch taken and untaken, signed/unsigned contrasts, and forward/backward aligned targets with distinct wrong-path store signatures. Test JAL and JALR target and link independently, x0 destinations, source/destination collisions, JALR bit-zero clearing, preservation of the redirecting instruction, and suppression of speculative stores. Test `JAL x0, 0` as an architectural halt loop without requiring a constant IF address every cycle.
+
+   Separately, at the **`hazard_control` interface**, drive simultaneous divider-wait, EX-redirect, and load-use indications and check all seven outputs against its priority table. Check divider wait overriding redirect and load-use, redirect overriding load-use when wait is absent, and the removal of wait when `div_done = '1'`. These simultaneous indications are component-interface tests, not realizable CPU public-port scenarios: one valid EX instruction cannot simultaneously be a branch or jump and a load or division.
+
+6. **Memory routing:** Test all byte offsets, both aligned halfword offsets, sign and zero extension boundaries, LW, and a load to x0. Change asynchronous read data before the MEM capture edge. For SB, SH, and SW check unmasked address, width, full unshifted data, write enable, and unchanged neighboring lanes; include positive and negative offsets, forwarded sources, and wraparound. Check non-stores and bubbles never assert `data_write`.
+
+7. **Decode and arithmetic:** Execute every listed operation using legal encodings. Cover immediate sign and split-field boundaries, modular carry and borrow, exact Boolean results, signed versus unsigned ordering, multiplication high halves with asymmetric operands, and independent division reference calculations.
+
+8. **Bit manipulation and conditional operations:** Exercise representative amounts 0, an interior bit, and 31, including changes to upper register shift-amount bits. Cover SH-add truncation and wraparound, signed and unsigned extrema, zero and one-hot CLZ/CTZ, CPOP boundaries, extension sign boundaries, independent ORC.B bytes, distinct REV8 bytes, and both CZERO outcomes including `b = 0x80000000`.
+
+9. **Whole programs and structure:** Run applicable official `spec-riscv-test` and ACT4 programs and CoreMark through the external ROM/RAM interface; compare signatures or results and detect `tohost` writes and/or the halt loop. Check that the required eight dependencies are each instantiated exactly once and that no internal ROM or RAM replaces the external interface.

@@ -1,0 +1,94 @@
+# Component semantic contract: forwarding_unit
+
+## Public interface
+```vhdl
+entity forwarding_unit is
+    port(
+        id_index1, id_index2, id_index3, ex_index1, ex_index2, ex_index3 : in std_logic_vector(4 downto 0);
+        id_kind1, id_kind2, id_kind3, ex_kind1, ex_kind2, ex_kind3 : in std_logic_vector(1 downto 0);
+        id_data1, id_data2, id_data3, ex_data1, ex_data2, ex_data3 : in std_logic_vector(31 downto 0);
+        ex_mem_valid, ex_mem_mem_read : in std_logic;
+        ex_mem_kind : in std_logic_vector(1 downto 0);
+        ex_mem_rd : in std_logic_vector(4 downto 0);
+        ex_mem_value : in std_logic_vector(31 downto 0);
+        mem_wb_valid : in std_logic;
+        mem_wb_kind : in std_logic_vector(1 downto 0);
+        mem_wb_rd : in std_logic_vector(4 downto 0);
+        mem_wb_value : in std_logic_vector(31 downto 0);
+        id_operand1, id_operand2, id_operand3, ex_operand1, ex_operand2, ex_operand3 : out std_logic_vector(31 downto 0)
+    );
+end forwarding_unit;
+```
+
+## Responsibility
+For each used operand, select WB-to-ID bypass and EX/MEM-before-MEM/WB forwarding to EX. Match both register bank and index; never forward an EX/MEM load as a completed value. Suppress integer x0 writes and force integer x0 reads to zero, but treat FP f0 normally. Forward FP store data and all three FMA sources.
+
+## Timing
+
+The unit is purely combinational, has no clock and retains no state. Outputs reflect the current inputs after combinational propagation and simulator settling.
+
+## Reset
+
+There is no reset input. During CPU reset, surrounding pipeline logic supplies invalid producers and reset register-file values; this unit applies its normal combinational rules.
+
+## Behavior
+
+Each ID and EX operand has an independent kind, 5-bit index and 32-bit supplied value. Kinds have the following encoding:
+
+| Kind | Meaning |
+|---|---|
+| `"00"` | Unused operand or no destination write |
+| `"01"` | Integer register bank `x0..x31` |
+| `"10"` | Floating-point register bank `f0..f31` |
+| `"11"` | Reserved; treated as unused or no destination write |
+
+Indices `"00000"` through `"11111"` identify registers 0 through 31 within the selected bank. A match requires **both** equal kinds and equal indices. There are no separate write-enable inputs: a valid producer with an integer or FP destination kind represents a register write.
+
+A producer is eligible as follows:
+
+- **MEM/WB:** `mem_wb_valid = '1'`, destination kind is integer or FP, and the destination is not integer `x0`.
+- **EX/MEM:** `ex_mem_valid = '1'`, destination kind is integer or FP, the destination is not integer `x0`, and `ex_mem_mem_read = '0'`.
+
+For each operand independently, with `N` in 1 through 3:
+
+1. If its kind is unused or reserved, output zero.
+2. If it is integer `x0`, output `x"00000000"`.
+3. For an ID operand, if eligible MEM/WB matches, output `mem_wb_value`; otherwise output `id_dataN`.
+4. For an EX operand, if eligible EX/MEM matches, output `ex_mem_value`; otherwise, if eligible MEM/WB matches, output `mem_wb_value`; otherwise output `ex_dataN`.
+
+EX/MEM is not an ID bypass source. All selected values are copied bit-for-bit, without arithmetic, conversion, NaN canonicalization or extension. FP `f0` is an ordinary source and destination.
+
+Surrounding logic must mark unused operands and non-writing destinations appropriately, and invalidate flushed or trapping instructions. Load-use interlocking and CSR/FP serialization are external to this unit.
+
+## Operations
+
+There is no opcode selector. The unit applies the same selection rules to all instructions, including:
+
+- Integer ALU, bit-manipulation, multiply/divide, branch comparison, JALR base, load/store base, and integer store data operands.
+- FP operands, including all three FMA sources and FP store data for `FSW`, `C.FSW` and `C.FSWSP`.
+- Integer and FP operands or destinations of moves, conversions and comparisons, according to their actual register banks.
+- Decompressed instructions, using their expanded register indices and kinds.
+
+The forwarded store data must be carried onward to the memory stage. Multicycle units must receive the correctly selected operands; preserving them across a stall is the surrounding pipeline’s responsibility.
+
+## Edge cases
+
+- Integer `x0` always reads zero, even if supplied data or a matching producer value is nonzero. A destination of integer `x0` never forwards.
+- FP `f0` can forward from either eligible stage and can receive WB-to-ID bypass; index zero alone does not suppress it.
+- Equal indices in different banks never match. Each of the three operands can use a different bank and select a different source.
+- An EX/MEM load is never forwarded. If it matches an EX source and an older eligible MEM/WB producer also matches, this unit selects MEM/WB under the rules above. The pipeline must stall a dependent consumer until the load result is available, so that the older value is not used architecturally. This applies to integer loads and `FLW`, `C.FLW` and `C.FLWSP`, including loads to `f0`.
+- When both eligible producers match an EX operand, EX/MEM wins. ID still selects only MEM/WB. Multiple operands may independently match the same producer.
+- Invalid producers, unused or reserved destination kinds, and integer `x0` destinations cannot forward, regardless of their values. Bubbles and flushed or trapping instructions must not appear as valid producers.
+- Data vectors, including non-binary `std_logic` values, are copied verbatim when selected. Behavior is unspecified if an index, kind or one-bit control contains a value other than `'0'` or `'1'`.
+
+## Test strategy
+
+Use a Cocotb reference model for the rules above. After each input change, allow combinational settling and compare all six outputs. Use distinct operand and producer values to expose incorrect selection.
+
+1. **Fallback and kinds:** For each output, test all 32 indices in both banks with producers ineligible. Check integer `x0` is zero, FP `f0` returns its supplied data, and unused and reserved kinds return zero.
+2. **WB-to-ID and MEM/WB-to-EX:** For each output and each bank/index, test a matching valid MEM/WB producer, excluding integer `x0`. Vary validity, destination kind, index and value independently; test same-index cross-bank mismatches and non-writing kinds.
+3. **EX/MEM forwarding:** For each EX output and each eligible bank/index, test matching EX/MEM forwarding, then vary validity, kind, index and value. Assert `ex_mem_mem_read` and check that EX/MEM is excluded. Confirm ID never selects EX/MEM.
+4. **Priority and loads:** With both producers matching and distinct values, require EX/MEM at EX and MEM/WB at ID. Turn EX/MEM into a load or invalidate it and require MEM/WB; also test fallback when MEM/WB is ineligible. Include integer `x0` and FP `f0`.
+5. **Independence:** Exercise three operands matching one producer, different operands selecting different producers or fallback, mixed banks with equal indices, and simultaneous ID and EX selections. Change one operand at a time.
+6. **Data fidelity:** Route zero, all ones, sign-bit-only, asymmetric patterns and vectors containing non-binary values through every selectable data path; require exact copies.
+7. **Pipeline integration:** Exercise load-use stalls for integer and FP loads, including `FLW` to `f0` followed by each FMA source position and FP store data. Test compressed FP loads/stores, mixed-bank conversions and moves, WB-to-ID bypass, multicycle stalls, and flush/trap invalidation so stale or discarded values cannot be consumed.

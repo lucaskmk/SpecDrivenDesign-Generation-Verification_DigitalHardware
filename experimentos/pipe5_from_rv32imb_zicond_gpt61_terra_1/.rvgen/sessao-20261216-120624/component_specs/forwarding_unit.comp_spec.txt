@@ -1,0 +1,94 @@
+# Component semantic contract: forwarding_unit
+
+## Public interface
+```vhdl
+entity forwarding_unit is
+    port(
+        id_rs1_index : in std_logic_vector(4 downto 0);
+        id_rs2_index : in std_logic_vector(4 downto 0);
+        id_rs1_data : in std_logic_vector(31 downto 0);
+        id_rs2_data : in std_logic_vector(31 downto 0);
+        ex_rs1_index : in std_logic_vector(4 downto 0);
+        ex_rs2_index : in std_logic_vector(4 downto 0);
+        ex_rs1_data : in std_logic_vector(31 downto 0);
+        ex_rs2_data : in std_logic_vector(31 downto 0);
+        ex_mem_valid : in std_logic;
+        ex_mem_reg_write : in std_logic;
+        ex_mem_mem_read : in std_logic;
+        ex_mem_rd : in std_logic_vector(4 downto 0);
+        ex_mem_value : in std_logic_vector(31 downto 0);
+        mem_wb_valid : in std_logic;
+        mem_wb_reg_write : in std_logic;
+        mem_wb_rd : in std_logic_vector(4 downto 0);
+        mem_wb_value : in std_logic_vector(31 downto 0);
+        id_operand1 : out std_logic_vector(31 downto 0);
+        id_operand2 : out std_logic_vector(31 downto 0);
+        ex_operand1 : out std_logic_vector(31 downto 0);
+        ex_operand2 : out std_logic_vector(31 downto 0)
+    );
+end forwarding_unit;
+```
+
+## Responsibility
+For ID, substitute the valid nonzero MEM/WB destination value for either matching register-file read. For EX, select each operand independently from valid EX/MEM non-load writeback, then valid MEM/WB writeback, then the captured ID/EX value; x0 always supplies zero.
+
+## Timing
+
+The component is combinational. It has no clock and retains no state. Outputs reflect the current inputs after combinational propagation and simulator settling.
+
+## Reset
+
+None. The interface has no reset input.
+
+## Behavior
+
+All register indices are 5-bit unsigned encodings: `"00000"` identifies x0 and `"00001"` through `"11111"` identify x1 through x31.
+
+For operand *N*, where *N* is 1 or 2:
+
+- `id_rsN_index` identifies the ID-stage source register; `id_rsN_data` is its register-file read value.
+- `ex_rsN_index` identifies the EX-stage source register; `ex_rsN_data` is its captured ID/EX value.
+- `id_operandN` and `ex_operandN` are the respective selected 32-bit values.
+
+`mem_wb_valid`, `mem_wb_reg_write`, `mem_wb_rd`, and `mem_wb_value` describe the MEM/WB instruction, its write enable, destination index, and writeback value. It is an eligible forwarding source exactly when both control inputs are `'1'` and its destination is not x0.
+
+`ex_mem_valid`, `ex_mem_reg_write`, `ex_mem_mem_read`, `ex_mem_rd`, and `ex_mem_value` describe the EX/MEM instruction, its write enable, load indication, destination index, and result value. It is an eligible forwarding source exactly when `ex_mem_valid` and `ex_mem_reg_write` are `'1'`, `ex_mem_mem_read` is `'0'`, and its destination is not x0.
+
+For each ID operand independently:
+
+1. If its source index is x0, output `x"00000000"`.
+2. Otherwise, if the eligible MEM/WB destination matches the source index, output `mem_wb_value`.
+3. Otherwise, output the corresponding `id_rsN_data`.
+
+For each EX operand independently:
+
+1. If its source index is x0, output `x"00000000"`.
+2. Otherwise, if the eligible EX/MEM destination matches the source index, output `ex_mem_value`.
+3. Otherwise, if the eligible MEM/WB destination matches the source index, output `mem_wb_value`.
+4. Otherwise, output the corresponding `ex_rsN_data`.
+
+Selected data is copied bit-for-bit without arithmetic, slicing, or extension. EX/MEM is not an ID forwarding source.
+
+## Operations
+
+There is no encoded operation selector or opcode. The register indices and one-bit controls select the behavior defined above.
+
+## Edge cases
+
+- A producer destination of x0 is never eligible, even if its valid and write-enable controls are asserted.
+- A source index of x0 produces zero regardless of its supplied data, producer destinations, or producer values.
+- An EX/MEM load is not forwarded to EX. A matching eligible MEM/WB value may still be forwarded.
+- If both eligible producers match an EX source, EX/MEM has priority. This does not affect ID, which can forward only from MEM/WB.
+- Both operands may match the same producer; each receives the selected value. One operand’s index or data does not determine the other’s selection.
+- Data inputs are copied verbatim when selected, including any non-binary `std_logic` values in those data inputs. Behavior is unspecified when an index or a one-bit control contains a value other than `'0'` or `'1'`.
+
+## Test strategy
+
+Use a Cocotb reference model implementing the decision rules above. After each input change, allow combinational settling and compare all four outputs against the model. Use pairwise-distinct 32-bit values for the four supplied operand data inputs and the two producer values whenever testing selection; vary one semantic factor at a time except where a combination is explicitly required below.
+
+1. **Source indices and fallback:** For each of the four outputs, test every source index x1–x31 with both producers ineligible. Require the corresponding supplied data, and vary that data while holding the other inputs fixed. Separately set each source to x0 with nonzero supplied data and require zero.
+2. **MEM/WB routing:** For each output and each source x1–x31, make MEM/WB eligible and matching; require `mem_wb_value`. Change only the destination to a different nonzero index, then to x0; require fallback unless an independently eligible EX/MEM source applies. Change `mem_wb_valid` and `mem_wb_reg_write` individually from `'1'` to `'0'`; require the same loss of MEM/WB forwarding. Vary `mem_wb_value` while it is selected.
+3. **EX/MEM routing and load exclusion:** For each EX output and each source x1–x31, make EX/MEM eligible and matching with MEM/WB ineligible; require `ex_mem_value`. Individually change the destination to a different nonzero index and x0, deassert each eligibility control, and assert `ex_mem_mem_read`; require fallback. Vary `ex_mem_value` while selected. With the same EX/MEM conditions, verify that ID outputs do not select it.
+4. **Priority and interactions:** For each EX output, make both eligible producers match with distinct values and require EX/MEM. Assert only `ex_mem_mem_read`, then separately disable EX/MEM validity or write enable; require MEM/WB. Disable MEM/WB as well and require captured EX data. Repeat with only one producer matching. In parallel, verify that a matching ID source selects MEM/WB regardless of the EX/MEM match.
+5. **Independent operands:** Exercise both operands matching one producer, different operands matching different producers, one matching and one falling back, and one x0 while the other forwards. Change one operand’s index or data at a time and require the other output to remain correct. Include simultaneous ID and EX matches.
+6. **Data fidelity:** Route `x"00000000"`, `x"FFFFFFFF"`, `x"80000000"`, and asymmetric bit patterns through each selectable data path, holding selection fixed while changing values. Also route a data vector containing non-binary logic values and require an exact bit-for-bit match.

@@ -1,0 +1,742 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top level. Exposes exactly the contract bus (clk, rst, instr_addr, instr_data, data_addr, data_write, data_width, data_write_data, data_read_data) and instantiates regfile, imm_gen, c_expand, ctrl, alu, alu_m, load_store, trap_ctrl, csr_file and pc_logic. Drives instr_addr from the PC register, which is loaded with pc_logic.next_pc on the rising edge of clk and forced to 0x00000000 by the asynchronous active-high rst. Feeds the raw fetch word to c_expand and routes the canonical instr32 to every decoder and to the register-file address fields. Routes rs1/rs2 to the ALU (selecting rs2 or the chosen immediate via alu_src), routes the ALU result, the sequential successor, the load data or the CSR read data to rd_data through wb_sel, and connects the load/store unit directly to the external data bus. Contains no arithmetic, no decode table, no immediate extraction and no memory-access logic; its only interconnect elements are the second-operand mux, the write-back mux, the trap qualification of data_write and the register write, and the wiring of the CSR and trap blocks.
+
+## Timing
+
+- The CPU is a **single-cycle** machine. While `rst = '0'`, exactly one instruction completes per rising edge of `clk`. There are no stalls, no pipeline stages, no wait states, no handshake, no back-pressure, and no instruction that occupies more than one cycle. This holds for all **112** instructions of `RV32IMCB_Zicond_Zicsr`, including the eight M-extension multiply/divide instructions, the six `CSRR*` forms, `ECALL`, `EBREAK`, `MRET`, the FENCE NOP family and all 27 compressed instructions.
+- `instr_addr` is driven continuously from the program counter register and **always** presents the address of the instruction currently being executed. It changes only at a rising edge of `clk`, or asynchronously when `rst` is asserted. With the `C` extension active (`IALIGN = 16`), `instr_addr` is a multiple of **2 bytes**: `instr_addr(0) = '0'`, while `instr_addr(1)` may be `'0'` or `'1'`.
+- `instr_data` is an **asynchronous** read of the **four consecutive bytes** at `instr_addr`, little-endian: `ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`. The CPU consumes it combinationally within the same cycle. The length is decided by `instr_data(1 downto 0)`:
+  - `/= "11"` → 16-bit compressed instruction, carried in `instr_data(15 downto 0)`;
+  - `= "11"` → 32-bit standard instruction, carried in `instr_data(31 downto 0)`.
+- Every child of `cpu` except `regfile`, `csr_file` and the PC register is purely combinational (`imm_gen`, `c_expand`, `ctrl`, `alu`, `alu_m`, `load_store`, `trap_ctrl`, `pc_logic`). `csr_file` presents a **combinational read** port (`csr_rdata`) and a **synchronous write** port. The whole combinational chain settles inside the cycle in which the instruction is presented:
+
+  `instr_data` → `c_expand` → `instr32` → `imm_gen` / `ctrl` / `alu` / `alu_m` / `load_store` / `trap_ctrl` → `pc_logic` → `next_pc`,
+
+  with the `regfile` read ports feeding `ctrl`, `alu`, `alu_m`, `load_store`, `trap_ctrl`, `pc_logic` and `csr_file`. All memory-bus outputs (`data_addr`, `data_write`, `data_width`, `data_write_data`) are valid during that same cycle and are derived combinationally from the current canonical instruction word and the current register contents.
+- `data_read_data` is an **asynchronous** input; for loads the CPU selects and extends the requested field within the same cycle, with no extra latency.
+- The public `data_write` is a **combinational, qualified** output:
+
+  ```
+  data_write (public) = load_store.data_write AND ctrl.mem_write AND (NOT rst) AND (NOT trap)
+  ```
+
+  It is `'1'` for the whole cycle of a legal, non-trapping store and `'0'` for the whole cycle of every other instruction — including while `rst = '1'` and on **every** synchronous-trap cycle. It is never asserted late, early, or split across edges.
+- Architectural state commits — the register-file write, the load of the program counter, the CSR write, the trap-entry update, the `MRET` update and the counter increments — occur **only** at a rising edge of `clk`. No output other than `instr_addr` depends on a previous instruction except through committed architectural state.
+- There is no clock enable, no `ready`/`valid`, no asynchronous interrupt, and no timing check of any kind. Synchronous exceptions are resolved **within the same cycle**: the trapping instruction's `mepc`/`mcause`/`mtval`/`mstatus` update and the redirection to `mtvec` are committed at the rising edge that ends its cycle, and no side effect of that instruction is committed.
+- The earliest observable effect of an instruction is the rising edge that follows its cycle. The next instruction's `instr_addr` is visible immediately after that edge.
+
+## Reset
+
+- `rst` is **asynchronous** and **active high**. It is not synchronized to `clk` and requires no release sequence.
+- While `rst = '1'`, with **no clock edge required**:
+  - `instr_addr` = `0x00000000`.
+  - Every architectural general-purpose register reads `0x00000000` (the `regfile` read ports are forced to zero combinationally by its own reset).
+  - Every CSR reads its reset value: `mstatus.MIE = 0`, `mstatus.MPP = "11"`, `mtvec = 0`, `mepc = 0`, `mcause = 0`, `mtval = 0`, `mscratch = 0`, `mcycle = 0`, `minstret = 0`. `misa` reads its constant and `mhartid` reads `0`.
+  - No register write commits, no program-counter load occurs, no CSR write commits, no trap entry occurs and no counter increments, regardless of the instruction word presented at `instr_addr`.
+  - The public `data_write` = `'0'`.
+- **The combinational datapath is not reset.** `imm_gen`, `c_expand`, `ctrl`, `alu`, `alu_m`, `load_store`, `trap_ctrl` and `pc_logic` declare no reset port and hold no state; while `rst = '1'` they keep evaluating from the fetch word at `instr_addr = 0x00000000` and from the zeroed register contents, exactly as they would in normal operation. In particular `load_store` drives its internal `data_write` from its `opcode` input alone and is **not** suppressed by reset, `ctrl` emits its normal tuple for the word at address `0`, and `trap_ctrl` may legitimately assert `trap` if the word at address `0` is an illegal or trapping encoding.
+- **Consequently the quiet bus during reset is produced by an explicit parent-level qualification, not by the children.** The public write control is
+
+  ```
+  data_write (public) = load_store.data_write AND ctrl.mem_write AND (NOT rst) AND (NOT trap)
+  ```
+
+  While `rst = '1'` the public `data_write` is therefore `'0'` for **every** instruction word, including a store encoding at the reset vector. This qualification is the parent's responsibility: `load_store`'s contract states that it does not suppress the write control on account of a reset asserted elsewhere. The qualification changes only the *value* of the write control; it re-encodes nothing.
+- The same `NOT rst` reasoning applies to the register write and to the CSR bank: `regfile` and `csr_file` each own an asynchronous reset that makes every write ineffective and forces every read to the reset value, so the CPU connects the public `rst` to both and relies on their contracts for reset suppression. `csr_file` additionally ignores `sys_op`, `trap_en` and `mret` while `rst = '1'`, and holds `mcycle`/`minstret` at zero.
+- `data_addr`, `data_width` and `data_write_data` are forwarded from `load_store` **unchanged** — no gating, no masking, no re-encoding — and are not consumed by the memory system while `rst = '1'`. They are not constrained during reset.
+- Asserting `rst` between two clock edges takes effect immediately and discards any in-flight effect, including a pending trap.
+- On deassertion (`rst` → `'0'`), execution resumes at the next rising edge from `PC = 0x00000000` with all registers zero and all CSRs at their reset values. The first instruction fetched is the word at address `0x00000000`.
+
+## Behavior
+
+- `cpu` is the top level. It exposes **exactly** the contract bus above and nothing else: no generics, no instruction memory, no data memory, and no second entity. No ROM, RAM, generics or extra top-level entity are created.
+- **Fixed decomposition (normative, not optional).** `cpu` instantiates each of `regfile`, `imm_gen`, `c_expand`, `ctrl`, `alu`, `alu_m`, `load_store`, `trap_ctrl`, `csr_file` and `pc_logic` **exactly once** as a direct child, and does not reimplement any of their behavior. This list of **ten** direct children is normative and complete. The only state in `cpu` is the program counter register.
+  - The `alu_m` counted here is `cpu`'s **own direct child**. `alu` contains an `alu_m` instance *inside itself*, as its own contract requires; that instance is not a `cpu` direct child, is not counted in the decomposition above, and is not a second instantiation by `cpu`. `cpu` instantiates `alu_m` exactly once.
+- **Parent glue only.** `cpu` contains no arithmetic, no decode table, no immediate extraction and no memory-access logic. Its only interconnect elements are: the second-operand mux, the write-back mux, the `data_write` qualification of `## Reset`, the register-write gating by `NOT trap`, the CSR `sys_op` encoding mapping and effectiveness gate, the `zimm` extraction for the CSR immediate forms, the OR of the two illegal-instruction flags, the CSR read-address selection described below, and the wiring of the CSR and trap blocks.
+- **Canonical instruction word.** The raw fetch word `instr_data` is fed **only** to `c_expand` (and to `trap_ctrl.instr_fetch`, which uses it as `mtval` for an illegal instruction). Every other consumer — `imm_gen`, `ctrl`, `alu`, `alu_m`, `load_store`, `trap_ctrl` (for `opcode`/`funct3`) and the `regfile` address fields — receives the **canonical 32-bit word `c_expand.instr32`**, never the raw fetch word. `c_expand.is_compr` is the single length indicator and is routed to `pc_logic`.
+- **Normative data flow and selector derivation.** Every selector that a child consumes is derived from the canonical instruction word or from another child's private code; no two children are required to share a numeric encoding except where stated.
+
+  | Child | Input | Driven by `cpu` from |
+  |---|---|---|
+  | `regfile` | `clk`, `rst` | the public `clk`, `rst` |
+  | `regfile` | `rs1_addr`, `rs2_addr`, `rd_addr` | `instr32[19:15]`, `instr32[24:20]`, `instr32[11:7]` |
+  | `regfile` | `rd_write` | `ctrl.reg_write AND NOT trap` |
+  | `regfile` | `rd_data` | the write-back mux below |
+  | `c_expand` | `instr_fetch` | the raw fetch word `instr_data` |
+  | `imm_gen` | `instr` | `instr32` |
+  | `ctrl` | `instr` | `instr32` |
+  | `ctrl` | `rs1_data`, `rs2_data` | `regfile.rs1_data`, `regfile.rs2_data` |
+  | `alu` | `a` | `regfile.rs1_data` |
+  | `alu` | `b` | the second-operand mux below |
+  | `alu` | `pc` | the PC register |
+  | `alu` | `opcode`, `funct3`, `funct7` | `instr32[6:0]`, `instr32[14:12]`, `instr32[31:25]` — derived **directly from the canonical word**, never from a `ctrl` code |
+  | `alu_m` | `a`, `b` | the same operand values as `alu` (`regfile.rs1_data` and the second-operand mux) |
+  | `alu_m` | `funct3` | `instr32[14:12]`, derived **directly from the canonical word** |
+  | `load_store` | `rs1_data`, `rs2_data` | `regfile.rs1_data`, `regfile.rs2_data` |
+  | `load_store` | `imm_i`, `imm_s` | `imm_gen.imm_i`, `imm_gen.imm_s` |
+  | `load_store` | `opcode`, `funct3` | `instr32[6:0]`, `instr32[14:12]` — derived **directly from the canonical word**, never from `ctrl.mem_width` or `ctrl.load_sel` |
+  | `load_store` | `data_read_data` | the public `data_read_data` |
+  | `trap_ctrl` | `illegal` | `c_expand.illegal OR ctrl.illegal` |
+  | `trap_ctrl` | `ecall` | `'1'` iff `ctrl.sys_op = "0111"` |
+  | `trap_ctrl` | `ebreak` | `'1'` iff `ctrl.sys_op = "1000"` |
+  | `trap_ctrl` | `opcode`, `funct3` | `instr32[6:0]`, `instr32[14:12]` |
+  | `trap_ctrl` | `pc` | the PC register |
+  | `trap_ctrl` | `instr_fetch` | the **raw** fetch word `instr_data` (not `instr32`) |
+  | `trap_ctrl` | `data_addr` | `load_store.data_addr` |
+  | `csr_file` | `clk`, `rst` | the public `clk`, `rst` |
+  | `csr_file` | `csr_addr` | the CSR read-address selection below |
+  | `csr_file` | `sys_op` | the mapped and gated code of `## Operations` |
+  | `csr_file` | `rs1_data` | `regfile.rs1_data` |
+  | `csr_file` | `zimm` | `instr32[19:15]` (the `rs1`/`zimm` field, **never** `imm_gen.imm_i`) |
+  | `csr_file` | `trap_en` | `trap` |
+  | `csr_file` | `trap_pc` | the PC register |
+  | `csr_file` | `trap_cause` | `trap_ctrl.cause` |
+  | `csr_file` | `trap_val` | `trap_ctrl.mtval` |
+  | `csr_file` | `mret` | `NOT trap AND (ctrl.sys_op = "1001")` |
+  | `csr_file` | `instret_inc` | `NOT trap` |
+  | `pc_logic` | `pc` | the PC register |
+  | `pc_logic` | `imm_i`, `imm_b`, `imm_j` | `imm_gen.imm_i`, `imm_gen.imm_b`, `imm_gen.imm_j` |
+  | `pc_logic` | `rs1_data` | `regfile.rs1_data` |
+  | `pc_logic` | `pc_src` | `ctrl.pc_src` **directly, with no adaptation** |
+  | `pc_logic` | `is_compr` | `c_expand.is_compr` |
+  | `pc_logic` | `trap` | `trap` |
+  | `pc_logic` | `trap_vec` | `csr_file.csr_rdata` with `csr_addr = 0x305` (`mtvec`) |
+  | `pc_logic` | `mepc` | `csr_file.csr_rdata` with `csr_addr = 0x341` (`mepc`) |
+  | `pc_logic` | `mret` | `NOT trap AND (ctrl.sys_op = "1001")` |
+
+- **Second-operand mux.** `ctrl.alu_src = '0'` selects `regfile.rs2_data`; `ctrl.alu_src = '1'` selects the `imm_gen` output named by `ctrl.imm_sel` (`"000"`→`imm_i`, `"001"`→`imm_s`, `"010"`→`imm_b`, `"011"`→`imm_u`, `"100"`→`imm_j`; codes `"101"`..`"111"` are unreachable). `imm_gen` itself has no selector: the choice among its five parallel outputs is made entirely by this parent mux. The CSR immediate forms do **not** use this mux; their write operand is the separate `zimm` input of `csr_file`.
+- **Write-back mux.** `ctrl.wb_sel` selects the value committed to `rd`:
+
+  | `wb_sel` | Source |
+  |---|---|
+  | `"00"` | `alu.result` |
+  | `"01"` | `pc_logic.pc_seq` — the **link value**, `pc + 2` for a compressed instruction and `pc + 4` for a 32-bit instruction |
+  | `"10"` | `load_store.load_data` |
+  | `"11"` | `csr_file.csr_rdata` — the **pre-write** contents of the addressed CSR |
+
+  For an instruction with `instr32[6:0] = "0110011"` and `instr32[31:25] = "0000001"` (the eight M-extension instructions) the value committed to `rd` is `alu_m.result` — the result of `cpu`'s own direct `alu_m` child. For every other instruction the table above applies. The M override is value-identical to the `wb_sel = "00"` path, because `alu` muxes its own internal `alu_m` for exactly that triple; the override is stated normatively so that the `cpu`-level `alu_m` instance has a defined architectural role and the committed value does not depend on which of the two equivalent paths is taken.
+- **Link value.** `wb_sel = "01"` is fed by `pc_logic.pc_seq`, **not** by a fixed `pc + 4`. This is what makes `C.JAL` and `C.JALR` store `pc + 2` in `x1` while the 32-bit `JAL` and `JALR` store `pc + 4` in `rd`. The previous contract's `pc_plus4` source is deleted.
+- **Public bus forwarding.** `data_addr` ← `load_store.data_addr`; `data_width` ← `load_store.data_width` (encoding forwarded bit-for-bit, so `"00"`/`"01"`/`"10"` mean byte/halfword/word on the public port exactly as produced by `load_store`); `data_write_data` ← `load_store.data_write_data`; `data_write` ← the qualified control of `## Reset`. `ctrl.mem_width`, `ctrl.load_sel` and `ctrl.branch_taken` are private decode outputs of `ctrl` that the CPU neither forwards to any public port nor consumes: `load_store` derives the width and the field selection from `opcode`/`funct3` directly, and `ctrl.pc_src = "01"` already encodes a taken branch.
+- **CSR read-address selection (normative).** `csr_file` exposes only the combinational read port `csr_rdata` selected by `csr_addr`; it has no dedicated `mtvec`/`mepc` outputs. The CPU therefore selects the read address so that the single read port serves the three mutually exclusive needs, in this priority order:
+
+  | Condition | `csr_file.csr_addr` | Purpose of `csr_rdata` |
+  |---|---|---|
+  | `trap = '1'` | `0x305` (`mtvec`) | feeds `pc_logic.trap_vec` |
+  | `trap = '0'` and `ctrl.sys_op = "1001"` (`MRET`) | `0x341` (`mepc`) | feeds `pc_logic.mepc` |
+  | otherwise | `ctrl.csr_addr` (= `instr32[31:20]`) | feeds the write-back mux when `wb_sel = "11"` |
+
+  The three cases are disjoint by priority, so one 3-way mux suffices. `pc_logic.trap_vec` is consumed only on the trap path and `pc_logic.mepc` only on the `MRET` path, so the value presented on the other two cases is never used.
+- **CSR write encoding and gate.** `ctrl.sys_op` uses the decoder's private codes; `csr_file.sys_op` uses its own. The CPU applies the following total mapping and gate:
+
+  | `ctrl.sys_op` | Meaning | `trap = '0'` and write effective | `csr_file.sys_op` |
+  |---|---|---|---|
+  | `0000` | none | — | `0000` |
+  | `0001` | `CSRRW` | always | `1001` |
+  | `0010` | `CSRRS` | `instr32[19:15] /= "00000"` | `1010` |
+  | `0011` | `CSRRC` | `instr32[19:15] /= "00000"` | `1011` |
+  | `0100` | `CSRRWI` | always | `1101` |
+  | `0101` | `CSRRSI` | `instr32[19:15] /= "00000"` | `1110` |
+  | `0110` | `CSRRCI` | `instr32[19:15] /= "00000"` | `1111` |
+  | `0111` | `ECALL` | never | `0000` |
+  | `1000` | `EBREAK` | never | `0000` |
+  | `1001` | `MRET` | never (uses the `mret` input) | `0000` |
+  | `1010` | FENCE / NOP | never | `0000` |
+
+  In every row where the write is **not** effective the CPU drives `0000`. The whole mapping is additionally forced to `0000` when `trap = '1'`. The `instr32[19:15] /= "00000"` gate on the register forms is **mandatory**: `csr_file` never omits `CSRRS`/`CSRRC` on operand value, so without this gate `CSRRS rd, csr, x0` would attempt a write. The immediate forms `CSRRSI`/`CSRRCI` with `zimm = "00000"` are omitted by `csr_file` itself.
+- **`zimm` extraction.** For the CSR immediate forms the write operand is `zimm = instr32[19:15]`, zero-extended by `csr_file` to 32 bits. The CPU must **not** reuse `imm_gen.imm_i`, whose value for those words is `sext(instr32[31:20])`, i.e. the CSR address.
+- **Trap aggregation.** `trap_ctrl` receives the OR of `c_expand.illegal` (reserved compressed encodings) and `ctrl.illegal` (unknown 32-bit key, or an effective write into a CSR with `csr[11:10] = "11"`), plus the semantic `ecall`/`ebreak` booleans derived from `ctrl.sys_op`, plus the canonical `opcode`/`funct3`, the PC, the raw fetch word and the effective address. Its `trap` output is the single `trap` signal consumed by `pc_logic`, `csr_file`, the register-write gate and the `data_write` qualification.
+- **Trap side-effect suppression.** When `trap = '1'`: `regfile.rd_write` is forced to `'0'`, the public `data_write` is forced to `'0'`, `csr_file.sys_op` is forced to `0000`, and `csr_file.instret_inc` is forced to `'0'`. The only architectural updates committed are the trap-entry CSR updates (`mepc`, `mcause`, `mtval`, `mstatus`) and the PC redirection to `mtvec[31:2] & "00"`.
+- **Program termination.** `jal x0, 0` (`0x0000006F`) or `C.J 0` (`0xA001`) holds `instr_addr` constant across successive edges; this is the stop condition the validator detects.
+- The CPU performs no access the memory system cannot honor. Byte, halfword and word accesses follow the alignment rules in `## Operations`; a misaligned load or store is reported by `trap_ctrl` and converted into a synchronous trap in the same cycle.
+- The CPU does not mask the low bits of `data_addr`, does not truncate `data_write_data`, and does not sign-extend or re-encode any immediate it does not own.
+
+## Operations
+
+### Decode space
+
+| `opcode` | Class | Instructions |
+|---|---|---|
+| `0000011` (0x03) | LOAD | 5 |
+| `0001111` (0x0F) | FENCE / NOP | 1 key family (architectural NOP) |
+| `0100011` (0x23) | STORE | 3 |
+| `0010011` (0x13) | OP-IMM | 21 |
+| `0110011` (0x33) | OP | 37 |
+| `0110111` (0x37) | LUI | 1 |
+| `0010111` (0x17) | AUIPC | 1 |
+| `1101111` (0x6F) | JAL | 1 |
+| `1100111` (0x67) | JALR | 1 |
+| `1100011` (0x63) | BRANCH | 6 |
+| `1110011` (0x73) | SYSTEM | 9 (6 `CSRR*` + `ECALL` + `EBREAK` + `MRET`) |
+
+32-bit total: **85** instructions, plus the FENCE NOP key family. Adding the **27** compressed instructions gives the required **112**.
+
+Notation below: `r1 = rs1_data`, `r2 = rs2_data`, `I`/`S`/`B`/`U`/`J` are the sign-extended immediate forms (`U` is not sign-extended), `pc` is the current program counter, `ci` is `instr_data(15 downto 0)`, `P(x) = "01" & x` maps a 3-bit compressed register field to `x8`..`x15`, and all arithmetic is modulo 2^32.
+
+### `opcode = 0010011` — OP-IMM (21)
+
+| `funct3` | `instr[31:25]` | `instr[24:20]` | Instruction | `rd` |
+|---|---|---|---|---|
+| `000` | — | — | ADDI | `r1 + I` |
+| `001` | `0x00` | — | SLLI | `r1 << I[4:0]` |
+| `001` | `0x30` | `00000` | CLZ | leading zeros of `r1` (0..32) |
+| `001` | `0x30` | `00001` | CTZ | trailing zeros of `r1` (0..32) |
+| `001` | `0x30` | `00010` | CPOP | population count of `r1` (0..32) |
+| `001` | `0x30` | `00100` | SEXT.B | sign-extend `r1[7:0]` |
+| `001` | `0x30` | `00101` | SEXT.H | sign-extend `r1[15:0]` |
+| `001` | `0x14` | — | BSETI | `r1 OR (1 << I[4:0])` |
+| `001` | `0x24` | — | BCLRI | `r1 AND NOT (1 << I[4:0])` |
+| `001` | `0x34` | — | BINVI | `r1 XOR (1 << I[4:0])` |
+| `010` | — | — | SLTI | `signed(r1) < signed(I) ? 1 : 0` |
+| `011` | — | — | SLTIU | `unsigned(r1) < unsigned(I) ? 1 : 0` |
+| `100` | — | — | XORI | `r1 XOR I` |
+| `101` | `0x00` | — | SRLI | `r1 >> I[4:0]` |
+| `101` | `0x20` | — | SRAI | `r1 >>> I[4:0]` |
+| `101` | `0x30` | — | RORI | `rotate_right(r1, I[4:0])` |
+| `101` | `0x14` | `00111` | ORC.B | per byte: `0xFF` if byte ≠ 0 else `0x00` |
+| `101` | `0x34` | `11000` | REV8 | reverse the four bytes of `r1` |
+| `101` | `0x24` | — | BEXTI | `(r1 >> I[4:0]) AND 1` |
+| `110` | — | — | ORI | `r1 OR I` |
+| `111` | — | — | ANDI | `r1 AND I` |
+
+### `opcode = 0110011` — OP (37)
+
+| `funct7` | `funct3` | Instruction | `rd` |
+|---|---|---|---|
+| `0x00` | `000` | ADD | `r1 + r2` |
+| `0x00` | `001` | SLL | `r1 << r2[4:0]` |
+| `0x00` | `010` | SLT | `signed(r1) < signed(r2) ? 1 : 0` |
+| `0x00` | `011` | SLTU | `unsigned(r1) < unsigned(r2) ? 1 : 0` |
+| `0x00` | `100` | XOR | `r1 XOR r2` |
+| `0x00` | `101` | SRL | `r1 >> r2[4:0]` |
+| `0x00` | `110` | OR | `r1 OR r2` |
+| `0x00` | `111` | AND | `r1 AND r2` |
+| `0x01` | `000` | MUL | low 32 bits of `r1 × r2` |
+| `0x01` | `001` | MULH | high 32 bits of `signed(r1) × signed(r2)` |
+| `0x01` | `010` | MULHSU | high 32 bits of `signed(r1) × unsigned(r2)` |
+| `0x01` | `011` | MULHU | high 32 bits of `unsigned(r1) × unsigned(r2)` |
+| `0x01` | `100` | DIV | signed quotient, truncated toward zero |
+| `0x01` | `101` | DIVU | unsigned quotient |
+| `0x01` | `110` | REM | signed remainder, sign of dividend |
+| `0x01` | `111` | REMU | unsigned remainder |
+| `0x04` | `100` (`rs2 = 00000`) | ZEXT.H | zero-extend `r1[15:0]` |
+| `0x05` | `100` | MIN | `signed(r1) < signed(r2) ? r1 : r2` |
+| `0x05` | `101` | MINU | `unsigned(r1) < unsigned(r2) ? r1 : r2` |
+| `0x05` | `110` | MAX | `signed(r1) > signed(r2) ? r1 : r2` |
+| `0x05` | `111` | MAXU | `unsigned(r1) > unsigned(r2) ? r1 : r2` |
+| `0x07` | `101` | CZERO.EQZ | `r2 = 0 ? 0x00000000 : r1` |
+| `0x07` | `111` | CZERO.NEZ | `r2 ≠ 0 ? 0x00000000 : r1` |
+| `0x10` | `010` | SH1ADD | `(r1 << 1) + r2` |
+| `0x10` | `100` | SH2ADD | `(r1 << 2) + r2` |
+| `0x10` | `110` | SH3ADD | `(r1 << 3) + r2` |
+| `0x14` | `001` | BSET | `r1 OR (1 << r2[4:0])` |
+| `0x20` | `000` | SUB | `r1 - r2` |
+| `0x20` | `100` | XNOR | `NOT (r1 XOR r2)` |
+| `0x20` | `101` | SRA | `r1 >>> r2[4:0]` |
+| `0x20` | `110` | ORN | `r1 OR (NOT r2)` |
+| `0x20` | `111` | ANDN | `r1 AND (NOT r2)` |
+| `0x24` | `001` | BCLR | `r1 AND NOT (1 << r2[4:0])` |
+| `0x24` | `101` | BEXT | `(r1 >> r2[4:0]) AND 1` |
+| `0x30` | `001` | ROL | `rotate_left(r1, r2[4:0])` |
+| `0x30` | `101` | ROR | `rotate_right(r1, r2[4:0])` |
+| `0x34` | `001` | BINV | `r1 XOR (1 << r2[4:0])` |
+
+### Loads, stores and branches
+
+| `opcode` | `funct3` | Instruction | Effect |
+|---|---|---|---|
+| `0000011` | `000` | LB | `rd` = sign-extended byte at `data_addr(1:0)` |
+| `0000011` | `001` | LH | `rd` = sign-extended halfword (aligned offsets) |
+| `0000011` | `010` | LW | `rd` = `data_read_data` |
+| `0000011` | `100` | LBU | `rd` = zero-extended byte |
+| `0000011` | `101` | LHU | `rd` = zero-extended halfword (aligned offsets) |
+| `0100011` | `000` | SB | write low 8 bits of `r2`; no `rd` write |
+| `0100011` | `001` | SH | write low 16 bits of `r2`; no `rd` write |
+| `0100011` | `010` | SW | write 32 bits of `r2`; no `rd` write |
+| `1100011` | `000` | BEQ | taken iff `r1 = r2` |
+| `1100011` | `001` | BNE | taken iff `r1 ≠ r2` |
+| `1100011` | `010` | BLT | taken iff `signed(r1) < signed(r2)` |
+| `1100011` | `011` | BGE | taken iff `signed(r1) ≥ signed(r2)` |
+| `1100011` | `100` | BLTU | taken iff `unsigned(r1) < unsigned(r2)` |
+| `1100011` | `101` | BGEU | taken iff `unsigned(r1) ≥ unsigned(r2)` |
+
+Branches compare the full 32 bits of both operands, with no masking and no truncation.
+
+### Unconditional control and U-type
+
+| `opcode` | Instruction | `rd` | Next PC |
+|---|---|---|---|
+| `0110111` | LUI | `U` | `pc_seq` |
+| `0010111` | AUIPC | `pc + U` (mod 2^32) | `pc_seq` |
+| `1101111` | JAL | `pc_seq` | `pc + J` |
+| `1100111` | JALR | `pc_seq` | `(r1 + I) AND 0xFFFFFFFE` |
+
+### `opcode = 1110011` — SYSTEM (9) and the FENCE NOP family
+
+`csr = instr32[31:20]`, `rs1`/`zimm` = `instr32[19:15]`, `rd` = `instr32[11:7]`.
+
+| `funct3` | `funct12` / `csr` | `rs1` | `rd` | Instruction | Effect |
+|---|---|---|---|---|---|
+| `001` | any | any | any | CSRRW | `rd` ← old CSR; CSR ← `r1` |
+| `010` | any | any | any | CSRRS | `rd` ← old CSR; CSR ← old OR `r1`, **omitted** when `rs1 = x0` |
+| `011` | any | any | any | CSRRC | `rd` ← old CSR; CSR ← old AND NOT `r1`, **omitted** when `rs1 = x0` |
+| `100` | — | — | — | unassigned | illegal instruction (`mcause = 2`) |
+| `101` | any | any | any | CSRRWI | `rd` ← old CSR; CSR ← zero-extended `zimm` |
+| `110` | any | any | any | CSRRSI | `rd` ← old CSR; CSR ← old OR `zimm`, **omitted** when `zimm = 0` |
+| `111` | any | any | any | CSRRCI | `rd` ← old CSR; CSR ← old AND NOT `zimm`, **omitted** when `zimm = 0` |
+| `000` | `0x000` | `00000` | `00000` | ECALL | synchronous trap, `mcause = 11`, `mtval = 0` |
+| `000` | `0x001` | `00000` | `00000` | EBREAK | synchronous trap, `mcause = 3`, `mtval = pc` |
+| `000` | `0x302` | `00000` | `00000` | MRET | `pc` ← `mepc`; `MIE` ← `MPIE`; `MPIE` ← 1; `MPP` ← `"11"` |
+| `000` | any other | any | any | unassigned | illegal instruction |
+| `000` | any | ≠ `00000` | any | illegal | illegal instruction |
+| `000` | any | any | ≠ `00000` | illegal | illegal instruction |
+
+An **effective write** into a CSR whose address has `csr[11:10] = "11"` (read-only) is itself an illegal instruction: `CSRRW`/`CSRRWI` always, and `CSRRS`/`CSRRC`/`CSRRSI`/`CSRRCI` only when the `rs1`/`zimm` field is non-zero. Consequently `csrrs rd, mhartid, x0` is legal and `csrrw rd, mhartid, x0` traps.
+
+| `opcode` | `funct3` | Instruction | Effect |
+|---|---|---|---|
+| `0001111` | `000` | FENCE, FENCE.TSO and every HINT variant (`fm`/`pred`/`succ`/`rs1`/`rd` non-zero) | architectural **NOP**: `pc` ← `pc + 4`, no trap, no side effect |
+| `0001111` | `001`…`111` | unassigned (includes `FENCE.I`) | illegal instruction |
+
+### Compressed instructions (`IALIGN = 16`, 27)
+
+`c_expand` produces the canonical `instr32` and `is_compr`; the CPU routes `instr32` to every consumer and `is_compr` to `pc_logic`. The sequential successor and the link value are `pc + 2` when `is_compr = '1'`.
+
+| Form | Canonical `instr32` | Effect |
+|---|---|---|
+| C.ADDI4SPN | `addi P(ci(4:2)), x2, nzuimm` | `nzuimm = 0` is illegal |
+| C.LW | `lw P(ci(4:2)), uimm(P(ci(9:7)))` | load |
+| C.SW | `sw P(ci(4:2)), uimm(P(ci(9:7)))` | store |
+| C.NOP / C.ADDI | `addi ci(11:7), ci(11:7), imm6` | `rd = x0` is a HINT (NOP) |
+| C.JAL | `jal x1, jimm` | link = **`pc + 2`** |
+| C.LI | `addi ci(11:7), x0, imm6` | `rd = x0` is a HINT (NOP) |
+| C.ADDI16SP | `addi x2, x2, imm10` | selected by `ci(11:7) = 00010`; `imm = 0` is illegal |
+| C.LUI | `lui ci(11:7), uimm17` | `ci(12)` sign-replicated into bits 31:17; `rd = x0` is a HINT; `rd = x2` with `imm = 0` is illegal |
+| C.SRLI | `srli P(ci(9:7)), P(ci(9:7)), ci(6:2)` | `ci(12) = '1'` is illegal |
+| C.SRAI | `srai P(ci(9:7)), P(ci(9:7)), ci(6:2)` | `ci(12) = '1'` is illegal |
+| C.ANDI | `andi P(ci(9:7)), P(ci(9:7)), imm6` | legal for both `ci(12)` values |
+| C.SUB | `sub P(ci(9:7)), P(ci(9:7)), P(ci(4:2))` | |
+| C.XOR | `xor P(ci(9:7)), P(ci(9:7)), P(ci(4:2))` | |
+| C.OR | `or P(ci(9:7)), P(ci(9:7)), P(ci(4:2))` | |
+| C.AND | `and P(ci(9:7)), P(ci(9:7)), P(ci(4:2))` | |
+| C.J | `jal x0, jimm` | |
+| C.BEQZ | `beq P(ci(9:7)), x0, bimm` | |
+| C.BNEZ | `bne P(ci(9:7)), x0, bimm` | |
+| C.SLLI | `slli ci(11:7), ci(11:7), ci(6:2)` | `ci(12) = '1'` is illegal; `rd = x0` is a HINT |
+| C.LWSP | `lw ci(11:7), uimm8(x2)` | `rd = x0` is illegal |
+| C.JR | `jalr x0, 0(ci(11:7))` | target bit 0 cleared, bit 1 preserved |
+| C.MV | `add ci(11:7), x0, ci(6:2)` | `rd = x0` is a HINT |
+| C.EBREAK | `0x00100073` | synchronous trap, `mcause = 3`, `mtval = pc` |
+| C.JALR | `jalr x1, 0(ci(11:7))` | link = **`pc + 2`**; target bit 0 cleared |
+| C.ADD | `add ci(11:7), ci(11:7), ci(6:2)` | `rd = x0` is a HINT |
+| C.SWSP | `sw ci(6:2), uimm8(x2)` | store |
+
+Reserved compressed encodings assert `c_expand.illegal`; `c_expand` then drives `instr32 = 0x00000013` so the downstream decoder sees a legal NOP, and the trap is raised solely by the illegal flag. The instruction still consumes 2 bytes.
+
+### Memory-bus selectors
+
+| Signal | Encoding |
+|---|---|
+| `data_width` | `"00"` byte, `"01"` halfword, `"10"` word. `"11"` is never produced. Required exactly for `SB`/`SH`/`SW`/`C.SW`/`C.SWSP`; for loads and every other instruction the value is not consumed by the memory system and is not constrained. Forwarded from `load_store` with the encoding unchanged. |
+| `data_addr` | Effective address in bytes: `r1 + I` for loads, `r1 + S` for stores, modulo 2^32. The low bits are **never** masked. Forwarded from `load_store` unchanged. |
+| `data_write` | `'1'` if and only if the instruction is `SB`, `SH`, `SW`, `C.SW` or `C.SWSP` **and** no synchronous trap is taken. `'0'` for every other instruction, including all five loads, every undecodable word, every cycle with `rst = '1'`, and every trapping cycle. Realized as `load_store.data_write AND ctrl.mem_write AND (NOT rst) AND (NOT trap)`; see `## Reset`. |
+| `data_write_data` | All 32 bits of `r2`, untruncated. The memory system selects the low 8/16/32 bits according to `data_width`. Forwarded from `load_store` unchanged. |
+| Load field selection | Byte offsets `00`/`01`/`10`/`11` select bits `7:0`/`15:8`/`23:16`/`31:24` of `data_read_data`. Halfword offset `00` selects bits `15:0`, offset `10` selects bits `31:16`. `LW` ignores the offset. `LB`/`LH` sign-extend; `LBU`/`LHU` zero-extend. |
+
+### Program counter routing
+
+`ctrl.pc_src` is wired **directly** to `pc_logic.pc_src`. The bit-swapping adaptation required by the previous contract is **deleted**: codes `"10"` and `"11"` now mean `JAL` and `JALR` respectively, exactly as `ctrl` emits them.
+
+`pc_logic` computes `pc_seq = pc + 2` when `is_compr = '1'`, else `pc + 4`, and selects `next_pc` with the priority:
+
+| Priority | Condition | Next PC |
+|---|---|---|
+| 1 | `trap = '1'` | `mtvec[31:2] & "00"` |
+| 2 | `trap = '0'` and `mret = '1'` | `mepc` (passed through unmasked) |
+| 3 | `pc_src = "10"` | `pc + J` (`JAL`, `C.J`, `C.JAL`) |
+| 4 | `pc_src = "11"` | `(r1 + I) AND 0xFFFFFFFE` (`JALR`, `C.JR`, `C.JALR`) |
+| 5 | `pc_src = "01"` | `pc + B` (taken branch, `B*`, `C.BEQZ`, `C.BNEZ`) |
+| 6 | `pc_src = "00"` | `pc_seq` |
+
+All sums are modulo 2^32. The PC register loads `next_pc` at each rising edge and is forced to `0x00000000` by the asynchronous `rst`.
+
+### CSR and trap operations
+
+**Synchronous trap entry** (committed at the rising edge that ends the trapping cycle):
+
+1. `mepc` ← `pc`, with bit 0 forced to `'0'` and bit 1 preserved (`IALIGN = 16`);
+2. `mcause` ← the cause code with bit 31 = `'0'`;
+3. `mtval` ← the auxiliary value;
+4. `mstatus.MPIE` ← `mstatus.MIE`, `mstatus.MIE` ← `'0'`, `mstatus.MPP` ← `"11"`;
+5. `pc` ← `mtvec[31:2] & "00"`;
+6. no `rd` write, no memory write, no CSR write other than the four trap CSRs, and `minstret` does not increment.
+
+| Cause | `mcause` | `mtval` | Source |
+|---|---:|---|---|
+| ECALL | `11` | `0` | `ctrl.sys_op = "0111"` |
+| EBREAK (32-bit or `C.EBREAK`) | `3` | `pc` | `ctrl.sys_op = "1000"` |
+| Illegal instruction | `2` | the **raw fetch word** `instr_data` | `c_expand.illegal OR ctrl.illegal` |
+| Load address misaligned | `4` | `data_addr` | `opcode = 0x03` and (`funct3 = 001` or `101` with `data_addr(0) = '1'`, or `funct3 = 010` with `data_addr(1:0) /= "00"`) |
+| Store/AMO address misaligned | `6` | `data_addr` | `opcode = 0x23` and (`funct3 = 001` with `data_addr(0) = '1'`, or `funct3 = 010` with `data_addr(1:0) /= "00"`) |
+
+Cause priority inside `trap_ctrl` is fixed: ECALL, then EBREAK, then illegal instruction, then load misaligned, then store misaligned.
+
+**Instruction address misaligned (`mcause = 0`) is never generated by this CPU.** With `IALIGN = 16` a jump or branch target needs only bit 0 cleared; `pc_logic` clears bit 0 of the `JALR` target and every other target is `pc` plus an even immediate. `trap_ctrl` has no input for this cause.
+
+**`MRET`** (committed at the rising edge): `pc` ← `mepc`; `mstatus.MIE` ← `mstatus.MPIE`; `mstatus.MPIE` ← `'1'`; `mstatus.MPP` ← `"11"`. No other CSR is affected. `MRET` is signalled only by `ctrl.sys_op = "1001"`; it does not use `pc_src`.
+
+**CSR atomicity.** The value presented to `rd` is always the **pre-write** contents of the addressed CSR. When `rd = rs1`, the value read from `rs1` before the edge is the one written. `CSRRW`/`CSRRWI` with an all-zero operand still write. `CSRRS`/`CSRRC` with `rs1 = x0` and `CSRRSI`/`CSRRCI` with `zimm = 0` perform **no write at all**, so reading a read-only CSR with `csrrs rd, csr, x0` is legal and does not trap.
+
+**Counters.** `mcycle`/`mcycleh` increment by one on every rising edge with `rst = '0'`. `minstret`/`minstreth` increment by one if and only if `instret_inc = '1'`, i.e. if and only if `trap = '0'`. An explicit write to a counter half in the same cycle wins over that half's increment.
+
+### Register addressing
+
+All 32 encodings `"00000"`..`"11111"` are valid. `x0` is hardwired to zero: any write with `rd = "00000"` is discarded, and reads of address `"00000"` always return `0x00000000`. At most one register commits per rising edge. Compressed 3-bit register fields map to `x8`..`x15` through `P(x) = "01" & x`; a field of `000` never maps to `x0`.
+
+## Edge cases
+
+- **Halt loop, 32-bit form.** `jal x0, 0` (`0x0000006F`) yields `next_pc = pc` for every `pc`, including `pc = 0x00000000`. `instr_addr` is constant on consecutive edges; this is the validator's stop condition.
+- **Halt loop, 16-bit form.** `C.J 0` (`0xA001`) expands to `jal x0, 0` with `is_compr = '1'`; `next_pc = pc` exactly. `is_compr` must **not** shift the jump target.
+- **Compressed sequential step.** `is_compr = '1'` → `pc_seq = pc + 2`; `is_compr = '0'` → `pc_seq = pc + 4`.
+- **Mixed 16/32-bit streams.** A 32-bit instruction at `pc = 0x00000002` (immediately after a compressed instruction at `0x00000000`) must advance to `0x00000006`.
+- **`pc_seq` wrap.** `pc = 0xFFFFFFFC`, `is_compr = '0'` → `0x00000000`. `pc = 0xFFFFFFFE`, `is_compr = '1'` → `0x00000000`.
+- **`C.JAL` / `C.JALR` link.** They store `pc + 2`, not `pc + 4`. A function called through `C.JAL` and returned through `C.JR` must land back on the instruction after the call.
+- **JALR odd target.** Bit 0 is cleared unconditionally on the JALR path: `r1 = 0x00002001`, `I = 0` → target `0x00002000`. An even sum passes through unchanged.
+- **JALR bit 1 preserved.** `r1 = 0x00002002`, `I = 0` → target `0x00002002`. Clearing bit 1 as well would make 2-byte-aligned `C.JR`/`C.JALR` targets unreachable.
+- **JALR wrap before mask.** `r1 = 0xFFFFFFFF`, `I = 1` → sum wraps to `0x00000000`, masked result `0x00000000`.
+- **JAL versus JALR routing (adaptation deleted).** `ctrl.pc_src` is wired directly to `pc_logic.pc_src` (`"10"` = JAL, `"11"` = JALR). Choose a JAL target `pc + J` and a JALR target `(r1 + I) AND 0xFFFFFFFE` that are pairwise distinct from each other and from `pc + 4`; each instruction must land on its own target. Re-introducing the old bit swap exchanges them and is caught here.
+- **Address wrap.** `r1 = 0xFFFFFFFF`, `I = 2` → `data_addr = 0x00000001`. Carry-out is discarded.
+- **Low bits not masked.** `r1 = 3`, `I = 3` → `data_addr = 6`, not `4`.
+- **`x0` as destination.** `rd = "00000"` on any writing instruction discards the write; `x0` reads `0x00000000` forever. This includes `csrrw x0, csr, rs1`, which still **writes the CSR** (only the register write is discarded).
+- **`x0` as source.** Reads of `"00000"` return zero regardless of any write activity elsewhere. For `CSRRS`/`CSRRC` the *field* `instr32[19:15] = 00000` suppresses the write even when the source register holds a non-zero value... no: the suppression is on the field, so `csrrs rd, csr, x0` never writes, while `csrrs rd, csr, x5` with `x5 = 0` **does** attempt a write and traps against a read-only CSR.
+- **Read during write, same address.** No bypass: the read port yields the pre-edge value; the new value is visible only after the committing edge. The same holds for CSRs: `csr_rdata` presents the pre-write contents.
+- **Branch not taken.** Next PC is `pc_seq`. `BGE`/`BGEU` are taken when the operands are equal.
+- **Signed/unsigned divergence.** `r1 = 0x80000000`, `r2 = 0x00000000`: BLT taken, BLTU not taken. `r1 = 0xFFFFFFFF`, `r2 = 0x00000001`: BLT taken, BLTU not taken.
+- **Division special cases.** Divisor `0`: `DIV` = `0xFFFFFFFF`, `DIVU` = `0xFFFFFFFF`, `REM` = `r1`, `REMU` = `r1`. Overflow `r1 = 0x80000000`, `r2 = 0xFFFFFFFF`: `DIV` = `0x80000000`, `REM` = `0x00000000`.
+- **MULHSU asymmetry.** `r1` is signed, `r2` is unsigned; swapping the roles changes the result.
+- **M-extension write-back source.** For `instr32[6:0] = 0110011` with `funct7 = 0000001` the committed value comes from `cpu`'s own `alu_m` child. The same triple through `alu` yields the same value, so the two paths are indistinguishable architecturally; a wrong `funct7` gate (e.g. `0000000`) must take the base path and produce a different result (ADD, not MUL).
+- **CLZ/CTZ/CPOP extremes.** `CLZ(0) = 32`, `CLZ(0x80000000) = 0`; `CTZ(0) = 32`, `CTZ(1) = 0`; `CPOP(0) = 0`, `CPOP(0xFFFFFFFF) = 32`.
+- **Rotate amount.** Only `r2[4:0]` (or `I[4:0]`) is used, so amounts are `0..31`; amount `0` returns the operand unchanged.
+- **Zicond condition.** All 32 bits of `r2` are tested. `r2 = 0x80000000` is **non-zero**: `CZERO.EQZ` returns `r1`, `CZERO.NEZ` returns `0`.
+- **ZEXT.H.** The encoding mandates `rs2 = 00000`; the result depends only on `r1`.
+- **BEXT/BEXTI.** Result bits `[31:1]` are always zero.
+- **Byte loads at every offset** are defined, including offset `11` (bits `31:24`). Halfword loads at odd offsets trap with `mcause = 4`; word loads at non-zero `data_addr(1:0)` trap with `mcause = 4`. `LHU` at an odd address **does** trap (unsigned halfword is in misalignment scope), while `LBU`/`LB` never do.
+- **Store data is not truncated** by the CPU; `data_write_data` carries all 32 bits of `r2` even for `SB`/`SH`.
+- **Load/store asymmetry.** A load never asserts `data_write`; a store never writes `rd`.
+- **Reset with a store word at the reset vector.** If the word at `0x00000000` is a store encoding, `load_store` still asserts its internal `data_write`, but the public `data_write` is `'0'` because of the reset qualification. No memory write occurs and no architectural state changes.
+- **Undecodable word with a store opcode.** `opcode = 0100011` with `funct3 ∈ {011..111}`: `ctrl` emits the no-effect tuple with `mem_write = '0'` and `illegal = '1'`, while `load_store` — which sees the canonical opcode — asserts its internal `data_write = '1'`. The public `data_write` is `'0'` (the AND with `ctrl.mem_write`), and the word traps with `mcause = 2`.
+- **Undecodable 32-bit words in general.** Any word whose `(opcode, funct3, funct7[, instr[24:20] | csr | rs1/zimm | rd])` key is not one of the 85 legal keys traps with `mcause = 2`, `mtval = instr_data`, and commits no side effect. This includes opcodes `0101111`, `0001011`, `1011111`, `1111111`, unassigned `funct3`/`funct7` inside known opcodes, `funct7 = 0x04` with `rs2 ≠ 00000`, SYSTEM `funct3 = 100`, SYSTEM `funct3 = 000` words that are not exactly `ECALL`/`EBREAK`/`MRET`, and `FENCE` with `funct3 ≠ 000`.
+- **Illegal compressed encodings.** `c_expand.illegal = '1'` traps with `mcause = 2` and `mtval` = the **raw fetch word** (the 16-bit encoding in `instr_data(15:0)`), not the substituted `0x00000013`. Examples: `ci = 0x0000` (`C.ADDI4SPN` with `nzuimm = 0`), reserved quadrant `funct3` values, `C.LWSP` with `rd = x0`, `C.ADDI16SP` with `imm = 0`, `ci = 0x8002`.
+- **Architectural HINTs must not trap.** `C.NOP` with `imm ≠ 0`, `C.ADDI`/`C.LI`/`C.LUI`/`C.SLLI`/`C.MV`/`C.ADD` with `rd = x0`, `C.SRLI`/`C.SRAI`/`C.SLLI` with `shamt = 0` and `ci(12) = '0'`, and `C.ADDI` with `imm = 0` all execute as NOPs with no trap. `C.LUI` with `rd = x0` is a HINT for **any** immediate value.
+- **FENCE is a NOP.** `opcode = 0001111`, `funct3 = 000` executes as `pc ← pc + 4` with no trap, for every value of `fm`/`pred`/`succ`/`rs1`/`rd`. `FENCE.TSO` and all FENCE HINT variants are covered by this rule. `FENCE.I` (`funct3 = 001`) is **not** part of this ISA and traps.
+- **CSR read-only write effectiveness depends on the field, not on the register value.** `csrrs x3, mhartid, x0` (`0xF14021F3`) is legal; `csrrw x3, mhartid, x0` (`0xF14011F3`) traps; `csrrwi x0, mhartid, #1` (`0xF1405073`) traps even though `rd = x0`; `csrrs x3, mhartid, x5` (`0xF142A1F3`) traps **even when `x5 = 0`**.
+- **CSR immediate operand.** `zimm = instr32[19:15]`, zero-extended. `CSRRWI` with `zimm = "11111"` writes `0x0000001F`, never `0xFFFFFF1F`.
+- **`mepc` WARL.** Bit 0 is forced to `'0'` on trap entry and on any write; bit 1 is preserved (`0x00000003` → `0x00000002`). `MRET` passes `mepc` through unmasked.
+- **Trap vector masking.** `mtvec = 0x00000107` → trap PC `0x00000104`. `mtvec = 0xFFFFFFFF` → `0xFFFFFFFC`. Bits `[1:0]` are always forced to `"00"`.
+- **Trap priority over everything.** With `trap = '1'`, `next_pc` is the masked trap vector even when `pc_src = "11"`, `mret = '1'`, and all immediates and `rs1_data` hold hostile values. `trap = '1'` together with `mret = '1'` resolves to the trap target.
+- **Trapping cycle suppresses every side effect.** No `rd` commit, no memory write, no CSR write other than `mepc`/`mcause`/`mtval`/`mstatus`, and no `minstret` increment. `mcycle` still increments.
+- **`minstret` gating.** A trapping instruction does not increment `minstret`; a legal instruction does. `mcycle` increments on every non-reset rising edge regardless.
+- **Counter write versus increment.** An explicit write to `mcycle`/`minstret` (or their high halves) in the same cycle wins over that half's increment; the other half is unaffected.
+- **Immediate forms.** `imm_u` is the only form that is not sign-extended. `imm_b` and `imm_j` are always even.
+- **AUIPC wraparound.** `pc = 0xFFFFF000`, `U = 0x00010000` → `0x0000F000`.
+- **`C.LUI` sign extension.** `ci(12)` is replicated into bits 31:17 of the emitted word, unlike the 32-bit `LUI` which carries 20 explicit bits.
+- **`C.ADDI16SP` versus `C.LUI`.** Both have `op = 01`, `funct3 = 011`; `ci(11:7) = 00010` selects `C.ADDI16SP`, any other non-zero field selects `C.LUI`, and `ci(11:7) = 00000` is the `C.LUI` HINT.
+
+## Test strategy
+
+Normative, executable evidence plan. Every test states the control class, the causal input-to-output relation, the distinguishable source values required so a wrong selection cannot pass, and the single semantic factor varied.
+
+### Scope of observation (normative)
+
+- The CPU conformance suite observes **only** the public ports: `instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, `data_read_data`, plus committed architectural state read back through the program (register reads and CSR reads performed by the program itself).
+- The CPU has **no CSR output port**. CSR state is observed exclusively by executing a legal CSR read (`csrrs rd, csr, x0`, or `csrrw rd, csr, x0` when the write of zero is itself the intended effect) and then committing `rd` to memory or halting on a known value. Trap state (`mepc`, `mcause`, `mtval`, `mstatus`) is observed the same way, from inside the trap handler.
+- The internal selectors `reg_write`, `wb_sel`, `alu_src`, `imm_sel`, `pc_src`, `branch_taken`, `mem_write`, `mem_width`, `load_sel`, `illegal`, `sys_op`, `csr_addr`, `trap`, `cause`, `mtval`, `is_compr` and `illegal` (of `c_expand`) are **private contracts between children and their parent**. No test may treat a CPU public-port observation as direct evidence about any of them, and no test may be satisfied by, or cite, end-to-end CPU behavior as a measurement of an internal selector. Control classes below are expressed in terms of **instruction classes and observable effects**, never in terms of an internal selector code.
+- The CSR read-address selection of `## Behavior` is exercised only through the landing address of a trap and through the target of an `MRET`.
+
+### Harness (normative)
+
+- `clk` is generated by the testbench with a fixed period. `rst` is driven by the test.
+- **Instruction memory model:** a 1-D array of 32-bit words addressed by **byte**. `instr_data` is driven combinationally as the little-endian concatenation of the four bytes at `instr_addr`..`instr_addr+3`, with no clock relationship. This exercises both the asynchronous read contract and `IALIGN = 16`: a 16-bit instruction at an odd-word address and a 32-bit instruction at `4k+2` must both be delivered complete.
+- **Data memory model:** a 1-D array of 32-bit words. `data_read_data` is driven combinationally as `ram[(data_addr AND 0xFFFFFFFC) >> 2]`. On each rising edge of `clk` with `rst = '0'` and `data_write = '1'`, the model applies byte enables derived from `data_addr` and `data_width` and commits `data_write_data`. The `rst = '0'` term is part of the harness and mirrors the CPU's reset qualification.
+- **Golden model:** a pure Python function `step(pc, fetch_word, regs, csrs, ram_word) -> (rd_index, rd_value, next_pc, mem_op, csr_updates, trap_info)` generated mechanically from the tables in `## Operations`. It contains exactly **85** legal 32-bit rows, the **27** compressed rows, the FENCE NOP rule, the illegal-instruction rule (both sources), the misalignment rules, the trap-entry update, the `MRET` update and the counter rules. Every observation is compared against it; partial comparison is not accepted.
+- **Observation rule:** bus outputs are sampled after input settling within the cycle; committed register state, CSR state and `instr_addr` are sampled after the rising edge.
+- **Evidence artifact:** one machine-readable row per stimulus — `pc`, `fetch_word`, `regs` snapshot, CSR snapshot, `data_read_data`, expected tuple, observed tuple, pass/fail. The suite passes only with zero mismatches and full coverage of every instruction class listed in `## Operations`.
+
+### TS-1 — Reset forcing (asynchronous, no clock)
+
+- **Control class:** `rst`.
+- **Relation:** while `rst = '1'`, `instr_addr = 0x00000000`, all registers read zero, all CSRs read their reset values, no write commits, and the public `data_write = '0'`.
+- **Procedure:** load nonzero tags into registers and into `mscratch`/`mtvec`/`mepc` via a short program, then assert `rst` **without** a clock edge. Immediately observe `instr_addr`, every register read, and — through a program that reads each CSR — every CSR reset value. Assert `data_write = '0'`. Deassert `rst`; observe the same registers still zero and the CSRs still at reset values until a write commits.
+- **Reset-qualification sub-case:** place a **store** word (`SB`, `SH`, `SW`, `C.SW`, `C.SWSP`, one at a time) at address `0x00000000`, assert `rst` without a clock edge, and require `data_write = '0'` in every case.
+- **Trap-qualification sub-case:** place an `ECALL` at address `0x00000000` with `mtvec` preloaded to a nonzero value, assert `rst` without a clock edge, and require that no trap is taken: `instr_addr` stays `0x00000000`, `mepc`/`mcause`/`mtval` stay at their reset values.
+- **Discrimination:** a synchronous-reset implementation would retain the old PC and registers until the next edge and would fail. An implementation that forwards `load_store.data_write` unqualified would assert `'1'` for the store-at-reset-vector sub-case and would fail. Vary only `rst` (and, in the sub-cases, only the word at address 0).
+
+### TS-2 — Fetch and `instr_addr`
+
+- **Control class:** program counter state and instruction length.
+- **Relation:** `instr_addr` equals the committed PC at all times; the word at that address is what executes; `instr_addr(0)` is always `'0'`.
+- **Procedure:** run a sequence of distinct instructions at distinct addresses; after each edge assert `instr_addr` equals the expected next PC and that `instr_data` presented at that address is the word consumed. Use a ROM where adjacent words are pairwise distinct so a one-cycle offset is detectable. Include addresses that are multiples of 2 but not of 4 (`0x02`, `0x06`, `0x0A`, …) and assert `instr_addr(0) = '0'` and `instr_addr(1)` takes both values.
+- **Factor varied:** the instruction sequence only.
+
+### TS-3 — Sequential successor (`pc + 2` / `pc + 4`)
+
+- **Control class:** every legal instruction that is neither a taken branch, an unconditional jump, a trap nor an `MRET`.
+- **Relation:** `next_pc = pc + 2` for a 16-bit instruction, `pc + 4` for a 32-bit instruction.
+- **Procedure:** execute at least 20 consecutive sequential-successor instructions from `pc = 0x00000000`, alternating 16-bit and 32-bit encodings; after each edge assert `instr_addr` advanced by exactly 2 or 4 according to `instr_data(1:0)`. Include a 32-bit instruction at `pc = 0x00000002` reached from a compressed instruction at `0x00000000`, requiring `0x00000006`. Include `pc = 0xFFFFFFFC` reached by a jump to confirm wrap to `0x00000000`, and `pc = 0xFFFFFFFE` with a compressed instruction to confirm the same.
+- **Discrimination:** a wrong successor would desynchronize the fetch stream immediately; an implementation that always adds 4 fails the compressed cases.
+
+### TS-4 — Branch matrix
+
+- **Control class:** the six 32-bit branch instructions plus `C.BEQZ`/`C.BNEZ`, crossed with the operand pair.
+- **Relation:** `funct3` selects the comparator; `(r1, r2)` supplies its operands; the condition selects `pc + B` versus `pc_seq`.
+- **Stimulus A (operand sweep, `instr` fixed):** for each of the six branch words drive `P1 = (0xFFFFFFFF, 0x00000001)`, `P2 = (0x80000000, 0x7FFFFFFF)`, `P3 = (0x00000001, 0xFFFFFFFF)`, `P4 = (0x80000000, 0x80000000)`, `P5 = (0, 0)`, `P6 = (0x7FFFFFFF, 0x80000000)`.
+
+  | pair | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+  |---|---|---|---|---|---|---|
+  | P1 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P2 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P3 | 0 | 1 | 0 | 1 | 1 | 0 |
+  | P4 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P5 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P6 | 0 | 1 | 0 | 1 | 1 | 0 |
+
+- **Stimulus B (comparator sweep):** hold `P1` and vary only `funct3`; the six results must match the P1 column.
+- **Stimulus C (compressed branches):** `C.BEQZ` taken/not-taken on `rs1' = 0` / `rs1' ≠ 0`, and `C.BNEZ` on the same pair; the target must be `pc + bimm` with `bimm` even, and the not-taken case must land on `pc + 2`.
+- **Port-swap discrimination:** for BLT/BGE/BLTU/BGEU rerun with `(r2, r1)`; the result must differ for every pair with `r1 ≠ r2`.
+- **Width discrimination:** with `r2 = 0`, flip only bit 31 of `r1` (`0x7FFFFFFF` ↔ `0x80000000`): BLT must flip while BLTU stays 0. With `r2 = 0xFFFFFFFF` the same flip must flip BLTU.
+- **Target discrimination:** choose `B` values that are pairwise distinct and non-zero so a taken branch lands on a unique address; a not-taken branch must land on `pc_seq`.
+
+### TS-5 — JAL, JALR and their compressed forms
+
+- **Control class:** `opcode` ∈ {`1101111`, `1100111`} and the compressed forms `C.J`, `C.JAL`, `C.JR`, `C.JALR`.
+- **Relation:** `rd = pc_seq`; next PC = `pc + J` for JAL/C.J/C.JAL and `(r1 + I) AND 0xFFFFFFFE` for JALR/C.JR/C.JALR.
+- **Procedure:** place the instruction at a known `pc`; use a `J`/`I` whose target differs from `pc_seq`, from the other instruction's target, and from every other candidate. For JALR vary only the parity of `r1 + I`: odd sum → target bit 0 cleared; even sum → unchanged. Include `r1 = 0xFFFFFFFF`, `I = 1` → target `0x00000000`, and `r1 = 0x00002002`, `I = 0` → target `0x00002002` (bit 1 preserved). Assert `rd` equals the pre-jump `pc_seq` in both cases, and that `rd = x0` discards the link.
+- **Link-width discrimination (mandatory):** execute `C.JAL` and `C.JALR` and assert that `x1` receives **`pc + 2`**, not `pc + 4`; execute the 32-bit `JAL` and `JALR` and assert `rd` receives **`pc + 4`**. A datapath that always writes `pc + 4` fails here.
+- **Routing discrimination (mandatory):** choose the JAL target `pc + J` and the JALR target `(r1 + I) AND 0xFFFFFFFE` to be **pairwise distinct** from each other and from `pc_seq`. Because the old bit-swapping adaptation is deleted, a direct wire is now correct; re-introducing the swap exchanges the two targets and is caught here.
+- **Factor varied:** the parity of the JALR sum, then the opcode, then the instruction width.
+
+### TS-6 — Halt loop
+
+- **Control class:** `jal x0, 0` and `C.J 0`.
+- **Relation:** `next_pc = pc` exactly.
+- **Procedure:** jump to a region containing `jal x0, 0` (`0x0000006F`); observe `instr_addr` across at least ten consecutive edges and assert it never changes. Repeat with `C.J 0` (`0xA001`). Repeat with the halt at `pc = 0x00000000`.
+- **Discrimination:** any implementation that advances the PC on a zero-immediate jump fails immediately; an implementation that lets `is_compr` shift the jump target fails the 16-bit case.
+
+### TS-7 — Register write, `x0`, and write-back source
+
+- **Control classes:** the `rd` field; the write-back source, observed through the value committed to `rd`.
+- **Relation:** the selected write-back source lands in `rd` at the edge; `rd = "00000"` discards it.
+- **Procedure:**
+  1. For each `t ∈ {1..31}`, execute a writing instruction with `rd = t` and a distinct payload; after the edge read `t` and assert the payload. Sweep `t` across the full 5-bit range including `"11111"`.
+  2. Pair words differing **only** in `rd`: `add x1,…`/`add x0,…`, `lw x1,…`/`lw x0,…`, `jal x1,#0`/`jal x0,#0`, `csrrw x1,mscratch,x2`/`csrrw x0,mscratch,x2`. The `x0` variant must leave the register unchanged — and, for the CSR pair, must still **write the CSR**.
+  3. Write-back source discrimination: execute `add` (`wb_sel = "00"`, ALU result), `lw` (`"10"`, load data), `jal` (`"01"`, link), `lui` (`"00"`, U immediate) and `csrrw x1, mscratch, x2` (`"11"`, CSR read data) with payloads that are pairwise distinct and distinct from `pc_seq`. A mis-routed write-back selection produces a value matching no correct source.
+  4. No-bypass: within one period set `rd = rs1 ≠ 0` on a writing instruction; the read port must yield the pre-edge value. The same holds for a CSR: `csrrw x1, mscratch, x2` must present the **old** `mscratch` to `x1`.
+- **Factor varied:** `rd` only in (1)–(2); the instruction class only in (3).
+
+### TS-8 — Immediate forms
+
+- **Control class:** the immediate form consumed by the instruction, observed through the committed result.
+- **Relation:** the instruction class selects which immediate form reaches the operand path.
+- **Procedure:** for each of I, S, B, U, J execute one instruction whose immediate is a distinctive nonzero pattern chosen so the five resulting values are pairwise distinct. For B and J assert the result is even. For U assert the low 12 bits are zero and the upper bits are **not** sign-extended (`instr = 0xFFFFFFFF` → `0xFFFFF000`, not `0xFFFFFFFF`). For I and S assert sign fill from `instr(31)`.
+- **CSR `zimm` discrimination (mandatory):** execute `csrrwi x1, mscratch, #31` and assert `mscratch = 0x0000001F`, **not** `0xFFFFFF1F`. This proves the CPU builds `zimm` from `instr32[19:15]` and not from `imm_gen.imm_i` (which would be `sext(instr32[31:20])`, the CSR address).
+- **Factor varied:** the instruction class only, with the source bit fields held fixed where possible.
+
+### TS-9 — Arithmetic and logic operation selection
+
+- **Control class:** `(opcode, funct3, funct7)` within `0x13` and `0x33`.
+- **Relation:** the triple selects the operation; `r1`/`r2` (or `r1`/`I`) supply the operands.
+- **Procedure:** for each `funct7` group of `opcode = 0x33`, and for each `funct3` of `opcode = 0x13`, execute one instruction per row with an operand pair chosen so that **all results within the group are pairwise distinct**. Where two rows are inherently equal for a given pair (e.g. SLT and SLTU), add a second pair that separates them (`r1 = 0x80000000`, `r2 = 0x00000001` → SLT = 1, SLTU = 0). Use `r1, r2 ∈ {0x00000000, 0x00000001, 0x0000000A, 0x00000003, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF}` so sign and zero interpretations diverge.
+- **Discrimination:** a merged or mis-decoded `funct7`/`funct3` yields a value equal to a neighboring row and is caught.
+
+### TS-10 — M extension
+
+- **Control class:** `funct3` within `opcode = 0x33`, `funct7 = 0x01`.
+- **Relation:** `funct3` selects MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU.
+- **Procedure:**
+  1. Multiplication: `r1 = 0x00000007`, `r2 = 0xFFFFFFFD` → MUL = `0xFFFFFFEB`. `r1 = r2 = 0x80000000` → MULH = `0x40000000`. `r1 = 0xFFFFFFFF`, `r2 = 0xFFFFFFFF` → MULHSU = `0xFFFFFFFF`, MULHU = `0xFFFFFFFE`. The four results are pairwise distinct.
+  2. Division: `r1 = 0xFFFFFFF9`, `r2 = 2` → DIV = `0xFFFFFFFD`, DIVU = `0x7FFFFFFC`, REM = `0xFFFFFFFF`, REMU = `1`. All distinct.
+  3. Special cases: divisor `0` for all four; `r1 = 0x80000000`, `r2 = 0xFFFFFFFF` for DIV and REM.
+  4. Negative control: the same operands with `funct7 = 0x00` must take the base path (ADD), proving `funct7 = 0x01` gates the multiply/divide route and that the `cpu`-level `alu_m` result is committed for exactly those eight instructions.
+- **Factor varied:** `funct3` only within each group.
+
+### TS-11 — Zba, Zbb, Zbs, Zicond
+
+- **Control classes:** the `funct7` groups `0x04`, `0x05`, `0x07`, `0x10`, `0x14`, `0x24`, `0x30`, `0x34` and the OP-IMM unary refinements.
+- **Relation:** `funct7` (plus `instr[24:20]` for the unary OP-IMM forms) selects the operation.
+- **Procedure:**
+  1. Zba: `r1 = 3`, `r2 = 0x10` → SH1ADD = `0x16`, SH2ADD = `0x1C`, SH3ADD = `0x28`. All distinct.
+  2. Zbb register: `r1 = 0xFFFFFFFF`, `r2 = 1` → MIN = `0xFFFFFFFF`, MINU = `1`, MAX = `1`, MAXU = `0xFFFFFFFF`; `r1 = 0x80000000`, `r2 = 0x7FFFFFFF` separates signed from unsigned. ZEXT.H with `r1 = 0xFFFF8001` → `0x00008001`. ROL/ROR with `r1 = 0x80000001`, `r2 = 1` → `0x00000003` / `0xC0000000`. ANDN/ORN/XNOR with `r1 = 0xF0F000FF`, `r2 = 0x00FF000F`.
+  3. Zbb immediate: vary only `instr[24:20]` with `r1 = 0x00008080` → CLZ = `0x10`, CTZ = `0x07`, CPOP = `2`, SEXT.B = `0xFFFFFF80`, SEXT.H = `0xFFFF8080`. With `r1 = 0x00010080` → ORC.B = `0x00FF00FF`, REV8 = `0x80000100`, RORI with amount 4 = `0x00001008`. Extremes: `r1 = 0` → CLZ = 32, CTZ = 32, CPOP = 0.
+  4. Zbs: two vectors separate all four operations. `a[3] = 1`: `r1 = 0x00000008`, `idx = 3` → BSET = `8`, BCLR = `0`, BINV = `0`, BEXT = `1`. `a[3] = 0`: `r1 = 0`, `idx = 3` → BSET = `8`, BCLR = `0`, BINV = `8`, BEXT = `0`. Boundary `idx = 31`: BSET → `0x80000000`, BEXT → `1`. Assert result bits `[31:1]` are zero for BEXT/BEXTI.
+  5. Zicond: `r1 = 0x12345678`. CZERO.EQZ with `r2 = 0` → `0`, with `r2 = 0x80000000` → `0x12345678`. CZERO.NEZ with `r2 = 0` → `0x12345678`, with `r2 = 1` → `0`. Negative control: `funct7 = 0x00` with the same `funct3` must take the base path.
+- **Factor varied:** one selector field at a time within each group.
+
+### TS-12 — Loads: field selection, extension and misalignment
+
+- **Control classes:** the five load instructions, `data_addr(1:0)`, and the misalignment predicate.
+- **Relation:** `funct3` selects the size and extension; `data_addr(1:0)` selects the field within the 32-bit word and, for halfword/word accesses, the alignment.
+- **Procedure:**
+  1. Byte sweep: set `data_read_data = 0x11223344` (four pairwise distinct bytes). For each offset in {`00`,`01`,`10`,`11`} drive `r1 = 0x20000000` and `I = offset`; assert the low byte of `rd` equals the expected byte. Run for LB and LBU. Vary only the offset.
+  2. Halfword sweep: `data_read_data = 0x9ABCDEF0`. Offset `00` → `0xDEF0`, offset `10` → `0x9ABC`. Run for LH and LHU. Vary only `data_addr(1)`.
+  3. LW passthrough: `data_read_data = 0xDEADBEEF`; sweep all four offsets; `rd` must equal `0xDEADBEEF` in every case.
+  4. Extension discrimination with the field MSB set: byte `0x80` → LB = `0xFFFFFF80`, LBU = `0x00000080`; half `0x8000` → LH = `0xFFFF8000`, LHU = `0x00008000`. Vary only `funct3` between the signed and unsigned variant.
+  5. Address arithmetic: `r1 = 0xFFFFFFFF`, `I = 2` → `data_addr = 0x00000001`; `r1 = 3`, `I = 3` → `data_addr = 6`. Assert the exact 32-bit `data_addr`.
+  6. `data_write = '0'` for all five loads.
+  7. **Misalignment:** `LH`/`LHU` at an odd `data_addr` → trap, `mcause = 4`, `mtval = data_addr`. `LW` at `data_addr(1:0) ∈ {01,10,11}` → trap, `mcause = 4`. `LB`/`LBU` at any offset → **no** trap. Assert that the trapping cycle commits no `rd` and writes no memory.
+- **Discrimination:** the four byte values are pairwise distinct, so a wrong offset yields a wrong byte; the signed/unsigned pair shares the selected field but differs in the upper bits; `LHU` versus `LBU` at an odd address separates the halfword and byte alignment classes.
+
+### TS-13 — Stores
+
+- **Control classes:** the three 32-bit store instructions plus `C.SW`/`C.SWSP`; the `r2` value; the alignment predicate.
+- **Relation:** `funct3` selects `data_width`; `data_write_data` is `r2` bit-for-bit; `data_write` is `'1'` iff the instruction is a store **and** no trap is taken.
+- **Procedure:**
+  1. Width encoding: fix all data inputs and vary `funct3` over `000`/`001`/`010`; require `"00"`/`"01"`/`"10"` pairwise distinct. Repeat for `C.SW` and `C.SWSP` (both `"10"`).
+  2. Passthrough: `r2 ∈ {0x00000000, 0xFFFFFFFF, 0xA5A55A5A, 0xDEADBEEF}`; for SB, SH, SW, C.SW and C.SWSP alike require all 32 bits of `data_write_data` to equal `r2`.
+  3. Exclusivity: execute all 112 legal instructions plus the FENCE NOP; `data_write = '1'` for exactly SB, SH, SW, C.SW, C.SWSP. Explicitly include the five loads, JALR, the six `CSRR*` forms, `ECALL`, `EBREAK`, `MRET` and FENCE.
+  4. Commit: after the edge, read back the addressed byte/halfword/word from the data memory model and assert only the targeted field changed.
+  5. **Misalignment:** `SH` at an odd `data_addr` → trap, `mcause = 6`, `mtval = data_addr`, and `data_write = '0'` on the public port despite `load_store` asserting its internal write. `SW` at `data_addr(1:0) /= "00"` → trap, `mcause = 6`. `SB` at any offset → no trap.
+- **Factor varied:** `funct3` only in (1); `r2` only in (2).
+
+### TS-14 — Undecodable words and illegal encodings
+
+- **Control class:** decode-key completeness, for both instruction widths.
+- **Relation:** absence of a legal key → synchronous trap with `mcause = 2`, `mtval` = the raw fetch word, no register write, no memory write, no CSR write, `pc` ← `mtvec[31:2] & "00"`.
+- **Procedure:** drive at minimum opcodes `1110011` with `funct3 = 100`, `0101111`, `0001011`, `1011111`, `1111111`; loads with `funct3 ∈ {011,110,111}`; stores with `funct3 ∈ {011..111}`; branches with `funct3 ∈ {110,111}`; `opcode = 0110011` with `funct7 ∈ {0x02,0x03,0x06,0x08,0x31,0x3F}` and with `(0x04, rs2 ≠ 0)`, `(0x05, funct3 ∈ {0,1,2,3})`, `(0x07, funct3 ∉ {5,7})`, `(0x10, funct3 ∉ {2,4,6})`, `(0x30, funct3 ∉ {1,5})`; `opcode = 0010011` with the unassigned unary refinements; SYSTEM `funct3 = 000` with `funct12 ∉ {0x000,0x001,0x302}` (including `0x104` and `0x105`) or with `rd ≠ 0` or `rs1 ≠ 0`; `FENCE` with `funct3 ∈ {001..111}`; and the illegal compressed encodings `ci ∈ {0x0000, 0x0001, 0x0003, 0x0004, 0x0005, 0x0007, 0x6101, 0x4002, 0x8002, 0x2002, 0x6002, 0xA002, 0xE002}`.
+- **`mtval` discrimination (mandatory):** for an illegal **32-bit** word assert `mtval = instr_data`; for an illegal **compressed** word assert `mtval` equals the raw 16-bit fetch word in `instr_data(15:0)`, **not** the substituted `0x00000013`.
+- **Store-opcode sub-case (mandatory):** for every undecodable word with `opcode = 0100011` and `funct3 ∈ {011..111}`, assert `data_write = '0'` on the public port. This is the observable form of the `AND ctrl.mem_write` term.
+- **Discrimination:** the trap must be distinguishable from every legal tuple; in particular it must not coincide with a store, and `mepc` must equal the address of the illegal instruction.
+
+### TS-15 — Single-cycle throughput and timing
+
+- **Control class:** global timing contract.
+- **Relation:** one instruction per rising edge; no stalls, no latency beyond the edge.
+- **Procedure:** run a program of at least 200 back-to-back instructions with no gaps, mixing 16-bit and 32-bit encodings; assert that exactly one architectural commit occurs per edge and that the committed sequence matches the golden model step-for-step. Then insert a controlled gap (hold `rst` for several cycles) and assert no effect occurs while `rst = '1'`.
+- **Discrimination:** a multi-cycle or pipelined implementation would drop or duplicate commits.
+
+### TS-16 — Randomized differential sweep
+
+- **Control class:** the full decode space crossed with operand space, CSR space and memory space.
+- **Relation:** every observable is a pure function of `(pc, fetch_word, regs, csrs, data_read_data)`.
+- **Procedure:** generate a seeded pseudo-random program of at least 2000 instructions drawn from the 85 legal 32-bit encodings, the 27 compressed encodings, the FENCE NOP family and illegal words, with register contents drawn from `{0x00000000, 0x00000001, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA}`, `data_read_data` drawn from the same set, and CSR state seeded with distinct patterns. Execute cycle by cycle and compare every committed register, every CSR update, every `instr_addr` transition, every trap entry and every memory-bus tuple against the golden model. Report the first mismatch as `(pc, fetch_word, regs, csrs, data_read_data, expected, observed)`.
+- **Discrimination:** this is the strongest evidence that no two instructions are merged, no legal key is dropped, no route is mis-wired, and no trap side effect leaks.
+
+### TS-17 — Compressed expansion and `IALIGN = 16` fetch
+
+- **Control class:** instruction length and compressed form.
+- **Relation:** `instr_data(1:0)` selects the length; `c_expand` produces the canonical word; the CPU routes it to every consumer and `is_compr` to `pc_logic`.
+- **Procedure:**
+  1. For each of the 27 compressed forms, place it at a known `pc` and assert the architectural effect equals that of its canonical expansion, with `pc_seq = pc + 2`.
+  2. Register-field mapping: for each 3-bit field position, assert the effect targets `x8`..`x15` (`P(000) = x8`, never `x0`). Use `C.MV x8, x9` and `C.ADD x8, x9` to prove the `"01"` prefix.
+  3. Immediate bit maps: for `C.ADDI`, `C.LI`, `C.ANDI`, `C.ADDI16SP`, `C.LUI`, `C.J`, `C.JAL`, `C.BEQZ`, `C.BNEZ`, `C.LW`, `C.SW`, `C.LWSP`, `C.SWSP`, `C.ADDI4SPN`, vary one immediate source bit at a time and assert the resulting value.
+  4. `C.LUI` sign extension: `ci = 0x757D` → `x10 = 0xFFFFF000`; `ci = 0x6505` → `x10 = 0x00001000`.
+  5. `C.ADDI16SP` versus `C.LUI`: `ci = 0x6105` → `x2 += 32`; `ci = 0x6505` → `x10 = 0x1000`. Vary only `ci(11:7)`.
+  6. Mixed stream: a compressed instruction at `0x00` followed by a 32-bit instruction at `0x02` followed by a compressed instruction at `0x06`; assert the three addresses.
+  7. A 32-bit instruction delivered at `pc = 4k+2` must be consumed complete from `instr_data(31:0)`.
+- **Discrimination:** an implementation that feeds the raw fetch word to `ctrl` instead of `instr32` fails every compressed case; one that always adds 4 fails the stream walk.
+
+### TS-18 — HINTs and FENCE as NOP
+
+- **Control class:** architectural NOP encodings.
+- **Relation:** a HINT or FENCE word executes as `pc ← pc_seq` with no trap, no register write, no memory write and no CSR write.
+- **Procedure:**
+  1. `FENCE` (`0x0000000F`) plus 16 vectors with `opcode = 0001111`, `funct3 = 000` and non-zero `instr[31:20]`, `instr[19:15]`, `instr[11:7]` in every combination of `{all zero, 0xFFFFFFFF in [31:20], 0x1F in [19:15], 0x1F in [11:7]}`. Assert no trap and `pc ← pc + 4`.
+  2. `FENCE.TSO` and the `fm`/`pred`/`succ` HINT variants.
+  3. Compressed HINTs: `C.NOP` with `imm ≠ 0`, `C.ADDI x0, nzimm`, `C.LI x0, imm`, `C.LUI x0, imm` (for every immediate value), `C.SLLI x0, shamt`, `C.MV x0, rs2`, `C.ADD x0, rs2`, `C.SRLI`/`C.SRAI`/`C.SLLI` with `shamt = 0` and `ci(12) = '0'`, and `C.ADDI` with `imm = 0`. Assert no trap and no register change.
+  4. Negative controls: `FENCE` with `funct3 = 001` (`FENCE.I`) **must** trap with `mcause = 2`; `C.LWSP x0, 0(x2)` **must** trap; `C.ADDI16SP` with `imm = 0` **must** trap; `ci = 0x0000` **must** trap.
+- **Discrimination:** a decoder that gated FENCE on `rd = 0`/`rs1 = 0` (as it must for `ECALL`) fails the non-zero-field vectors; one that treated every `rd = x0` compressed form as reserved fails the HINT vectors.
+
+### TS-19 — CSR read and write (`Zicsr`)
+
+- **Control class:** the six `CSRR*` forms crossed with the CSR address and the operand.
+- **Relation:** `rd` receives the **pre-write** CSR contents; the CSR is updated per the operation; the write is omitted exactly when the reference requires it.
+- **Procedure:**
+  1. Preload `mscratch ← 0x0000A5A5`, `mtvec ← 0x00001234`, `mepc ← 0x00002000`, `mcause ← 0x0000000B`, `mtval ← 0x00003004`, `mstatus ← 0x00000008`.
+  2. For each of the six forms, execute it against `mscratch` with `rs1_data = 0x0FF00FF0` / `zimm = "10101"` and assert the post-edge value: `CSRRW` → `0x0FF00FF0`, `CSRRS` → `0xFFF0FFF0`, `CSRRC` → `0xF000F000`, `CSRRWI` → `0x00000015`, `CSRRSI` → `0xA5A5A5F5`, `CSRRCI` → `0xA5A5A5A0`. All six differ.
+  3. Pre-write read: in the same cycle assert `rd` received the **old** value `0x0000A5A5`.
+  4. Omission: `csrrs rd, mscratch, x0` and `csrrsi rd, mscratch, #0` leave `mscratch` unchanged; `csrrw rd, mscratch, x0` and `csrrwi rd, mscratch, #0` write `0x00000000`.
+  5. Read-only CSR: `csrrs x3, mhartid, x0` is legal and reads `0`; `csrrw x3, mhartid, x0` traps with `mcause = 2`; `csrrwi x0, mhartid, #1` traps; `csrrs x3, mhartid, x5` with `x5 = 0` traps.
+  6. Constants and mirrors: `misa` reads `0x40001104` and ignores writes; `mhartid` reads `0`; `cycle`/`cycleh` mirror `mcycle`/`mcycleh`; `instret`/`instreth` mirror `minstret`/`minstreth`.
+  7. `mstatus` packing: MIE/MPIE combinations read `0x00001800`/`0x00001808`/`0x00001880`/`0x00001888`; writing bits outside 3 and 7 leaves them unchanged; MPP is always `"11"`.
+  8. `mepc` WARL: writing `0x00000003` reads back `0x00000002`; bit 1 is preserved.
+- **Factor varied:** the operation form, then the CSR address, then the operand.
+
+### TS-20 — Trap entry
+
+- **Control class:** the five synchronous causes and their priority.
+- **Relation:** on a trapping cycle the CPU commits `mepc`/`mcause`/`mtval`/`mstatus`, redirects `pc` to `mtvec[31:2] & "00"`, and suppresses every other side effect.
+- **Procedure:**
+  1. Preload `mtvec ← 0x00000100` and a handler that stores `mepc`, `mcause`, `mtval` and `mstatus` to memory.
+  2. `ECALL` at `pc = 0x00000020` → `mepc = 0x00000020`, `mcause = 11`, `mtval = 0`, `mstatus.MPIE` ← old MIE, `MIE` ← 0, `MPP` ← `"11"`, `pc` ← `0x00000100`.
+  3. `EBREAK` (`0x00100073`) and `C.EBREAK` (`0x9002`) → `mcause = 3`, `mtval = pc`.
+  4. Illegal 32-bit word → `mcause = 2`, `mtval = instr_data`. Illegal compressed word → `mcause = 2`, `mtval` = the raw 16-bit fetch word.
+  5. Misaligned `LH`/`LHU`/`LW` → `mcause = 4`, `mtval = data_addr`. Misaligned `SH`/`SW` → `mcause = 6`, `mtval = data_addr`.
+  6. **Side-effect suppression:** for each cause, place the trapping instruction with `rd ≠ x0` and a store operand; assert no register changed, `data_write = '0'`, and no memory word changed.
+  7. **Priority:** construct collisions — `ECALL` with an illegal opcode field is unreachable, but `EBREAK` combined with a misaligned store opcode is not; assert the fixed priority ECALL > EBREAK > illegal > load-mis > store-mis through the observable `mcause`.
+  8. **Trap vector masking:** `mtvec = 0x00000107` → handler at `0x00000104`; `mtvec = 0xFFFFFFFF` → `0xFFFFFFFC`.
+  9. **`mepc` bit 0:** trap at an odd `pc` is unreachable with `IALIGN = 16`, but a `CSRRW` of `mepc` with `0x00000003` must read back `0x00000002`.
+- **Discrimination:** a CPU that committed `rd` or wrote memory on a trapping cycle fails; one that used `sys_op ≠ "0000"` as the trap condition would trap on every FENCE and fails TS-18.
+
+### TS-21 — `MRET`
+
+- **Control class:** `MRET` (`0x30200073`).
+- **Relation:** `pc` ← `mepc`; `MIE` ← `MPIE`; `MPIE` ← 1; `MPP` ← `"11"`; no other CSR changes.
+- **Procedure:**
+  1. Preload `mepc ← 0x00000024`, `mcause`, `mtval`, `mscratch` with distinct patterns and `mstatus` with each of the four MIE/MPIE combinations. Execute `MRET`; assert `pc = 0x00000024` and the expected `mstatus`.
+  2. `mepc = 0x00002002` → `pc = 0x00002002` (bit 1 preserved; a mask of `0xFFFFFFFC` would give `0x00002000` and must fail).
+  3. `mepc = 0x00000000` → `pc = 0x00000000`.
+  4. Assert `mepc`, `mcause`, `mtval`, `mscratch` are unchanged by `MRET`.
+  5. **Priority:** with a pending trap condition and `MRET` in the same cycle — unreachable from one word, so instead assert that `MRET` beats `pc_src`: place `MRET` immediately after a taken branch and assert the PC comes from `mepc`, not from the branch.
+  6. Negative control: `mret` with `rd ≠ 0` (`0x302000F3`) or `rs1 ≠ 0` (`0x30200073` with `rs1 = x1`) is an illegal instruction, not an `MRET`.
+- **Factor varied:** the pre-state of `mstatus`, then `mepc`, then the field variation.
+
+### TS-22 — Counters
+
+- **Control class:** `mcycle`/`mcycleh` and `minstret`/`minstreth`.
+- **Relation:** `mcycle` increments on every non-reset rising edge; `minstret` increments only when `trap = '0'`; an explicit write wins over the increment for the half it addresses.
+- **Procedure:**
+  1. Reset hold: toggle `clk` several times with `rst = '1'` → both counters read `0`.
+  2. Increment: deassert `rst`; after one edge `mcycle = 1`; after five more edges `mcycle = 6`.
+  3. `minstret`: run N legal instructions and assert `minstret = N`. Run a program containing M trapping instructions and assert `minstret` counts only the non-trapping ones.
+  4. Write wins: write `mcycle ← 0x0000FFFF`; the post-edge read must be `0x0000FFFF`, not `0x00010000`; the next edge yields `0x00010000`. Same for `minstret`.
+  5. Carry: write `mcycleh ← 0`, then `mcycle ← 0xFFFFFFFF`; after one edge `mcycle = 0` and `mcycleh = 1`. Same for `minstret`/`minstreth`.
+  6. Mirrors: `cycle`/`cycleh` and `instret`/`instreth` track their sources bit-for-bit.
+- **Discrimination:** a CPU that incremented `minstret` on a trapping cycle fails (3); one that let the increment win over an explicit write fails (4).
+
+### TS-23 — Trap priority and side-effect suppression matrix
+
+- **Control class:** the interaction of `trap` with the PC priority and with every side-effect path.
+- **Relation:** `trap = '1'` forces `next_pc` to the masked trap vector, suppresses `rd_write`, `data_write`, the CSR write and `minstret`, and leaves `mcycle` incrementing.
+- **Procedure:** for each of the five causes, drive a cycle in which the instruction would otherwise have a taken branch, a JAL, a JALR, a store and a register write; assert that the only committed effects are the four trap CSRs and the PC redirection. Then drive `MRET` in a cycle where `trap` is also asserted (constructed by making the `MRET` word itself illegal, e.g. `0x302000F3`) and assert the trap wins.
+- **Discrimination:** this is the observable form of the `NOT trap` terms in `data_write`, `rd_write`, `csr_file.sys_op` and `instret_inc`.
+
+### Pass criteria
+
+1. Zero mismatches across TS-1 … TS-23.
+2. The golden model contains exactly 85 legal 32-bit rows, 27 compressed rows, the FENCE NOP rule, the illegal-instruction rule (both sources), the misalignment rules, the trap-entry rule, the `MRET` rule and the counter rules; every instruction class in `## Operations` is witnessed at least once.
+3. Every directed test uses source values that are pairwise distinguishable within its control class, and varies exactly one semantic factor at a time.
+4. TS-5 witnesses a JAL target and a JALR target that are pairwise distinct from each other and from `pc_seq`, and witnesses `C.JAL`/`C.JALR` storing `pc + 2` while `JAL`/`JALR` store `pc + 4`, so the deleted `pc_src` adaptation and the new link source are exercised rather than assumed.
+5. TS-1 and TS-14 witness `data_write = '0'` for a store word under reset and for an undecodable store-opcode word; TS-13 and TS-20 witness `data_write = '0'` for a trapping store; TS-20 witnesses that no `rd` commits on a trapping cycle. All four qualification terms of the public `data_write` and the `NOT trap` register-write gate are exercised.
+6. TS-17 witnesses a mixed 16/32-bit stream and a 32-bit instruction at a `4k+2` address, so `IALIGN = 16` fetch is exercised.
+7. TS-18 witnesses that FENCE with non-zero `fm`/`rs1`/`rd` and every listed compressed HINT execute without trap, and that `FENCE.I` and the reserved compressed encodings do trap.
+8. TS-19 and TS-20 witness the CSR read-only effectiveness rule on the **field** (`csrrs …, x0` legal, `csrrs …, x5` with `x5 = 0` illegal), the `zimm` zero-extension, the `mepc` bit-0 forcing with bit-1 preservation, and the trap-vector masking.
+9. TS-22 witnesses that `minstret` skips trapping instructions while `mcycle` does not.
+10. No test result is reported as evidence about an internal selector (`wb_sel`, `imm_sel`, `pc_src`, `mem_width`, `load_sel`, `alu_src`, `reg_write`, `branch_taken`, `mem_write`, `illegal`, `sys_op`, `csr_addr`, `trap`, `cause`, `mtval`, `is_compr`); those are observed only at their own component boundaries, and at the CPU level only through committed architectural state and the public bus.
+11. The evidence log is reproducible from a fixed seed and contains one row per stimulus.

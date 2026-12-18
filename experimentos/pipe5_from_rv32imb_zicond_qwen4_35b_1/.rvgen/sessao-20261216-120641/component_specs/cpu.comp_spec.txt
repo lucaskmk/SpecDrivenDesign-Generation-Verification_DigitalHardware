@@ -1,0 +1,461 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top level. Exposes exactly the contract bus (clk, rst, instr_addr, instr_data, data_addr, data_write, data_width, data_write_data, data_read_data) and instantiates regfile, imm_gen, ctrl, alu, load_store and pc_logic. Drives instr_addr from the PC register, which is loaded with next_pc on the rising edge of clk and forced to 0x00000000 by the asynchronous active-high rst. Routes rs1/rs2 to the ALU (selecting rs2 or the chosen immediate via alu_src), routes the ALU result, pc_plus4 or load_data to rd_data through wb_sel, and connects the load/store unit directly to the external data bus. No ROM, RAM, generics or extra top-level entity are created.
+
+## Timing
+
+- The CPU is a **single-cycle** machine. While `rst = '0'`, exactly one instruction completes per rising edge of `clk`. There are no stalls, no pipeline stages, no wait states, no handshake, no back-pressure, and no instruction that occupies more than one cycle.
+- `instr_addr` is driven continuously from the program counter register and **always** presents the address of the instruction currently being executed. It changes only at a rising edge of `clk`, or asynchronously when `rst` is asserted.
+- `instr_data` is an **asynchronous** read from the instruction memory. The harness presents the word stored at `instr_addr` without any clock relationship; the CPU consumes it combinationally within the same cycle.
+- Every child of `cpu` except `regfile` and the PC register is purely combinational (`imm_gen`, `ctrl`, `alu_m`, `load_store`, `pc_logic`, `alu`). The whole combinational chain therefore settles inside the cycle in which the instruction is presented, and all memory-bus outputs (`data_addr`, `data_write`, `data_width`, `data_write_data`) are valid during that same cycle. They are derived combinationally from the current instruction word and the current register contents.
+- `data_read_data` is an **asynchronous** input; for loads the CPU selects and extends the requested field within the same cycle, with no extra latency.
+- The public `data_write` is a **combinational, qualified** output (see `## Reset` and `## Operations`): it is `'1'` for the whole cycle of a legal store and `'0'` for the whole cycle of every other instruction, including while `rst = '1'`. It is never asserted late, early, or split across edges.
+- Architectural state commits — the register-file write and the load of the program counter — occur **only** at a rising edge of `clk`. No output other than `instr_addr` depends on a previous instruction except through committed architectural state.
+- There is no clock enable, no `ready`/`valid`, no interrupt, no exception, no trap, and no timing check of any kind.
+- The earliest observable effect of an instruction is the rising edge that follows its cycle. The next instruction's `instr_addr` is visible immediately after that edge.
+
+## Reset
+
+- `rst` is **asynchronous** and **active high**. It is not synchronized to `clk` and requires no release sequence.
+- While `rst = '1'`, with **no clock edge required**:
+  - `instr_addr` = `0x00000000`.
+  - Every architectural register reads `0x00000000` (the `regfile` read ports are forced to zero combinationally by its own reset).
+  - No register write commits and no program-counter load occurs, regardless of the instruction word presented at `instr_addr`.
+- **The combinational datapath is not reset.** `imm_gen`, `ctrl`, `alu_m`, `load_store`, `pc_logic` and `alu` declare no reset port and hold no state; while `rst = '1'` they keep evaluating from the instruction word at `instr_addr = 0x00000000` and from the zeroed register contents, exactly as they would in normal operation. In particular `load_store` drives its internal `data_write` from its `opcode` input alone and is **not** suppressed by reset, and `ctrl` emits its normal tuple for the word at address `0`.
+- **Consequently the quiet bus during reset is produced by an explicit parent-level qualification, not by the children.** The public write control is
+
+  ```
+  data_write (public) = load_store.data_write AND ctrl.mem_write AND (NOT rst)
+  ```
+
+  While `rst = '1'` the public `data_write` is therefore `'0'` for **every** instruction word, including a store encoding at the reset vector. This qualification is the parent's responsibility: `load_store`'s contract states that it does not suppress the write control on account of a reset asserted elsewhere and that any bus-quiet-during-reset requirement belongs to the parent. The qualification changes only the *value* of the write control; it re-encodes nothing.
+- `data_addr`, `data_width` and `data_write_data` are forwarded from `load_store` **unchanged** — no gating, no masking, no re-encoding — and are not consumed by the memory system while `rst = '1'`. They are not constrained during reset.
+- Asserting `rst` between two clock edges takes effect immediately and discards any in-flight effect.
+- On deassertion (`rst` → `'0'`), execution resumes at the next rising edge from `PC = 0x00000000` with all registers zero. The first instruction fetched is the word at address `0x00000000`.
+
+## Behavior
+
+- `cpu` is the top level. It exposes **exactly** the contract bus above and nothing else: no generics, no instruction memory, no data memory, and no second entity.
+- **Fixed decomposition (normative, not optional).** `cpu` instantiates each of `regfile`, `imm_gen`, `ctrl`, `alu_m`, `load_store`, `pc_logic` and `alu` **exactly once** as a direct child, and does not reimplement any of their behavior. This list of **seven** direct children is normative and complete; any shorter child list appearing elsewhere in this contract is a summary of datapath roles and is superseded by this list. The only state in `cpu` is the program counter register.
+  - The `alu_m` counted here is `cpu`'s **own direct child**. `alu` contains an `alu_m` instance *inside itself*, as its own contract requires; that instance is not a `cpu` direct child, is not counted in the decomposition above, and is not a second instantiation by `cpu`. `cpu` instantiates `alu_m` exactly once.
+- **Parent glue only.** `cpu` contains no arithmetic, no decode table, no immediate extraction and no memory-access logic. Its only interconnect elements are: the second-operand mux, the write-back mux, the `pc_src` adaptation of `## Operations`, and the `data_write` qualification of `## Reset`.
+- **Normative data flow and selector derivation.** Every selector that a child consumes is derived either from the raw instruction word or from another child's private code through an explicit parent adaptation; no two children are required to share a numeric encoding.
+
+  | Child | Input | Driven by `cpu` from |
+  |---|---|---|
+  | `regfile` | `clk`, `rst` | the public `clk`, `rst` |
+  | `regfile` | `rs1_addr`, `rs2_addr`, `rd_addr` | `instr_data[19:15]`, `instr_data[24:20]`, `instr_data[11:7]` |
+  | `regfile` | `rd_write` | `ctrl.reg_write` |
+  | `regfile` | `rd_data` | the write-back mux below |
+  | `imm_gen` | `instr` | `instr_data` |
+  | `ctrl` | `instr`, `rs1_data`, `rs2_data` | `instr_data`, `regfile.rs1_data`, `regfile.rs2_data` |
+  | `alu` | `a`, `b` | `regfile.rs1_data`, the second-operand mux below |
+  | `alu` | `pc` | the PC register |
+  | `alu` | `opcode`, `funct3`, `funct7` | `instr_data[6:0]`, `instr_data[14:12]`, `instr_data[31:25]` — derived **directly from the instruction word**, never from a `ctrl` code |
+  | `alu_m` | operand inputs | the same operand values as `alu` (`regfile.rs1_data` and the second-operand mux) |
+  | `alu_m` | operation selector | `instr_data[14:12]`, derived **directly from the instruction word** |
+  | `load_store` | `rs1_data`, `rs2_data` | `regfile.rs1_data`, `regfile.rs2_data` |
+  | `load_store` | `imm_i`, `imm_s` | `imm_gen.imm_i`, `imm_gen.imm_s` |
+  | `load_store` | `opcode`, `funct3` | `instr_data[6:0]`, `instr_data[14:12]` — derived **directly from the instruction word**, never from `ctrl.mem_width` or `ctrl.load_sel` |
+  | `load_store` | `data_read_data` | the public `data_read_data` |
+  | `pc_logic` | `pc` | the PC register |
+  | `pc_logic` | `imm_i`, `imm_b`, `imm_j`, `rs1_data` | `imm_gen.imm_i`, `imm_gen.imm_b`, `imm_gen.imm_j`, `regfile.rs1_data` |
+  | `pc_logic` | `pc_src` | `ctrl.pc_src` through the **explicit adaptation** of `## Operations` |
+
+- **Second-operand mux.** `ctrl.alu_src = '0'` selects `regfile.rs2_data`; `ctrl.alu_src = '1'` selects the `imm_gen` output named by `ctrl.imm_sel` (`"000"`→`imm_i`, `"001"`→`imm_s`, `"010"`→`imm_b`, `"011"`→`imm_u`, `"100"`→`imm_j`; codes `"101"`..`"111"` are unreachable). `imm_gen` itself has no selector: the choice among its five parallel outputs is made entirely by this parent mux.
+- **Write-back mux.** For an instruction with `instr_data[6:0] = "0110011"` and `instr_data[31:25] = "0000001"` (the eight M-extension instructions) the value committed to `rd` is `alu_m.result` — the result of `cpu`'s own direct `alu_m` child. For every other instruction `ctrl.wb_sel` selects among `alu.result` (`"00"`), `pc_logic.pc_plus4` (`"01"`) and `load_store.load_data` (`"10"`); `"11"` is unreachable. The M override is value-identical to the `wb_sel = "00"` path, because `alu` muxes its own internal `alu_m` for exactly that triple; the override is stated normatively so that the `cpu`-level `alu_m` instance has a defined architectural role and the committed value does not depend on which of the two equivalent paths is taken.
+- **Public bus forwarding.** `data_addr` ← `load_store.data_addr`; `data_width` ← `load_store.data_width` (encoding forwarded bit-for-bit, so `"00"`/`"01"`/`"10"` mean byte/halfword/word on the public port exactly as produced by `load_store`); `data_write_data` ← `load_store.data_write_data`; `data_write` ← the qualified control of `## Reset`. `ctrl.mem_width` and `ctrl.load_sel` are private decode outputs of `ctrl` and are **not** forwarded to any public port.
+- `instr_addr` is the program counter output. The program counter loads `pc_logic.next_pc` at each rising edge and is forced to `0x00000000` by the asynchronous `rst`.
+- **Program termination.** `jal x0, 0` holds `instr_addr` constant across successive edges; this is the stop condition the validator detects.
+- The CPU never traps, never raises an exception, never accesses a CSR, and never performs an access the memory system cannot honor. Byte, halfword and word accesses follow the alignment rules in `## Operations`.
+- The CPU does not mask the low bits of `data_addr`, does not truncate `data_write_data`, and does not sign-extend or re-encode any immediate it does not own.
+
+## Operations
+
+### Decode space
+
+| `opcode` | Class | Instructions |
+|---|---|---|
+| `0000011` (0x03) | LOAD | 5 |
+| `0100011` (0x23) | STORE | 3 |
+| `1100011` (0x63) | BRANCH | 6 |
+| `0010011` (0x13) | OP-IMM | 21 |
+| `0110011` (0x33) | OP | 37 |
+| `0110111` (0x37) | LUI | 1 |
+| `0010111` (0x17) | AUIPC | 1 |
+| `1101111` (0x6F) | JAL | 1 |
+| `1100111` (0x67) | JALR | 1 |
+
+Total: **76**. Notation below: `r1 = rs1_data`, `r2 = rs2_data`, `I`/`S`/`B`/`U`/`J` are the sign-extended immediate forms (`U` is not sign-extended), `pc` is the current program counter, and all arithmetic is modulo 2^32.
+
+### `opcode = 0010011` — OP-IMM (21)
+
+| `funct3` | `instr[31:25]` | `instr[24:20]` | Instruction | `rd` |
+|---|---|---|---|---|
+| `000` | — | — | ADDI | `r1 + I` |
+| `001` | `0x00` | — | SLLI | `r1 << I[4:0]` |
+| `001` | `0x30` | `00000` | CLZ | leading zeros of `r1` (0..32) |
+| `001` | `0x30` | `00001` | CTZ | trailing zeros of `r1` (0..32) |
+| `001` | `0x30` | `00010` | CPOP | population count of `r1` (0..32) |
+| `001` | `0x30` | `00100` | SEXT.B | sign-extend `r1[7:0]` |
+| `001` | `0x30` | `00101` | SEXT.H | sign-extend `r1[15:0]` |
+| `001` | `0x14` | — | BSETI | `r1 OR (1 << I[4:0])` |
+| `001` | `0x24` | — | BCLRI | `r1 AND NOT (1 << I[4:0])` |
+| `001` | `0x34` | — | BINVI | `r1 XOR (1 << I[4:0])` |
+| `010` | — | — | SLTI | `signed(r1) < signed(I) ? 1 : 0` |
+| `011` | — | — | SLTIU | `unsigned(r1) < unsigned(I) ? 1 : 0` |
+| `100` | — | — | XORI | `r1 XOR I` |
+| `101` | `0x00` | — | SRLI | `r1 >> I[4:0]` |
+| `101` | `0x20` | — | SRAI | `r1 >>> I[4:0]` |
+| `101` | `0x30` | — | RORI | `rotate_right(r1, I[4:0])` |
+| `101` | `0x14` | `00111` | ORC.B | per byte: `0xFF` if byte ≠ 0 else `0x00` |
+| `101` | `0x34` | `11000` | REV8 | reverse the four bytes of `r1` |
+| `101` | `0x24` | — | BEXTI | `(r1 >> I[4:0]) AND 1` |
+| `110` | — | — | ORI | `r1 OR I` |
+| `111` | — | — | ANDI | `r1 AND I` |
+
+### `opcode = 0110011` — OP (37)
+
+| `funct7` | `funct3` | Instruction | `rd` |
+|---|---|---|---|
+| `0x00` | `000` | ADD | `r1 + r2` |
+| `0x00` | `001` | SLL | `r1 << r2[4:0]` |
+| `0x00` | `010` | SLT | `signed(r1) < signed(r2) ? 1 : 0` |
+| `0x00` | `011` | SLTU | `unsigned(r1) < unsigned(r2) ? 1 : 0` |
+| `0x00` | `100` | XOR | `r1 XOR r2` |
+| `0x00` | `101` | SRL | `r1 >> r2[4:0]` |
+| `0x00` | `110` | OR | `r1 OR r2` |
+| `0x00` | `111` | AND | `r1 AND r2` |
+| `0x01` | `000` | MUL | low 32 bits of `r1 × r2` |
+| `0x01` | `001` | MULH | high 32 bits of `signed(r1) × signed(r2)` |
+| `0x01` | `010` | MULHSU | high 32 bits of `signed(r1) × unsigned(r2)` |
+| `0x01` | `011` | MULHU | high 32 bits of `unsigned(r1) × unsigned(r2)` |
+| `0x01` | `100` | DIV | signed quotient, truncated toward zero |
+| `0x01` | `101` | DIVU | unsigned quotient |
+| `0x01` | `110` | REM | signed remainder, sign of dividend |
+| `0x01` | `111` | REMU | unsigned remainder |
+| `0x04` | `100` (`rs2 = 00000`) | ZEXT.H | zero-extend `r1[15:0]` |
+| `0x05` | `100` | MIN | `signed(r1) < signed(r2) ? r1 : r2` |
+| `0x05` | `101` | MINU | `unsigned(r1) < unsigned(r2) ? r1 : r2` |
+| `0x05` | `110` | MAX | `signed(r1) > signed(r2) ? r1 : r2` |
+| `0x05` | `111` | MAXU | `unsigned(r1) > unsigned(r2) ? r1 : r2` |
+| `0x07` | `101` | CZERO.EQZ | `r2 = 0 ? 0x00000000 : r1` |
+| `0x07` | `111` | CZERO.NEZ | `r2 ≠ 0 ? 0x00000000 : r1` |
+| `0x10` | `010` | SH1ADD | `(r1 << 1) + r2` |
+| `0x10` | `100` | SH2ADD | `(r1 << 2) + r2` |
+| `0x10` | `110` | SH3ADD | `(r1 << 3) + r2` |
+| `0x14` | `001` | BSET | `r1 OR (1 << r2[4:0])` |
+| `0x20` | `000` | SUB | `r1 - r2` |
+| `0x20` | `100` | XNOR | `NOT (r1 XOR r2)` |
+| `0x20` | `101` | SRA | `r1 >>> r2[4:0]` |
+| `0x20` | `110` | ORN | `r1 OR (NOT r2)` |
+| `0x20` | `111` | ANDN | `r1 AND (NOT r2)` |
+| `0x24` | `001` | BCLR | `r1 AND NOT (1 << r2[4:0])` |
+| `0x24` | `101` | BEXT | `(r1 >> r2[4:0]) AND 1` |
+| `0x30` | `001` | ROL | `rotate_left(r1, r2[4:0])` |
+| `0x30` | `101` | ROR | `rotate_right(r1, r2[4:0])` |
+| `0x34` | `001` | BINV | `r1 XOR (1 << r2[4:0])` |
+
+### Loads (`opcode = 0000011`), stores (`opcode = 0100011`), branches (`opcode = 1100011`)
+
+| `opcode` | `funct3` | Instruction | Effect |
+|---|---|---|---|
+| `0000011` | `000` | LB | `rd` = sign-extended byte at `data_addr(1:0)` |
+| `0000011` | `001` | LH | `rd` = sign-extended halfword (aligned offsets) |
+| `0000011` | `010` | LW | `rd` = `data_read_data` |
+| `0000011` | `100` | LBU | `rd` = zero-extended byte |
+| `0000011` | `101` | LHU | `rd` = zero-extended halfword (aligned offsets) |
+| `0100011` | `000` | SB | write low 8 bits of `r2`; no `rd` write |
+| `0100011` | `001` | SH | write low 16 bits of `r2`; no `rd` write |
+| `0100011` | `010` | SW | write 32 bits of `r2`; no `rd` write |
+| `1100011` | `000` | BEQ | taken iff `r1 = r2` |
+| `1100011` | `001` | BNE | taken iff `r1 ≠ r2` |
+| `1100011` | `010` | BLT | taken iff `signed(r1) < signed(r2)` |
+| `1100011` | `011` | BGE | taken iff `signed(r1) ≥ signed(r2)` |
+| `1100011` | `100` | BLTU | taken iff `unsigned(r1) < unsigned(r2)` |
+| `1100011` | `101` | BGEU | taken iff `unsigned(r1) ≥ unsigned(r2)` |
+
+Branches compare the full 32 bits of both operands, with no masking and no truncation.
+
+### Unconditional control and U-type
+
+| `opcode` | Instruction | `rd` | Next PC |
+|---|---|---|---|
+| `0110111` | LUI | `U` | `pc + 4` |
+| `0010111` | AUIPC | `pc + U` (mod 2^32) | `pc + 4` |
+| `1101111` | JAL | `pc + 4` | `pc + J` |
+| `1100111` | JALR | `pc + 4` | `(r1 + I) AND 0xFFFFFFFE` |
+
+### Memory-bus selectors
+
+| Signal | Encoding |
+|---|---|
+| `data_width` | `"00"` byte, `"01"` halfword, `"10"` word. `"11"` is never produced. Required exactly for `SB`/`SH`/`SW`; for loads and every other instruction the value is not consumed by the memory system and is not constrained. Forwarded from `load_store` with the encoding unchanged. |
+| `data_addr` | Effective address in bytes: `r1 + I` for loads, `r1 + S` for stores, modulo 2^32. The low bits are **never** masked. Forwarded from `load_store` unchanged. |
+| `data_write` | `'1'` if and only if the instruction is `SB`, `SH` or `SW`. `'0'` for every other instruction, including all five loads, every undecodable word, and every cycle with `rst = '1'`. Realized as `load_store.data_write AND ctrl.mem_write AND (NOT rst)`; see `## Reset`. |
+| `data_write_data` | All 32 bits of `r2`, untruncated. The memory system selects the low 8/16/32 bits according to `data_width`. Forwarded from `load_store` unchanged. |
+| Load field selection | Byte offsets `00`/`01`/`10`/`11` select bits `7:0`/`15:8`/`23:16`/`31:24` of `data_read_data`. Halfword offset `00` selects bits `15:0`, offset `10` selects bits `31:16`. `LW` ignores the offset. `LB`/`LH` sign-extend; `LBU`/`LHU` zero-extend. |
+
+### Program counter routing and the `pc_src` adaptation
+
+`ctrl` and `pc_logic` are independent components with **private** `pc_src` encodings that are **not** the same: `ctrl` uses `"10"` for JAL and `"11"` for JALR, while `pc_logic` uses `"10"` for JALR and `"11"` for JAL. Neither interface changes. `cpu` applies the following **explicit, total, bijective adaptation** between them:
+
+| `ctrl.pc_src` | Architectural meaning | `pc_logic.pc_src` (after adaptation) |
+|---|---|---|
+| `"00"` | sequential / not-taken branch | `"00"` |
+| `"01"` | taken branch | `"01"` |
+| `"10"` | JAL | `"11"` |
+| `"11"` | JALR | `"10"` |
+
+Bit-level rule (equivalent to the table, and the normative implementation):
+
+```vhdl
+pc_logic_pc_src(1) <= ctrl_pc_src(1);
+pc_logic_pc_src(0) <= ctrl_pc_src(0) xor ctrl_pc_src(1);
+```
+
+The adaptation is a pure function of `ctrl.pc_src`; it introduces no state, no decode table and no interface change. A direct wire between the two ports would swap the JAL and JALR targets and is forbidden.
+
+Resulting next-PC selection (as seen by `pc_logic` after adaptation):
+
+| Condition | Next PC |
+|---|---|
+| JAL | `pc + J` |
+| JALR | `(r1 + I)` with bit 0 cleared |
+| Conditional branch taken | `pc + B` |
+| Otherwise | `pc + 4` |
+
+The priority is JAL/JALR, then a taken branch, then `pc + 4`. All sums are modulo 2^32.
+
+### Register addressing
+
+All 32 encodings `"00000"`..`"11111"` are valid. `x0` is hardwired to zero: any write with `rd = "00000"` is discarded, and reads of address `"00000"` always return `0x00000000`. At most one register commits per rising edge.
+
+## Edge cases
+
+- **Halt loop.** `jal x0, 0` yields `next_pc = pc` for every `pc`, including `pc = 0x00000000`. `instr_addr` is therefore constant on consecutive edges; this is the validator's stop condition.
+- **`pc + 4` wrap.** `pc = 0xFFFFFFFC` → `0x00000000`.
+- **JALR odd target.** Bit 0 is cleared unconditionally on the JALR path: `r1 = 0x00002001`, `I = 0` → target `0x00002000`. An even sum passes through unchanged.
+- **JALR wrap before mask.** `r1 = 0xFFFFFFFF`, `I = 1` → sum wraps to `0x00000000`, masked result `0x00000000`.
+- **JAL versus JALR routing (adaptation discriminator).** A JAL whose `pc + J` and a JALR whose `(r1 + I) AND 0xFFFFFFFE` are chosen to be two distinct addresses that differ from `pc + 4` and from each other. Without the `pc_src` adaptation the two targets are exchanged; with it each instruction lands on its own target. This is observable only through `instr_addr`, never through an internal selector.
+- **Address wrap.** `r1 = 0xFFFFFFFF`, `I = 2` → `data_addr = 0x00000001`. Carry-out is discarded.
+- **Low bits not masked.** `r1 = 3`, `I = 3` → `data_addr = 6`, not `4`.
+- **`x0` as destination.** `rd = "00000"` on any writing instruction discards the write; `x0` reads `0x00000000` forever.
+- **`x0` as source.** Reads of `"00000"` return zero regardless of any write activity elsewhere.
+- **Read during write, same address.** No bypass: the read port yields the pre-edge value; the new value is visible only after the committing edge.
+- **Branch not taken.** Next PC is `pc + 4`. `BGE`/`BGEU` are taken when the operands are equal.
+- **Signed/unsigned divergence.** `r1 = 0x80000000`, `r2 = 0x00000000`: BLT taken, BLTU not taken. `r1 = 0xFFFFFFFF`, `r2 = 0x00000001`: BLT taken, BLTU not taken.
+- **Division special cases.** Divisor `0`: `DIV` = `0xFFFFFFFF`, `DIVU` = `0xFFFFFFFF`, `REM` = `r1`, `REMU` = `r1`. Overflow `r1 = 0x80000000`, `r2 = 0xFFFFFFFF`: `DIV` = `0x80000000`, `REM` = `0x00000000`.
+- **MULHSU asymmetry.** `r1` is signed, `r2` is unsigned; swapping the roles changes the result.
+- **M-extension write-back source.** For `opcode = 0110011` with `funct7 = 0000001` the committed value comes from `cpu`'s own `alu_m` child. The same triple through `alu` yields the same value, so the two paths are indistinguishable architecturally; a wrong `funct7` gate (e.g. `0000000`) must take the base path and produce a different result (ADD, not MUL).
+- **CLZ/CTZ/CPOP extremes.** `CLZ(0) = 32`, `CLZ(0x80000000) = 0`; `CTZ(0) = 32`, `CTZ(1) = 0`; `CPOP(0) = 0`, `CPOP(0xFFFFFFFF) = 32`.
+- **Rotate amount.** Only `r2[4:0]` (or `I[4:0]`) is used, so amounts are `0..31`; amount `0` returns the operand unchanged.
+- **Zicond condition.** All 32 bits of `r2` are tested. `r2 = 0x80000000` is **non-zero**: `CZERO.EQZ` returns `r1`, `CZERO.NEZ` returns `0`.
+- **ZEXT.H.** The encoding mandates `rs2 = 00000`; the result depends only on `r1`.
+- **BEXT/BEXTI.** Result bits `[31:1]` are always zero.
+- **Byte loads at every offset** are defined, including offset `11` (bits `31:24`). Halfword loads at odd offsets are out of scope.
+- **Store data is not truncated** by the CPU; `data_write_data` carries all 32 bits of `r2` even for `SB`/`SH`.
+- **Load/store asymmetry.** A load never asserts `data_write`; a store never writes `rd`.
+- **Reset with a store word at the reset vector.** If the word at `0x00000000` is a store encoding, `load_store` still asserts its internal `data_write` (it derives the control from `opcode` alone and has no reset), but the public `data_write` is `'0'` because of the reset qualification. No memory write occurs and no architectural state changes.
+- **Undecodable word with a store opcode.** `opcode = 0100011` with `funct3 ∈ {011..111}`: `ctrl` emits the INERT `mem_write = '0'`, while `load_store` — which sees the raw opcode — asserts its internal `data_write = '1'`. The public `data_write` is `'0'` (the AND with `ctrl.mem_write`), so the word is a no-op with no register write, no memory write and `next_pc = pc + 4`.
+- **Undecodable words in general.** Any word whose `(opcode, funct3, funct7[, instr[24:20]])` key is not one of the 76 legal keys produces no register write, no memory write, no branch, and `next_pc = pc + 4`. This includes opcodes `1110011`, `0101111`, `0001011`, `1011111`, unassigned `funct3`/`funct7` inside known opcodes, and `funct7 = 0x04` with `rs2 ≠ 00000`.
+- **Immediate forms.** `imm_u` is the only form that is not sign-extended. `imm_b` and `imm_j` are always even.
+- **AUIPC wraparound.** `pc = 0xFFFFF000`, `U = 0x00010000` → `0x0000F000`.
+
+## Test strategy
+
+Normative, executable evidence plan. Every test states the control class, the causal input-to-output relation, the distinguishable source values required so a wrong selection cannot pass, and the single semantic factor varied.
+
+### Scope of observation (normative)
+
+- The CPU conformance suite observes **only** the public ports: `instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, `data_read_data`, plus committed architectural state read back through the program.
+- The internal selectors `reg_write`, `wb_sel`, `alu_src`, `imm_sel`, `pc_src`, `branch_taken`, `mem_write`, `mem_width` and `load_sel` are **private contracts between `ctrl` and its parent**. No test in this suite may treat a CPU public-port observation as direct evidence about any of them, and no test may be satisfied by, or cite, end-to-end CPU behavior as a measurement of an internal selector. Control classes below are therefore expressed in terms of **instruction classes and observable effects**, never in terms of an internal selector code.
+- The `pc_src` adaptation of `## Operations` is exercised only through the landing address of JAL, JALR and taken branches on `instr_addr`.
+
+### Harness (normative)
+
+- `clk` is generated by the testbench with a fixed period. `rst` is driven by the test.
+- **Instruction memory model:** a 1-D array of 32-bit words. `instr_data` is driven combinationally from `instr_addr` (`rom[instr_addr >> 2]`) with no clock relationship, so the asynchronous read contract is exercised.
+- **Data memory model:** a 1-D array of 32-bit words. `data_read_data` is driven combinationally as `ram[(data_addr AND 0xFFFFFFFC) >> 2]`. On each rising edge of `clk` with `rst = '0'` and `data_write = '1'`, the model applies byte enables derived from `data_addr` and `data_width` and commits `data_write_data`. The `rst = '0'` term is part of the harness and mirrors the CPU's reset qualification of `data_write`.
+- **Golden model:** a pure Python function `step(pc, instr, regs, ram_word) -> (rd_index, rd_value, next_pc, mem_op)` generated mechanically from the tables in `## Operations`. It contains exactly 76 legal rows plus the undecodable no-op rule. Every observation is compared against it; partial comparison is not accepted.
+- **Observation rule:** bus outputs are sampled after input settling within the cycle; committed register state and `instr_addr` are sampled after the rising edge.
+- **Evidence artifact:** one machine-readable row per stimulus — `pc`, `instr`, `regs` snapshot, `data_read_data`, expected tuple, observed tuple, pass/fail. The suite passes only with zero mismatches and full coverage of every instruction class listed in `## Operations`.
+
+### TS-1 — Reset forcing (asynchronous, no clock)
+
+- **Control class:** `rst`.
+- **Relation:** while `rst = '1'`, `instr_addr = 0x00000000`, all registers read zero, no write commits, and the public `data_write = '0'`.
+- **Procedure:** load nonzero tags into registers via a short program, then assert `rst` **without** a clock edge. Immediately observe `instr_addr` and every register read. Assert `data_write = '0'`. Deassert `rst`; observe the same registers still zero until a write commits.
+- **Reset-qualification sub-case:** place a **store** word (`SB`, `SH` and `SW`, one at a time) at address `0x00000000`, assert `rst` without a clock edge, and require `data_write = '0'` in every case. This is the observable form of the `AND (NOT rst)` qualification and distinguishes it from an unqualified pass-through of `load_store.data_write`.
+- **Discrimination:** a synchronous-reset implementation would retain the old PC and registers until the next edge and would fail. An implementation that forwards `load_store.data_write` unqualified would assert `'1'` for the store-at-reset-vector sub-case and would fail. Vary only `rst` (and, in the sub-case, only the word at address 0).
+
+### TS-2 — Fetch and `instr_addr`
+
+- **Control class:** program counter state.
+- **Relation:** `instr_addr` equals the committed PC at all times; the word at that address is what executes.
+- **Procedure:** run a sequence of distinct instructions at distinct addresses; after each edge assert `instr_addr` equals the expected next PC and that `instr_data` presented at that address is the word consumed. Use a ROM where adjacent words are pairwise distinct so a one-cycle offset is detectable.
+- **Factor varied:** the instruction sequence only.
+
+### TS-3 — Sequential successor
+
+- **Control class:** every legal instruction that is neither a taken branch nor an unconditional jump (sequential-successor class).
+- **Relation:** `next_pc = pc + 4`.
+- **Procedure:** execute at least 20 consecutive sequential-successor instructions from `pc = 0x00000000`; after each edge assert `instr_addr` advanced by exactly 4. Include `pc = 0xFFFFFFFC` reached by a jump to confirm wrap to `0x00000000`.
+- **Discrimination:** a wrong successor would desynchronize the fetch stream immediately.
+
+### TS-4 — Branch matrix
+
+- **Control class:** the six branch instructions (`funct3` of `opcode = 1100011`), crossed with the operand pair.
+- **Relation:** `funct3` selects the comparator; `(r1, r2)` supplies its operands; the condition selects `pc + B` versus `pc + 4`.
+- **Stimulus A (operand sweep, `instr` fixed):** for each of the six branch words drive `P1 = (0xFFFFFFFF, 0x00000001)`, `P2 = (0x80000000, 0x7FFFFFFF)`, `P3 = (0x00000001, 0xFFFFFFFF)`, `P4 = (0x80000000, 0x80000000)`, `P5 = (0, 0)`, `P6 = (0x7FFFFFFF, 0x80000000)`.
+
+  | pair | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+  |---|---|---|---|---|---|---|
+  | P1 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P2 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P3 | 0 | 1 | 0 | 1 | 1 | 0 |
+  | P4 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P5 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P6 | 0 | 1 | 0 | 1 | 1 | 0 |
+
+- **Stimulus B (comparator sweep):** hold `P1` and vary only `funct3`; the six results must match the P1 column.
+- **Port-swap discrimination:** for BLT/BGE/BLTU/BGEU rerun with `(r2, r1)`; the result must differ for every pair with `r1 ≠ r2`.
+- **Width discrimination:** with `r2 = 0`, flip only bit 31 of `r1` (`0x7FFFFFFF` ↔ `0x80000000`): BLT must flip while BLTU stays 0. With `r2 = 0xFFFFFFFF` the same flip must flip BLTU.
+- **Target discrimination:** choose `B` values that are pairwise distinct and non-zero so a taken branch lands on a unique address; a not-taken branch must land on `pc + 4`.
+
+### TS-5 — JAL and JALR (including the `pc_src` adaptation)
+
+- **Control class:** `opcode` ∈ {`1101111`, `1100111`}.
+- **Relation:** `rd = pc + 4`; next PC = `pc + J` for JAL and `(r1 + I) AND 0xFFFFFFFE` for JALR.
+- **Procedure:** place the instruction at a known `pc`; use a `J`/`I` whose target differs from `pc + 4`, from the other instruction's target, and from every other candidate. For JALR vary only the parity of `r1 + I`: odd sum → target bit 0 cleared; even sum → unchanged. Include `r1 = 0xFFFFFFFF`, `I = 1` → target `0x00000000`. Assert `rd` equals the pre-jump `pc + 4` in both cases, and that `rd = x0` discards the link.
+- **Adaptation discrimination (mandatory):** choose the JAL target `pc + J` and the JALR target `(r1 + I) AND 0xFFFFFFFE` to be **pairwise distinct** from each other and from `pc + 4`. A direct (unadapted) connection between `ctrl.pc_src` and `pc_logic.pc_src` exchanges the two targets and is caught here; the adaptation of `## Operations` is the only construction that lands each instruction on its own target.
+- **Factor varied:** the parity of the JALR sum, then the opcode.
+
+### TS-6 — Halt loop
+
+- **Control class:** `jal x0, 0`.
+- **Relation:** `next_pc = pc` exactly.
+- **Procedure:** jump to a region containing `jal x0, 0`; observe `instr_addr` across at least ten consecutive edges and assert it never changes. Repeat with the halt at `pc = 0x00000000`.
+- **Discrimination:** any implementation that advances the PC on a zero-immediate jump fails immediately.
+
+### TS-7 — Register write, `x0`, and write-back source
+
+- **Control classes:** the `rd` field; the write-back source, observed through the value committed to `rd`.
+- **Relation:** the selected write-back source lands in `rd` at the edge; `rd = "00000"` discards it.
+- **Procedure:**
+  1. For each `t ∈ {1..31}`, execute a writing instruction with `rd = t` and a distinct payload; after the edge read `t` and assert the payload. Sweep `t` across the full 5-bit range including `"11111"`.
+  2. Pair words differing **only** in `rd`: `add x1,…`/`add x0,…`, `lw x1,…`/`lw x0,…`, `jal x1,#0`/`jal x0,#0`. The `x0` variant must leave the register unchanged.
+  3. Write-back source discrimination: execute `add` (ALU result), `lw` (load data), `jal` (link), `lui` (U immediate) with payloads that are pairwise distinct and distinct from `pc + 4`. A mis-routed write-back selection produces a value matching no correct source.
+  4. No-bypass: within one period set `rd = rs1 ≠ 0` on a writing instruction; the read port must yield the pre-edge value.
+- **Factor varied:** `rd` only in (1)–(2); the instruction class only in (3).
+
+### TS-8 — Immediate forms
+
+- **Control class:** the immediate form consumed by the instruction, observed through the committed result.
+- **Relation:** the instruction class selects which immediate form reaches the operand path.
+- **Procedure:** for each of I, S, B, U, J execute one instruction whose immediate is a distinctive nonzero pattern chosen so the five resulting values are pairwise distinct. For B and J assert the result is even. For U assert the low 12 bits are zero and the upper bits are **not** sign-extended (`instr = 0xFFFFFFFF` → `0xFFFFF000`, not `0xFFFFFFFF`). For I and S assert sign fill from `instr(31)`.
+- **Factor varied:** the instruction class only, with the source bit fields held fixed where possible.
+
+### TS-9 — Arithmetic and logic operation selection
+
+- **Control class:** `(opcode, funct3, funct7)` within `0x13` and `0x33`.
+- **Relation:** the triple selects the operation; `r1`/`r2` (or `r1`/`I`) supply the operands.
+- **Procedure:** for each `funct7` group of `opcode = 0x33`, and for each `funct3` of `opcode = 0x13`, execute one instruction per row with an operand pair chosen so that **all results within the group are pairwise distinct**. Where two rows are inherently equal for a given pair (e.g. SLT and SLTU), add a second pair that separates them (`r1 = 0x80000000`, `r2 = 0x00000001` → SLT = 1, SLTU = 0). Use `r1, r2 ∈ {0x00000000, 0x00000001, 0x0000000A, 0x00000003, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF}` so sign and zero interpretations diverge.
+- **Discrimination:** a merged or mis-decoded `funct7`/`funct3` yields a value equal to a neighboring row and is caught.
+
+### TS-10 — M extension
+
+- **Control class:** `funct3` within `opcode = 0x33`, `funct7 = 0x01`.
+- **Relation:** `funct3` selects MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU.
+- **Procedure:**
+  1. Multiplication: `r1 = 0x00000007`, `r2 = 0xFFFFFFFD` → MUL = `0xFFFFFFEB`. `r1 = r2 = 0x80000000` → MULH = `0x40000000`. `r1 = 0xFFFFFFFF`, `r2 = 0xFFFFFFFF` → MULHSU = `0xFFFFFFFF`, MULHU = `0xFFFFFFFE`. The four results are pairwise distinct.
+  2. Division: `r1 = 0xFFFFFFF9`, `r2 = 2` → DIV = `0xFFFFFFFD`, DIVU = `0x7FFFFFFC`, REM = `0xFFFFFFFF`, REMU = `1`. All distinct.
+  3. Special cases: divisor `0` for all four; `r1 = 0x80000000`, `r2 = 0xFFFFFFFF` for DIV and REM.
+  4. Negative control: the same operands with `funct7 = 0x00` must take the base path (ADD), proving `funct7 = 0x01` gates the multiply/divide route and that the `cpu`-level `alu_m` result is committed for exactly those eight instructions.
+- **Factor varied:** `funct3` only within each group.
+
+### TS-11 — Zba, Zbb, Zbs, Zicond
+
+- **Control classes:** the `funct7` groups `0x04`, `0x05`, `0x07`, `0x10`, `0x14`, `0x24`, `0x30`, `0x34` and the OP-IMM unary refinements.
+- **Relation:** `funct7` (plus `instr[24:20]` for the unary OP-IMM forms) selects the operation.
+- **Procedure:**
+  1. Zba: `r1 = 3`, `r2 = 0x10` → SH1ADD = `0x16`, SH2ADD = `0x1C`, SH3ADD = `0x28`. All distinct.
+  2. Zbb register: `r1 = 0xFFFFFFFF`, `r2 = 1` → MIN = `0xFFFFFFFF`, MINU = `1`, MAX = `1`, MAXU = `0xFFFFFFFF`; `r1 = 0x80000000`, `r2 = 0x7FFFFFFF` separates signed from unsigned. ZEXT.H with `r1 = 0xFFFF8001` → `0x00008001`. ROL/ROR with `r1 = 0x80000001`, `r2 = 1` → `0x00000003` / `0xC0000000`. ANDN/ORN/XNOR with `r1 = 0xF0F000FF`, `r2 = 0x00FF000F`.
+  3. Zbb immediate: vary only `instr[24:20]` with `r1 = 0x00008080` → CLZ = `0x10`, CTZ = `0x07`, CPOP = `2`, SEXT.B = `0xFFFFFF80`, SEXT.H = `0xFFFF8080`. With `r1 = 0x00010080` → ORC.B = `0x00FF00FF`, REV8 = `0x80000100`, RORI with amount 4 = `0x00001008`. Extremes: `r1 = 0` → CLZ = 32, CTZ = 32, CPOP = 0.
+  4. Zbs: two vectors separate all four operations. `a[3] = 1`: `r1 = 0x00000008`, `idx = 3` → BSET = `8`, BCLR = `0`, BINV = `0`, BEXT = `1`. `a[3] = 0`: `r1 = 0`, `idx = 3` → BSET = `8`, BCLR = `0`, BINV = `8`, BEXT = `0`. Boundary `idx = 31`: BSET → `0x80000000`, BEXT → `1`. Assert result bits `[31:1]` are zero for BEXT/BEXTI.
+  5. Zicond: `r1 = 0x12345678`. CZERO.EQZ with `r2 = 0` → `0`, with `r2 = 0x80000000` → `0x12345678`. CZERO.NEZ with `r2 = 0` → `0x12345678`, with `r2 = 1` → `0`. Negative control: `funct7 = 0x00` with the same `funct3` must take the base path.
+- **Factor varied:** one selector field at a time within each group.
+
+### TS-12 — Loads: field selection and extension
+
+- **Control classes:** the five load instructions, and `data_addr(1:0)`.
+- **Relation:** `funct3` selects the size and extension; `data_addr(1:0)` selects the field within the 32-bit word.
+- **Procedure:**
+  1. Byte sweep: set `data_read_data = 0x11223344` (four pairwise distinct bytes). For each offset in {`00`,`01`,`10`,`11`} drive `r1 = 0x20000000` and `I = offset`; assert the low byte of `rd` equals the expected byte. Run for LB and LBU. Vary only the offset.
+  2. Halfword sweep: `data_read_data = 0x9ABCDEF0`. Offset `00` → `0xDEF0`, offset `10` → `0x9ABC`. Run for LH and LHU. Vary only `data_addr(1)`.
+  3. LW passthrough: `data_read_data = 0xDEADBEEF`; sweep all four offsets; `rd` must equal `0xDEADBEEF` in every case.
+  4. Extension discrimination with the field MSB set: byte `0x80` → LB = `0xFFFFFF80`, LBU = `0x00000080`; half `0x8000` → LH = `0xFFFF8000`, LHU = `0x00008000`. Vary only `funct3` between the signed and unsigned variant.
+  5. Address arithmetic: `r1 = 0xFFFFFFFF`, `I = 2` → `data_addr = 0x00000001`; `r1 = 3`, `I = 3` → `data_addr = 6`. Assert the exact 32-bit `data_addr`.
+  6. `data_write = '0'` for all five loads.
+- **Discrimination:** the four byte values are pairwise distinct, so a wrong offset yields a wrong byte; the signed/unsigned pair shares the selected field but differs in the upper bits.
+
+### TS-13 — Stores
+
+- **Control classes:** the three store instructions; the `r2` value.
+- **Relation:** `funct3` selects `data_width`; `data_write_data` is `r2` bit-for-bit; `data_write` is `'1'` iff the instruction is `SB`, `SH` or `SW`.
+- **Procedure:**
+  1. Width encoding: fix all data inputs and vary `funct3` over `000`/`001`/`010`; require `"00"`/`"01"`/`"10"` pairwise distinct.
+  2. Passthrough: `r2 ∈ {0x00000000, 0xFFFFFFFF, 0xA5A55A5A, 0xDEADBEEF}`; for SB, SH and SW alike require all 32 bits of `data_write_data` to equal `r2`.
+  3. Exclusivity: execute all 76 legal instructions; `data_write = '1'` for exactly SB, SH, SW. Explicitly include the five loads and JALR.
+  4. Commit: after the edge, read back the addressed byte/halfword/word from the data memory model and assert only the targeted field changed.
+- **Factor varied:** `funct3` only in (1); `r2` only in (2).
+
+### TS-14 — Undecodable words
+
+- **Control class:** decode-key completeness.
+- **Relation:** absence of a legal key → no register write, no memory write, `next_pc = pc + 4`.
+- **Procedure:** drive at minimum opcodes `1110011`, `0101111`, `0001011`, `1011111`, `1111111`; loads with `funct3 ∈ {011,110,111}`; stores with `funct3 ∈ {011..111}`; branches with `funct3 ∈ {110,111}`; `opcode = 0110011` with `funct7 ∈ {0x02,0x03,0x06,0x08,0x31,0x3F}` and with `(0x04, rs2 ≠ 0)`, `(0x05, funct3 ∈ {0,1,2,3})`, `(0x07, funct3 ∉ {5,7})`, `(0x10, funct3 ∉ {2,4,6})`, `(0x30, funct3 ∉ {1,5})`; `opcode = 0010011` with the unassigned unary refinements. After each edge assert no register changed, the memory was not written, and `instr_addr` advanced by 4.
+- **Store-opcode sub-case (mandatory):** for every undecodable word with `opcode = 0100011` and `funct3 ∈ {011..111}`, assert `data_write = '0'` on the public port. This is the observable form of the `AND ctrl.mem_write` term: `load_store` alone would assert `'1'` because it sees the raw opcode, so a pass-through implementation fails here.
+- **Discrimination:** the no-op must be distinguishable from every legal tuple; in particular it must not coincide with a store.
+
+### TS-15 — Single-cycle throughput and timing
+
+- **Control class:** global timing contract.
+- **Relation:** one instruction per rising edge; no stalls, no latency beyond the edge.
+- **Procedure:** run a program of at least 200 back-to-back instructions with no gaps; assert that exactly one architectural commit occurs per edge and that the committed sequence matches the golden model step-for-step. Then insert a controlled gap (hold `rst` for several cycles) and assert no effect occurs while `rst = '1'`.
+- **Discrimination:** a multi-cycle or pipelined implementation would drop or duplicate commits.
+
+### TS-16 — Randomized differential sweep
+
+- **Control class:** the full decode space crossed with operand space.
+- **Relation:** every observable is a pure function of `(pc, instr, regs, data_read_data)`.
+- **Procedure:** generate a seeded pseudo-random program of at least 2000 instructions drawn from the 76 legal encodings plus undecodable words, with register contents drawn from `{0x00000000, 0x00000001, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA}` and `data_read_data` drawn from the same set. Execute cycle by cycle and compare every committed register, every `instr_addr` transition, and every memory-bus tuple against the golden model. Report the first mismatch as `(pc, instr, regs, data_read_data, expected, observed)`.
+- **Discrimination:** this is the strongest evidence that no two instructions are merged, no legal key is dropped, and no route is mis-wired; a single mis-decoded refinement shows up as a committed value equal to a neighboring instruction's result, and a missing `pc_src` adaptation shows up as a JAL/JALR landing on the wrong address.
+
+### Pass criteria
+
+1. Zero mismatches across TS-1 … TS-16.
+2. The golden model contains exactly 76 legal rows plus the undecodable rule, and every instruction class in `## Operations` is witnessed at least once.
+3. Every directed test uses source values that are pairwise distinguishable within its control class, and varies exactly one semantic factor at a time.
+4. TS-5 witnesses a JAL target and a JALR target that are pairwise distinct from each other and from `pc + 4`, so the `pc_src` adaptation is exercised rather than assumed.
+5. TS-1 and TS-14 witness `data_write = '0'` for a store word under reset and for an undecodable store-opcode word, so the two qualification terms of the public `data_write` are exercised.
+6. No test result is reported as evidence about an internal selector (`wb_sel`, `imm_sel`, `pc_src`, `mem_width`, `load_sel`, `alu_src`, `reg_write`, `branch_taken`, `mem_write`); those are observed only at their own component boundaries, and at the CPU level only through committed architectural state and the public bus.
+7. The evidence log is reproducible from a fixed seed and contains one row per stimulus.

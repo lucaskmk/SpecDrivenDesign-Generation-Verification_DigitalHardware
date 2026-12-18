@@ -127,7 +127,8 @@ class TestClienteOpenAI(unittest.TestCase):
         resposta = {"model": "openai/gpt-5.6-luna",
                     "choices": [{"message": {"role": "assistant", "content": "ok"},
                                  "finish_reason": "length"}],
-                    "usage": {"prompt_tokens": 50, "completion_tokens": 2}}
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12,
+                              "completion_tokens_details": {"reasoning_tokens": 10}}}
         with ServidorFalso({("POST", "/api/v1/chat/completions"):
                             lambda c, h: (200, resposta)}) as s:
             cliente = ClienteOpenAI(f"{s.url}/api/v1", "sk-teste", "openai/gpt-5.6-luna")
@@ -135,7 +136,7 @@ class TestClienteOpenAI(unittest.TestCase):
                                   schema={"type": "object"})
             req = s.recebidas[0]
         self.assertEqual(r.texto, "ok")
-        self.assertEqual((r.tokens_entrada, r.tokens_saida), (50, 2))
+        self.assertEqual((r.tokens_entrada, r.tokens_saida, r.tokens_raciocinio), (50, 12, 10))
         self.assertEqual(r.motivo_finalizacao, "length")
         self.assertEqual(r.provedor, "openrouter")
         self.assertEqual(req["cabecalhos"]["authorization"], "Bearer sk-teste")
@@ -197,14 +198,16 @@ class TestClienteGemini(unittest.TestCase):
     def test_mapeia_mensagens_schema_e_usage(self):
         resposta = {"candidates": [{"content": {"parts": [{"text": '{"x":1}'}]},
                                      "finishReason": "STOP"}],
-                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 3}}
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 3,
+                                      "thoughtsTokenCount": 7}}
         with ServidorFalso({("POST", "/v1beta/models/gemini-x:generateContent"):
                             lambda c, h: (200, resposta)}) as s:
             r = ClienteGemini("key", "models/gemini-x", base_url=f"{s.url}/v1beta").conversar(
                 [{"role": "system", "content": "s"}, {"role": "user", "content": "u"},
                  {"role": "assistant", "content": "a"}], schema={"type": "object"})
             req = s.recebidas[0]
-        self.assertEqual((r.texto, r.tokens_entrada, r.tokens_saida), ('{"x":1}', 12, 3))
+        self.assertEqual((r.texto, r.tokens_entrada, r.tokens_saida, r.tokens_raciocinio),
+                         ('{"x":1}', 12, 3, 7))
         self.assertEqual(req["cabecalhos"]["x-goog-api-key"], "key")
         self.assertEqual(req["corpo"]["contents"][1]["role"], "model")
         self.assertEqual(req["corpo"]["systemInstruction"]["parts"][0]["text"], "s")

@@ -1,0 +1,110 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        raw_data : in std_logic_vector(31 downto 0);
+        addr_offset : in std_logic_vector(1 downto 0);
+        width : in std_logic_vector(1 downto 0);
+        is_unsigned : in std_logic;
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Selects the little-endian byte or halfword from the 32-bit data_read_data word based on addr_offset and width, and applies sign extension (LB, LH) or zero extension (LBU, LHU) or full-word pass-through (LW).
+
+## Timing
+
+`load_unit` is purely combinational and has zero-cycle latency. `load_data` is a continuous function of `raw_data`, `addr_offset`, `width`, and `is_unsigned`, updating asynchronously whenever any input changes without waiting for a clock edge.
+
+## Reset
+
+`none` — `load_unit` has no reset input and holds no internal state.
+
+## Behavior
+
+`load_unit` extracts a little-endian byte, halfword, or full word from a 32-bit aligned memory word (`raw_data`) according to the byte offset (`addr_offset`) and transfer size (`width`), and produces a 32-bit register-ready result (`load_data`) with either sign extension or zero extension (`is_unsigned`) for sub-word loads:
+
+- **`raw_data` (32-bit input):** Little-endian 32-bit word read from the word-aligned base address `(effective_address and 0xFFFFFFFC)`. Byte 0 resides in bits `7:0`, byte 1 in `15:8`, byte 2 in `23:16`, and byte 3 in `31:24`.
+- **`addr_offset` (2-bit input):** Bits `1:0` of the effective byte address, selecting which byte or halfword lane within `raw_data` is extracted.
+- **`width` (2-bit input):** Transfer size encoding matching the CPU data bus contract: `"00"` for byte (`LB`/`LBU`), `"01"` for halfword (`LH`/`LHU`), `"10"` for word (`LW`), and `"11"` reserved.
+- **`is_unsigned` (1-bit input):** Extension mode for sub-word transfers (`width` = `"00"` or `"01"`). When `'0'`, the upper bits of `load_data` are filled with copies of the most significant bit of the selected slice (sign extension). When `'1'`, the upper bits of `load_data` are filled with `'0'` (zero extension). Ignored when `width` = `"10"`.
+- **`load_data` (32-bit output):** The extracted and extended 32-bit value to be written to the destination register.
+
+## Operations
+
+### Width and extension encoding (`width`, `is_unsigned`)
+
+| `width` | `is_unsigned` | RV32I Instruction(s) | Output Composition (`load_data(31 downto 0)`) |
+|---|---|---|---|
+| `"00"` | `'0'` | `LB` | Bits `31:8` = 24 copies of `selected_byte(7)`; bits `7:0` = `selected_byte(7 downto 0)` |
+| `"00"` | `'1'` | `LBU` | Bits `31:8` = `0x000000`; bits `7:0` = `selected_byte(7 downto 0)` |
+| `"01"` | `'0'` | `LH` | Bits `31:16` = 16 copies of `selected_halfword(15)`; bits `15:0` = `selected_halfword(15 downto 0)` |
+| `"01"` | `'1'` | `LHU` | Bits `31:16` = `0x0000`; bits `15:0` = `selected_halfword(15 downto 0)` |
+| `"10"` | `'0'` or `'1'` | `LW` | Bits `31:0` = `raw_data(31 downto 0)` |
+| `"11"` | `'0'` or `'1'` | Reserved | `0x00000000` |
+
+### Lane selection encoding (`addr_offset`)
+
+| `width` | `addr_offset` | Selected Slice from `raw_data` | Sign Bit for `is_unsigned = '0'` |
+|---|---|---|---|
+| `"00"` | `"00"` | `raw_data(7 downto 0)` | `raw_data(7)` |
+| `"00"` | `"01"` | `raw_data(15 downto 8)` | `raw_data(15)` |
+| `"00"` | `"10"` | `raw_data(23 downto 16)` | `raw_data(23)` |
+| `"00"` | `"11"` | `raw_data(31 downto 24)` | `raw_data(31)` |
+| `"01"` | `"00"` | `raw_data(15 downto 0)` | `raw_data(15)` |
+| `"01"` | `"10"` | `raw_data(31 downto 16)` | `raw_data(31)` |
+| `"10"` | `"00"`..`"11"` | `raw_data(31 downto 0)` | Not applicable (no extension) |
+
+## Edge cases
+
+- **Sign-bit thresholds for bytes (`width = "00"`):** Values `0x00` and `0x7F` produce `0x00000000` and `0x0000007F` for both `is_unsigned = '0'` and `is_unsigned = '1'`. Values `0x80` and `0xFF` produce `0xFFFFFF80` and `0xFFFFFFFF` when `is_unsigned = '0'`, and `0x00000080` and `0x000000FF` when `is_unsigned = '1'`.
+- **Sign-bit thresholds for halfwords (`width = "01"`):** Values `0x0000` and `0x7FFF` produce `0x00000000` and `0x00007FFF` for both `is_unsigned = '0'` and `is_unsigned = '1'`. Values `0x8000` and `0xFFFF` produce `0xFFFF8000` and `0xFFFFFFFF` when `is_unsigned = '0'`, and `0x00008000` and `0x0000FFFF` when `is_unsigned = '1'`.
+- **Word pass-through extremes (`width = "10"`):** `raw_data` values `0x00000000`, `0x7FFFFFFF`, `0x80000000`, and `0xFFFFFFFF` pass through unchanged regardless of `is_unsigned` (`'0'` or `'1'`) and regardless of `addr_offset` (`"00"`..`"11"`).
+- **Misaligned halfword offsets (`width = "01"`, `addr_offset` = `"01"` or `"11"`):** Misaligned halfword accesses are outside the aligned RV32I contract; for determinism without metavalues, `addr_offset = "01"` selects `raw_data(15 downto 0)` (same as `"00"`) and `addr_offset = "11"` selects `raw_data(31 downto 16)` (same as `"10"`), extended per `is_unsigned`.
+- **Reserved width (`width = "11"`):** Produces `0x00000000` deterministically for all combinations of `raw_data`, `addr_offset`, and `is_unsigned`.
+
+## Test strategy
+
+### Control classes and causal relations
+
+1. **Byte lane selection and extension (`width = "00"`):** `(raw_data, addr_offset, is_unsigned)` causally determines which 8-bit slice `raw_data(8*k + 7 downto 8*k)` (`k` in `{0, 1, 2, 3}`) appears in `load_data(7 downto 0)` and whether `load_data(31 downto 8)` equals 24 copies of `raw_data(8*k + 7)` (`is_unsigned = '0'`) or `0x000000` (`is_unsigned = '1'`).
+2. **Halfword lane selection and extension (`width = "01"`):** `(raw_data, addr_offset, is_unsigned)` causally determines whether `raw_data(15 downto 0)` (`addr_offset` in `{"00", "01"}`) or `raw_data(31 downto 16)` (`addr_offset` in `{"10", "11"}`) appears in `load_data(15 downto 0)` without byte swapping, and whether `load_data(31 downto 16)` equals 16 copies of the selected halfword's bit 15 (`is_unsigned = '0'`) or `0x0000` (`is_unsigned = '1'`).
+3. **Word pass-through (`width = "10"`):** `raw_data` causally determines `load_data = raw_data` identically across all `addr_offset` and `is_unsigned` values.
+4. **Reserved width (`width = "11"`):** `width = "11"` causally forces `load_data = 0x00000000` regardless of `raw_data`, `addr_offset`, or `is_unsigned`.
+
+### Distinguishable source-data requirements
+
+- **Byte lane discrimination:** Test words must contain four mutually distinct bytes with mixed MSBs and an MSB-inverted twin word so that every lane exhibits both `MSB = '0'` and `MSB = '1'` and no wrong lane index, swapped byte order, or wrong sign bit can accidentally match:
+  - Pattern A: `raw_data = 0x8A7BC31E` (byte 0 = `0x1E` [+], byte 1 = `0xC3` [-], byte 2 = `0x7B` [+], byte 3 = `0x8A` [-]).
+  - Pattern B: `raw_data = 0x71823CE1` (byte 0 = `0xE1` [-], byte 1 = `0x3C` [+], byte 2 = `0x82` [-], byte 3 = `0x71` [+]).
+- **Halfword lane discrimination:** Test words must have distinct low and high halfwords with distinct internal bytes and opposite halfword MSBs, plus an MSB-flipped twin:
+  - Pattern C: `raw_data = 0x81237456` (low halfword = `0x7456` [+], high halfword = `0x8123` [-]).
+  - Pattern D: `raw_data = 0x71238456` (low halfword = `0x8456` [-], high halfword = `0x7123` [+]).
+- **Word pass-through discrimination:** Test words must have all four bytes distinct and non-symmetric with both `MSB = '1'` (`0x89ABCDEF`) and `MSB = '0'` (`0x76543210`) so byte reordering, partial truncation, or unintended sign/zero extension is immediately exposed.
+
+### One-factor-at-a-time test plan
+
+1. **Vary `addr_offset` for byte loads (`LB`):**
+   - Hold `width = "00"`, `is_unsigned = '0'`, `raw_data = 0x8A7BC31E`. Step `addr_offset` through `"00"`, `"01"`, `"10"`, `"11"` and assert `load_data` equals `0x0000001E`, `0xFFFFFFC3`, `0x0000007B`, `0xFFFFFF8A`.
+   - Hold `width = "00"`, `is_unsigned = '0'`, `raw_data = 0x71823CE1`. Step `addr_offset` through `"00"`, `"01"`, `"10"`, `"11"` and assert `load_data` equals `0xFFFFFFE1`, `0x0000003C`, `0xFFFFFF82`, `0x00000071`.
+2. **Vary `is_unsigned` for byte loads (`LB` vs `LBU`):**
+   - For each `addr_offset` in `{"00", "01", "10", "11"}`, hold `width = "00"` and `raw_data = 0x8A7BC31E`, then toggle `is_unsigned` from `'0'` to `'1'`. Assert that `load_data` changes from `0xFFFFFFC3` to `0x000000C3` at `"01"` and from `0xFFFFFF8A` to `0x0000008A` at `"11"`, while remaining `0x0000001E` at `"00"` and `0x0000007B` at `"10"`.
+   - Repeat with `raw_data = 0x71823CE1` to verify the toggle at `"00"` (`0xFFFFFFE1` to `0x000000E1`) and `"10"` (`0xFFFFFF82` to `0x00000082`).
+3. **Vary `addr_offset` for halfword loads (`LH`):**
+   - Hold `width = "01"`, `is_unsigned = '0'`, `raw_data = 0x81237456`. Step `addr_offset` through `"00"` and `"10"` and assert `0x00007456` and `0xFFFF8123`. Also step through misaligned `"01"` and `"11"` and assert `0x00007456` and `0xFFFF8123`.
+   - Hold `width = "01"`, `is_unsigned = '0'`, `raw_data = 0x71238456`. Step `addr_offset` through `"00"` and `"10"` and assert `0xFFFF8456` and `0x00007123`.
+4. **Vary `is_unsigned` for halfword loads (`LH` vs `LHU`):**
+   - Hold `width = "01"` and `raw_data = 0x81237456`. At `addr_offset = "10"`, toggle `is_unsigned` from `'0'` to `'1'` and assert `0xFFFF8123` changes to `0x00008123`. At `addr_offset = "00"`, toggle `is_unsigned` from `'0'` to `'1'` and assert `0x00007456` remains `0x00007456`.
+   - Repeat with `raw_data = 0x71238456` at `addr_offset = "00"` to verify `0xFFFF8456` changes to `0x00008456`.
+5. **Vary `width` across all encodings (`"00"`, `"01"`, `"10"`, `"11"`):**
+   - Hold `raw_data = 0x8A7BC31E`, `addr_offset = "00"`, `is_unsigned = '0'`. Step `width` through `"00"`, `"01"`, `"10"`, `"11"` and assert `0x0000001E`, `0xFFFFC31E`, `0x8A7BC31E`, `0x00000000`.
+   - Hold `raw_data = 0x8A7BC31E`, `addr_offset = "10"`, `is_unsigned = '0'`. Step `width` through `"00"`, `"01"`, `"10"`, `"11"` and assert `0x0000007B`, `0xFFFF8A7B`, `0x8A7BC31E`, `0x00000000`.
+6. **Verify `LW` invariance across `addr_offset` and `is_unsigned`:**
+   - Hold `width = "10"` and `raw_data = 0x89ABCDEF`. Step `(addr_offset, is_unsigned)` across all 8 combinations (`"00"`..`"11"` × `{'0', '1'}`) and assert `load_data = 0x89ABCDEF` for every case. Repeat with `raw_data = 0x76543210` asserting `0x76543210`.
+7. **Vary `raw_data` across sign-bit boundary values:**
+   - Hold `width = "00"`, `addr_offset = "00"`, `is_unsigned = '0'` and sweep `raw_data` across `0x00000000`, `0x0000007F`, `0x00000080`, `0x000000FF`; assert `0x00000000`, `0x0000007F`, `0xFFFFFF80`, `0xFFFFFFFF`.
+   - Hold `width = "01"`, `addr_offset = "00"`, `is_unsigned = '0'` and sweep `raw_data` across `0x00000000`, `0x00007FFF`, `0x00008000`, `0x0000FFFF`; assert `0x00000000`, `0x00007FFF`, `0xFFFF8000`, `0xFFFFFFFF`.

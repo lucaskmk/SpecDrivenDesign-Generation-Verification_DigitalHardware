@@ -588,6 +588,46 @@ def _caso_de_fumaca() -> str:
     return "simple"
 
 
+# Roteamento opcional de modelos por papel (experimentos híbridos).
+# Cada fase de `_chamar(fase, ...)` pertence a um único papel; `--modelo-orquestrador`
+# cobre todos os papéis de controle (tudo exceto `rtl`).
+PAPEIS_FASES: dict[str, frozenset[str]] = {
+    "arquiteto": frozenset({
+        "instrucoes", "decomposicao", "plano_evolucao",
+        "especificacao_componente", "evolucao_especificacao",
+    }),
+    "revisor": frozenset({
+        "revisao_especificacao", "revisao_semantica_especificacao",
+    }),
+    "orquestrador_testes": frozenset({
+        "orquestracao_expansao_testbench", "orquestracao_lote_testbench",
+    }),
+    "testes": frozenset({
+        "testbench", "ampliacao_testbench", "caso_publico_isolado",
+        "caso_interno_isolado", "teste_interno_componente",
+        "ampliacao_teste_interno", "regressao", "correcao_testbench",
+    }),
+    "depurador": frozenset({
+        "triagem_componente", "escolha", "diagnostico_componente",
+        "diagnostico_interno_componente", "planejar_diagnostico_interno",
+        "hipotese_exploratoria", "revisao_hipotese",
+        "revisao_convergencia_componente", "revisao_correcao_local",
+    }),
+    "rtl": frozenset({"escrita", "correcao"}),
+}
+PAPEIS_ORQUESTRADOR: tuple[str, ...] = (
+    "arquiteto", "revisor", "orquestrador_testes", "testes", "depurador",
+)
+_FASE_PARA_PAPEL: dict[str, str] = {
+    fase: papel for papel, fases in PAPEIS_FASES.items() for fase in fases
+}
+
+
+def papel_da_fase(fase: str) -> str:
+    """Papel funcional associado a uma fase de `_chamar()`."""
+    return _FASE_PARA_PAPEL.get(fase, "padrao")
+
+
 @dataclass(frozen=True)
 class Resultado:
     veredito: str
@@ -603,6 +643,10 @@ class Resultado:
     # `chamadas` e os tokens acima sao so desta execucao; aqui ficam os da
     # sessao inteira (geracao e cada retomada), somados do sessao.jsonl
     totais_sessao: dict[str, Any] = field(default_factory=dict)
+    # resultado da ultima camada opcional ACT4 (riscv-arch-test), quando ativa
+    act: dict[str, Any] | None = None
+    # resultado da camada opcional Quartus Prime Lite (Sintese + Fitter + Timing + Power)
+    quartus: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------
@@ -629,10 +673,26 @@ class Agente:
                  max_blocos: int = MAX_BLOCOS_PADRAO,
                  topo_sem_conta: bool = False,
                  rotulos: bool = False,
+                 act_elfs: Path | None = None,
+                 act_extensoes: list[str] | None = None,
+                 act_referencias: Path | None = None,
+                 act_no_loop: bool = True,
+                 quartus: bool = False,
+                 quartus_no_loop: bool = True,
+                 quartus_dispositivo: str = "5CEBA4F23C7",
+                 quartus_max_iteracoes: int = 6,
+                 quartus_relatorio_inicial: Path | None = None,
+                 clientes_por_papel: dict[str, Cliente] | None = None,
+                 contratos_dependencias_na_correcao: bool = False,
                  relatar: Callable[[str], None] = print,
                  protegidos: Callable[[], str] | None = None,
                  caso_de_fumaca: Callable[[], str] = _caso_de_fumaca) -> None:
         self.cliente = cliente
+        self.clientes_por_papel: dict[str, Cliente] = {}
+        for papel, cli in (clientes_por_papel or {}).items():
+            if papel not in PAPEIS_FASES:
+                raise ValueError(f"papel de modelo desconhecido: {papel!r}")
+            self.clientes_por_papel[papel] = cli
         self.executor = executor
         self.pasta = Path(pasta).resolve()
         self.microarquitetura = microarquitetura
@@ -654,6 +714,18 @@ class Agente:
         # specs/rotulos.md; None = desligada (comportamento anterior)
         self.catalogo = (rot.carregar(ct._arquivo_spec(rot.ARQUIVO, None))
                          if rotulos else None)
+        self.act_elfs = Path(act_elfs).resolve() if act_elfs else None
+        self.act_extensoes = [e.strip() for e in (act_extensoes or []) if e.strip()] or None
+        self.act_referencias = Path(act_referencias).resolve() if act_referencias else None
+        self.act_no_loop = bool(act_no_loop)
+        self.quartus = bool(quartus)
+        self.quartus_no_loop = bool(quartus_no_loop)
+        self.quartus_dispositivo = quartus_dispositivo
+        self.quartus_max_iteracoes = max(1, int(quartus_max_iteracoes))
+        self.quartus_relatorio_inicial = (
+            Path(quartus_relatorio_inicial).resolve() if quartus_relatorio_inicial else None
+        )
+        self.contratos_dependencias_na_correcao = bool(contratos_dependencias_na_correcao)
         self.exemplo = Path(exemplo).resolve() if exemplo else None
         self.descricao = (descricao or "").strip() or None
         self.forcar = forcar
@@ -727,6 +799,44 @@ class Agente:
             with open(self.sessao / "sessao.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(evento, ensure_ascii=False) + "\n")
 
+    def _log_etapa(self, etapa: str, acao: str, *, bloco: str | None = None,
+                   **extra: Any) -> None:
+        """Registra entrada ou saida de uma macro-etapa do fluxo."""
+        dado: dict[str, Any] = {"evento": "etapa", "etapa": etapa, "acao": acao}
+        if bloco is not None:
+            dado["bloco"] = bloco
+        for k, v in extra.items():
+            if v is not None:
+                dado[k] = v
+        self._log(dado)
+
+    def _log_decisao(self, decisor: str, resultado: str, *,
+                     bloco: str | None = None,
+                     origem: str = "llm",
+                     decisao_llm: str | None = None,
+                     sobrescrita: str | None = None,
+                     motivo: str | None = None,
+                     **extra: Any) -> None:
+        """Registra um ponto de decisao/desvio de fluxo para analise por etapa."""
+        dado: dict[str, Any] = {
+            "evento": "decisao",
+            "decisor": decisor,
+            "resultado": resultado,
+            "origem": origem,
+        }
+        if bloco is not None:
+            dado["bloco"] = bloco
+        if decisao_llm is not None:
+            dado["decisao_llm"] = decisao_llm
+        if sobrescrita is not None:
+            dado["sobrescrita"] = sobrescrita
+        if motivo is not None:
+            dado["motivo"] = motivo
+        for k, v in extra.items():
+            if v is not None:
+                dado[k] = v
+        self._log(dado)
+
     def _destino(self, rel: str) -> Path:
         """O unico lugar em que o agente escreve e `<pasta>/src/`."""
         if not _ARQUIVO_RE.match(rel):
@@ -786,11 +896,21 @@ class Agente:
     def _montadores_aceitos(self) -> dict[str, str]:
         """{montador: ISA com que a fonte é conferida}.
 
-        Uma CPU RV32IM também executa RV32I; um teste que só usa instruções do
-        I pode chamar ``assemble_rv32i`` (testes herdados de uma CPU RV32I,
-        ``rvgen evoluir``). Cada chamada é conferida na ISA do montador usado.
+        Uma CPU estendida também executa as ISAs antecessoras; testes herdados
+        via ``rvgen gerar --evoluir-de`` podem continuar chamando o montador da
+        ISA anterior. Cada chamada é conferida na ISA do montador usado.
         """
-        return {"assemble_rv32i": "rv32i", self._montador_de_estimulos(): self.isa}
+        hierarquia = (
+            "rv32i", "rv32im", "rv32imb_zicond",
+            "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr",
+        )
+        aceitos: dict[str, str] = {"assemble_rv32i": "rv32i"}
+        if self.isa in hierarquia:
+            limite = hierarquia.index(self.isa)
+            for isa in hierarquia[:limite + 1]:
+                aceitos[f"assemble_{isa}"] = isa
+        aceitos[self._montador_de_estimulos()] = self.isa
+        return aceitos
 
     def _capacidade_assembly_rv32i(self, bloco: dict) -> str:
         portas = self._portas_de_instrucao_rv32i(bloco)
@@ -1082,6 +1202,10 @@ class Agente:
                 self._registrar_recusa_labels("testes", bloco,
                                               ["complete com rotulos sem teste: " +
                                                ", ".join(faltam_labels)])
+                self._log_decisao("orquestracao_expansao_testbench", "recusado_rotulos",
+                                  bloco=bloco["name"], origem="override_deterministico",
+                                  decisao_llm="complete", sobrescrita="rotulos_sem_teste",
+                                  camada="interna" if interno else "publica")
                 mensagens += [{"role": "assistant", "content": r.texto},
                               {"role": "user", "content":
                                "`complete` refused: these CK labels from `## Labels` have no "
@@ -1089,6 +1213,9 @@ class Agente:
                                ". Return decision `add` for one of them."}]
                 continue
             if completo:
+                self._log_decisao("orquestracao_expansao_testbench", "complete",
+                                  bloco=bloco["name"], camada="interna" if interno else "publica",
+                                  casos_aprovados=casos_ja_aprovados)
                 return None
             if isinstance(plano_json, dict):
                 # `prerequisites` pode ser lista vazia: o caso mais simples nao
@@ -1114,6 +1241,11 @@ class Agente:
                              f"Support/witness path: {texto('support_witness_path')}\n"
                              f"Public observations: {texto('public_observations')}\n"
                              f"Forbidden: {texto('forbidden')}")
+                    self._log_decisao("orquestracao_expansao_testbench", "add",
+                                      bloco=bloco["name"],
+                                      camada="interna" if interno else "publica",
+                                      casos_aprovados=casos_ja_aprovados,
+                                      restantes=restantes)
                     return plano, restantes
             mensagens += [{"role": "assistant", "content": r.texto},
                            {"role": "user", "content":
@@ -1200,6 +1332,9 @@ class Agente:
             self._log({"evento": "lote_incremental_normalizado", "bloco": bloco["name"],
                        "formato": "add_batch"})
         if resposta.get("decision") == "complete":
+            self._log_decisao("orquestracao_expansao_testbench", "complete",
+                              bloco=bloco["name"], camada="publica",
+                              casos_aprovados=existentes, lote=True)
             return None
         casos = resposta.get("cases")
         if resposta.get("decision") != "add_batch" or not isinstance(casos, list):
@@ -1223,6 +1358,9 @@ class Agente:
                 f"Forbidden: {texto('forbidden')}")
         if not planos:
             raise ErroPlanoTeste("orquestrador de lote devolveu `add_batch` vazio")
+        self._log_decisao("orquestracao_expansao_testbench", "add_batch",
+                          bloco=bloco["name"], camada="publica",
+                          casos_aprovados=existentes, tamanho_lote=len(planos))
         return planos
 
     def _registrar_plano_incremental(self, bloco: dict, *, camada: str,
@@ -1625,33 +1763,77 @@ class Agente:
                           f"{bloco['name']} ({rodada}/3) ...")
         raise ErroGeracao(f"nao foi possivel revisar a especificacao de {bloco['file']}")
 
-    def _revisar_dependencias_citadas(self, bloco: dict, evidencia: str, arq: dict) -> bool:
-        """Encaminha conflito de contrato ao bloco que o revisor realmente citou.
+    MAX_REVISOES_DEPENDENCIA_SEMANTICA = 2
 
-        Uma revisão do topo recebe as especificações das dependências. Se ela
-        aponta uma contradição *dentro* delas, reescrever apenas o topo não
-        pode resolver a evidência e criaria um loop de LLM.
+    def _bloco_esta_congelado(self, nome: str) -> bool:
+        return (self.sessao / "componentes_aprovados" / f"{nome}.json").exists()
+
+    @staticmethod
+    def _extrair_revisao_dependencia(resposta: str) -> tuple[list[str], str] | None:
+        """Interpreta `REVISE_DEPENDENCY <dep1, dep2>\\n<evidencia>`."""
+        m = re.match(r"^REVISE_DEPENDENCY\b[ \t]*([^\n]*)(?:\n+(.*))?$",
+                     resposta, re.IGNORECASE | re.DOTALL)
+        if not m:
+            return None
+        cabecalho = (m.group(1) or "").strip()
+        corpo = (m.group(2) or "").strip()
+        if not corpo and ":" in cabecalho:
+            cabecalho, corpo = (parte.strip() for parte in cabecalho.split(":", 1))
+        if not corpo:
+            return None
+        nomes = [tok.strip("`\"'.,;:()[]") for tok in re.split(r"[\s,;]+", cabecalho) if tok.strip("`\"'.,;:()[]")]
+        return nomes, corpo
+
+    def _revisar_dependencias_citadas(self, bloco: dict, nomes_solicitados: list[str],
+                                      evidencia: str, arq: dict,
+                                      revisoes_por_dep: dict[str, int]) -> tuple[bool, str | None]:
+        """Encaminha conflito explícito `REVISE_DEPENDENCY` às dependências elegíveis.
+
+        Bloqueia dependências já congeladas (VHDL aprovado) e limita cada dependência
+        a `MAX_REVISOES_DEPENDENCIA_SEMANTICA` revisões por validação de bloco,
+        evitando loops em cascata que deixam o bloco pai sem edição.
         """
-        if not re.search(r"\b(contradic|inconsisten|conflit|ambig)\w*", evidencia,
-                         re.IGNORECASE):
-            return False
-        nomes = {str(nome).lower() for nome in bloco.get("depends_on", [])}
-        citadas = [candidato for candidato in arq["blocks"]
-                   if candidato["name"].lower() in nomes and
-                   re.search(rf"\b{re.escape(candidato['name'])}\b", evidencia,
-                             re.IGNORECASE)]
-        if not citadas:
-            return False
-        for dependencia in citadas:
-            self.relatar(f"  conflito semantico citado em {dependencia['file']}; "
-                          "revisando a dependencia antes do topo ...")
+        deps_diretas = {str(nome).lower() for nome in bloco.get("depends_on", [])}
+        solicitados_lc = {nome.lower() for nome in nomes_solicitados}
+        candidatos = [candidato for candidato in arq["blocks"]
+                      if candidato["name"].lower() in deps_diretas
+                      and candidato["name"].lower() in solicitados_lc]
+        if not candidatos:
+            return False, "dependencia_invalida"
+
+        elegiveis: list[dict] = []
+        motivos_bloqueio: list[str] = []
+        for dependencia in candidatos:
+            nome = dependencia["name"]
+            if self._bloco_esta_congelado(nome):
+                motivos_bloqueio.append("dependencia_congelada")
+                continue
+            if revisoes_por_dep.get(nome, 0) >= self.MAX_REVISOES_DEPENDENCIA_SEMANTICA:
+                motivos_bloqueio.append("limite_revisoes_dependencia")
+                continue
+            elegiveis.append(dependencia)
+
+        if not elegiveis:
+            motivo = ("dependencia_congelada"
+                      if "dependencia_congelada" in motivos_bloqueio
+                      else "limite_revisoes_dependencia")
+            return False, motivo
+
+        for dependencia in elegiveis:
+            nome = dependencia["name"]
+            revisoes_por_dep[nome] = revisoes_por_dep.get(nome, 0) + 1
+            self.relatar(f"  conflito semantico apontado em {dependencia['file']} "
+                          f"({revisoes_por_dep[nome]}/{self.MAX_REVISOES_DEPENDENCIA_SEMANTICA}); "
+                          "revisando a dependencia antes do bloco pai ...")
             self._revisar_especificacao(dependencia, evidencia, arq)
             self._validar_especificacao_por_agente(dependencia, arq)
-            self._dependencias_semanticas_revisadas.add(dependencia["name"])
+            self._dependencias_semanticas_revisadas.add(nome)
             self._log({"evento": "dependencia_semantica_revisada",
                        "bloco_solicitante": bloco["name"],
-                       "dependencia": dependencia["name"], "evidencia": evidencia})
-        return True
+                       "dependencia": nome,
+                       "revisao_numero": revisoes_por_dep[nome],
+                       "evidencia": evidencia})
+        return True, None
 
     def _validar_especificacao_por_agente(self, bloco: dict, arq: dict) -> None:
         """Revisão semântica independente antes de qualquer VHDL ser escrito.
@@ -1660,15 +1842,47 @@ class Agente:
         contratos externos. Ele não escolhe blocos, portas internas ou uma
         microarquitetura alternativa.
         """
+        revisoes_por_dep: dict[str, int] = {}
         for tentativa in range(1, self.tentativas_revisao_semantica + 1):
             spec = self._ler_especificacao(bloco)
+            m_timing = re.search(r"(?m)^## Timing[ \t]*$", spec)
+            if m_timing:
+                cabecalho_fixo = spec[:m_timing.start()].strip()
+                corpo_editavel = spec[m_timing.start():].strip()
+            else:
+                cabecalho_fixo = (
+                    f"## Public interface\n```vhdl\n{self._interface_do_bloco(bloco)}\n```\n\n"
+                    f"## Responsibility\n{bloco.get('responsibility', '')}"
+                )
+                corpo_editavel = spec.strip()
+            deps_elegiveis = [
+                str(d) for d in bloco.get("depends_on", [])
+                if not self._bloco_esta_congelado(str(d))
+                and revisoes_por_dep.get(str(d), 0) < self.MAX_REVISOES_DEPENDENCIA_SEMANTICA
+            ]
+            opcoes_resposta = (
+                "Reply with exactly one of:\n"
+                "`APPROVED`\n"
+                "or\n"
+                "`REVISE` followed by concise bullet evidence of contradictions or ambiguity "
+                "in THIS component's spec (use `REVISE` whenever this spec contradicts a valid dependency)\n"
+                "or\n"
+                "`REVISE_DEPENDENCY <dep1[, dep2]>` on the first line followed by concise bullet evidence "
+                "ONLY when the contradiction is inside the named direct dependency contract(s) themselves "
+                f"(eligible dependencies: {', '.join(deps_elegiveis)})."
+                if deps_elegiveis else
+                "Reply with exactly one of:\n"
+                "`APPROVED`\n"
+                "or\n"
+                "`REVISE` followed by concise bullet evidence of contradictions or ambiguity."
+            )
             mensagens = [
                 {"role": "system", "content": self.contrato_testes},
                 {"role": "user", "content": (
                     f"Act as an independent semantic reviewer for proposed component "
                     f"`{bloco['name']}`. Check only whether claims made by this spec are "
-                     "consistent with the CPU contract, the RV32I reference, the public entity, "
-                     "and direct dependency contracts. "
+                     f"consistent with the CPU contract, the {self.isa.upper()} implementation reference(s), "
+                     "the public entity, and direct dependency contracts. "
                      f"{self._decomposicao_fixa(bloco, arq)} "
                      "Do NOT require any other internal block, entity, signal name, opcode "
                      "representation, or implementation. "
@@ -1679,40 +1893,87 @@ class Agente:
                     "If the spec claims to decode an ISA field directly, verify that claim against "
                      "the reference. Reject a Test strategy that is generic boilerplate rather than "
                      "an evidence plan relating public inputs, control classes, and expected outputs. "
-                     "Reply with exactly one of:\n"
-                    "`APPROVED`\n"
-                    "or\n"
-                    "`REVISE` followed by concise bullet evidence of contradictions or ambiguity.\n\n"
-                    f"Proposed specification:\n{spec}\n\n"
+                     "Request `REVISE` only for defects that can be fixed inside the editable "
+                     "semantic contract sections below (not to reword read-only architectural context). "
+                     f"{opcoes_resposta}\n\n"
+                    f"Read-only architectural context (fixed by architecture.json; not editable here):\n"
+                    f"{cabecalho_fixo}\n\n"
+                    f"Editable semantic contract under review:\n{corpo_editavel}\n\n"
                     "Direct dependency specifications:\n"
                     f"{self._especificacoes_dependencias(bloco, arq)}")},
             ]
             self.relatar(f"  revisando semanticamente {bloco['file']} ...")
-            r = self._chamar("revisao_semantica_especificacao",
-                             self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),
-                             mensagens, temperatura=0.0)
-            resposta = r.texto.strip()
-            if resposta.upper() == "APPROVED":
-                self._log({"evento": "especificacao_aprovada", "bloco": bloco["name"],
-                           "arquivo": self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),
-                           "tentativa": tentativa})
-                self.relatar(f"  contrato semantico de {bloco['name']:<11} ok")
-                return
-            m = re.match(r"^REVISE\b\s*(.*)$", resposta, re.IGNORECASE | re.DOTALL)
-            if m and m.group(1).strip():
-                evidencia = m.group(1).strip()
+            evidencia: str | None = None
+            deps_pedidas: list[str] | None = None
+            for tentativa_formato in (1, 2, 3):
+                r = self._chamar("revisao_semantica_especificacao",
+                                 self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),
+                                 mensagens, temperatura=0.0)
+                resposta = r.texto.strip()
+                if resposta.upper() == "APPROVED":
+                    self._log({"evento": "especificacao_aprovada", "bloco": bloco["name"],
+                               "arquivo": self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),
+                               "tentativa": tentativa})
+                    self._log_decisao("revisao_semantica_especificacao", "approved",
+                                      bloco=bloco["name"], tentativa=tentativa)
+                    self.relatar(f"  contrato semantico de {bloco['name']:<11} ok")
+                    return
+                dep_req = self._extrair_revisao_dependencia(resposta)
+                if dep_req is not None:
+                    deps_pedidas, evidencia = dep_req
+                    break
+                m = re.match(r"^REVISE\b\s*(.*)$", resposta, re.IGNORECASE | re.DOTALL)
+                if m and m.group(1).strip():
+                    evidencia = m.group(1).strip()
+                    break
+                truncada = r.motivo_finalizacao == "length"
+                motivo_inv = ("saida_truncada" if truncada else
+                              "resposta_vazia" if not resposta else "formato_invalido")
+                self._log_decisao("revisao_semantica_especificacao", "resposta_invalida",
+                                  bloco=bloco["name"],
+                                  origem="provedor" if (truncada or not resposta) else "llm",
+                                  motivo=motivo_inv, tentativa=tentativa,
+                                  tentativa_formato=tentativa_formato)
+                # Um veredito vazio/truncado ou fora do formato nao deve queimar
+                # uma tentativa de revisao da spec. Repete na mesma tentativa,
+                # preservando `mensagens` e pedindo resposta curta.
+                if tentativa_formato < 3:
+                    self.relatar(f"  revisor devolveu {motivo_inv}; repetindo sem consumir "
+                                 f"tentativa ({tentativa_formato}/2) ...")
+                    if resposta:
+                        mensagens += [{"role": "assistant", "content": r.texto},
+                                      {"role": "user", "content":
+                                       "Reply concisely with ONLY `APPROVED`, `REVISE` "
+                                       "or `REVISE_DEPENDENCY <dep>` followed by at most 5 short bullet points."}]
+                    else:
+                        mensagens = list(mensagens[:1]) + [
+                            {"role": "user", "content":
+                             mensagens[1]["content"] +
+                             "\n\nIMPORTANT: Keep your reasoning brief and reply with ONLY "
+                             "`APPROVED`, `REVISE`, or `REVISE_DEPENDENCY <dep>` followed by at most 5 short bullets."}]
+            if evidencia is not None:
                 self._log({"evento": "especificacao_reprovada", "bloco": bloco["name"],
                            "tentativa": tentativa, "evidencia": evidencia})
-                if self._revisar_dependencias_citadas(bloco, evidencia, arq):
-                    continue
+                sobrescrita: str | None = None
+                if deps_pedidas is not None:
+                    encaminhou, sobrescrita = self._revisar_dependencias_citadas(
+                        bloco, deps_pedidas, evidencia, arq, revisoes_por_dep)
+                    if encaminhou:
+                        self._log_decisao("revisao_semantica_especificacao", "revise_dependencia",
+                                          bloco=bloco["name"], decisao_llm="revise_dependencia",
+                                          tentativa=tentativa)
+                        continue
+                    self.relatar(f"  encaminhamento para dependencia bloqueado ({sobrescrita}); "
+                                 f"revisando {bloco['file']} diretamente ...")
+                self._log_decisao("revisao_semantica_especificacao", "revise",
+                                  bloco=bloco["name"],
+                                  decisao_llm="revise_dependencia" if deps_pedidas is not None else "revise",
+                                  sobrescrita=sobrescrita, tentativa=tentativa)
                 self._revisar_especificacao(bloco, evidencia, arq)
                 continue
-            # Um veredito inútil não deve virar uma alteração arbitrária da
-            # spec. Uma nova chamada, com a resposta anterior explícita, é
-            # permitida antes de interromper a geração.
-            mensagens += [{"role": "assistant", "content": r.texto},
-                           {"role": "user", "content":
-                            "Reply exactly `APPROVED` or `REVISE` followed by bullet evidence."}]
+        self._log_decisao("revisao_semantica_especificacao", "esgotada",
+                          bloco=bloco["name"], origem="deterministico",
+                          tentativa=self.tentativas_revisao_semantica)
         raise ErroGeracao("a revisao semantica nao aprovou "
                           f"{bloco['file']} em {self.tentativas_revisao_semantica} tentativas")
 
@@ -1750,25 +2011,34 @@ class Agente:
         return (f"entity {bloco['name']} is\n    port(\n        " +
                 ";\n        ".join(bloco["ports"]) + "\n    );\nend " + bloco["name"] + ";")
 
+    def _cliente_para_fase(self, fase: str) -> Cliente:
+        return self.clientes_por_papel.get(papel_da_fase(fase), self.cliente)
+
+    def roteamento_modelos(self) -> dict[str, str]:
+        return {papel: cli.modelo for papel, cli in sorted(self.clientes_por_papel.items())}
+
     def _chamar(self, fase: str, alvo: str, mensagens: list[dict],
                  schema: dict | None = None,
                  temperatura: float | None = None) -> Resposta:
         """Uma chamada ao modelo, sempre registrada em sessao.jsonl."""
+        papel = papel_da_fase(fase)
+        cliente = self._cliente_para_fase(fase)
         with self._lock_sessao:
             motivo = self._teto_atingido()
             if motivo is None:
                 self._chamadas += 1
         if motivo:
             # fora do lock: `_log` toma o mesmo lock
-            self._log({"evento": "limite_atingido", "fase": fase, "alvo": alvo,
+            self._log({"evento": "limite_atingido", "fase": fase, "papel": papel, "alvo": alvo,
                        "motivo": motivo, "chamadas": self._chamadas,
                        "tokens_entrada": self._tokens[0], "tokens_saida": self._tokens[1]})
             raise ErroLimite(f"{motivo}. A sessao foi preservada; retome com "
                              f"`python -m rvgen retomar` e um teto maior.")
         try:
-            r = self.cliente.conversar(mensagens, schema=schema, temperatura=temperatura)
+            r = cliente.conversar(mensagens, schema=schema, temperatura=temperatura)
         except ErroLLM as e:
-            self._log({"evento": "llm_erro", "fase": fase, "alvo": alvo, "erro": str(e)})
+            self._log({"evento": "llm_erro", "fase": fase, "papel": papel, "alvo": alvo,
+                       "modelo": cliente.modelo, "erro": str(e)})
             raise
         with self._lock_sessao:
             self._tokens[0] += r.tokens_entrada or 0
@@ -1778,9 +2048,10 @@ class Agente:
                        {"role": m["role"], "content": "@contrato.txt"}
                        if m["role"] == "system" and m["content"] == self.contrato else m
                        for m in mensagens]
-        self._log({"evento": "llm", "fase": fase, "alvo": alvo,
+        self._log({"evento": "llm", "fase": fase, "papel": papel, "alvo": alvo,
                    "provedor": r.provedor, "modelo": r.modelo,
                     "tokens_entrada": r.tokens_entrada, "tokens_saida": r.tokens_saida,
+                    "tokens_raciocinio": getattr(r, "tokens_raciocinio", None),
                     "segundos": r.segundos, "cortes": r.cortes,
                     "repeticoes_rede": getattr(r, "repeticoes_rede", 0),
                     "motivo_finalizacao": r.motivo_finalizacao,
@@ -1788,7 +2059,7 @@ class Agente:
                     "mensagens": registradas,
                     "resposta": r.texto})
         if r.motivo_finalizacao == "length":
-            self._log({"evento": "saida_truncada", "fase": fase, "alvo": alvo,
+            self._log({"evento": "saida_truncada", "fase": fase, "papel": papel, "alvo": alvo,
                        "provedor": r.provedor, "modelo": r.modelo,
                        "motivo_finalizacao": r.motivo_finalizacao,
                        "tokens_saida": r.tokens_saida,
@@ -3971,6 +4242,8 @@ async def inventory_visible_hierarchy(dut):
                             "\"evidencias\": [\"concise evidence\"]}. Do not include analysis or Markdown."}]
         if causa not in ("vhdl", "testbench", "spec", "ambigua"):
             causa = "ambigua"
+        causa_llm = causa
+        regra_override: str | None = None
 
         # Cocotb 2 devolve LogicArray, e ``int(valor, 2)`` e sempre um erro
         # do Python antes de observar o comportamento do DUT. Warnings de
@@ -3979,6 +4252,7 @@ async def inventory_visible_hierarchy(dut):
             r"int\(\) can't convert non-string with explicit base", diagnostico)
         if conversao_cocotb:
             causa = "testbench"
+            regra_override = "cocotb_int_base"
             evidencias.append("`int(sinal.value, 2)` e invalido no cocotb 2; use "
                                "`int(sinal.value)` para um sinal resolvido")
 
@@ -3989,6 +4263,7 @@ async def inventory_visible_hierarchy(dut):
             r"takes 0 positional arguments? but 1 was given", diagnostico)
         if assinatura_cocotb:
             causa = "testbench"
+            regra_override = "cocotb_assinatura_dut"
             evidencias.append("a coroutine @cocotb.test() nao aceita o argumento `dut`; "
                                "declare `async def nome_do_teste(dut):`")
 
@@ -3999,12 +4274,20 @@ async def inventory_visible_hierarchy(dut):
             esperada = self._largura_da_porta(bloco, porta)
             if esperada == bits:
                 causa = "testbench"
+                regra_override = "cocotb_largura_porta"
                 evidencias.append(f"{porta} e contratualmente {bits}-bit e o Python tentou "
                                    "atribuir um valor fora dessa largura")
+        sobrescrita = regra_override if causa != causa_llm else None
+        teste_rel = teste.relative_to(self.pasta).as_posix()
         texto = "\n".join(f"- {e}" for e in evidencias[:6]) or "- sem evidencia util"
         self._log({"evento": "triagem_componente", "bloco": bloco["name"],
-                   "testbench": teste.relative_to(self.pasta).as_posix(), "causa": causa,
+                   "testbench": teste_rel, "causa": causa,
+                   "causa_llm": causa_llm, "sobrescrita": sobrescrita,
                    "evidencias": evidencias})
+        self._log_decisao("triagem_componente", causa, bloco=bloco["name"],
+                          origem="override_deterministico" if sobrescrita else "llm",
+                          decisao_llm=causa_llm, sobrescrita=sobrescrita,
+                          testbench=teste_rel)
         return causa, texto
 
     def _corrigir_testbench(self, bloco: dict, teste: Path, evidencia: str,
@@ -4623,6 +4906,9 @@ async def inventory_visible_hierarchy(dut):
                                            "arquivo": teste_atual.relative_to(self.pasta).as_posix(),
                                            "casos_adicionados": casos_publicos,
                                            "motivo": "orcamento"})
+                                self._log_decisao("orquestracao_expansao_testbench", "orcamento",
+                                                  bloco=bloco["name"], origem="deterministico",
+                                                  camada="publica", casos_aprovados=casos_publicos)
                                 self.relatar(f"  cobertura {bloco['name']:<13} ORÇAMENTO: "
                                               f"{casos_publicos}/{self.max_casos_teste} incremento(s) "
                                               "aprovado(s); prosseguindo para o próximo portão")
@@ -4683,6 +4969,9 @@ async def inventory_visible_hierarchy(dut):
                                        "arquivo": teste_atual.relative_to(self.pasta).as_posix(),
                                        "casos_adicionados": casos_adicionados,
                                        "motivo": "orcamento"})
+                            self._log_decisao("orquestracao_expansao_testbench", "orcamento",
+                                              bloco=bloco["name"], origem="deterministico",
+                                              camada="publica", casos_aprovados=casos_adicionados)
                             self.relatar(f"  cobertura {bloco['name']:<13} ORÇAMENTO: "
                                           f"{casos_adicionados}/{self.max_casos_teste} incremento(s) "
                                           "aprovado(s); prosseguindo para o próximo portão")
@@ -4764,9 +5053,13 @@ async def inventory_visible_hierarchy(dut):
                 # evita desperdiçar o orçamento em triagens de uma simulação
                 # que nem foi elaborada.
                 compilacao = rel.get("compilacao")
+                teste_atual_rel = teste_atual.relative_to(self.pasta).as_posix()
                 if isinstance(compilacao, dict) and compilacao.get("ok") is False:
                     causa = "vhdl"
                     evidencias = str(rel.get("diagnostico") or rel.get("detail") or ex.saida)
+                    self._log_decisao("triagem_componente", "vhdl", bloco=bloco["name"],
+                                      origem="compilacao_ghdl", motivo="compilacao_vhdl_falhou",
+                                      testbench=teste_atual_rel)
                     self.relatar(f"  compilacao VHDL falhou: encaminhando {bloco['name']} para correcao ...")
                 else:
                     causa, evidencias = self._triagem_componente(ex, bloco, teste_atual)
@@ -4779,6 +5072,11 @@ async def inventory_visible_hierarchy(dut):
                     self.relatar(f"  confirmando falha de assertion de {bloco['name']} com diagnostico independente ...")
                     causa_confirmada, evidencias_confirmadas, ex_diagnostico, diagnostico_publico = \
                         self._resolver_ambiguidade_componente(bloco, teste_atual, arq, evidencias)
+                    self._log_decisao("confirmacao_diagnostico", causa_confirmada,
+                                      bloco=bloco["name"], origem="diagnostico_independente",
+                                      decisao_llm="vhdl", motivo="assertion_vhdl",
+                                      diagnostico_passou=(diagnostico_publico is not None),
+                                      testbench=teste_atual_rel)
                     if causa_confirmada == "testbench" and diagnostico_publico is not None and \
                             self._promover_diagnostico_publico(bloco, diagnostico_publico, teste_atual):
                         candidatos_bloqueados_vhdl.add(teste_atual)
@@ -4792,19 +5090,32 @@ async def inventory_visible_hierarchy(dut):
                             bloco, teste_atual,
                             [f"### triagem original\n{evidencias}",
                              f"### diagnostico independente\n{evidencias_confirmadas}"])
+                        veredito_conv = causa_confirmada
+                        sobrescrita_conv = None
                         if causa_confirmada == "mixed":
                             # Um parecer conflitante não é evidência de que o
                             # contrato normativo esteja errado. Preserve-o e
                             # recupere a implementação, cuja falha foi
                             # observada pelo simulador.
                             causa_confirmada = "vhdl"
+                            sobrescrita_conv = "mixed_para_vhdl"
+                        self._log_decisao("revisao_convergencia_componente", causa_confirmada,
+                                          bloco=bloco["name"],
+                                          origem="override_deterministico" if sobrescrita_conv else "llm",
+                                          decisao_llm=veredito_conv, sobrescrita=sobrescrita_conv,
+                                          motivo="diagnostico_inconclusivo", testbench=teste_atual_rel)
                     causa, evidencias = causa_confirmada, evidencias_confirmadas
                     if causa == "vhdl" and ex_diagnostico is not None:
                         ex = ex_diagnostico
                 if teste_atual.parent == self.sessao / "testes_internos" and causa == "spec":
+                    self._log_decisao("guarda_componente", "vhdl", bloco=bloco["name"],
+                                      origem="override_deterministico", decisao_llm="spec",
+                                      sobrescrita="interno_nao_revisa_spec", testbench=teste_atual_rel)
                     causa = "vhdl"
                     evidencias += "\n- internal integration evidence cannot revise the normative spec"
                 if causa == "spec":
+                    self._log_decisao("acao_falha_componente", "revisar_spec", bloco=bloco["name"],
+                                      origem="fluxo", testbench=teste_atual_rel)
                     self._mostrar_fluxo(3, f"{bloco['name']}: teste falhou ──▶ "
                                         "revisar spec ──▶ regenerar ──▶ reexecutar")
                     if usados >= self.iteracoes:
@@ -4825,6 +5136,11 @@ async def inventory_visible_hierarchy(dut):
                 if causa == "ambigua":
                     causa, evidencias, ex_diagnostico, diagnostico_publico = self._resolver_ambiguidade_componente(
                         bloco, teste_atual, arq, evidencias)
+                    self._log_decisao("confirmacao_diagnostico", causa, bloco=bloco["name"],
+                                      origem="diagnostico_independente", decisao_llm="ambigua",
+                                      motivo="triagem_ambigua",
+                                      diagnostico_passou=(diagnostico_publico is not None),
+                                      testbench=teste_atual_rel)
                     if causa == "testbench" and diagnostico_publico is not None and \
                             self._promover_diagnostico_publico(bloco, diagnostico_publico, teste_atual):
                         candidatos_bloqueados_vhdl.add(teste_atual)
@@ -4833,11 +5149,16 @@ async def inventory_visible_hierarchy(dut):
                         correcoes_cocotb_do_candidato = 0
                         continue
                     if teste_atual.parent == self.sessao / "testes_internos" and causa == "spec":
+                        self._log_decisao("guarda_componente", "vhdl", bloco=bloco["name"],
+                                          origem="override_deterministico", decisao_llm="spec",
+                                          sobrescrita="interno_nao_revisa_spec", testbench=teste_atual_rel)
                         causa = "vhdl"
                         evidencias += "\n- internal integration evidence cannot revise the normative spec"
                     if causa == "vhdl":
                         ex = ex_diagnostico or ex
                     elif causa == "spec":
+                        self._log_decisao("acao_falha_componente", "revisar_spec", bloco=bloco["name"],
+                                          origem="fluxo", testbench=teste_atual_rel)
                         if usados >= self.iteracoes:
                             raise ErroGeracao(f"orcamento esgotado na revisao de {bloco['file']}")
                         usados += 1
@@ -4857,12 +5178,24 @@ async def inventory_visible_hierarchy(dut):
                             bloco, teste_atual,
                             [f"### triagem original\n{evidencias}",
                              "### diagnostico independente\nnenhuma classificacao conclusiva"])
+                        veredito_conv = causa
+                        sobrescrita_conv = None
                         if causa == "mixed":
                             causa = "vhdl"
+                            sobrescrita_conv = "mixed_para_vhdl"
                         if teste_atual.parent == self.sessao / "testes_internos" and causa == "spec":
                             causa = "vhdl"
+                            sobrescrita_conv = "interno_nao_revisa_spec"
                             evidencias += "\n- internal integration evidence cannot revise the normative spec"
+                        self._log_decisao("revisao_convergencia_componente", causa,
+                                          bloco=bloco["name"],
+                                          origem="override_deterministico" if sobrescrita_conv else "llm",
+                                          decisao_llm=veredito_conv, sobrescrita=sobrescrita_conv,
+                                          motivo="diagnostico_inconclusivo", testbench=teste_atual_rel)
                         if causa == "spec":
+                            self._log_decisao("acao_falha_componente", "revisar_spec",
+                                              bloco=bloco["name"], origem="fluxo",
+                                              testbench=teste_atual_rel)
                             if usados >= self.iteracoes:
                                 raise ErroGeracao(f"orcamento esgotado na revisao de {bloco['file']}")
                             usados += 1
@@ -4886,7 +5219,11 @@ async def inventory_visible_hierarchy(dut):
                                    "candidate as a testbench issue; VHDL correction is blocked.")
                     self._log({"evento": "vhdl_bloqueado_por_revisao_testbench",
                                "bloco": bloco["name"],
-                               "testbench": teste_atual.relative_to(self.pasta).as_posix()})
+                               "testbench": teste_atual_rel})
+                    self._log_decisao("guarda_componente", "testbench", bloco=bloco["name"],
+                                      origem="override_deterministico", decisao_llm="vhdl",
+                                      sobrescrita="vhdl_bloqueado_por_revisao_testbench",
+                                      testbench=teste_atual_rel)
                 tabela_falhas = tabela_falhas_cocotb(
                     str((ex.relatorio or {}).get("diagnostico") or ex.saida),
                     teste_atual.read_text(encoding="utf-8", errors="replace"))
@@ -4897,16 +5234,28 @@ async def inventory_visible_hierarchy(dut):
                         bloco, teste_atual, historico_falhas)
                     falhas_corretivas = 0
                     historico_falhas.clear()
+                    veredito_conv = causa
+                    sobrescrita_conv = None
                     if (teste_atual.parent == self.sessao / "testes_internos" and
                             causa in ("spec", "mixed")):
                         causa = "vhdl"
+                        sobrescrita_conv = "interno_nao_revisa_spec"
                         evidencias += "\n- internal integration evidence cannot revise the normative spec"
                     if causa == "mixed":
                         # Não deixe um revisor indeciso alterar o contrato.
                         # Há uma falha concreta de execução a recuperar, por
                         # isso o próximo passo é VHDL sob a spec congelada.
                         causa = "vhdl"
+                        sobrescrita_conv = "mixed_para_vhdl"
+                    self._log_decisao("revisao_convergencia_componente", causa,
+                                      bloco=bloco["name"],
+                                      origem="override_deterministico" if sobrescrita_conv else "llm",
+                                      decisao_llm=veredito_conv, sobrescrita=sobrescrita_conv,
+                                      motivo="falhas_consecutivas", testbench=teste_atual_rel)
                     if causa == "spec":
+                        self._log_decisao("acao_falha_componente", "revisar_spec",
+                                          bloco=bloco["name"], origem="fluxo",
+                                          testbench=teste_atual_rel)
                         self._mostrar_fluxo(3, f"{bloco['name']}: falhas repetidas ──▶ "
                                             "revisor de convergencia ──▶ revisar spec ──▶ reexecutar")
                         if usados >= self.iteracoes:
@@ -4938,8 +5287,11 @@ async def inventory_visible_hierarchy(dut):
                             "an independent review classified it as testbench, so it cannot authorize "
                             f"VHDL. Choose a different focal case. Evidence:\n{evidencias[:3000]}")
                         self._log({"evento": "candidato_rejeitado_testbench", "bloco": bloco["name"],
-                                   "testbench": teste_atual.relative_to(self.pasta).as_posix(),
+                                   "testbench": teste_atual_rel,
                                    "motivo": rejeicao_plano_publico})
+                        self._log_decisao("guarda_componente", "descartar_candidato",
+                                          bloco=bloco["name"], origem="deterministico",
+                                          motivo="tres_correcoes_cocotb", testbench=teste_atual_rel)
                         self.relatar("  candidato publico descartado após tres correcoes Cocotb; "
                                       "VHDL permanece inalterado")
                         correcoes_cocotb_do_candidato = 0
@@ -4964,6 +5316,10 @@ async def inventory_visible_hierarchy(dut):
                             self._log({"evento": "candidato_teste_revertido", "bloco": bloco["name"],
                                        "camada": "publica", "motivo": rejeicao_plano_publico,
                                        "tentativa": replanejamentos_publicos})
+                            self._log_decisao("guarda_componente", "reverter_candidato",
+                                              bloco=bloco["name"], origem="deterministico",
+                                              motivo="falhou_apos_correcao_cocotb",
+                                              testbench=teste_atual_rel)
                             self.relatar("  candidato publico ainda falha apos correcao; "
                                           "revertendo e replanejando ...")
                             if replanejamentos_publicos < 3:
@@ -4987,9 +5343,16 @@ async def inventory_visible_hierarchy(dut):
                         # a que voltar. A segunda falha é evidência residual do
                         # DUT e deve ir para reparo VHDL, não para outro loop
                         # de edição do mesmo Python.
+                        self._log_decisao("guarda_componente", "vhdl", bloco=bloco["name"],
+                                          origem="override_deterministico", decisao_llm="testbench",
+                                          sobrescrita="smoke_segunda_falha_para_vhdl",
+                                          testbench=teste_atual_rel)
                         causa = "vhdl"
                     if causa == "testbench":
                         correcoes_cocotb_do_candidato += 1
+                        self._log_decisao("acao_falha_componente", "corrigir_testbench",
+                                          bloco=bloco["name"], origem="fluxo",
+                                          testbench=teste_atual_rel)
                         self._mostrar_fluxo(3, f"{bloco['name']}: teste falhou ──▶ "
                                             "triagem ──▶ corrigir Cocotb ──▶ reexecutar")
                         self.relatar(f"  triagem: corrigindo o testbench de {bloco['name']} (nao o VHDL) ...")
@@ -5006,6 +5369,10 @@ async def inventory_visible_hierarchy(dut):
                                 self._log({"evento": "candidato_teste_revertido", "bloco": bloco["name"],
                                            "camada": "publica", "motivo": rejeicao_plano_publico,
                                            "tentativa": replanejamentos_publicos})
+                                self._log_decisao("guarda_componente", "reverter_candidato",
+                                                  bloco=bloco["name"], origem="deterministico",
+                                                  motivo="correcao_cocotb_invalida",
+                                                  testbench=teste_atual_rel)
                                 self.relatar("  candidato publico revertido; replanejando a partir da suite aprovada ...")
                                 if replanejamentos_publicos < 3:
                                     continue
@@ -5015,6 +5382,9 @@ async def inventory_visible_hierarchy(dut):
                     raise ErroGeracao(f"orcamento esgotado no testbench de {bloco['file']}")
                 usados += 1
                 alvo, evidencia = self._evidencia_componente(ex, bloco, arquivos)
+                self._log_decisao("acao_falha_componente", "corrigir_vhdl",
+                                  bloco=bloco["name"], origem="fluxo", alvo=alvo,
+                                  testbench=teste_atual_rel)
                 evidencia += self._orientacao_interna_para_correcao(bloco, evidencia)
                 if teste_atual == teste and evidencia_para_regressao is None:
                     # E a evidencia que originou a regressao; nao sera alterada
@@ -5051,6 +5421,7 @@ async def inventory_visible_hierarchy(dut):
         """Congela contratos globais antes de escrever e testar qualquer VHDL."""
         usados = 0
         self._mostrar_fluxo(2)
+        self._log_etapa("contratos", "inicio", quantidade=len(arq["blocks"]))
         self.relatar(f"{self._fase(2)} definindo contratos semanticos de todos os blocos ...")
 
         # Interfaces e responsabilidades vêm da arquitetura validada; logo,
@@ -5077,15 +5448,20 @@ async def inventory_visible_hierarchy(dut):
                        "dependencias": revisadas})
         self._log({"evento": "contratos_semanticos_congelados",
                    "blocos": [bloco["name"] for bloco in arq["blocks"]]})
+        self._log_etapa("contratos", "fim", quantidade=len(arq["blocks"]))
         self.relatar("  contratos semanticos consistentes; iniciando implementacao VHDL ...")
 
         for k, bloco in enumerate(arq["blocks"], start=1):
             deps = ", ".join(bloco.get("depends_on", [])) or "nenhuma"
             self.relatar(f"  portao {k}/{len(arq['blocks'])}: {bloco['name']} "
                           f"(dependencias: {deps})")
+            self._log_etapa("componente", "inicio", bloco=bloco["name"],
+                            indice=k, total=len(arq["blocks"]))
             self._escrever_bloco(bloco, arq, k, len(arq["blocks"]))
             usados = self._testar_componentes(arq, usados, [bloco])
             self._congelar_bloco(bloco)
+            self._log_etapa("componente", "fim", bloco=bloco["name"],
+                            indice=k, total=len(arq["blocks"]))
         return usados
 
     def _validar(self, rotulo: str, etapa: str, casos: list[str] | None) -> Execucao:
@@ -5117,6 +5493,748 @@ async def inventory_visible_hierarchy(dut):
                 f"{relatorio.get('fix', '')}".strip())
         self.relatar(f"  spec-riscv-test {rotulo:<16} {p.texto():<16} ({ex.segundos} s)")
         return ex
+
+    def _validar_act(self, rotulo: str = "act4",
+                     casos: list[str] | None = None) -> Execucao:
+        """Executa a camada ACT4 (`riscv-arch-test`) sem IA (completa ou focada)."""
+        assert self.act_elfs is not None
+        ext_txt = ",".join(self.act_extensoes) if self.act_extensoes else "todas"
+        escopo = (f"{len(casos)} caso(s) focado(s)" if casos
+                  else f"extensoes: {ext_txt}")
+        self._log_etapa("act4", "inicio", rotulo=rotulo,
+                        extensoes=self.act_extensoes or [],
+                        casos=casos or [])
+        self.relatar(f"  spec-riscv-act {rotulo}: riscv-arch-test ({escopo}) ...")
+        ex = self.executor.rodar_act(
+            self.pasta, act_elfs=self.act_elfs,
+            json_saida=self.sessao / "spec-riscv-act" / rotulo / "report.json",
+            workdir=self.sessao / "sim" / rotulo,
+            build_root=self.sessao / "build",
+            extensoes=None if casos else self.act_extensoes,
+            casos=casos,
+            referencias=self.act_referencias)
+        p = placar_de(ex)
+        self._log({"evento": "spec-riscv-act", "rotulo": rotulo,
+                   "extensoes": self.act_extensoes or [],
+                   "casos": casos,
+                   "comando": ex.comando, "codigo": ex.codigo,
+                   "segundos": ex.segundos, "placar": p.texto(),
+                   "veredito": p.veredito,
+                   "relatorio": ex.json_path.relative_to(self.pasta).as_posix()})
+        if ex.relatorio is None:
+            self._log_etapa("act4", "fim", rotulo=rotulo, veredito="erro_ambiente", placar=p.texto())
+            raise ErroGeracao(
+                f"spec-riscv-act nao gerou report.json (codigo {ex.codigo}); problema de "
+                f"ambiente, nao da CPU:\n{ex.saida[-1500:]}")
+        relatorio = ex.relatorio
+        if relatorio.get("kind") in {"environment", "selection", "elf", "elf_contract"}:
+            self._log_etapa("act4", "fim", rotulo=rotulo, veredito="erro_ambiente", placar=p.texto())
+            raise ErroGeracao(
+                f"spec-riscv-act falhou antes de julgar a CPU: "
+                f"{relatorio.get('message', 'erro de ambiente')}. "
+                f"{relatorio.get('fix', '')}".strip())
+        self.relatar(f"  spec-riscv-act {rotulo:<16} {p.texto():<16} ({ex.segundos} s)")
+        self._log_etapa("act4", "fim", rotulo=rotulo, veredito=p.veredito, placar=p.texto())
+        return ex
+
+    @staticmethod
+    def _extensao_do_teste_act(nome_teste: str) -> str:
+        partes = nome_teste.split("__")
+        if len(partes) >= 2:
+            return partes[1]
+        return nome_teste.split("-")[0]
+
+    @classmethod
+    def _selecionar_foco_act(cls, falhas: list[dict], limite: int = 3) -> list[str]:
+        """Seleciona até `limite` testes ACT4 representativos para feedback rápido."""
+        escolhidos: list[str] = []
+        vistos_teste: set[str] = set()
+        vistas_ext: set[str] = set()
+        # 1º passo: um representante de cada extensão que falhou
+        for item in falhas:
+            nome = str(item.get("test") or "").strip()
+            if not nome or nome in vistos_teste:
+                continue
+            ext = cls._extensao_do_teste_act(nome)
+            if ext not in vistas_ext:
+                vistas_ext.add(ext)
+                vistos_teste.add(nome)
+                escolhidos.append(nome)
+                if len(escolhidos) >= limite:
+                    return escolhidos
+        # 2º passo: se sobrou vaga, pega famílias de instrução distintas (ex.: fmadd vs fmsub)
+        vistas_fam: set[str] = {re.sub(r"-\d+$", "", n) for n in escolhidos}
+        for item in falhas:
+            nome = str(item.get("test") or "").strip()
+            if not nome or nome in vistos_teste:
+                continue
+            fam = re.sub(r"-\d+$", "", nome)
+            if fam not in vistas_fam:
+                vistas_fam.add(fam)
+                vistos_teste.add(nome)
+                escolhidos.append(nome)
+                if len(escolhidos) >= limite:
+                    return escolhidos
+        # 3º passo: completa com o que restar
+        for item in falhas:
+            nome = str(item.get("test") or "").strip()
+            if nome and nome not in vistos_teste:
+                vistos_teste.add(nome)
+                escolhidos.append(nome)
+                if len(escolhidos) >= limite:
+                    return escolhidos
+        return escolhidos
+
+    def _evidencia_act(self, ex: Execucao, arquivos: list[str],
+                       falhas_totais: list[dict] | None = None) -> tuple[str | None, str]:
+        """Monta evidência diagnóstica rica a partir de falhas ACT4."""
+        rel = ex.relatorio or {}
+        if rel.get("kind") == "vhdl_compile":
+            erros = rel.get("errors") or self._erros_dos_logs(ex)
+            por_nome = {PurePosixPath(a).name: a for a in arquivos}
+            linhas = [f"{_nome_base(str(e.get('file', '?')))}:{e.get('line', '?')}:"
+                      f"{e.get('column', '?')}: {e.get('message', '')}" for e in erros[:12]]
+            alvo = next((por_nome.get(_nome_base(str(e.get("file", "")))) for e in erros
+                          if _nome_base(str(e.get("file", ""))) in por_nome), None)
+            return self._com_contrato(alvo, "GHDL compilation failed during ACT4:\n" + "\n".join(linhas), arquivos)
+
+        falhas = [r for r in rel.get("results", []) if r.get("status") != "passed"]
+        if not falhas:
+            falhas = [rel]
+        linhas_ev: list[str] = ["Official RISC-V Architectural Compliance Test (ACT4) failures:"]
+        if falhas_totais:
+            por_ext: dict[str, list[str]] = {}
+            for item in falhas_totais:
+                t = str(item.get("test") or "?")
+                ext = self._extensao_do_teste_act(t)
+                por_ext.setdefault(ext, []).append(t.split("__")[-1])
+            resumo_ext = ", ".join(
+                f"{ext}: {len(ts)} failed (e.g. {', '.join(ts[:3])})"
+                for ext, ts in sorted(por_ext.items())
+            )
+            linhas_ev.append(f"Total ACT4 failures remaining ({len(falhas_totais)}): {resumo_ext}")
+            linhas_ev.append("")
+
+        for item in falhas[:4]:
+            nome = item.get("test", "?")
+            msg = item.get("message", "")
+            linhas_ev.append(f"- Test `{nome}`: {msg} (cycle={item.get('cycle', '?')}, halt_pc={item.get('pc', '?')})")
+            af = item.get("act_failure")
+            if isinstance(af, dict):
+                linhas_ev.append(
+                    f"  ACT4 self-check failure: kind={af.get('kind')}, pc={af.get('pc')}, "
+                    f"instr={af.get('instruction')}, observed={af.get('observed')}, expected={af.get('expected')}"
+                    + (f", reg={af.get('reg')}" if "reg" in af else "")
+                )
+                if af.get("case"):
+                    linhas_ev.append(f"  Case: {af['case']}")
+                if af.get("disasm"):
+                    linhas_ev.append("  Disassembly around failing instruction:\n" +
+                                     "\n".join("    " + ln for ln in str(af["disasm"]).splitlines()[:12]))
+            else:
+                log_path = item.get("log")
+                if log_path and Path(str(log_path)).is_file():
+                    erros_sim = [
+                        ln.strip()
+                        for ln in Path(str(log_path)).read_text(encoding="utf-8", errors="replace").splitlines()
+                        if any(k in ln.lower() for k in ("ghdl:error", "bound check", "assertion", "simfailure", "error:"))
+                    ]
+                    if erros_sim:
+                        linhas_ev.append("  Simulator runtime errors (sim.log):")
+                        for ln in erros_sim[:6]:
+                            linhas_ev.append(f"    {ln}")
+                tr = item.get("trace") or []
+                if tr:
+                    linhas_ev.append("  Last trace events before failure/timeout:")
+                    for ev in tr[-8:]:
+                        linhas_ev.append(
+                            f"    cyc={ev.get('cycle')} pc={ev.get('pc')} instr={ev.get('instruction')} "
+                            f"({ev.get('decoded')}) data_addr={ev.get('data_addr')} wr={ev.get('data_write')}"
+                        )
+        return self._com_contrato(None, "\n".join(linhas_ev), arquivos)
+
+    def _corrigir_act(self, arq: dict, ex_inicial: Execucao, falhas_iniciais: list[dict], *,
+                      placar_blind: str) -> tuple[Execucao, int, bool]:
+        """Laço fechado opt-in (--act-no-loop) guiado pelas falhas do ACT4.
+
+        Fluxo rápido e seguro:
+        1. Re-executa um subconjunto focado (1 teste por extensão com falha, até 3)
+           para obter diagnóstico exato (`act_failure`) em segundos.
+        2. Localiza o bloco VHDL alvo e reescreve o arquivo.
+        3. Portões pós-edição com rollback automático:
+           (a) provas Cocotb do bloco modificado + integração da CPU;
+           (b) testes ACT4 focados não podem piorar;
+           (c) quando os focados melhoram ou passam, `spec-riscv-test` (I+M)
+               não pode regredir.
+        4. Quando todos os focados passam, testa as falhas ACT4 restantes e,
+           ao zerá-las, certifica a suíte ACT4 completa.
+        """
+        arquivos = [b["file"] for b in arq["blocks"]]
+        falhas_atuais = list(falhas_iniciais)
+        foco = self._selecionar_foco_act(falhas_atuais)
+        ex_foco = self._validar_act("act4-foco-inicial", casos=foco)
+        nota: str | None = None
+        repeticoes = 0
+        ultima_assinatura = ""
+        alterou_algo = False
+        iteracoes_feitas = 0
+
+        for iteracao in range(1, self.iteracoes + 1):
+            iteracoes_feitas = iteracao
+            if placar_de(ex_foco).veredito == "aprovado":
+                # Focados passaram: confere restantes e depois suíte completa
+                foco_set = set(foco)
+                restantes = [str(f["test"]) for f in falhas_atuais
+                             if str(f.get("test") or "") not in foco_set]
+                if restantes:
+                    ex_rest = self._validar_act(f"act4-it{iteracao:02d}-restantes", casos=restantes)
+                    falhas_rest = [r for r in (ex_rest.relatorio or {}).get("results", [])
+                                   if r.get("status") != "passed"]
+                    if falhas_rest:
+                        falhas_atuais = falhas_rest
+                        foco = self._selecionar_foco_act(falhas_atuais)
+                        ex_foco = self._validar_act(f"act4-it{iteracao:02d}-foco", casos=foco)
+                        nota, repeticoes = None, 0
+                    else:
+                        ex_full = self._validar_act(f"act4-it{iteracao:02d}-completa", casos=None)
+                        if placar_de(ex_full).veredito == "aprovado":
+                            return ex_full, iteracao - 1, True
+                        falhas_atuais = [r for r in (ex_full.relatorio or {}).get("results", [])
+                                         if r.get("status") != "passed"]
+                        foco = self._selecionar_foco_act(falhas_atuais)
+                        ex_foco = self._validar_act(f"act4-it{iteracao:02d}-foco", casos=foco)
+                        nota, repeticoes = None, 0
+                else:
+                    ex_full = self._validar_act(f"act4-it{iteracao:02d}-completa", casos=None)
+                    if placar_de(ex_full).veredito == "aprovado":
+                        return ex_full, iteracao - 1, True
+                    falhas_atuais = [r for r in (ex_full.relatorio or {}).get("results", [])
+                                     if r.get("status") != "passed"]
+                    foco = self._selecionar_foco_act(falhas_atuais)
+                    ex_foco = self._validar_act(f"act4-it{iteracao:02d}-foco", casos=foco)
+                    nota, repeticoes = None, 0
+
+            self._definir_escopos_log(
+                ("act4_loop", f"ACT4 loop (blind: {placar_blind})"),
+                (f"act4_it:{iteracao}", f"Rodada ACT4 {iteracao}/{self.iteracoes}"))
+            alvo, evidencia = self._evidencia_act(ex_foco, arquivos, falhas_atuais)
+            evidencia += self._evidencia_interfaces()
+            if nota:
+                evidencia += "\n\nPREVIOUS CORRECTION FEEDBACK (must be considered):\n" + nota
+
+            chave_ev = hashlib.sha256(evidencia.encode("utf-8")).hexdigest()[:16]
+            if chave_ev == ultima_assinatura:
+                repeticoes += 1
+            else:
+                ultima_assinatura = chave_ev
+                repeticoes = 0
+            temperatura = TEMPERATURAS_NA_REPETICAO[
+                min(repeticoes, len(TEMPERATURAS_NA_REPETICAO) - 1)]
+
+            if alvo is None:
+                alvo, localizacao = self._escolher(evidencia, arq)
+                evidencia += "\n\n" + localizacao
+            self.relatar(f"  ACT4 rodada {iteracao}/{self.iteracoes}: alvo {alvo} "
+                         f"(foco: {', '.join(t.split('__')[-1] for t in foco)})")
+            self._log_decisao("act4_loop_alvo", "selecionado", origem="act4_loop",
+                              iteracao=iteracao, alvo=alvo, foco=foco)
+
+            antes = self._ler(alvo)
+            self.relatar(f"  reescrevendo {alvo} (feedback ACT4) ...")
+            novo = self._reescrever(alvo, evidencia, arq, nota, temperatura)
+            if novo is None:
+                repeticoes += 1
+                nota = (f"Your last answer for {alvo} was unusable or identical to the "
+                        f"current file. Make a real change addressing the ACT4 failure.")
+                self._log_decisao("act4_pos_correcao", "correcao_vazia",
+                                  origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                continue
+
+            self._escrever(alvo, novo)
+
+            # Portão (a): provas existentes do bloco modificado + integração CPU
+            bloco_alvo = next((b for b in arq["blocks"] if b["file"] == alvo), None)
+            if self.testes_componentes and bloco_alvo:
+                if bloco_alvo["name"] != ct.TOP:
+                    passou_bloco, falhas_bloco = self._rodar_provas_do_bloco(
+                        bloco_alvo, arq, f"act4-it{iteracao:02d}-bloco")
+                    if not passou_bloco:
+                        self._escrever(alvo, antes)
+                        nota = (f"Your change to {alvo} was reverted because its existing Cocotb "
+                                f"component suite failed:\n{falhas_bloco}")
+                        self.relatar(f"  ACT4: provas de {bloco_alvo['name']} falharam; alteracao desfeita")
+                        self._log_decisao("act4_pos_correcao", "rollback_suite_bloco",
+                                          origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                        continue
+                cpu_bloco = next((b for b in arq["blocks"] if b["name"] == ct.TOP), None)
+                if cpu_bloco:
+                    passou_cpu, falhas_cpu = self._rodar_provas_do_bloco(
+                        cpu_bloco, arq, f"act4-it{iteracao:02d}-cpu")
+                    if not passou_cpu:
+                        self._escrever(alvo, antes)
+                        nota = (f"Your change to {alvo} was reverted because existing CPU Cocotb "
+                                f"integration tests failed:\n{falhas_cpu}")
+                        self.relatar("  ACT4: provas de integracao da CPU falharam; alteracao desfeita")
+                        self._log_decisao("act4_pos_correcao", "rollback_integracao_cpu",
+                                          origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                        continue
+
+            # Portão (b): re-execução dos testes ACT4 focados
+            depois_foco = self._validar_act(f"act4-it{iteracao:02d}-foco", casos=foco)
+            if placar_de(depois_foco).chave() < placar_de(ex_foco).chave():
+                self._escrever(alvo, antes)
+                nota = (f"Your change to {alvo} regressed the focused ACT4 tests "
+                        f"({placar_de(depois_foco).texto()} vs {placar_de(ex_foco).texto()}) "
+                        f"and was reverted. Try a different fix.")
+                self.relatar(f"  ACT4 foco piorou ({placar_de(depois_foco).texto()}); alteracao desfeita")
+                self._log_decisao("act4_pos_correcao", "rollback_foco_piorou",
+                                  origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                continue
+
+            melhorou = placar_de(depois_foco).chave() > placar_de(ex_foco).chave()
+            passou_foco = placar_de(depois_foco).veredito == "aprovado"
+
+            # Portão (c): garante zero regressão no spec-riscv-test oficial (I+M)
+            if melhorou or passou_foco:
+                ex_oficial = self._validar(f"act4-it{iteracao:02d}-oficial", self.isa, None)
+                if placar_de(ex_oficial).veredito != "aprovado":
+                    self._escrever(alvo, antes)
+                    nota = (f"Your change to {alvo} regressed the official spec-riscv-test suite "
+                            f"({placar_de(ex_oficial).texto()}) and was reverted. Preserve I+M "
+                            f"compatibility while fixing the ACT4 failure.")
+                    self.relatar(f"  ACT4: spec-riscv-test regrediu ({placar_de(ex_oficial).texto()}); alteracao desfeita")
+                    self._log_decisao("act4_pos_correcao", "rollback_spec_riscv_test",
+                                      origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                    continue
+
+            alterou_algo = True
+            ex_foco = depois_foco
+            if bloco_alvo:
+                self._congelar_bloco(bloco_alvo)
+            if passou_foco:
+                self._log_decisao("act4_pos_correcao", "foco_aprovado",
+                                  origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                foco_set = set(foco)
+                restantes = [str(f["test"]) for f in falhas_atuais
+                             if str(f.get("test") or "") not in foco_set]
+                if restantes:
+                    ex_rest = self._validar_act(f"act4-it{iteracao:02d}-restantes", casos=restantes)
+                    falhas_rest = [r for r in (ex_rest.relatorio or {}).get("results", [])
+                                   if r.get("status") != "passed"]
+                    if falhas_rest:
+                        falhas_atuais = falhas_rest
+                        foco = self._selecionar_foco_act(falhas_atuais)
+                        ex_foco = self._validar_act(f"act4-it{iteracao:02d}-prox-foco", casos=foco)
+                        nota, repeticoes = None, 0
+                        continue
+                # Todas as falhas anteriores foram zeradas -> certifica suíte ACT4 completa!
+                ex_full = self._validar_act(f"act4-it{iteracao:02d}-completa", casos=None)
+                if placar_de(ex_full).veredito == "aprovado":
+                    return ex_full, iteracao, True
+                falhas_atuais = [r for r in (ex_full.relatorio or {}).get("results", [])
+                                 if r.get("status") != "passed"]
+                foco = self._selecionar_foco_act(falhas_atuais)
+                ex_foco = self._validar_act(f"act4-it{iteracao:02d}-prox-foco", casos=foco)
+                nota, repeticoes = None, 0
+            elif melhorou:
+                self._log_decisao("act4_pos_correcao", "melhorou",
+                                  origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                nota, repeticoes = None, 0
+            else:
+                self._log_decisao("act4_pos_correcao", "manteve",
+                                  origem="act4_loop", alvo=alvo, iteracao=iteracao)
+                repeticoes += 1
+                nota = (f"Your change to {alvo} compiled and passed unit tests, but the focused "
+                        f"ACT4 tests still fail ({placar_de(depois_foco).texto()}). Inspect the "
+                        f"exact observed vs expected values and disassembly, and try a different fix.")
+
+        if alterou_algo:
+            ex_final = self._validar_act("act4-final", casos=None)
+            return ex_final, iteracoes_feitas, (placar_de(ex_final).veredito == "aprovado")
+        return ex_inicial, iteracoes_feitas, False
+
+    def _aplicar_camada_act(self, p: Placar, atingido: bool,
+                            arq: dict | None = None, *,
+                            blind_report_existente: Path | None = None
+                            ) -> tuple[str, bool, dict[str, Any] | None]:
+        """Roda o ACT4 após aprovação no spec-riscv-test (blind ou closed-loop opt-in)."""
+        veredito = p.veredito or "desconhecido"
+        if not (self.act_elfs is not None and atingido):
+            return veredito, atingido, None
+
+        if blind_report_existente is not None and blind_report_existente.is_file():
+            rel_blind = json.loads(blind_report_existente.read_text(encoding="utf-8"))
+            ex_act = Execucao(
+                comando=["spec-riscv-act", "(blind_reutilizado)"],
+                codigo=0 if rel_blind.get("status") == "passed" else 1,
+                relatorio=rel_blind,
+                saida="",
+                segundos=0.0,
+                json_path=blind_report_existente,
+            )
+            pa_blind = placar_de(ex_act)
+            self.relatar(f"  spec-riscv-act blind reutilizado: {pa_blind.texto()}")
+        else:
+            ex_act = self._validar_act("act4")
+            pa_blind = placar_de(ex_act)
+
+        act_ok = pa_blind.veredito == "aprovado"
+        placar_blind = pa_blind.texto()
+        iteracoes_act = 0
+        segundos_total = ex_act.segundos
+
+        if not act_ok and self.act_no_loop and arq is not None:
+            falhas_iniciais = [r for r in (ex_act.relatorio or {}).get("results", [])
+                               if r.get("status") != "passed"]
+            if falhas_iniciais:
+                self.relatar(f"  --act-no-loop ativo: iniciando correcao guiada pelo ACT4 "
+                             f"(linha de base blind: {placar_blind}, {len(falhas_iniciais)} falha(s)) ...")
+                self._log({"evento": "act4_loop_inicio", "placar_blind": placar_blind,
+                           "falhas_iniciais": len(falhas_iniciais)})
+                t0_act = time.monotonic()
+                ex_final, iteracoes_act, act_ok = self._corrigir_act(
+                    arq, ex_act, falhas_iniciais, placar_blind=placar_blind)
+                segundos_total = round(ex_act.segundos + (time.monotonic() - t0_act), 1)
+                ex_act = ex_final
+                self._log({"evento": "act4_loop_fim", "placar_blind": placar_blind,
+                           "placar_final": placar_de(ex_act).texto(),
+                           "iteracoes_act": iteracoes_act, "aprovado": act_ok})
+
+        pa = placar_de(ex_act)
+        act_ok = pa.veredito == "aprovado"
+        self._log_decisao("portao_act4", "aprovado" if act_ok else "reprovado",
+                          origem="act4_loop" if self.act_no_loop else "act4",
+                          placar=pa.texto(), placar_blind=placar_blind,
+                          iteracoes_act=iteracoes_act)
+        act_resumo = {
+            "modo": "closed_loop" if self.act_no_loop else "blind",
+            "veredito": pa.veredito or "desconhecido",
+            "aprovado": act_ok,
+            "placar": pa.texto(),
+            "placar_blind": placar_blind,
+            "iteracoes_act": iteracoes_act,
+            "segundos": segundos_total,
+            "extensoes": self.act_extensoes or [],
+            "relatorio": ex_act.json_path.relative_to(self.pasta).as_posix(),
+        }
+        return ("aprovado" if act_ok else "reprovado_act"), act_ok, act_resumo
+
+    def _validar_quartus(self, rotulo: str = "quartus") -> dict[str, Any]:
+        """Executa compilação nativa Quartus Prime Lite (Síntese + Fitter + Timing + Power)."""
+        saida_dir = self.sessao / "quartus" / rotulo
+        self._log_etapa("quartus", "inicio", rotulo=rotulo, dispositivo=self.quartus_dispositivo)
+        self.relatar(f"  quartus {rotulo}: sintese + Fitter + Timing/Power ({self.quartus_dispositivo}) ...")
+        rel = self.executor.rodar_quartus(
+            self.pasta, saida_dir=saida_dir, dispositivo=self.quartus_dispositivo)
+        ok = bool(rel.get("compiles") or rel.get("status") == "passed")
+        rel_path = Path(str(rel.get("report") or (saida_dir / "report.json")))
+        try:
+            rel_txt = rel_path.resolve().relative_to(self.pasta).as_posix()
+        except ValueError:
+            rel_txt = str(rel_path)
+        self._log({"evento": "quartus", "rotulo": rotulo, "ok": ok,
+                   "dispositivo": self.quartus_dispositivo,
+                   "segundos": rel.get("elapsed_s"),
+                   "fmax_mhz": rel.get("fmax_mhz"),
+                   "alms": rel.get("alms"),
+                   "registers": rel.get("registers"),
+                   "dsp_blocks": rel.get("dsp_blocks"),
+                   "total_mw": rel.get("total_mw"),
+                   "erros": (rel.get("errors") or [])[:5],
+                   "relatorio": rel_txt})
+        if ok:
+            self.relatar(
+                f"  quartus {rotulo:<16} PASSOU  Fmax={rel.get('fmax_mhz')} MHz | "
+                f"ALMs={rel.get('alms')} ({rel.get('alms_percent')}%) | "
+                f"Regs={rel.get('registers')} | DSPs={rel.get('dsp_blocks')} "
+                f"({rel.get('elapsed_s')} s)")
+        else:
+            erros = rel.get("errors") or []
+            if any(str(e.get("id") or "") in {"119013", "292025"} for e in erros):
+                self._log_etapa("quartus", "fim", rotulo=rotulo, veredito="erro_ambiente")
+                raise ErroGeracao(
+                    "Quartus falhou por licenca/ambiente (nao por defeito da CPU): "
+                    + str(erros[0].get("mensagem", ""))
+                )
+            resumo_err = (f"{erros[0].get('etapa')}:{erros[0].get('id')} {erros[0].get('mensagem', '')[:90]}"
+                          if erros else "falha de compilacao/fit")
+            self.relatar(f"  quartus {rotulo:<16} FALHOU  {resumo_err} ({rel.get('elapsed_s')} s)")
+        self._log_etapa("quartus", "fim", rotulo=rotulo, veredito="aprovado" if ok else "reprovado")
+        return rel
+
+    def _evidencia_quartus(self, rel: dict[str, Any], arquivos: list[str]) -> tuple[str | None, str]:
+        """Monta evidência diagnóstica rica a partir de erros do Quartus Prime Lite."""
+        erros = rel.get("errors") or []
+        dispositivo = rel.get("device") or self.quartus_dispositivo
+        familia = rel.get("family") or "Cyclone V"
+        linhas = [
+            f"Quartus Prime Lite FPGA compilation FAILED on {familia} ({dispositivo}):",
+        ]
+        if erros:
+            for e in erros[:10]:
+                et = e.get("etapa") or "Quartus"
+                eid = e.get("id") or ""
+                msg = e.get("mensagem") or ""
+                linhas.append(f"- [{et}] Error ({eid}): {msg}")
+        elif rel.get("stderr"):
+            linhas.append(str(rel["stderr"])[:1000])
+
+        texto_erros = "\n".join(linhas)
+        # Sugere arquivo alvo se o nome da entidade/arquivo aparece nos erros do Quartus
+        por_entidade = {PurePosixPath(a).stem.lower(): a for a in arquivos}
+        alvo_sugerido = None
+        for ent, arq_path in por_entidade.items():
+            if ent != ct.TOP and re.search(rf"\b{re.escape(ent)}\b", texto_erros, re.IGNORECASE):
+                alvo_sugerido = arq_path
+                break
+
+        ids = {str(e.get("id") or "") for e in erros}
+        if "170065" in ids or "11802" in ids or "carry or cascade chain" in texto_erros.lower():
+            linhas.append("")
+            linhas.append(
+                "FPGA HARDWARE SYNTHESIS GUIDANCE (CRITICAL for Fitter Error 170065 / 11802):\n"
+                "- A Cyclone V LAB column CANNOT fit a multi-hundred-bit combinational carry chain "
+                "(e.g. a 512-bit or 556-bit exact Kulisch accumulator in FMA/FP add/sub).\n"
+                "- Refactor the offending FP arithmetic unit to use a BOUNDED hardware-width datapath "
+                "(e.g. ~53 to 78 bits with exponent-difference alignment, right-shift with sticky-bit "
+                "OR-reduction for shifted-out bits, and standard IEEE-754 guard/round/sticky rounding).\n"
+                "- Preserve 100% bit-exact IEEE-754 binary32 results and fflags (NV, DZ, OF, UF, NX) "
+                "across all 5 rounding modes (RNE, RTZ, RDN, RUP, RMM), including subnormals, signed zero, "
+                "tininess-after-rounding underflow, and canonical NaN (0x7FC00000).\n"
+                "- Keep the exact entity name and port declarations unchanged."
+            )
+        if alvo_sugerido:
+            linhas.append(f"\nNote: Quartus directly named instance/entity from `{alvo_sugerido}`.")
+        return self._com_contrato(None, "\n".join(linhas), arquivos)
+
+    def _corrigir_quartus(self, arq: dict, rel_inicial: dict[str, Any]
+                          ) -> tuple[dict[str, Any], int, bool, dict[str, Any] | None]:
+        """Laço fechado guiado por erros do Quartus com zero regressão funcional."""
+        arquivos = [b["file"] for b in arq["blocks"]]
+        atual = rel_inicial
+        nota: str | None = None
+        repeticoes = 0
+        ultima_assinatura = ""
+        act_atualizado: dict[str, Any] | None = None
+
+        for iteracao in range(1, self.quartus_max_iteracoes + 1):
+            self._definir_escopos_log(
+                ("quartus_loop", f"Quartus loop ({self.quartus_dispositivo})"),
+                (f"quartus_it:{iteracao}", f"Rodada Quartus {iteracao}/{self.quartus_max_iteracoes}"))
+            alvo, evidencia = self._evidencia_quartus(atual, arquivos)
+            evidencia += self._evidencia_interfaces()
+            if nota:
+                evidencia += "\n\nPREVIOUS CORRECTION FEEDBACK (must be considered):\n" + nota
+
+            chave_ev = hashlib.sha256(evidencia.encode("utf-8")).hexdigest()[:16]
+            if chave_ev == ultima_assinatura:
+                repeticoes += 1
+            else:
+                ultima_assinatura = chave_ev
+                repeticoes = 0
+            temperatura = TEMPERATURAS_NA_REPETICAO[
+                min(repeticoes, len(TEMPERATURAS_NA_REPETICAO) - 1)]
+
+            if alvo is None:
+                alvo, localizacao = self._escolher(evidencia, arq)
+                evidencia += "\n\n" + localizacao
+            self.relatar(f"  Quartus rodada {iteracao}/{self.quartus_max_iteracoes}: alvo {alvo}")
+            self._log_decisao("quartus_loop_alvo", "selecionado", origem="quartus_loop",
+                              iteracao=iteracao, alvo=alvo)
+
+            antes = self._ler(alvo)
+            self.relatar(f"  reescrevendo {alvo} (feedback Quartus FPGA) ...")
+            novo = self._reescrever(alvo, evidencia, arq, nota, temperatura)
+            if novo is None:
+                repeticoes += 1
+                nota = (f"Your last answer for {alvo} was unusable or identical to the current file. "
+                        f"Make a substantive hardware-synthesizable change fixing the Quartus error.")
+                self._log_decisao("quartus_pos_correcao", "correcao_vazia",
+                                  origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                continue
+
+            self._escrever(alvo, novo)
+
+            # Portão (a): provas de componente + integração CPU
+            bloco_alvo = next((b for b in arq["blocks"] if b["file"] == alvo), None)
+            if self.testes_componentes and bloco_alvo:
+                if bloco_alvo["name"] != ct.TOP:
+                    passou_bloco, falhas_bloco = self._rodar_provas_do_bloco(
+                        bloco_alvo, arq, f"quartus-it{iteracao:02d}-bloco")
+                    if not passou_bloco:
+                        self._escrever(alvo, antes)
+                        nota = (f"Your Quartus-oriented rewrite of {alvo} broke its Cocotb component "
+                                f"suite and was reverted:\n{falhas_bloco}")
+                        self.relatar(f"  Quartus: provas de {bloco_alvo['name']} falharam; alteracao desfeita")
+                        self._log_decisao("quartus_pos_correcao", "rollback_suite_bloco",
+                                          origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                        continue
+                cpu_bloco = next((b for b in arq["blocks"] if b["name"] == ct.TOP), None)
+                if cpu_bloco:
+                    passou_cpu, falhas_cpu = self._rodar_provas_do_bloco(
+                        cpu_bloco, arq, f"quartus-it{iteracao:02d}-cpu")
+                    if not passou_cpu:
+                        self._escrever(alvo, antes)
+                        nota = (f"Your Quartus-oriented rewrite of {alvo} broke CPU Cocotb integration "
+                                f"tests and was reverted:\n{falhas_cpu}")
+                        self.relatar("  Quartus: provas de integracao da CPU falharam; alteracao desfeita")
+                        self._log_decisao("quartus_pos_correcao", "rollback_integracao_cpu",
+                                          origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                        continue
+
+            # Portão (b): zero regressão no spec-riscv-test (I+M)
+            ex_oficial = self._validar(f"quartus-it{iteracao:02d}-oficial", self.isa, None)
+            if placar_de(ex_oficial).veredito != "aprovado":
+                self._escrever(alvo, antes)
+                nota = (f"Your Quartus-oriented rewrite of {alvo} regressed spec-riscv-test "
+                        f"({placar_de(ex_oficial).texto()}) and was reverted.")
+                self.relatar(f"  Quartus: spec-riscv-test regrediu ({placar_de(ex_oficial).texto()}); alteracao desfeita")
+                self._log_decisao("quartus_pos_correcao", "rollback_spec_riscv_test",
+                                  origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                continue
+
+            # Portão (c): síntese + Fitter + Timing/Power no Quartus
+            rel_q = self._validar_quartus(f"quartus-it{iteracao:02d}")
+            if not (rel_q.get("compiles") or rel_q.get("status") == "passed"):
+                self._escrever(alvo, antes)
+                erros_q = rel_q.get("errors") or []
+                resumo_q = "\n".join(
+                    f"- [{e.get('etapa')}] Error ({e.get('id')}): {e.get('mensagem')}"
+                    for e in erros_q[:6]
+                ) or str(rel_q.get("stderr") or "Quartus compilation failed")
+                nota = (f"Your rewrite of {alvo} passed simulation tests, but Quartus STILL FAILED:\n"
+                        f"{resumo_q}\nChange was reverted. Eliminate the failing carry chain / resource / synthesis error.")
+                self.relatar("  Quartus ainda falhou; alteracao desfeita para proxima tentativa")
+                self._log_decisao("quartus_pos_correcao", "rollback_quartus_falhou",
+                                  origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                continue
+
+            # Portão (d): Quartus PASSOU! Certifica conformidade completa no ACT4 (se ativo).
+            if self.act_elfs is not None:
+                ex_act = self._validar_act(f"quartus-it{iteracao:02d}-act4", casos=None)
+                pa = placar_de(ex_act)
+                if pa.veredito != "aprovado":
+                    falhas_act = [r for r in (ex_act.relatorio or {}).get("results", [])
+                                  if r.get("status") != "passed"]
+                    if self.act_no_loop and falhas_act:
+                        self.relatar(
+                            f"  Quartus PASSOU, mas ACT4 teve {len(falhas_act)} falha(s) ({pa.texto()}); "
+                            f"polindo no laco ACT4 sobre o RTL sintetizavel ...")
+                        ex_polido, it_act, act_ok = self._corrigir_act(
+                            arq, ex_act, falhas_act, placar_blind=pa.texto())
+                        if act_ok:
+                            # Re-confirma Quartus após polimento ACT4!
+                            rel_q2 = self._validar_quartus(f"quartus-it{iteracao:02d}-pos-act")
+                            if rel_q2.get("compiles") or rel_q2.get("status") == "passed":
+                                if bloco_alvo:
+                                    self._congelar_bloco(bloco_alvo)
+                                pa_ok = placar_de(ex_polido)
+                                act_atualizado = {
+                                    "modo": "closed_loop",
+                                    "veredito": "aprovado",
+                                    "aprovado": True,
+                                    "placar": pa_ok.texto(),
+                                    "iteracoes_act": it_act,
+                                    "relatorio": ex_polido.json_path.relative_to(self.pasta).as_posix(),
+                                }
+                                self._log_decisao("quartus_pos_correcao", "aprovado_pos_polimento_act",
+                                                  origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                                return rel_q2, iteracao, True, act_atualizado
+                            self._escrever(alvo, antes)
+                            nota = ("After polishing ACT4 failures, Quartus failed again. "
+                                    "Keep the datapath bounded in hardware width while preserving exact IEEE-754 semantics.")
+                            self._log_decisao("quartus_pos_correcao", "rollback_quartus_pos_act",
+                                              origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                            continue
+                    # Sem polimento bem-sucedido -> rollback com diagnóstico ACT4
+                    self._escrever(alvo, antes)
+                    _, ev_act = self._evidencia_act(ex_act, arquivos, falhas_act)
+                    nota = (f"Your rewrite of {alvo} PASSED Quartus FPGA Fit ({rel_q.get('fmax_mhz')} MHz, "
+                            f"{rel_q.get('alms')} ALMs), but regressed ACT4 ({pa.texto()}) and was reverted.\n"
+                            f"Fix these functional mismatches in your bounded-width implementation:\n{ev_act[:2500]}")
+                    self.relatar(f"  Quartus passou, mas ACT4 regrediu ({pa.texto()}); alteracao desfeita")
+                    self._log_decisao("quartus_pos_correcao", "rollback_act4",
+                                      origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+                    continue
+                act_atualizado = {
+                    "modo": "closed_loop" if self.act_no_loop else "blind",
+                    "veredito": "aprovado",
+                    "aprovado": True,
+                    "placar": pa.texto(),
+                    "relatorio": ex_act.json_path.relative_to(self.pasta).as_posix(),
+                }
+
+            if bloco_alvo:
+                self._congelar_bloco(bloco_alvo)
+            self._log_decisao("quartus_pos_correcao", "aprovado",
+                              origem="quartus_loop", alvo=alvo, iteracao=iteracao)
+            return rel_q, iteracao, True, act_atualizado
+
+        return atual, self.quartus_max_iteracoes, False, act_atualizado
+
+    def _aplicar_camada_quartus(self, veredito: str, atingido: bool,
+                                arq: dict | None = None, *,
+                                report_inicial_existente: Path | None = None
+                                ) -> tuple[str, bool, dict[str, Any] | None, dict[str, Any] | None]:
+        """Executa camada opcional Quartus Prime Lite (e laço de correção, se habilitado)."""
+        if not (self.quartus and atingido):
+            return veredito, atingido, None, None
+
+        t0_q = time.monotonic()
+        if report_inicial_existente is not None and report_inicial_existente.is_file():
+            rel_q = json.loads(report_inicial_existente.read_text(encoding="utf-8"))
+            ok_inicial = bool(rel_q.get("compiles") or rel_q.get("status") == "passed")
+            self.relatar(f"  quartus inicial reutilizado: {'PASSOU' if ok_inicial else 'FALHOU'} "
+                         f"({report_inicial_existente.name})")
+        else:
+            rel_q = self._validar_quartus("quartus")
+            ok_inicial = bool(rel_q.get("compiles") or rel_q.get("status") == "passed")
+
+        iteracoes_q = 0
+        ok_final = ok_inicial
+        act_atualizado: dict[str, Any] | None = None
+
+        if not ok_inicial and self.quartus_no_loop and arq is not None:
+            self.relatar(f"  --quartus (loop ativo): iniciando correcao guiada pelo Quartus "
+                         f"(ate {self.quartus_max_iteracoes} rodada(s)) ...")
+            self._log({"evento": "quartus_loop_inicio", "dispositivo": self.quartus_dispositivo,
+                       "erros_iniciais": (rel_q.get("errors") or [])[:5]})
+            rel_q, iteracoes_q, ok_final, act_atualizado = self._corrigir_quartus(arq, rel_q)
+            self._log({"evento": "quartus_loop_fim", "aprovado": ok_final,
+                       "iteracoes_quartus": iteracoes_q,
+                       "fmax_mhz": rel_q.get("fmax_mhz"), "alms": rel_q.get("alms")})
+
+        segundos_total = round(time.monotonic() - t0_q, 1)
+        rel_path_str = str(rel_q.get("report") or "")
+        try:
+            if rel_path_str:
+                rel_path_str = Path(rel_path_str).resolve().relative_to(self.pasta).as_posix()
+        except ValueError:
+            pass
+
+        self._log_decisao("portao_quartus", "aprovado" if ok_final else "reprovado",
+                          origem="quartus_loop" if self.quartus_no_loop else "quartus",
+                          fmax_mhz=rel_q.get("fmax_mhz"), alms=rel_q.get("alms"),
+                          iteracoes_quartus=iteracoes_q)
+        quartus_resumo = {
+            "modo": "closed_loop" if self.quartus_no_loop else "blind",
+            "veredito": "aprovado" if ok_final else "reprovado",
+            "aprovado": ok_final,
+            "aprovado_inicial": ok_inicial,
+            "iteracoes_quartus": iteracoes_q,
+            "dispositivo": rel_q.get("device") or self.quartus_dispositivo,
+            "fmax_mhz": rel_q.get("fmax_mhz"),
+            "alms": rel_q.get("alms"),
+            "alms_percent": rel_q.get("alms_percent"),
+            "registers": rel_q.get("registers"),
+            "dsp_blocks": rel_q.get("dsp_blocks"),
+            "total_mw": rel_q.get("total_mw"),
+            "core_dynamic_mw": rel_q.get("core_dynamic_mw"),
+            "errors": (rel_q.get("errors") or [])[:10],
+            "segundos": segundos_total,
+            "relatorio": rel_path_str,
+        }
+        return ("aprovado" if ok_final else "reprovado_quartus"), ok_final, quartus_resumo, act_atualizado
 
     def _objetivo(self, etapa: str, ex: Execucao) -> bool:
         p = placar_de(ex)
@@ -5241,8 +6359,11 @@ async def inventory_visible_hierarchy(dut):
             razao = str(resposta.get("reason", "")).strip()
         except (ErroLLM, AttributeError):
             escolhido, linhas, razao = "", [], ""
+        escolhido_llm = escolhido
+        fallback_top = False
         if escolhido not in arquivos:
             escolhido = f"src/{ct.TOP}.vhd"
+            fallback_top = True
             linhas = []
             razao = "modelo nao indicou um arquivo valido; fallback para o top-level"
         total_linhas = len(self._ler(escolhido).splitlines())
@@ -5251,8 +6372,13 @@ async def inventory_visible_hierarchy(dut):
                        f"- selected file: {escolhido}\n"
                        f"- cited lines: {', '.join(map(str, linhas)) or '(none valid)'}\n"
                        f"- reason: {razao or '(none)'}")
-        self._log({"evento": "localizacao_vhdl", "arquivo": escolhido, "linhas": linhas,
-                   "razao": razao, "fontes": arquivos})
+        self._log({"evento": "localizacao_vhdl", "arquivo": escolhido,
+                   "arquivo_llm": escolhido_llm, "fallback_top": fallback_top,
+                   "linhas": linhas, "razao": razao, "fontes": arquivos})
+        self._log_decisao("escolha_arquivo", escolhido,
+                          origem="override_deterministico" if fallback_top else "llm",
+                          decisao_llm=escolhido_llm or "(invalido)",
+                          sobrescrita="arquivo_invalido_fallback_top" if fallback_top else None)
         return escolhido, diagnostico
 
     def _reescrever(self, alvo: str, evidencia: str, arq: dict,
@@ -5261,6 +6387,12 @@ async def inventory_visible_hierarchy(dut):
         atual = self._ler(alvo)
         bloco = next((b for b in arq["blocks"] if b["file"] == alvo), None)
         especificacao = self._ler_especificacao(bloco) if bloco else "(no component contract)"
+        deps_contratos = (
+            f"\n\nDirect dependency semantic contracts (do not change them):\n"
+            f"{self._especificacoes_dependencias(bloco, arq)}"
+            if self.contratos_dependencias_na_correcao and bloco and bloco.get("depends_on")
+            else ""
+        )
         integracao = ("\n\n" + self._requisito_integracao_top(arq["blocks"])
                       if alvo == f"src/{ct.TOP}.vhd" else "")
         mensagens = [
@@ -5272,7 +6404,9 @@ async def inventory_visible_hierarchy(dut):
                 + f"Entity declarations of the other files (keep compatible):\n"
                 f"{self._declaracoes(arq['blocks'], exceto=alvo)}\n\n"
                   + f"Normative component semantic contract (do not change it):\n"
-                  f"{especificacao}\n\n"
+                  f"{especificacao}"
+                  + deps_contratos
+                  + "\n\n"
                   + integracao
                   + f"\n\nCurrent content of {alvo}:\n```vhdl\n{atual}```\n\n"
                 f"Fix {alvo}. Keep the entity name and ports unless the evidence "
@@ -5314,6 +6448,7 @@ async def inventory_visible_hierarchy(dut):
         """Mede, corrige um arquivo, mede de novo; desfaz o que piora."""
         fase = 4 if self.testes_componentes else 3
         self._mostrar_fluxo(fase)
+        self._log_etapa("juiz", "inicio", iteracao_inicial=iteracao_inicial)
         self.relatar(f"{self._fase(fase)} validacao, investigação e correção "
                      f"(ate {self.iteracoes} rodadas)")
         etapas = [("fumaca", self.isa, [self.caso_de_fumaca()]),
@@ -5344,6 +6479,8 @@ async def inventory_visible_hierarchy(dut):
             nome_etapa, etapa, casos = etapas[i]
             if self._objetivo(nome_etapa, atual):
                 if i + 1 == len(etapas):
+                    self._log_etapa("juiz", "fim", etapa_juiz=nome_etapa,
+                                    placar=placar_de(atual).texto(), iteracoes=iteracao)
                     return atual, nome_etapa, iteracao
                 i += 1
                 nome_etapa, etapa, casos = etapas[i]
@@ -5351,6 +6488,9 @@ async def inventory_visible_hierarchy(dut):
                 continue
             if iteracao >= self.iteracoes:
                 self.relatar(f"  orcamento de {self.iteracoes} iteracoes esgotado")
+                self._log_etapa("juiz", "fim", etapa_juiz=nome_etapa,
+                                placar=placar_de(atual).texto(), iteracoes=iteracao,
+                                motivo="orcamento_iteracoes")
                 return atual, nome_etapa, iteracao
             geradas_agora = self._gerar_regressoes_oficiais(atual, arq)
             foco_oficial = self._proxima_regressao_oficial(atual)
@@ -5401,6 +6541,8 @@ async def inventory_visible_hierarchy(dut):
                 evidencia += (f"\n\nPINNED COMPONENT: `{alvo}` has a confirmed failing component-level "
                               "regression. Keep correcting this file until its complete existing Cocotb "
                               "suite passes; do not select another file.")
+                self._log_decisao("roteamento_juiz", "bloco_fixado", origem="deterministico",
+                                  foco=foco_oficial, iteracao=iteracao, alvo=alvo)
                 self.relatar(f"  mantendo componente confirmado: {alvo} ...")
             elif foco_oficial and cpu_principal and foco_oficial not in focos_sem_exploracao:
                 caminho_exploracao, estado_exploracao = self._estado_exploracao_cpu(
@@ -5426,21 +6568,36 @@ async def inventory_visible_hierarchy(dut):
                                  "do arquivo pela evidência acumulada")
                     self._log({"evento": "exploracao_cpu_esgotada", "foco": foco_oficial,
                                "continua": True})
+                    self._log_decisao("roteamento_juiz", "exploracao_esgotada_para_escolha",
+                                      origem="deterministico", foco=foco_oficial,
+                                      iteracao=iteracao)
                     focos_sem_exploracao.add(foco_oficial)
                     alvo, localizacao = self._escolher(evidencia, arq)
                     evidencia += "\n\n" + localizacao
                     escolhido_pelo_modelo = True
                 elif not autorizada:
+                    self._log_decisao("roteamento_juiz", "exploracao_continua",
+                                      origem="exploracao_adaptativa", foco=foco_oficial,
+                                      iteracao=iteracao)
                     self.relatar("  análise VCD concluída")
                     continue
                 else:
                     alvo = alvo_confirmado or cpu_principal["file"]
                     correcao_por_exploracao = True
+                    self._log_decisao("roteamento_juiz", "exploracao_confirmada",
+                                      origem="exploracao_adaptativa", foco=foco_oficial,
+                                      iteracao=iteracao, alvo=alvo)
                     self.relatar(f"  hipótese causal confirmada; correção autorizada em {alvo}")
             elif alvo is None:
                 alvo, localizacao = self._escolher(evidencia, arq)
                 evidencia += "\n\n" + localizacao
                 escolhido_pelo_modelo = True
+                self._log_decisao("roteamento_juiz", "escolha_classica", origem="llm",
+                                  foco=foco_oficial, iteracao=iteracao, alvo=alvo)
+            else:
+                self._log_decisao("roteamento_juiz", "alvo_deterministico",
+                                  origem="deterministico", foco=foco_oficial,
+                                  iteracao=iteracao, alvo=alvo)
             if not focados_antes_ok:
                 evidencia += "\n\n" + evidencia_focados_antes
             motivo = "escolhido pelo modelo" if escolhido_pelo_modelo else "apontado pelo GHDL/diagnostico"
@@ -5539,6 +6696,10 @@ async def inventory_visible_hierarchy(dut):
                            "reproduziu": reproduziu, "iteracao": iteracao,
                            "segundos": ex_focal.segundos,
                            "relatorio": ex_focal.json_path.relative_to(self.pasta).as_posix()})
+                self._log_decisao("confirmacao_localizacao",
+                                  "autorizada" if reproduziu else "bloqueada",
+                                  bloco=bloco_alvo["name"], origem="simulacao_componente",
+                                  iteracao=iteracao)
                 self.relatar(f"  hipotese {bloco_alvo['name']}: "
                              f"{'REPRODUZIU a falha; correcao autorizada' if reproduziu else 'nao reproduziu; correcao bloqueada'} "
                              f"({ex_focal.segundos:.1f} s)")
@@ -5567,12 +6728,16 @@ async def inventory_visible_hierarchy(dut):
                         f"current file. Make a real change.")
                 self._log({"evento": "correcao_vazia", "alvo": alvo, "iteracao": iteracao,
                            "temperatura": temperatura})
+                self._log_decisao("portao_pos_correcao", "correcao_vazia",
+                                  origem="deterministico", alvo=alvo, iteracao=iteracao)
                 continue
             assinatura = hashlib.sha256(novo.encode("utf-8")).hexdigest()
             if bloco_fixado == alvo and assinatura in candidatos_bloco_fixado:
                 nota = (f"The proposed VHDL for {alvo} is identical to a previously rejected "
                         "candidate. Make a substantively different change addressing the component "
                         "test failure history.")
+                self._log_decisao("portao_pos_correcao", "candidato_repetido",
+                                  origem="deterministico", alvo=alvo, iteracao=iteracao)
                 self.relatar("  candidato VHDL repetido; recusando sem simular")
                 continue
             if bloco_fixado == alvo:
@@ -5598,6 +6763,9 @@ async def inventory_visible_hierarchy(dut):
                     else:
                         nota = (f"Your change to {alvo} was reverted because its complete existing Cocotb "
                                 f"suite failed after the change:\n{falhas_bloco}")
+                    self._log_decisao("portao_pos_correcao", "rollback_suite_bloco",
+                                      bloco=bloco_alvo["name"], origem="simulacao_componente",
+                                      alvo=alvo, iteracao=iteracao)
                     self.relatar(f"  provas de {bloco_alvo['name']} falharam; alteracao desfeita")
                     continue
                 if bloco_fixado == bloco_alvo["file"]:
@@ -5614,6 +6782,9 @@ async def inventory_visible_hierarchy(dut):
                         self._escrever(alvo, antes)
                         nota = (f"Your change to dependency {alvo} was reverted because existing CPU "
                                 f"integration tests failed:\n{falhas_cpu}")
+                        self._log_decisao("portao_pos_correcao", "rollback_integracao_cpu",
+                                          bloco=bloco_alvo["name"], origem="simulacao_componente",
+                                          alvo=alvo, iteracao=iteracao)
                         self.relatar("  provas de integracao da CPU falharam; alteracao desfeita")
                         continue
             focados_ok, evidencia_focados = self._validar_regressoes_oficiais(
@@ -5649,6 +6820,8 @@ async def inventory_visible_hierarchy(dut):
                                 self._log({"evento": "progresso_parcial_preservado", "alvo": alvo,
                                            "iteracao": iteracao, "detalhe": detalhe_progresso,
                                            "placar": placar_de(atual).texto()})
+                                self._log_decisao("portao_pos_correcao", "progresso_parcial",
+                                                  origem="juiz", alvo=alvo, iteracao=iteracao)
                                 focados_medidos_para_fonte = True
                                 continue
                             detalhe_progresso += "; partial-progress limit reached or source already recorded"
@@ -5663,6 +6836,8 @@ async def inventory_visible_hierarchy(dut):
                 self.relatar("  regressão oficial focada ainda falha; alteracao desfeita antes da suíte")
                 self._log({"evento": "reversao_regressao_oficial_focada", "alvo": alvo,
                            "iteracao": iteracao, "evidencia": evidencia_focados})
+                self._log_decisao("portao_pos_correcao", "rollback_regressao_oficial",
+                                  origem="simulacao_componente", alvo=alvo, iteracao=iteracao)
                 continue
             depois = self._validar(f"it{iteracao:02d}-{nome_etapa}", etapa, casos)
             if placar_de(depois).chave() < placar_de(atual).chave():
@@ -5674,11 +6849,21 @@ async def inventory_visible_hierarchy(dut):
                 self._log({"evento": "reversao", "alvo": alvo, "iteracao": iteracao,
                            "antes": placar_de(atual).texto(),
                            "depois": placar_de(depois).texto()})
+                self._log_decisao("portao_pos_correcao", "rollback_placar_piorou",
+                                  origem="juiz", alvo=alvo, iteracao=iteracao,
+                                  antes=placar_de(atual).texto(),
+                                  depois=placar_de(depois).texto())
             else:
+                melhorou = placar_de(depois).chave() > placar_de(atual).chave()
                 # so uma MELHORA devolve a temperatura normal; mudar sem
                 # melhorar ainda e estar travado (visto numa execucao real)
-                if placar_de(depois).chave() > placar_de(atual).chave():
+                if melhorou:
                     repeticoes = 0
+                self._log_decisao("portao_pos_correcao",
+                                  "melhorou" if melhorou else "manteve",
+                                  origem="juiz", alvo=alvo, iteracao=iteracao,
+                                  antes=placar_de(atual).texto(),
+                                  depois=placar_de(depois).texto())
                 atual, nota = depois, None
 
     # -- ponta a ponta -----------------------------------------------------
@@ -5694,8 +6879,45 @@ async def inventory_visible_hierarchy(dut):
         arq_path = self.pasta / "architecture.json"
         if not self.sessao.is_dir() or not arq_path.is_file():
             raise ErroGeracao("sessao ou architecture.json ausente para retomada")
+        retomada_pos_act = False
+        retomada_pos_quartus = False
+        blind_report_existente: Path | None = None
+        quartus_report_existente: Path | None = self.quartus_relatorio_inicial
+        resultado_anterior: dict[str, Any] | None = None
         if (self.sessao / "resultado.json").exists():
-            raise ErroGeracao("a sessao ja possui resultado final; inicie uma nova geracao")
+            try:
+                resultado_anterior = json.loads((self.sessao / "resultado.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                resultado_anterior = None
+            veredito_prev = resultado_anterior.get("veredito") if isinstance(resultado_anterior, dict) else None
+            if (self.act_no_loop and self.act_elfs is not None and
+                    veredito_prev == "reprovado_act"):
+                retomada_pos_act = True
+                backup_blind = self.sessao / "resultado_blind.json"
+                if not backup_blind.exists():
+                    backup_blind.write_text(
+                        (self.sessao / "resultado.json").read_text(encoding="utf-8"),
+                        encoding="utf-8")
+                act_prev = resultado_anterior.get("act") or {}
+                if act_prev.get("relatorio"):
+                    cand = self.pasta / str(act_prev["relatorio"])
+                    if cand.is_file():
+                        blind_report_existente = cand
+            elif (self.quartus and veredito_prev in {"aprovado", "reprovado_quartus"}):
+                retomada_pos_quartus = True
+                backup_pre_q = self.sessao / "resultado_pre_quartus.json"
+                if not backup_pre_q.exists():
+                    backup_pre_q.write_text(
+                        (self.sessao / "resultado.json").read_text(encoding="utf-8"),
+                        encoding="utf-8")
+                if quartus_report_existente is None:
+                    q_prev = (resultado_anterior or {}).get("quartus") or {}
+                    if q_prev.get("relatorio"):
+                        cand_q = self.pasta / str(q_prev["relatorio"])
+                        if cand_q.is_file():
+                            quartus_report_existente = cand_q
+            else:
+                raise ErroGeracao("a sessao ja possui resultado final; inicie uma nova geracao")
         try:
             arq = json.loads(arq_path.read_text(encoding="utf-8"))
             # a sessao pode ter nascido com --max-blocos maior (ou de uma evolucao)
@@ -5718,37 +6940,108 @@ async def inventory_visible_hierarchy(dut):
                     aprovados.add(str(dado["bloco"]))
             except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 continue
-        pendentes = [b for b in arq["blocks"] if b["name"] not in aprovados]
-        self._log({"evento": "retomada", "blocos_aprovados": sorted(aprovados),
-                   "bloco_inicial": pendentes[0]["name"] if pendentes else None,
-                   "specs": ct.descrever_pasta_specs()})
-        self.relatar(f"retomando sessao: {len(aprovados)} bloco(s) aprovados; "
-                      f"inicio em {pendentes[0]['name'] if pendentes else 'spec-riscv-test'}")
-        usados = 0
-        for bloco in pendentes:
-            if not self._caminho_especificacao(bloco).exists():
-                self._escrever_especificacao(bloco, arq)
-            # Uma sessão pode ter sido interrompida durante a revisão do
-            # contrato, antes da primeira escrita VHDL. Revalide esse contrato
-            # pendente no código atual; não o transforme em fonte apenas por
-            # existir no disco.
-            if not self._destino(bloco["file"]).exists():
-                self._validar_especificacao_por_agente(bloco, arq)
-                usados = self._regerar_dependencias_semanticas_revisadas(arq, usados)
-            if not self._destino(bloco["file"]).exists():
-                self._escrever_bloco(bloco, arq)
-            usados = self._testar_componentes(arq, usados, [bloco], reutilizar_testes=True)
-            self._congelar_bloco(bloco)
-        ultima, etapa, iteracoes = self._corrigir(arq, usados)
-        if self.protegidos() != selo:
-            raise ErroIntegridade("um arquivo protegido mudou durante a retomada; o veredito foi recusado")
-        final = ultima if etapa == "suite" else self._validar("final", self.isa, None)
-        p = placar_de(final)
-        atingido = p.veredito == "aprovado"
-        resultado = Resultado(p.veredito or "desconhecido", atingido, p, iteracoes,
+        quartus_resumo: dict[str, Any] | None = None
+        if retomada_pos_quartus:
+            self._log({"evento": "retomada_pos_quartus", "blocos_aprovados": sorted(aprovados),
+                       "quartus_no_loop": self.quartus_no_loop,
+                       "quartus_report_inicial": str(quartus_report_existente) if quartus_report_existente else None})
+            self.relatar("retomando sessao para validacao/correcao Quartus FPGA "
+                         "(resultado anterior preservado em resultado_pre_quartus.json) ...")
+            final_rel = (resultado_anterior or {}).get("relatorio")
+            final_path = (self.pasta / str(final_rel)) if final_rel else (self.sessao / "spec-riscv-test" / "final" / "report.json")
+            if final_path.is_file():
+                rel_of = json.loads(final_path.read_text(encoding="utf-8"))
+                final = Execucao(
+                    comando=["spec-riscv-test", "(reutilizado)"],
+                    codigo=0,
+                    relatorio=rel_of,
+                    saida="",
+                    segundos=0.0,
+                    json_path=final_path,
+                )
+            else:
+                final = self._validar("final", self.isa, None)
+            p = placar_de(final)
+            atingido = p.veredito == "aprovado"
+            act_resumo = (resultado_anterior or {}).get("act")
+            veredito, atingido, quartus_resumo, act_pos_q = self._aplicar_camada_quartus(
+                "aprovado" if atingido else (p.veredito or "reprovado"),
+                atingido, arq, report_inicial_existente=quartus_report_existente)
+            if act_pos_q is not None:
+                act_resumo = {**(act_resumo or {}), **act_pos_q}
+            if self.protegidos() != selo:
+                raise ErroIntegridade("um arquivo protegido mudou durante a retomada; o veredito foi recusado")
+            iteracoes = int((quartus_resumo or {}).get("iteracoes_quartus") or 0)
+        elif retomada_pos_act:
+            self._log({"evento": "retomada_pos_act4", "blocos_aprovados": sorted(aprovados),
+                       "act_no_loop": True,
+                       "blind_report": str(blind_report_existente) if blind_report_existente else None})
+            self.relatar("retomando sessao reprovada no ACT4 em modo --act-no-loop "
+                         "(linha de base blind preservada em resultado_blind.json) ...")
+            final_rel = (resultado_anterior or {}).get("relatorio")
+            final_path = (self.pasta / str(final_rel)) if final_rel else (self.sessao / "spec-riscv-test" / "final" / "report.json")
+            if final_path.is_file():
+                rel_of = json.loads(final_path.read_text(encoding="utf-8"))
+                final = Execucao(
+                    comando=["spec-riscv-test", "(reutilizado)"],
+                    codigo=0,
+                    relatorio=rel_of,
+                    saida="",
+                    segundos=0.0,
+                    json_path=final_path,
+                )
+            else:
+                final = self._validar("final", self.isa, None)
+            p = placar_de(final)
+            atingido = p.veredito == "aprovado"
+            veredito, atingido, act_resumo = self._aplicar_camada_act(
+                p, atingido, arq, blind_report_existente=blind_report_existente)
+            veredito, atingido, quartus_resumo, act_pos_q = self._aplicar_camada_quartus(
+                veredito, atingido, arq, report_inicial_existente=quartus_report_existente)
+            if act_pos_q is not None:
+                act_resumo = {**(act_resumo or {}), **act_pos_q}
+            if self.protegidos() != selo:
+                raise ErroIntegridade("um arquivo protegido mudou durante a retomada; o veredito foi recusado")
+            iteracoes = int((act_resumo or {}).get("iteracoes_act") or 0) + int((quartus_resumo or {}).get("iteracoes_quartus") or 0)
+        else:
+            pendentes = [b for b in arq["blocks"] if b["name"] not in aprovados]
+            self._log({"evento": "retomada", "blocos_aprovados": sorted(aprovados),
+                       "bloco_inicial": pendentes[0]["name"] if pendentes else None,
+                       "specs": ct.descrever_pasta_specs()})
+            self.relatar(f"retomando sessao: {len(aprovados)} bloco(s) aprovados; "
+                          f"inicio em {pendentes[0]['name'] if pendentes else 'spec-riscv-test'}")
+            usados = 0
+            for bloco in pendentes:
+                self._log_etapa("componente", "inicio", bloco=bloco["name"], retomada=True)
+                if not self._caminho_especificacao(bloco).exists():
+                    self._escrever_especificacao(bloco, arq)
+                # Uma sessão pode ter sido interrompida durante a revisão do
+                # contrato, antes da primeira escrita VHDL. Revalide esse contrato
+                # pendente no código atual; não o transforme em fonte apenas por
+                # existir no disco.
+                if not self._destino(bloco["file"]).exists():
+                    self._validar_especificacao_por_agente(bloco, arq)
+                    usados = self._regerar_dependencias_semanticas_revisadas(arq, usados)
+                if not self._destino(bloco["file"]).exists():
+                    self._escrever_bloco(bloco, arq)
+                usados = self._testar_componentes(arq, usados, [bloco], reutilizar_testes=True)
+                self._congelar_bloco(bloco)
+                self._log_etapa("componente", "fim", bloco=bloco["name"], retomada=True)
+            ultima, etapa, iteracoes = self._corrigir(arq, usados)
+            if self.protegidos() != selo:
+                raise ErroIntegridade("um arquivo protegido mudou durante a retomada; o veredito foi recusado")
+            final = ultima if etapa == "suite" else self._validar("final", self.isa, None)
+            p = placar_de(final)
+            atingido = p.veredito == "aprovado"
+            veredito, atingido, act_resumo = self._aplicar_camada_act(p, atingido, arq)
+            veredito, atingido, quartus_resumo, act_pos_q = self._aplicar_camada_quartus(
+                veredito, atingido, arq, report_inicial_existente=quartus_report_existente)
+            if act_pos_q is not None:
+                act_resumo = {**(act_resumo or {}), **act_pos_q}
+        resultado = Resultado(veredito, atingido, p, iteracoes,
                               self._chamadas, self._tokens[0], self._tokens[1],
                               round(time.monotonic() - inicio, 1), self.sessao, final.json_path,
-                              self._totais_da_sessao())
+                              self._totais_da_sessao(), act=act_resumo, quartus=quartus_resumo)
         resumo = {"veredito": resultado.veredito, "objetivo_atingido": atingido,
                   "placar": p.texto(), "iteracoes": iteracoes, "chamadas": resultado.chamadas,
                   "tokens_entrada": resultado.tokens_entrada, "tokens_saida": resultado.tokens_saida,
@@ -5757,6 +7050,10 @@ async def inventory_visible_hierarchy(dut):
                   "isa": self.isa, "retomada": True,
                   "relatorio": final.json_path.relative_to(self.pasta).as_posix(),
                   "sessao": resultado.totais_sessao}
+        if act_resumo is not None:
+            resumo["act"] = act_resumo
+        if quartus_resumo is not None:
+            resumo["quartus"] = quartus_resumo
         (self.sessao / "resultado.json").write_text(json.dumps(resumo, indent=2, ensure_ascii=False) + "\n",
                                                       encoding="utf-8")
         self._log({"evento": "fim", **resumo})
@@ -5781,25 +7078,40 @@ async def inventory_visible_hierarchy(dut):
                    "exemplo": str(self.exemplo) if self.exemplo else None,
                    "descricao": self.descricao,
                    "rotulos": self.catalogo is not None,
+                   "act_elfs": str(self.act_elfs) if self.act_elfs else None,
+                   "act_extensoes": self.act_extensoes,
+                   "act_no_loop": self.act_no_loop,
+                   "quartus": self.quartus,
+                   "quartus_no_loop": self.quartus_no_loop,
+                   "quartus_dispositivo": self.quartus_dispositivo if self.quartus else None,
+                   "roteamento_modelos": self.roteamento_modelos() or None,
                    "specs": ct.descrever_pasta_specs()})
 
         self._resumir_cpu_proposta()
+        self._log_etapa("planejamento", "inicio")
         instrucoes = self._inventariar_instrucoes()
         arq = self._planejar(instrucoes)
         arq["instructions"] = instrucoes
         (self.pasta / "architecture.json").write_text(
             json.dumps(arq, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._log_etapa("planejamento", "fim", blocos=len(arq["blocks"]))
         arquivos = [b["file"] for b in arq["blocks"]]
         usadas = 0
         if self.gates_componentes:
             usadas = self._gerar_com_portoes(arq)
         else:
             self._mostrar_fluxo(2)
+            self._log_etapa("contratos", "inicio", quantidade=len(arq["blocks"]))
             self.relatar(f"{self._fase(2)} implementando blocos com contratos semanticos ...")
             for k, bloco in enumerate(arq["blocks"], start=1):
                 self._escrever_especificacao(bloco, arq)
                 self._validar_especificacao_por_agente(bloco, arq)
+                self._log_etapa("componente", "inicio", bloco=bloco["name"],
+                                indice=k, total=len(arq["blocks"]))
                 self._escrever_bloco(bloco, arq, k, len(arq["blocks"]))
+                self._log_etapa("componente", "fim", bloco=bloco["name"],
+                                indice=k, total=len(arq["blocks"]))
+            self._log_etapa("contratos", "fim", quantidade=len(arq["blocks"]))
         if self.testes_componentes and not self.gates_componentes:
             usadas = self._compilar_antes_dos_testes(arq, usadas)
             usadas = self._testar_componentes(arq, usadas)
@@ -5824,12 +7136,18 @@ async def inventory_visible_hierarchy(dut):
             final = self._validar("final", self.isa, None)
         p = placar_de(final)
         atingido = p.veredito == "aprovado"
+        veredito, atingido, act_resumo = self._aplicar_camada_act(p, atingido, arq)
+        veredito, atingido, quartus_resumo, act_pos_q = self._aplicar_camada_quartus(
+            veredito, atingido, arq, report_inicial_existente=self.quartus_relatorio_inicial)
+        if act_pos_q is not None:
+            act_resumo = {**(act_resumo or {}), **act_pos_q}
         resultado = Resultado(
-            veredito=p.veredito or "desconhecido", objetivo_atingido=atingido,
+            veredito=veredito, objetivo_atingido=atingido,
             placar=p, iteracoes=iteracoes, chamadas=self._chamadas,
             tokens_entrada=self._tokens[0], tokens_saida=self._tokens[1],
             segundos=round(time.monotonic() - inicio, 1), sessao=self.sessao,
-            relatorio=final.json_path, totais_sessao=self._totais_da_sessao())
+            relatorio=final.json_path, totais_sessao=self._totais_da_sessao(),
+            act=act_resumo, quartus=quartus_resumo)
         resumo = {"veredito": resultado.veredito, "objetivo_atingido": atingido,
                   "placar": p.texto(), "iteracoes": iteracoes,
                   "chamadas": resultado.chamadas,
@@ -5847,6 +7165,10 @@ async def inventory_visible_hierarchy(dut):
                   "sessao": resultado.totais_sessao}
         if self.catalogo is not None:
             resumo["rotulos"] = self._cobertura_rotulos(arq)
+        if act_resumo is not None:
+            resumo["act"] = act_resumo
+        if quartus_resumo is not None:
+            resumo["quartus"] = quartus_resumo
         (self.sessao / "resultado.json").write_text(
             json.dumps(resumo, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         self._log({"evento": "fim", **resumo})

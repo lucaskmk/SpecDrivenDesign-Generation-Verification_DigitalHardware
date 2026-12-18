@@ -1,0 +1,326 @@
+# Component semantic contract: execute_unit
+
+## Public interface
+```vhdl
+entity execute_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        compressed : in std_logic;
+        valid : in std_logic;
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        div_result : in std_logic_vector(31 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        is_load : out std_logic;
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        mem_addr : out std_logic_vector(31 downto 0);
+        store_data : out std_logic_vector(31 downto 0);
+        div_request : out std_logic;
+        div_signed : out std_logic;
+        div_remainder : out std_logic;
+        div_dividend : out std_logic_vector(31 downto 0);
+        div_divisor : out std_logic_vector(31 downto 0);
+        redirect : out std_logic;
+        redirect_target : out std_logic_vector(31 downto 0);
+        illegal : out std_logic;
+        misaligned : out std_logic;
+        fault_addr : out std_logic_vector(31 downto 0)
+    );
+end execute_unit;
+```
+
+## Responsibility
+Execute recognized integer instructions, calculate effective addresses and redirects, and emit integer write, memory, divider, legality, and alignment controls.
+
+## Timing
+
+`execute_unit` is purely combinational. Its outputs depend only on its current inputs after combinational propagation; it has no clock, transaction history, or stored state.
+
+`rs1_data` and `rs2_data` are the operands supplied to EX, including any forwarding performed by the surrounding pipeline. This component does not perform hazard detection, forwarding, stalling, or flushing. `div_result` is supplied by the external divider.
+
+`compressed` identifies an instruction originating as a 16-bit instruction and expanded to its canonical 32-bit form. It selects the sequential-PC and link increment; it does not otherwise change the meaning of a canonical integer operation. `valid = '0'` denotes a bubble or discarded instruction.
+
+## Reset
+
+None. The component has no reset input and no reset behavior.
+
+## Behavior
+
+Instruction fields use the standard RV32 positions: `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`. Immediates are formed as follows:
+
+- I: sign extension of `instr[31:20]`.
+- S: sign extension of `instr[31:25] || instr[11:7]`.
+- B: sign extension of `instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0`.
+- U: `instr[31:12] || 12'b0`, without sign extension.
+- J: sign extension of `instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0`.
+
+This unit executes supported integer instructions assigned to it. FP arithmetic, FP loads/stores, and SYSTEM/CSR operations are handled by their dedicated blocks. Legal encodings owned by those blocks must not be executed as integer operations or reported illegal here. In particular, the legal FP instruction encodings and legal SYSTEM/CSR encodings in the CPU contract are outside this unit’s integer decode. Their handling, including legality of encodings owned by those blocks, belongs to their owning decoder. This component has no generated dependencies.
+
+Defaults apply first: inactive controls are low, data outputs are zero, `mem_width = "10"`, and `redirect_target` is the sequential address selected by `compressed`. `rd_addr` always reflects `instr[11:7]`, including for bubbles, faults, and instructions owned by other blocks.
+
+Legality is then determined by both `valid` and instruction ownership:
+
+- When `valid = '0'`, this unit performs no operation and does not report `illegal` or `misaligned`.
+- When a valid instruction belongs to another dedicated block, this unit performs no operation and does not report `illegal` or `misaligned`.
+- When a valid instruction is assigned to this unit and has a supported encoding, execute it as specified below.
+- When a valid instruction is assigned to this unit but has an unsupported opcode or reserved selector combination, assert `illegal`. This includes unsupported or reserved encodings in integer opcode classes; it does **not** include bubbles or instructions owned by another block.
+
+For a valid, recognized integer instruction:
+
+- Register-writing instructions assert `reg_write`, even when `rd_addr = x0`; the downstream register file ignores writes to `x0`. HINTs defined below are NOPs and do not assert side-effect controls.
+- `result` is the specified integer result, effective address for loads/stores, or link value. For every recognized branch, taken or not, `result = 0`.
+- `is_load` is asserted only for a recognized load. Loads also assert `reg_write`.
+- `mem_write` is asserted only for a recognized store. Stores do not assert `reg_write`.
+- `mem_addr` is the effective byte address for a recognized load or store, preserving low address bits; otherwise it is zero.
+- `store_data` is the unshifted `rs2_data` for a recognized integer store; otherwise it is zero.
+- `mem_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word accesses. It defaults to `"10"` for non-memory instructions.
+- Integer loads use `rs1_data + I`; stores use `rs1_data + S`. This unit does not receive memory read data and does not select or extend load data.
+- `redirect` is asserted for JAL, JALR, and taken branches. When asserted, `redirect_target` is the target; otherwise it is the sequential address: `pc + 2` when `compressed = '1'`, and `pc + 4` otherwise.
+- JAL and JALR write the sequential address to `result`: `pc + 2` when compressed, and `pc + 4` otherwise. Thus compressed C.JAL and C.JALR link with `pc + 2`.
+- The unit does not perform division or remainder arithmetic. For DIV, DIVU, REM, and REMU, it asserts `div_request`, selects `div_result` unchanged as `result`, and asserts `reg_write`. The request is a combinational level for the current valid EX instruction, not a completion pulse.
+- `div_dividend` and `div_divisor` carry raw `rs1_data` and `rs2_data` for division/remainder instructions. `div_signed` is asserted for DIV and REM; `div_remainder` is asserted for REM and REMU. All divider controls and operands are zero for other instructions.
+- `illegal` reports a valid, unsupported or reserved encoding assigned to this unit. `misaligned` reports a legal memory access that violates its required alignment. With IALIGN = 16, supported control transfers cannot produce a misaligned target; control-transfer targets do not raise `misaligned`.
+- On an illegal or misaligned memory fault, suppress `reg_write`, `is_load`, `mem_write`, `div_request`, and `redirect`; return zero for `result`, `mem_addr`, `store_data`, and divider operands.
+- For an illegal integer encoding, `fault_addr` is the instruction word presented on `instr`. For a misaligned memory access, it is the computed effective address. With neither fault, it is zero. Faults are reported only when `valid = '1'`.
+- Fault reporting and side-effect suppression are combinational. Pipeline logic is responsible for recording the trap and flushing younger instructions.
+
+When `valid = '0'`, or when an instruction belongs to another dedicated block, the defaults are: `reg_write`, `is_load`, `mem_write`, `redirect`, `div_request`, `illegal`, and `misaligned` low; `result`, `mem_addr`, `store_data`, divider operands, and `fault_addr` zero; `mem_width = "10"`; and `redirect_target` equal to the sequential address selected by `compressed`. These same inactive output values apply to a HINT. A valid unsupported integer encoding instead asserts `illegal` and sets `fault_addr = instr`; it does not retain the default-low `illegal` value.
+
+All integer arithmetic, effective addresses, sequential addresses, and computed targets wrap modulo 2³². Loads and stores preserve low address bits in `mem_addr`; downstream logic performs lane selection using `mem_width` and the address.
+
+The C-extension decoder upstream supplies canonical 32-bit expansions for supported integer C instructions. These include the standard Zca mappings: C.ADDI4SPN, C.LW, C.SW, C.NOP, C.ADDI, C.JAL, C.LI, C.ADDI16SP, C.LUI, C.SRLI, C.SRAI, C.ANDI, C.SUB, C.XOR, C.OR, C.AND, C.J, C.BEQZ, C.BNEZ, C.SLLI, C.LWSP, C.JR, C.MV, C.EBREAK, C.JALR, C.ADD, and C.SWSP. The canonical expansion uses the corresponding integer operation and fields; compressed control-flow instructions use the compressed sequential/link address rule above. C.FLW, C.FSW, C.FLWSP, and C.FSWSP belong to the FP/memory decoder, not integer execution in this unit.
+
+Reserved or illegal compressed encodings must reach the decode boundary in a representation that remains unsupported, so they can be reported illegal; they must not be silently translated into a legal integer operation. The upstream decompressor must validate C encoding constraints, including nonzero immediates for C.ADDI4SPN, C.ADDI16SP, and C.LUI, and required register constraints for C.LWSP, C.JR, and related forms.
+
+Architectural compressed HINT encodings are legal NOPs, not illegal instructions. They produce no register, memory, redirect, or divider side effects. This includes C.NOP; C.ADDI, C.LI, C.LUI, C.SLLI, C.MV, and C.ADD with `rd = x0`; C.SRLI, C.SRAI, and C.SLLI with zero shift amount and `ci[12] = '0'`; and C.ADDI with immediate zero. The canonical expansion and `compressed` metadata must retain enough information to identify these cases. In particular, `compressed = '1'` distinguishes a compressed zero-immediate C.ADDI or zero-shift C.SRLI/SRAI/SLLI HINT from the corresponding non-compressed integer instruction.
+
+Architectural RV32I HINT encodings are also legal NOPs and must not assert side-effect controls. After validating that the instruction has a supported encoding, treat these destination-`x0` computational instructions as HINTs: supported RV32I OP and OP-IMM arithmetic, logical, shift, and comparison instructions; LUI; and AUIPC. Do not treat loads to `x0`, stores, branches, JAL, JALR, or unsupported/reserved encodings as HINTs. In particular, validate shift-immediate selectors before applying the HINT rule: a reserved shift encoding with `rd = x0` is still illegal.
+
+`FENCE` is recognized as a NOP for opcode `0x0F` and `funct3 = 0`, including FENCE.TSO and encodings with nonzero `fm`, `rs1`, or `rd`. It does not redirect, access memory, request division, or raise an illegal-instruction fault. Other unsupported FENCE encodings are illegal unless owned by a dedicated decoder.
+
+## Operations
+
+All hexadecimal values are field values. Unless stated otherwise, an instruction is recognized only when `valid = '1'` and its listed selector fields match.
+
+**RV32I register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Result |
+|---|---:|---:|---|
+| ADD | `0x0` | `0x00` | `rs1_data + rs2_data` |
+| SUB | `0x0` | `0x20` | `rs1_data - rs2_data` |
+| SLL | `0x1` | `0x00` | Logical left shift by `rs2_data[4:0]` |
+| SLT | `0x2` | `0x00` | 1 if signed `rs1_data < rs2_data`, else 0 |
+| SLTU | `0x3` | `0x00` | 1 if unsigned `rs1_data < rs2_data`, else 0 |
+| XOR | `0x4` | `0x00` | Bitwise XOR |
+| SRL | `0x5` | `0x00` | Logical right shift by `rs2_data[4:0]` |
+| SRA | `0x5` | `0x20` | Arithmetic right shift by `rs2_data[4:0]` |
+| OR | `0x6` | `0x00` | Bitwise OR |
+| AND | `0x7` | `0x00` | Bitwise AND |
+
+**RV32M instructions — opcode `0x33`, `funct7 = 0x01`:**
+
+| Instruction | `funct3` | Result or divider controls |
+|---|---:|---|
+| MUL | `0x0` | Low 32 bits of the product |
+| MULH | `0x1` | High 32 bits of signed × signed product |
+| MULHSU | `0x2` | High 32 bits of signed `rs1_data` × unsigned `rs2_data` product |
+| MULHU | `0x3` | High 32 bits of unsigned × unsigned product |
+| DIV | `0x4` | `result = div_result`; request signed quotient |
+| DIVU | `0x5` | `result = div_result`; request unsigned quotient |
+| REM | `0x6` | `result = div_result`; request signed remainder |
+| REMU | `0x7` | `result = div_result`; request unsigned remainder |
+
+**Other RV32 register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Additional condition | Result |
+|---|---:|---:|---|---|
+| SH1ADD | `0x2` | `0x10` | — | `(rs1_data << 1) + rs2_data` |
+| SH2ADD | `0x4` | `0x10` | — | `(rs1_data << 2) + rs2_data` |
+| SH3ADD | `0x6` | `0x10` | — | `(rs1_data << 3) + rs2_data` |
+| ANDN | `0x7` | `0x20` | — | `rs1_data AND NOT rs2_data` |
+| ORN | `0x6` | `0x20` | — | `rs1_data OR NOT rs2_data` |
+| XNOR | `0x4` | `0x20` | — | `NOT (rs1_data XOR rs2_data)` |
+| MIN | `0x4` | `0x05` | — | Signed minimum |
+| MINU | `0x5` | `0x05` | — | Unsigned minimum |
+| MAX | `0x6` | `0x05` | — | Signed maximum |
+| MAXU | `0x7` | `0x05` | — | Unsigned maximum |
+| ZEXT.H | `0x4` | `0x04` | `rs2 = 0x00` | Zero-extend `rs1_data[15:0]` |
+| ROL | `0x1` | `0x30` | — | Rotate left by `rs2_data[4:0]` |
+| ROR | `0x5` | `0x30` | — | Rotate right by `rs2_data[4:0]` |
+| CZERO.EQZ | `0x5` | `0x07` | — | Zero if `rs2_data = 0`, else `rs1_data` |
+| CZERO.NEZ | `0x7` | `0x07` | — | Zero if `rs2_data ≠ 0`, else `rs1_data` |
+
+**RV32I immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector | Result |
+|---|---:|---|---|
+| ADDI | `0x0` | — | `rs1_data + I` |
+| SLTI | `0x2` | — | 1 if signed `rs1_data < I`, else 0 |
+| SLTIU | `0x3` | — | 1 if unsigned `rs1_data < I`, else 0 |
+| XORI | `0x4` | — | `rs1_data XOR I` |
+| ORI | `0x6` | — | `rs1_data OR I` |
+| ANDI | `0x7` | — | `rs1_data AND I` |
+| SLLI | `0x1` | `instr[31:25] = 0x00` | Logical left shift by `instr[24:20]` |
+| SRLI | `0x5` | `instr[31:25] = 0x00` | Logical right shift by `instr[24:20]` |
+| SRAI | `0x5` | `instr[31:25] = 0x20` | Arithmetic right shift by `instr[24:20]` |
+
+**Zbb immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector |
+|---|---:|---|
+| CLZ | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x00` |
+| CTZ | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x01` |
+| CPOP | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x02` |
+| SEXT.B | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x04` |
+| SEXT.H | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x05` |
+| RORI | `0x5` | `instr[31:25] = 0x30`; amount is `instr[24:20]` |
+| ORC.B | `0x5` | `instr[31:25] = 0x14`, `instr[24:20] = 0x07` |
+| REV8 | `0x5` | `instr[31:25] = 0x34`, `instr[24:20] = 0x18` |
+
+These produce, respectively: the count of leading zero bits, trailing zero bits, or one bits in `rs1_data` (each in the range 0–32); sign extension of `rs1_data[7:0]` or `rs1_data[15:0]`; rotation right by the encoded amount; independent replacement of each nonzero byte with `0xFF` and each zero byte with `0x00`; and reversal of the four bytes.
+
+**Zbs bit instructions:**
+
+| Instruction | Opcode | `funct3` | `instr[31:25]` | Bit index |
+|---|---:|---:|---:|---|
+| BCLR | `0x33` | `0x1` | `0x24` | `rs2_data[4:0]` |
+| BEXT | `0x33` | `0x5` | `0x24` | `rs2_data[4:0]` |
+| BINV | `0x33` | `0x1` | `0x34` | `rs2_data[4:0]` |
+| BSET | `0x33` | `0x1` | `0x14` | `rs2_data[4:0]` |
+| BCLRI | `0x13` | `0x1` | `0x24` | `instr[24:20]` |
+| BEXTI | `0x13` | `0x5` | `0x24` | `instr[24:20]` |
+| BINVI | `0x13` | `0x1` | `0x34` | `instr[24:20]` |
+| BSETI | `0x13` | `0x1` | `0x14` | `instr[24:20]` |
+
+BCLR/BCLRI clear only the indexed bit; BEXT/BEXTI return that bit as 0 or 1; BINV/BINVI invert only that bit; and BSET/BSETI set only that bit.
+
+**Control transfers:**
+
+| Instruction | Opcode and selector | Behavior |
+|---|---|---|
+| JAL | opcode `0x6F` | Write sequential address; assert `redirect`; target `pc + J` |
+| JALR | opcode `0x67`, `funct3 = 0x0` | Write sequential address; assert `redirect`; target `(rs1_data + I)` with bit 0 cleared |
+| BEQ | opcode `0x63`, `funct3 = 0x0` | Redirect to `pc + B` if operands are equal |
+| BNE | opcode `0x63`, `funct3 = 0x1` | Redirect to `pc + B` if operands differ |
+| BLT | opcode `0x63`, `funct3 = 0x4` | Redirect to `pc + B` if signed `rs1_data < rs2_data` |
+| BGE | opcode `0x63`, `funct3 = 0x5` | Redirect to `pc + B` if signed `rs1_data ≥ rs2_data` |
+| BLTU | opcode `0x63`, `funct3 = 0x6` | Redirect to `pc + B` if unsigned `rs1_data < rs2_data` |
+| BGEU | opcode `0x63`, `funct3 = 0x7` | Redirect to `pc + B` if unsigned `rs1_data ≥ rs2_data` |
+
+JAL and JALR assert `reg_write`. Branches never write a register. For taken and not-taken branches, `result = 0`. A not-taken branch has `redirect = '0'` and the sequential `redirect_target`.
+
+**Upper-immediate instructions:**
+
+| Instruction | Opcode | Result |
+|---|---:|---|
+| LUI | `0x37` | `U` |
+| AUIPC | `0x17` | `pc + U` |
+
+**Loads — opcode `0x03`:**
+
+| Instruction | `funct3` | Width | EX behavior |
+|---|---:|---|---|
+| LB | `0x0` | `"00"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LH | `0x1` | `"01"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LW | `0x2` | `"10"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LBU | `0x4` | `"00"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LHU | `0x5` | `"01"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+
+For loads, `result` is the effective address. Byte/halfword selection and sign or zero extension are performed downstream.
+
+**Stores — opcode `0x23`:**
+
+| Instruction | `funct3` | Width | EX behavior |
+|---|---:|---|---|
+| SB | `0x0` | `"00"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+| SH | `0x1` | `"01"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+| SW | `0x2` | `"10"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+
+Stores do not write a register. For a recognized store, `result` is the effective address.
+
+**FENCE NOP:**
+
+| Instruction class | Selector | Behavior |
+|---|---|---|
+| FENCE, including FENCE.TSO and FENCE HINT encodings | opcode `0x0F`, `funct3 = 0x0` | Legal NOP; no side effects and no redirect |
+
+## Edge cases
+
+- Sequential addresses and links use `pc + 2` for compressed instructions and `pc + 4` otherwise. A 32-bit instruction at an address ending in binary `10` still advances by four.
+- IALIGN is 16 bits. JAL and branch immediates encode targets with bit 0 clear. JALR clears bit 0 of its computed target and preserves bit 1. Every supported legal control transfer therefore produces a halfword-aligned target; control-target misalignment is not reported by this component. A JALR source/effective value with bit 0 set produces a target with bit 0 clear and does not fault for alignment.
+- A misaligned load or store violates its access-width alignment: byte has no alignment restriction, halfword requires address bit 0 clear, and word requires address bits `[1:0]` clear. `fault_addr` is the unmasked effective byte address.
+- When a legal memory instruction faults for alignment, suppress its register write, memory write, load indication, divider request, and redirect. Do not report it as illegal.
+- Unsupported opcodes and reserved selector combinations assigned to this unit raise `illegal` only when `valid = '1'`. Invalid bubbles and instructions owned by other blocks do not fault.
+- FENCE with opcode `0x0F` and `funct3 = 0` is a NOP regardless of nonzero `fm`, `rs1`, or `rd`. Other unsupported FENCE encodings are illegal unless owned by a dedicated decoder.
+- C.JAL and C.JALR link with `pc + 2`, not `pc + 4`. C.JR and C.JALR clear target bit 0 but retain bit 1.
+- Compressed HINTs and the specified RV32I HINT encodings are legal NOPs, not illegal instructions, and have no side-effect controls. Reserved compressed encodings must remain distinguishable from legal canonical expansions at the decompressor boundary.
+- `JAL x0, 0` and compressed `C.J 0` both redirect to the current PC; the downstream pipeline handles the resulting control flush.
+- Shift, rotate, and bit-operation indices use only five bits. A shift or rotation by zero returns the unmodified source. SH1ADD/SH2ADD/SH3ADD discard shifted-out high bits before addition.
+- `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, and `CPOP(0xFFFFFFFF) = 32`.
+- SEXT.B and SEXT.H use only the low byte or halfword and extend its sign bit. ZEXT.H uses only the low halfword and zero-extends it.
+- Signed and unsigned comparisons, MIN/MAX, and MINU/MAXU interpret the same bit patterns according to their respective signedness.
+- MUL returns the low 32 product bits regardless of operand signedness. MULH, MULHSU, and MULHU use the signedness specified in **Operations**.
+- Division/remainder arithmetic is not performed here. The external divider supplies the ISA result, including divisor-zero results (DIV/DIVU = `0xFFFFFFFF`; REM/REMU = dividend) and signed overflow (DIV of `0x80000000` by `0xFFFFFFFF` = `0x80000000`; REM of those operands = `0`).
+- CZERO.EQZ and CZERO.NEZ test all 32 bits of `rs2_data`; `0x80000000` is nonzero.
+- BEXT and BEXTI return only 0 or 1. ORC.B operates independently on each byte. REV8 maps `0x12345678` to `0x78563412`.
+- Loads and stores preserve low bits in the reported byte address. Load-data lane selection and extension are outside this component.
+- Faulting, unsupported, discarded, and HINT instructions must not cause unintended memory writes, register writes, redirects, or divider requests.
+
+## Test strategy
+
+For each vector, drive all inputs, allow combinational propagation, and check all outputs, including inactive controls, defaults, fault outputs, and `rd_addr`. Build instruction words from the specified opcode and fields. Use nonzero, distinguishable operands to expose incorrect field or operand selection.
+
+1. **Validity, defaults, and legality**
+   - Test `valid = '0'` with representative arithmetic, load, store, branch, jump, and divider encodings. Check bubble defaults, sequential target selection for both values of `compressed`, and `rd_addr`.
+   - Test valid unsupported integer opcodes and reserved selector combinations. Check `illegal`, `fault_addr`, and suppression of every side-effect control.
+   - Test the same unsupported integer encodings with `valid = '0'`; verify that they do not fault.
+   - Test legal encodings owned by FP and SYSTEM/CSR blocks to ensure this unit neither executes them as integer instructions nor claims them as illegal. Do not infer internal selector values from CPU public-port tests.
+   - Test FENCE with `funct3 = 0` and zero and nonzero `fm`, `rs1`, and `rd`; verify NOP behavior. Test unsupported FENCE `funct3` values.
+
+2. **Integer arithmetic, immediate operations, and decode**
+   - Test every selector in **Operations**, including RV32I, RV32M, Zba, Zbb, Zbs, and Zicond rows. Vary selector fields independently and verify reserved combinations are rejected.
+   - Test ADD, SUB, ADDI, SLTI, SLTIU, XOR/XORI, OR/ORI, and AND/ANDI with positive and negative immediates, equal and unequal operands, and values near `0xFFFFFFFF`.
+   - Test SLL, SRL, SRA, SLLI, SRLI, and SRAI with `0x80000003` and shift amounts 0, 1, and 31.
+   - Test multiplication with `0x80000000 × 0x80000000`, `0xFFFFFFFF × 0xFFFFFFFF`, and `0xFFFFFFFF × 0x00000002`; distinguish low/high products and signed, mixed-signed, and unsigned cases.
+   - Test SH1ADD, SH2ADD, and SH3ADD with shifted-out bits and wraparound. Test MIN/MAX and MINU/MAXU using `0x80000000` and `0x7FFFFFFF`, in both operand orders.
+   - Test CLZ, CTZ, and CPOP with zero, all ones, a single high bit, a single low bit, and `0x00100000`. Test SEXT.B, SEXT.H, and ZEXT.H with values that distinguish their sign and zero extensions; verify ZEXT.H rejects nonzero `rs2`.
+   - Test ROL, ROR, and RORI at amounts 0, 1, and 31. Test ORC.B and REV8 with nonsymmetric byte patterns.
+   - Test register and immediate BCLR/BEXT/BINV/BSET forms at indices 0, 2, and 31. Verify only the indexed bit changes, or that extraction returns only 0 or 1.
+   - Test CZERO.EQZ and CZERO.NEZ with `rs2_data` equal to zero, one, and `0x80000000`, and with `rs1_data = 0`.
+
+3. **HINT behavior**
+   - Test RV32I HINTs using valid encodings of supported OP and OP-IMM computational instructions with `rd = x0`, and LUI/AUIPC with `rd = x0`. Verify no illegal indication and no register, memory, redirect, or divider side effects.
+   - Confirm the HINT rule is applied only after encoding validation: test reserved shift-immediate encodings with `rd = x0` and verify they report illegal.
+   - Test compressed HINTs: C.NOP; C.ADDI with zero immediate; the specified C.ADDI, C.LI, C.LUI, C.SLLI, C.MV, and C.ADD `rd = x0` forms; and C.SRLI, C.SRAI, and C.SLLI zero-shift forms with `ci[12] = '0'`. Verify no illegal indication or side effects.
+   - Test non-HINT instructions adjacent in encoding to each class, including non-compressed zero-immediate ADDI and non-compressed zero-shift operations, to ensure `compressed` is used only for compressed HINT and link/sequential-PC semantics.
+
+4. **Divider interface**
+   - For DIV, DIVU, REM, and REMU, check `div_request`, `div_signed`, `div_remainder`, `div_dividend`, and `div_divisor` exactly. Supply distinct `div_result` values and verify unchanged pass-through and asserted `reg_write`.
+   - Supply expected divide-by-zero and signed-overflow results and verify pass-through; do not expect this component to calculate them.
+   - Verify every divider control and operand is zero for non-divider instructions, invalid bubbles, HINTs, and faulting instructions.
+
+5. **Control transfers, compressed metadata, and C decoding**
+   - Test JAL with positive and negative J immediates, including `rd = x0`; verify target, link, redirect, and register-write behavior.
+   - Test JALR with source/effective values whose low bits vary. Verify bit 0 is cleared, bit 1 is preserved, and the link is `pc + 4` for `compressed = '0'` and `pc + 2` for `compressed = '1'`. Verify an input with bit 0 set yields an aligned target and does not raise `misaligned`.
+   - Test every branch with taken and not-taken operands, including opposite signs and differing signed/unsigned order. Verify `result = 0` in both cases.
+   - Test positive and negative B/J immediates and modulo-2³² target wraparound.
+   - Test canonical expansions for each integer C instruction listed in **Behavior**, including C.JAL/C.JALR links, C.JR/C.JR targets, and execution of 32-bit instructions at addresses congruent to 2 modulo 4.
+   - Test illegal/reserved compressed encodings through the decompressor’s unsupported-encoding representation; verify they report illegal rather than executing an aliased legal instruction.
+   - Test `JAL x0, 0` and compressed `C.J 0`.
+
+6. **Loads, stores, and alignment faults**
+   - For every integer load selector, verify `is_load`, `reg_write`, width, effective address, and `result`. Vary base and I immediate independently, including low address bits and 32-bit wraparound.
+   - For SB, SH, and SW, verify `mem_write`, width, unmasked effective byte address, raw `store_data`, and `result`; verify no register write.
+   - Test aligned and misaligned byte, halfword, and word loads/stores. For each memory misalignment, check `misaligned`, `fault_addr`, and suppression of all side effects. Check aligned accesses retain the expected address and controls.
+   - Verify non-memory instructions have `mem_addr = 0`, `mem_width = "10"`, `is_load = 0`, `mem_write = 0`, and `store_data = 0`.
+
+7. **Fault suppression and combinational behavior**
+   - For representative illegal and misaligned-memory instructions, assert that `reg_write`, `is_load`, `mem_write`, `redirect`, and `div_request` are low and that result, memory, store, and divider data outputs are cleared.
+   - Verify JAL and branch targets have bit 0 clear. Verify JALR clears bit 0 before producing `redirect_target` and preserves bit 1. Do not expect a control-target alignment fault under IALIGN = 16.
+   - For representative instructions in every output-producing class, vary one relevant input at a time and check that dependent outputs change while unrelated controls remain unchanged. Include `pc`, operands, `div_result`, `compressed`, `valid`, immediates, and selectors.
+   - Use values near `0xFFFFFFFF` to verify modulo-2³² integer results, sequential addresses, targets, and effective addresses.
+   - Repeat identical valid and invalid vectors after unrelated vectors and verify identical outputs, demonstrating that the component has no hidden state.

@@ -1,0 +1,562 @@
+{
+  "design": "rv32imb_zicond_gpt61_terra_1",
+  "microarquitetura": "monociclo",
+  "isa": "rv32imcb_zicond_zicsr",
+  "top": "cpu",
+  "origem": "modelo",
+  "blocks": [
+    {
+      "name": "register_file",
+      "file": "src/register_file.vhd",
+      "responsibility": "Provide 32 32-bit registers with two asynchronous read ports and one rising-edge write port. Reset all registers asynchronously to zero. Reads of x0 always return zero and writes to x0 are ignored.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "rs1_index : in std_logic_vector(4 downto 0)",
+        "rs2_index : in std_logic_vector(4 downto 0)",
+        "rd_index : in std_logic_vector(4 downto 0)",
+        "write_enable : in std_logic",
+        "write_data : in std_logic_vector(31 downto 0)",
+        "rs1_data : out std_logic_vector(31 downto 0)",
+        "rs2_data : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolating architectural register state makes reset, x0 behavior, and simultaneous reads and writes independently verifiable.",
+      "depends_on": []
+    },
+    {
+      "name": "integer_alu",
+      "file": "src/integer_alu.vhd",
+      "responsibility": "Combinationally decode and execute OP and OP-IMM instructions using instr, rs1_data and rs2_data. Cover add, sub, shifts, comparisons and logical operations; all eight M operations including division corner cases; sh1add, sh2add, sh3add; andn, orn, xnor, min, minu, max, maxu, zext.h, rol, ror, clz, ctz, cpop, sext.b, sext.h, rori, orc.b and rev8; bclr, bclri, bext, bexti, binv, binvi, bset and bseti; and czero.eqz and czero.nez. Form and sign-extend the I-immediate internally for applicable OP-IMM operations.",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "rs2_data : in std_logic_vector(31 downto 0)",
+        "result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "A separate combinational execution block permits focused verification of arithmetic and encoding corner cases while preserving single-cycle execution.",
+      "depends_on": []
+    },
+    {
+      "name": "compressed_decoder",
+      "file": "src/compressed_decoder.vhd",
+      "responsibility": "For compressed input, expand every required RV32C instruction to an equivalent canonical 32-bit instruction and flag reserved or unsupported encodings. Classify required architectural HINTs as legal no-ops. Expand C.EBREAK to EBREAK. For noncompressed input, pass the complete instruction through unchanged and report it as noncompressed and not illegal at this stage.",
+      "ports": [
+        "instr_in : in std_logic_vector(31 downto 0)",
+        "instr_out : out std_logic_vector(31 downto 0)",
+        "is_compressed : out std_logic",
+        "illegal : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "This preserves the existing register-file and ALU interfaces while isolating compressed immediate rearrangement, register remapping, reserved encodings and HINT handling. The separate length and illegal outputs prevent canonical expansion from losing the original instruction's length or legality.",
+      "depends_on": []
+    },
+    {
+      "name": "csr_unit",
+      "file": "src/csr_unit.vhd",
+      "responsibility": "Provide combinational CSR reads and existence/read-only classification for the complete required CSR map. On a rising edge, perform permitted CSR writes, trap entry or MRET updates as directed by the CPU. Implement mstatus WARL fields, fixed misa extension reporting, mtvec, mscratch, mepc with bit 1 preserved and bit 0 cleared, mcause, mtval, mhartid, and the 64-bit cycle and retirement counters and their read-only aliases. Increment mcycle on every rising edge outside reset; increment minstret only when retire is asserted. An explicit write to either half of a counter suppresses that counter's increment for the edge and preserves its other half. Reset all state asynchronously as required.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "csr_addr : in std_logic_vector(11 downto 0)",
+        "csr_read_data : out std_logic_vector(31 downto 0)",
+        "csr_exists : out std_logic",
+        "csr_read_only : out std_logic",
+        "csr_write_enable : in std_logic",
+        "csr_write_data : in std_logic_vector(31 downto 0)",
+        "trap_enter : in std_logic",
+        "trap_pc : in std_logic_vector(31 downto 0)",
+        "trap_cause : in std_logic_vector(31 downto 0)",
+        "trap_value : in std_logic_vector(31 downto 0)",
+        "mret : in std_logic",
+        "retire : in std_logic",
+        "mtvec_value : out std_logic_vector(31 downto 0)",
+        "mepc_value : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "A dedicated state owner makes CSR atomicity, counter priorities and trap status updates independently testable. The CPU determines whether a CSR instruction actually writes, checks legality, computes the new CSR value from the pre-edge read value, and suppresses CSR writes on traps.",
+      "depends_on": []
+    },
+    {
+      "name": "cpu",
+      "file": "src/cpu.vhd",
+      "responsibility": "Instantiate exactly one register_file, integer_alu, compressed_decoder and csr_unit. Expose the current byte PC directly to the external instruction interface and use the returned four consecutive bytes. Decode and execute the expanded instruction, retaining original instruction bits and length for exceptions and control flow. Use pc+2 or pc+4 for sequential execution and link writeback; clear only bit 0 of JALR targets. Preserve the existing load/store lane selection and unmasked effective addresses, and detect misaligned halfword and word accesses. Validate all instruction encodings, including ALU encodings, SYSTEM forms and CSR accesses; accept required RV32I/RV32C HINTs and FENCE funct3=000 as no-ops. Implement all six CSR operations using pre-edge register and CSR values, including write suppression for zero rs1/zimm in set/clear forms. Arbitrate synchronous traps, MRET, jumps, taken branches and sequential PC in that priority order. On a trap, suppress register, memory and ordinary CSR writes, record the cause and auxiliary value, and redirect to mtvec base. Assert retire only for instructions completing without trap. Maintain asynchronous reset and one-instruction-per-rising-edge execution.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "instr_addr : out std_logic_vector(31 downto 0)",
+        "instr_data : in std_logic_vector(31 downto 0)",
+        "data_addr : out std_logic_vector(31 downto 0)",
+        "data_write : out std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The CPU remains the single-cycle integration and commit point, so trap arbitration and suppression apply consistently to all execution paths. Verification should retain the approved regression suite and add compressed decode and mixed-length control-flow tests, CSR and counter tests, trap/MRET and misalignment tests, HINT/FENCE tests, and official programs through the unchanged external interface.",
+      "depends_on": [
+        "register_file",
+        "integer_alu",
+        "compressed_decoder",
+        "csr_unit"
+      ]
+    }
+  ],
+  "notes": "Each block is a separate VHDL-2008 entity in src/<name>.vhd. The CPU contains no instruction or data memory. Loads select little-endian lanes from the aligned word supplied by the external bus; stores expose the unmasked effective address and unshifted rs2 value. JALR clears target bit 0, and JAL x0, 0 retains the current PC.",
+  "instructions": [
+    {
+      "mnemonic": "lui",
+      "description": "Write the U-immediate to rd."
+    },
+    {
+      "mnemonic": "auipc",
+      "description": "Write PC plus the U-immediate to rd."
+    },
+    {
+      "mnemonic": "jal",
+      "description": "Write PC+4 to rd and jump to PC plus the J-immediate."
+    },
+    {
+      "mnemonic": "jalr",
+      "description": "Write PC+4 to rd and jump to (rs1 plus the I-immediate) with bit 0 cleared."
+    },
+    {
+      "mnemonic": "beq",
+      "description": "Branch by the B-immediate if rs1 equals rs2."
+    },
+    {
+      "mnemonic": "bne",
+      "description": "Branch by the B-immediate if rs1 differs from rs2."
+    },
+    {
+      "mnemonic": "blt",
+      "description": "Branch by the B-immediate if signed rs1 is less than signed rs2."
+    },
+    {
+      "mnemonic": "bge",
+      "description": "Branch by the B-immediate if signed rs1 is greater than or equal to signed rs2."
+    },
+    {
+      "mnemonic": "bltu",
+      "description": "Branch by the B-immediate if unsigned rs1 is less than unsigned rs2."
+    },
+    {
+      "mnemonic": "bgeu",
+      "description": "Branch by the B-immediate if unsigned rs1 is greater than or equal to unsigned rs2."
+    },
+    {
+      "mnemonic": "lb",
+      "description": "Load a byte from rs1 plus the I-immediate and sign-extend it; write rd."
+    },
+    {
+      "mnemonic": "lh",
+      "description": "Load an aligned halfword from rs1 plus the I-immediate and sign-extend it; trap if misaligned."
+    },
+    {
+      "mnemonic": "lw",
+      "description": "Load a word from rs1 plus the I-immediate; trap if misaligned."
+    },
+    {
+      "mnemonic": "lbu",
+      "description": "Load a byte from rs1 plus the I-immediate and zero-extend it; write rd."
+    },
+    {
+      "mnemonic": "lhu",
+      "description": "Load an aligned halfword from rs1 plus the I-immediate and zero-extend it; trap if misaligned."
+    },
+    {
+      "mnemonic": "sb",
+      "description": "Store the low byte of rs2 at rs1 plus the S-immediate."
+    },
+    {
+      "mnemonic": "sh",
+      "description": "Store the low halfword of rs2 at rs1 plus the S-immediate; trap if misaligned."
+    },
+    {
+      "mnemonic": "sw",
+      "description": "Store rs2 at rs1 plus the S-immediate; trap if misaligned."
+    },
+    {
+      "mnemonic": "addi",
+      "description": "Write rs1 plus the sign-extended I-immediate to rd."
+    },
+    {
+      "mnemonic": "slti",
+      "description": "Write 1 to rd if signed rs1 is less than the signed I-immediate, otherwise 0."
+    },
+    {
+      "mnemonic": "sltiu",
+      "description": "Write 1 to rd if unsigned rs1 is less than the sign-extended I-immediate interpreted as unsigned, otherwise 0."
+    },
+    {
+      "mnemonic": "xori",
+      "description": "Write rs1 XOR the sign-extended I-immediate to rd."
+    },
+    {
+      "mnemonic": "ori",
+      "description": "Write rs1 OR the sign-extended I-immediate to rd."
+    },
+    {
+      "mnemonic": "andi",
+      "description": "Write rs1 AND the sign-extended I-immediate to rd."
+    },
+    {
+      "mnemonic": "slli",
+      "description": "Write rs1 logically shifted left by the five-bit immediate to rd."
+    },
+    {
+      "mnemonic": "srli",
+      "description": "Write rs1 logically shifted right by the five-bit immediate to rd."
+    },
+    {
+      "mnemonic": "srai",
+      "description": "Write rs1 arithmetically shifted right by the five-bit immediate to rd."
+    },
+    {
+      "mnemonic": "add",
+      "description": "Write rs1 plus rs2 modulo 2^32 to rd."
+    },
+    {
+      "mnemonic": "sub",
+      "description": "Write rs1 minus rs2 modulo 2^32 to rd."
+    },
+    {
+      "mnemonic": "sll",
+      "description": "Write rs1 logically shifted left by rs2[4:0] to rd."
+    },
+    {
+      "mnemonic": "slt",
+      "description": "Write 1 to rd if signed rs1 is less than signed rs2, otherwise 0."
+    },
+    {
+      "mnemonic": "sltu",
+      "description": "Write 1 to rd if unsigned rs1 is less than unsigned rs2, otherwise 0."
+    },
+    {
+      "mnemonic": "xor",
+      "description": "Write rs1 XOR rs2 to rd."
+    },
+    {
+      "mnemonic": "srl",
+      "description": "Write rs1 logically shifted right by rs2[4:0] to rd."
+    },
+    {
+      "mnemonic": "sra",
+      "description": "Write rs1 arithmetically shifted right by rs2[4:0] to rd."
+    },
+    {
+      "mnemonic": "or",
+      "description": "Write rs1 OR rs2 to rd."
+    },
+    {
+      "mnemonic": "and",
+      "description": "Write rs1 AND rs2 to rd."
+    },
+    {
+      "mnemonic": "mul",
+      "description": "Write the low 32 bits of rs1 multiplied by rs2 to rd."
+    },
+    {
+      "mnemonic": "mulh",
+      "description": "Write the high 32 bits of signed rs1 multiplied by signed rs2 to rd."
+    },
+    {
+      "mnemonic": "mulhsu",
+      "description": "Write the high 32 bits of signed rs1 multiplied by unsigned rs2 to rd."
+    },
+    {
+      "mnemonic": "mulhu",
+      "description": "Write the high 32 bits of unsigned rs1 multiplied by unsigned rs2 to rd."
+    },
+    {
+      "mnemonic": "div",
+      "description": "Write the signed quotient truncated toward zero; division by zero yields -1 and signed overflow yields 0x80000000."
+    },
+    {
+      "mnemonic": "divu",
+      "description": "Write the unsigned quotient; division by zero yields 0xFFFFFFFF."
+    },
+    {
+      "mnemonic": "rem",
+      "description": "Write the signed remainder; division by zero yields rs1 and signed overflow yields 0."
+    },
+    {
+      "mnemonic": "remu",
+      "description": "Write the unsigned remainder; division by zero yields rs1."
+    },
+    {
+      "mnemonic": "sh1add",
+      "description": "Write (rs1 shifted left by 1) plus rs2 modulo 2^32 to rd."
+    },
+    {
+      "mnemonic": "sh2add",
+      "description": "Write (rs1 shifted left by 2) plus rs2 modulo 2^32 to rd."
+    },
+    {
+      "mnemonic": "sh3add",
+      "description": "Write (rs1 shifted left by 3) plus rs2 modulo 2^32 to rd."
+    },
+    {
+      "mnemonic": "andn",
+      "description": "Write rs1 AND NOT rs2 to rd."
+    },
+    {
+      "mnemonic": "orn",
+      "description": "Write rs1 OR NOT rs2 to rd."
+    },
+    {
+      "mnemonic": "xnor",
+      "description": "Write NOT (rs1 XOR rs2) to rd."
+    },
+    {
+      "mnemonic": "min",
+      "description": "Write the signed minimum of rs1 and rs2 to rd."
+    },
+    {
+      "mnemonic": "minu",
+      "description": "Write the unsigned minimum of rs1 and rs2 to rd."
+    },
+    {
+      "mnemonic": "max",
+      "description": "Write the signed maximum of rs1 and rs2 to rd."
+    },
+    {
+      "mnemonic": "maxu",
+      "description": "Write the unsigned maximum of rs1 and rs2 to rd."
+    },
+    {
+      "mnemonic": "zext.h",
+      "description": "Zero-extend rs1[15:0] to 32 bits and write rd."
+    },
+    {
+      "mnemonic": "rol",
+      "description": "Rotate rs1 left by rs2[4:0] and write rd."
+    },
+    {
+      "mnemonic": "ror",
+      "description": "Rotate rs1 right by rs2[4:0] and write rd."
+    },
+    {
+      "mnemonic": "clz",
+      "description": "Write the count of leading zero bits in rs1 to rd; zero yields 32."
+    },
+    {
+      "mnemonic": "ctz",
+      "description": "Write the count of trailing zero bits in rs1 to rd; zero yields 32."
+    },
+    {
+      "mnemonic": "cpop",
+      "description": "Write the number of set bits in rs1 to rd."
+    },
+    {
+      "mnemonic": "sext.b",
+      "description": "Sign-extend rs1[7:0] to 32 bits and write rd."
+    },
+    {
+      "mnemonic": "sext.h",
+      "description": "Sign-extend rs1[15:0] to 32 bits and write rd."
+    },
+    {
+      "mnemonic": "rori",
+      "description": "Rotate rs1 right by the five-bit immediate and write rd."
+    },
+    {
+      "mnemonic": "orc.b",
+      "description": "For each byte of rs1, write 0xFF if nonzero or 0x00 otherwise, to the corresponding byte of rd."
+    },
+    {
+      "mnemonic": "rev8",
+      "description": "Reverse the order of the four bytes of rs1 and write rd."
+    },
+    {
+      "mnemonic": "bclr",
+      "description": "Clear bit rs2[4:0] of rs1 and write rd."
+    },
+    {
+      "mnemonic": "bclri",
+      "description": "Clear the immediate-indexed bit of rs1 and write rd."
+    },
+    {
+      "mnemonic": "bext",
+      "description": "Extract bit rs2[4:0] of rs1 into bit 0 of rd, clearing the other bits."
+    },
+    {
+      "mnemonic": "bexti",
+      "description": "Extract the immediate-indexed bit of rs1 into bit 0 of rd, clearing the other bits."
+    },
+    {
+      "mnemonic": "binv",
+      "description": "Invert bit rs2[4:0] of rs1 and write rd."
+    },
+    {
+      "mnemonic": "binvi",
+      "description": "Invert the immediate-indexed bit of rs1 and write rd."
+    },
+    {
+      "mnemonic": "bset",
+      "description": "Set bit rs2[4:0] of rs1 and write rd."
+    },
+    {
+      "mnemonic": "bseti",
+      "description": "Set the immediate-indexed bit of rs1 and write rd."
+    },
+    {
+      "mnemonic": "czero.eqz",
+      "description": "Write zero to rd if rs2 is zero; otherwise write rs1."
+    },
+    {
+      "mnemonic": "czero.nez",
+      "description": "Write zero to rd if rs2 is nonzero; otherwise write rs1."
+    },
+    {
+      "mnemonic": "c.addi4spn",
+      "description": "Write x2 plus the nonzero unsigned scaled immediate to rd-prime; zero immediate is illegal."
+    },
+    {
+      "mnemonic": "c.lw",
+      "description": "Load a word from rs1-prime plus the unsigned scaled immediate into rd-prime; trap if misaligned."
+    },
+    {
+      "mnemonic": "c.sw",
+      "description": "Store rs2-prime at rs1-prime plus the unsigned scaled immediate; trap if misaligned."
+    },
+    {
+      "mnemonic": "c.nop",
+      "description": "Advance PC by 2 with no architectural side effects; nonzero immediate encodings are hints."
+    },
+    {
+      "mnemonic": "c.addi",
+      "description": "Add the sign-extended immediate to rd; rd=x0 or zero immediate is a hint."
+    },
+    {
+      "mnemonic": "c.jal",
+      "description": "Write PC+2 to x1 and jump to PC plus the compressed jump immediate."
+    },
+    {
+      "mnemonic": "c.li",
+      "description": "Write the sign-extended immediate to rd; rd=x0 is a hint."
+    },
+    {
+      "mnemonic": "c.addi16sp",
+      "description": "Add the nonzero sign-extended scaled immediate to x2; zero immediate is illegal."
+    },
+    {
+      "mnemonic": "c.lui",
+      "description": "Write the sign-extended immediate shifted left 12 to rd; zero immediate is illegal and rd=x0 is a hint."
+    },
+    {
+      "mnemonic": "c.srli",
+      "description": "Logically shift rd-prime right by the five-bit immediate; zero shift is a hint and ci[12]=1 is illegal in RV32."
+    },
+    {
+      "mnemonic": "c.srai",
+      "description": "Arithmetically shift rd-prime right by the five-bit immediate; zero shift is a hint and ci[12]=1 is illegal in RV32."
+    },
+    {
+      "mnemonic": "c.andi",
+      "description": "AND rd-prime with the sign-extended immediate and write it back."
+    },
+    {
+      "mnemonic": "c.sub",
+      "description": "Subtract rs2-prime from rd-prime modulo 2^32 and write it back."
+    },
+    {
+      "mnemonic": "c.xor",
+      "description": "XOR rd-prime with rs2-prime and write it back."
+    },
+    {
+      "mnemonic": "c.or",
+      "description": "OR rd-prime with rs2-prime and write it back."
+    },
+    {
+      "mnemonic": "c.and",
+      "description": "AND rd-prime with rs2-prime and write it back."
+    },
+    {
+      "mnemonic": "c.j",
+      "description": "Jump to PC plus the compressed jump immediate without writing a link."
+    },
+    {
+      "mnemonic": "c.beqz",
+      "description": "Branch by the compressed branch immediate if rs1-prime is zero."
+    },
+    {
+      "mnemonic": "c.bnez",
+      "description": "Branch by the compressed branch immediate if rs1-prime is nonzero."
+    },
+    {
+      "mnemonic": "c.slli",
+      "description": "Logically shift rd left by the five-bit immediate; rd=x0 or zero shift is a hint and ci[12]=1 is illegal in RV32."
+    },
+    {
+      "mnemonic": "c.lwsp",
+      "description": "Load a word from x2 plus the unsigned scaled immediate into nonzero rd; trap if misaligned or rd=x0."
+    },
+    {
+      "mnemonic": "c.jr",
+      "description": "Jump to nonzero rs1 with bit 0 cleared; rs1=x0 is illegal."
+    },
+    {
+      "mnemonic": "c.mv",
+      "description": "Copy nonzero rs2 to rd; rd=x0 is a hint."
+    },
+    {
+      "mnemonic": "c.ebreak",
+      "description": "Raise a breakpoint trap with mcause=3."
+    },
+    {
+      "mnemonic": "c.jalr",
+      "description": "Write PC+2 to x1 and jump to rs1 with bit 0 cleared, using the original rs1 value."
+    },
+    {
+      "mnemonic": "c.add",
+      "description": "Add nonzero rs2 to rd modulo 2^32; rd=x0 is a hint."
+    },
+    {
+      "mnemonic": "c.swsp",
+      "description": "Store rs2 at x2 plus the unsigned scaled immediate; trap if misaligned."
+    },
+    {
+      "mnemonic": "csrrw",
+      "description": "Write rs1 to the CSR and return its old value in rd unless rd=x0; trap on illegal access."
+    },
+    {
+      "mnemonic": "csrrs",
+      "description": "Return the old CSR value in rd and set its bits from rs1; omit the write when rs1=x0."
+    },
+    {
+      "mnemonic": "csrrc",
+      "description": "Return the old CSR value in rd and clear its bits selected by rs1; omit the write when rs1=x0."
+    },
+    {
+      "mnemonic": "csrrwi",
+      "description": "Write the zero-extended immediate to the CSR and return its old value in rd unless rd=x0; trap on illegal access."
+    },
+    {
+      "mnemonic": "csrrsi",
+      "description": "Return the old CSR value in rd and set its bits from the zero-extended immediate; omit the write when the immediate is zero."
+    },
+    {
+      "mnemonic": "csrrci",
+      "description": "Return the old CSR value in rd and clear its bits selected by the zero-extended immediate; omit the write when the immediate is zero."
+    },
+    {
+      "mnemonic": "ecall",
+      "description": "Raise an M-mode environment-call trap with mcause=11 and mtval=0."
+    },
+    {
+      "mnemonic": "ebreak",
+      "description": "Raise a breakpoint trap with mcause=3."
+    },
+    {
+      "mnemonic": "mret",
+      "description": "Return to mepc, restore MIE from MPIE, set MPIE to 1, and keep MPP as M."
+    }
+  ],
+  "evolucao": {
+    "de": "experimentos/rv32imb_zicond_gpt61_terra_1",
+    "sessao": "sessao-20261215-231559",
+    "isa_anterior": "rv32imb_zicond"
+  }
+}

@@ -1,0 +1,78 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        operand_a : in std_logic_vector(31 downto 0);
+        operand_b : in std_logic_vector(31 downto 0);
+        operation : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        equal : out std_logic;
+        signed_less : out std_logic;
+        unsigned_less : out std_logic
+    );
+end alu;
+```
+
+## Responsibility
+Perform RV32I integer arithmetic, logic, shifts, and signed or unsigned comparisons; provide equality and less-than flags for branch decisions.
+
+## Timing
+
+`alu` is purely combinational. For every binary input combination, `result`, `equal`, `signed_less`, and `unsigned_less` reflect the current `operand_a`, `operand_b`, and `operation` after combinational propagation. There is no clock, transaction, or retained state.
+
+## Reset
+
+None. The component has no reset input or reset behavior.
+
+## Behavior
+
+- `operand_a` and `operand_b` are unsigned 32-bit bit vectors. Their interpretation as signed or unsigned values is specified per operation and flag below.
+- `operation` selects the result operation as specified in **Operations**.
+- `result` is the selected 32-bit operation result. Reserved operation encodings produce `x"00000000"`.
+- The flags are always derived from the current operands, independently of `operation`:
+  - `equal` is `'1'` exactly when all 32 bits of `operand_a` and `operand_b` are equal.
+  - `signed_less` is `'1'` exactly when `operand_a`, interpreted as a two’s-complement signed 32-bit value, is less than `operand_b` interpreted the same way.
+  - `unsigned_less` is `'1'` exactly when the unsigned value of `operand_a` is less than the unsigned value of `operand_b`.
+
+## Operations
+
+| `operation` | Operation | `result` |
+|---|---|---|
+| `"0000"` | ADD | `operand_a + operand_b`, modulo 2³² |
+| `"0001"` | SUB | `operand_a - operand_b`, modulo 2³² |
+| `"0010"` | SLL | `operand_a` shifted left by `operand_b(4 downto 0)` places; vacated low bits are zero |
+| `"0011"` | SLT | `x"00000001"` if `signed_less = '1'`, otherwise `x"00000000"` |
+| `"0100"` | SLTU | `x"00000001"` if `unsigned_less = '1'`, otherwise `x"00000000"` |
+| `"0101"` | XOR | Bitwise XOR of `operand_a` and `operand_b` |
+| `"0110"` | SRL | `operand_a` shifted right logically by `operand_b(4 downto 0)` places; vacated high bits are zero |
+| `"0111"` | SRA | `operand_a` interpreted as signed and shifted right arithmetically by `operand_b(4 downto 0)` places; the sign bit fills vacated high bits |
+| `"1000"` | OR | Bitwise OR of `operand_a` and `operand_b` |
+| `"1001"` | AND | Bitwise AND of `operand_a` and `operand_b` |
+| `"1010"`–`"1111"` | Reserved | `x"00000000"` |
+
+## Edge cases
+
+- ADD and SUB wrap modulo 2³²; overflow does not change the result or produce a separate flag.
+- Shift amounts are exactly the unsigned value of `operand_b(4 downto 0)`. Thus amounts range from 0 to 31; changes to `operand_b(31 downto 5)` do not affect a shift result.
+- A shift amount of zero leaves `operand_a` unchanged for SLL, SRL, and SRA.
+- SRA replicates `operand_a(31)`, including when `operand_a` is all zeros or all ones.
+- Signed and unsigned comparisons use the same operand bits but different interpretations. In particular, `x"80000000"` is less than `x"00000000"` when signed and greater when unsigned.
+- Equality is bitwise equality, regardless of signed interpretation or selected operation.
+- The specified behavior applies to inputs containing only `'0'` and `'1'`. Behavior for metavalue inputs is unspecified.
+
+## Test strategy
+
+Use a Cocotb test that drives each vector, waits for combinational propagation, and checks all four outputs. For each case, calculate expected values independently from the contract. Change one semantic factor at a time unless a case is explicitly checking a joint boundary, and use operands with distinguishable bit patterns so a wrong operand, operation, shift amount, or comparison interpretation cannot accidentally pass.
+
+1. **Operation decoding and result routing:** For every encoding in the Operations table, hold operands fixed at `operand_a = x"96A53CC3"` and `operand_b = x"1357A9E2"` and check the selected result. Check each defined operation separately, changing only `operation` between cases. Check each reserved encoding separately and require zero result. These operands distinguish arithmetic, logic, and shift results; additionally check XOR with `operand_a = x"AAAAAAAA"` and `operand_b = x"0F0FF0F0"` and check AND/OR with those same operands so swapped or misdecoded logic operations are distinguishable.
+2. **ADD and SUB arithmetic:** For each operation, check `(x"00000001", x"00000002")`, `(x"FFFFFFFF", x"00000001")`, `(x"80000000", x"00000001")`, and `(x"00000000", x"00000001")` as `(operand_a, operand_b)`. These cases establish ordinary arithmetic, carry/borrow wraparound, and the high-bit boundary. Keep `operation` fixed within each set and compare all outputs.
+3. **Shift selection, direction, and amount:** For SLL, SRL, and SRA independently, use `operand_a = x"81234567"` and test `operand_b` values `0`, `1`, `7`, and `31`, changing only the amount. Require the exact shifted result, distinguishing left from right shifts and logical from arithmetic right shift. For amount masking, hold `operand_a = x"81234567"` and the low five bits of `operand_b` at zero, then test `operand_b = x"00000000"`, `x"00000020"`, and `x"FFFFFFE0"`; require identical results. Repeat with low five bits equal to one and distinct high bits to verify that only the low five bits select the amount.
+4. **Comparison result decoding:** For SLT and SLTU separately, test operand pairs `(x"00000001", x"00000002")`, `(x"00000002", x"00000001")`, `(x"FFFFFFFF", x"00000000")`, and `(x"80000000", x"00000000")`. Require the 32-bit result to be exactly one or zero as specified, not merely nonzero for true. Hold the pair fixed while changing only `operation` between SLT and SLTU to demonstrate their differing signed/unsigned interpretations.
+5. **Logic transformations:** For XOR, OR, and AND, test each operation with `(x"AAAAAAAA", x"0F0FF0F0")` and `(x"00000000", x"FFFFFFFF")`. Change only `operation` between checks for a fixed pair; the mixed-bit pair distinguishes the three truth tables, while the second pair checks zero/all-ones boundaries.
+6. **Equality flag:** Independently of operation, check identical operands using `x"00000000"`, `x"FFFFFFFF"`, and `x"81234567"` and require `equal = '1'`. For each, change only `operand_b` by one bit and require `equal = '0'`. Repeat with at least two different operation encodings to establish that the flag does not depend on operation.
+7. **Signed-less flag:** Check `operand_a < operand_b` signed using `(x"FFFFFFFF", x"00000000")` and `(x"80000000", x"7FFFFFFF")`; check false using their reversed pairs. Also check equality and adjacent positive values. Hold operands fixed while changing only `operation` and require the flag to remain unchanged.
+8. **Unsigned-less flag:** Check true using `(x"00000000", x"FFFFFFFF")` and `(x"7FFFFFFF", x"80000000")`; check false using their reversed pairs. Include equality and adjacent unsigned values. Hold operands fixed while changing only `operation` and require the flag to remain unchanged.
+9. **Independent flags and result:** For representative equal, signed-only-less, unsigned-only-less, and neither-less operand pairs, check all three flags together for every operation encoding, including reserved encodings. This verifies that flags remain operand-derived even when the selected result is constant or unrelated to comparison.
+10. **Input responsiveness:** With a fixed valid operation, change only `operand_a`, then only `operand_b`, and then only `operation` in separate checks. After each change, require every output to match the current inputs, with no dependence on earlier vectors.

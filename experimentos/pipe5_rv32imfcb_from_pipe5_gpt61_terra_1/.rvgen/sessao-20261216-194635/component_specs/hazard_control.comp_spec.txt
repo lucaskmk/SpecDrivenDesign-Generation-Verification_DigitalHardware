@@ -1,0 +1,103 @@
+# Component semantic contract: hazard_control
+
+## Public interface
+```vhdl
+entity hazard_control is
+    port(
+        id_valid, ex_valid : in std_logic;
+        id_index1, id_index2, id_index3, ex_rd : in std_logic_vector(4 downto 0);
+        id_kind1, id_kind2, id_kind3, ex_dst_kind : in std_logic_vector(1 downto 0);
+        ex_mem_read, ex_multicycle, ex_done, ex_trap, ex_redirect, serialize_hold : in std_logic;
+        pc_hold, pc_redirect, if_id_hold, if_id_flush, id_ex_hold, id_ex_flush, ex_mem_flush : out std_logic
+    );
+end hazard_control;
+```
+
+## Responsibility
+Generate holds and bubbles for integer and FP loads, iterative units and serialized operations. Give an accepted EX trap priority over waits and younger control events; otherwise prioritize an active EX multicycle wait, EX redirect, serialization/load-use stalls, then normal advance. Let older MEM and WB instructions drain. The CPU supplies serialization state and ensures illegal FP operations do not launch.
+
+## Timing
+
+`hazard_control` is combinational and stateless, with no clock or generated dependencies. Outputs reflect the current inputs after combinational settling and are intended for sampling by pipeline registers on a rising edge.
+
+An unfinished multicycle operation waits from its launch cycle: no prior busy indication is required. The CPU must present `ex_multicycle = '1'` and `ex_done = '0'` during that cycle.
+
+## Reset
+
+There is no reset input. Pipeline registers and iterative units implement asynchronous reset externally. This component does not override its outputs during reset.
+
+## Behavior
+
+The following definitions apply to binary inputs:
+
+- **Accepted EX trap:** `ex_valid = '1'` and `ex_trap = '1'`.
+- **EX multicycle wait:** `ex_valid = '1'`, `ex_multicycle = '1'`, and `ex_done = '0'`.
+- **EX redirect:** `ex_valid = '1'` and `ex_redirect = '1'`.
+- **Serialization stall:** `serialize_hold = '1'`. The CPU supplies this already-qualified condition; it is not gated by `id_valid` or `ex_valid` here.
+- **Load-use stall:** `id_valid = '1'`, `ex_valid = '1'`, `ex_mem_read = '1'`, and at least one of the three typed ID sources matches the typed EX load destination as defined under Operations.
+
+Select the first applicable class in this order:
+
+1. Accepted EX trap.
+2. EX multicycle wait.
+3. EX redirect.
+4. Serialization or load-use stall.
+5. Normal advance.
+
+| Selected class | `pc_hold` | `pc_redirect` | `if_id_hold` | `if_id_flush` | `id_ex_hold` | `id_ex_flush` | `ex_mem_flush` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Accepted EX trap | 0 | 1 | 0 | 1 | 0 | 1 | 1 |
+| EX multicycle wait | 1 | 0 | 1 | 0 | 1 | 0 | 1 |
+| EX redirect | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
+| Serialization or load-use stall | 1 | 0 | 1 | 0 | 0 | 1 | 0 |
+| Normal advance | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+A hold retains the named state; a flush replaces the named pipeline register with an invalid, side-effect-free bubble. When `ex_mem_flush = '0'`, EX/MEM may advance normally. Older instructions in MEM and WB continue to drain in every class outside reset; there is no MEM/WB control.
+
+`pc_redirect` requests an externally selected target. For an accepted trap the CPU selects `mtvec[31:2] & "00"`; otherwise it selects the valid EX control-transfer target. The target and its selection are outside this interface.
+
+## Operations
+
+There is no opcode input. The CPU supplies decoded source and destination kinds using these encodings:
+
+| Kind | Encoding | Meaning |
+|---|---|---|
+| None | `00` | No register operand or destination |
+| Integer | `01` | `x0`–`x31` |
+| FP | `10` | `f0`–`f31` |
+| Reserved | `11` | Does not participate in matching |
+
+Each five-bit index is an unsigned register number from `00000` through `11111`. For source `i`, a match requires:
+
+1. `id_kindi = ex_dst_kind`;
+2. that kind is integer or FP;
+3. `id_indexi = ex_rd`; and
+4. either the kind is FP, or `ex_rd /= "00000"` for integer.
+
+Any one of sources 1, 2, or 3 can cause the load-use stall. `f0` is a normal writable FP register; `x0` is not a hazard-producing destination. Equal numeric indices in different register banks do not match. The CPU must mark unused operands as `00` and provide the correct bank and index for each used operand, including FP store data and the third FMA operand.
+
+The multicycle indication covers integer `DIV`/`DIVU`/`REM`/`REMU`, FP `FDIV.S`/`FSQRT.S`, and any other EX operation implemented with the same wait protocol. On completion, `ex_done = '1'` removes the wait and permits the result to advance unless a higher-priority trap is accepted.
+
+The CPU supplies serialization state sufficient to order CSR, FP, and M-mode operations, including CSR/FP flag and rounding-mode dependencies. While serialization is required, this component holds the front end and inserts ID/EX bubbles so older work can drain; it does not inspect CSRs or decide when serialization is complete.
+
+For an accepted trap, the CPU supplies trap metadata and performs the architectural trap updates. The controls discard the faulting EX instruction and younger instructions, preventing their register, memory, and FP-flag side effects. An older valid MEM store may still complete. `minstret` must not count the faulting instruction or bubbles; retirement accounting is external.
+
+## Edge cases
+
+- An invalid EX instruction cannot cause a trap, multicycle wait, redirect, or load-use stall. An invalid ID instruction cannot cause a load-use stall. `serialize_hold` remains independently effective.
+- A matching index with kind `00` or `11`, or with different banks, is not a dependency. An integer load to `x0` never stalls; an FP load to `f0` stalls for any used matching FP source.
+- A completed multicycle operation can advance in the same cycle as a serialization or load-use stall: EX/MEM advances while ID/EX receives a bubble. If a valid redirect is also asserted, the redirect wins over those stalls.
+- An accepted trap wins even if wait, redirect, serialization, or load-use indications are simultaneously asserted. A wait otherwise wins over a redirect and all stalls; a redirect wins over serialization and load-use.
+- The CPU must prevent a bubble, flushed instruction, or illegal FP operation from launching an iterative unit. In particular, FP disabled by `mstatus.FS = "00"` or an invalid effective rounding mode must trap rather than launch. Cancellation and launch control are external to this component.
+- Compressed and uncompressed instructions use the same hazard rules after decoding. The CPU handles sequential `pc + 2` versus `pc + 4`, link values, and targets with bit 1 preserved. FENCE and architectural HINTs are NOPs, not illegal-instruction traps; their decoded operand metadata must not create false dependencies.
+- Outputs for inputs containing non-binary `std_logic` values are unspecified.
+
+## Test strategy
+
+Use a Cocotb oracle for the definitions, priority, kind encodings, and complete output table. Drive inputs without a clock, wait for combinational settling, and compare all seven outputs.
+
+1. **Priority:** Exhaustively vary `id_valid`, `ex_valid`, `ex_mem_read`, `ex_multicycle`, `ex_done`, `ex_trap`, `ex_redirect`, and `serialize_hold` for representative matching and nonmatching operands. Check all simultaneous-event combinations, including trap versus wait, wait versus redirect, and redirect versus both stalls.
+2. **Typed dependencies:** For every index `0`–`31`, test each source independently and multiple simultaneous matches. Cross all source and destination kinds, including `00` and `11`; verify `x0` suppression, `f0` matching, bank mismatches, unused sources, and invalid ID/EX or cleared `ex_mem_read`.
+3. **Transitions:** Without clocking, enter and hold an integer or FP multicycle wait from launch, then assert `ex_done`. Check immediate release, redirect or stall selection on completion, and trap preemption during wait. Vary irrelevant indices and kinds while a higher-priority class is selected.
+4. **Serialization:** Assert and release `serialize_hold` with valid and invalid ID/EX inputs. Verify front-end hold and ID/EX bubble while older stages advance, and verify completion of EX work is not discarded.
+5. **Integration:** Check one-cycle load-use behavior for integer and FP loads, including `FLW` to `f0`, FMA source 3, and FP store data. Exercise CSR/FP ordering, compressed instructions, trap and `MRET` redirects, and flushes of younger stores. Confirm older MEM/WB instructions drain, faulting and flushed instructions produce no side effects or retirement, and asynchronous reset is implemented by external state registers.

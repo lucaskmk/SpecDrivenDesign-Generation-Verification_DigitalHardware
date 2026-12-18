@@ -50,6 +50,7 @@ __all__ = [
     "Resposta",
     "ClienteOllama",
     "ClienteOpenAI",
+    "ClienteAzure",
     "ClienteGemini",
     "extrair_json",
     "extrair_vhdl",
@@ -77,6 +78,7 @@ class Resposta:
     cortes: int = 0          # vezes que o servidor encerrou o streaming e ele foi retomado
     motivo_finalizacao: str | None = None  # ex.: "stop" ou "length" (vLLM/OpenAI)
     repeticoes_rede: int = 0  # pedidos HTTP repetidos por falha transitoria antes desta resposta
+    tokens_raciocinio: int | None = None  # reasoning_tokens / thoughtsTokenCount, quando informado
 
 
 # --------------------------------------------------------------------------
@@ -292,9 +294,11 @@ class ClienteOpenAI:
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort
 
-    def conversar(self, mensagens: Mensagens, *, schema: dict | None = None,
-                   temperatura: float | None = None) -> Resposta:
-        del schema  # ver a docstring do modulo: vai no prompt, nao na API
+    # Ganchos que `ClienteAzure` sobrescreve; aqui ficam o OpenRouter e o vLLM.
+    def _url(self) -> str:
+        return f"{self.base_url}/chat/completions"
+
+    def _cabecalhos(self) -> dict[str, str]:
         headers: dict[str, str] = {}
         if self.chave:
             headers["Authorization"] = f"Bearer {self.chave}"
@@ -307,13 +311,24 @@ class ClienteOpenAI:
                     "OPENROUTER_API_KEY nao definida. Copie .env.example para .env "
                     "e preencha a chave, ou use --provedor ollama ou --provedor vllm."
                 )
-        corpo = {"model": self.modelo, "messages": mensagens,
-                  "temperature": self.temperatura if temperatura is None else temperatura}
+        return headers
+
+    def _corpo(self, mensagens: Mensagens, temperatura: float | None) -> dict:
+        corpo: dict[str, Any] = {
+            "model": self.modelo, "messages": mensagens,
+            "temperature": self.temperatura if temperatura is None else temperatura}
         if self.reasoning_effort:
             corpo["reasoning_effort"] = self.reasoning_effort
+        return corpo
+
+    def conversar(self, mensagens: Mensagens, *, schema: dict | None = None,
+                   temperatura: float | None = None) -> Resposta:
+        del schema  # ver a docstring do modulo: vai no prompt, nao na API
+        headers = self._cabecalhos()
+        corpo = self._corpo(mensagens, temperatura)
         inicio = time.monotonic()
         repeticoes: list[str] = []
-        dados = post_json(f"{self.base_url}/chat/completions", corpo,
+        dados = post_json(self._url(), corpo,
                           headers=headers, timeout=self.timeout, repeticoes=repeticoes)
         if dados.get("error"):
             erro = dados["error"]
@@ -326,6 +341,7 @@ class ClienteOpenAI:
             raise ErroLLM(f"{self.provedor} ({self.modelo}): resposta sem "
                           f"choices[0].message.content") from None
         uso = dados.get("usage") or {}
+        detalhes_saida = uso.get("completion_tokens_details") or {}
         return Resposta(
             texto=texto,
             provedor=self.provedor,
@@ -335,7 +351,46 @@ class ClienteOpenAI:
             segundos=round(time.monotonic() - inicio, 2),
             motivo_finalizacao=escolha.get("finish_reason"),
             repeticoes_rede=len(repeticoes),
+            tokens_raciocinio=(detalhes_saida.get("reasoning_tokens")
+                               if isinstance(detalhes_saida, dict) else None),
         )
+
+
+class ClienteAzure(ClienteOpenAI):
+    """Deployment do Azure OpenAI atras do APIM (ex.: gpt-6-luna).
+
+    Mesmo Chat Completions, com quatro diferencas: a URL carrega o nome do
+    deployment e `api-version`; a chave vai no header `api-key`; o limite de
+    saida e `max_completion_tokens`; e modelos de raciocinio so aceitam a
+    temperatura padrao, entao ela so e enviada quando `enviar_temperatura`.
+    """
+
+    def __init__(self, endpoint: str, chave: str | None, deployment: str,
+                 api_version: str, *, temperatura: float = 0.2,
+                 timeout: float = 900.0, enviar_temperatura: bool = False,
+                 max_completion_tokens: int | None = None) -> None:
+        super().__init__(endpoint, chave, deployment, provedor="azure",
+                         temperatura=temperatura, timeout=timeout)
+        self.api_version = api_version
+        self.enviar_temperatura = enviar_temperatura
+        self.max_completion_tokens = max_completion_tokens
+
+    def _url(self) -> str:
+        return (f"{self.base_url}/openai/deployments/{self.modelo}"
+                f"/chat/completions?api-version={self.api_version}")
+
+    def _cabecalhos(self) -> dict[str, str]:
+        if not self.chave:
+            raise ErroLLM("LUNA6_API_KEY nao definida (.env ou ambiente).")
+        return {"api-key": self.chave}
+
+    def _corpo(self, mensagens: Mensagens, temperatura: float | None) -> dict:
+        corpo: dict[str, Any] = {"messages": mensagens}
+        if self.enviar_temperatura:
+            corpo["temperature"] = self.temperatura if temperatura is None else temperatura
+        if self.max_completion_tokens:
+            corpo["max_completion_tokens"] = self.max_completion_tokens
+        return corpo
 
 
 class ClienteGemini:
@@ -383,7 +438,8 @@ class ClienteGemini:
         return Resposta(texto=texto, provedor=self.provedor, modelo=self.modelo,
                         tokens_entrada=uso.get("promptTokenCount"), tokens_saida=uso.get("candidatesTokenCount"),
                         segundos=round(time.monotonic() - inicio, 2), motivo_finalizacao=candidato.get("finishReason"),
-                        repeticoes_rede=len(repeticoes))
+                        repeticoes_rede=len(repeticoes),
+                        tokens_raciocinio=uso.get("thoughtsTokenCount"))
 
 
 # --------------------------------------------------------------------------

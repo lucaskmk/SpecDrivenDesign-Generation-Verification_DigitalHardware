@@ -1,0 +1,116 @@
+# Component semantic contract: fp_div_sqrt
+
+## Public interface
+```vhdl
+entity fp_div_sqrt is
+    port(
+        clk, rst, start, consume : in std_logic;
+        operation : in std_logic_vector(7 downto 0);
+        operand1, operand2 : in std_logic_vector(31 downto 0);
+        rounding_mode : in std_logic_vector(2 downto 0);
+        ready, busy, done : out std_logic;
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_div_sqrt;
+```
+
+## Responsibility
+On an accepted request, latch operands, operation and effective rounding mode. Compute FDIV.S or FSQRT.S iteratively without full-width combinational division or remainder; produce exact rounding information, binary32 result and flags. Provide ready, busy and a stable done result until consumed; asynchronously reset to idle.
+
+## Timing
+
+All transfers occur on rising edges of `clk`. Inputs are assumed to be binary (`'0'` or `'1'`) and stable around the active edge.
+
+- `ready = '1'` exactly when the component is idle and can accept a request.
+- A request is accepted on a rising edge when `ready = '1'`, `start = '1'`, and both `operation` and `rounding_mode` have valid encodings.
+- Acceptance captures `operation`, both operands, and `rounding_mode`. Subsequent changes to these inputs do not affect that request.
+- After acceptance, `busy = '1'` and `ready = done = '0'`. Completion occurs no earlier than the next rising edge and no later than 256 rising edges after acceptance. On completion, `busy` becomes `'0'`, `done` becomes `'1'`, and `result` and `flags` become valid.
+- While `done = '1'`, the result and flags remain stable until consumed. A rising edge with `done = '1'` and `consume = '1'` consumes them and returns the component to idle.
+- `start` is ignored while busy or while a result is pending. `consume` is ignored unless `done = '1'`. In particular, `consume` on the completion edge does not consume the newly produced result.
+- A request cannot be accepted on the same edge that consumes a result. A held-high `start` may accept a new valid request on the next rising edge.
+- Outside reset, `result` and `flags` retain their most recently completed values, including during idle and execution, until the next completion.
+
+## Reset
+
+`rst` is asynchronous and active high. While `rst = '1'`, independently of `clk`:
+
+- `ready = '1'`, `busy = '0'`, and `done = '0'`.
+- `result = x"00000000"` and `flags = "00000"`.
+- Any active request or pending result is discarded.
+
+No request is accepted while reset is asserted. After reset is deasserted, a valid request may be accepted on the next rising edge.
+
+## Behavior
+
+Operands and `result` are IEEE 754 binary32 bit patterns. `operand1` is the dividend for division and the radicand for square root. `operand2` is the divisor for division and is ignored for square root.
+
+`rounding_mode` is the **effective** rounding mode; dynamic-mode resolution belongs to the requester:
+
+| Encoding | Mode | Direction |
+|---|---|---|
+| `000` | RNE | Nearest, ties to even |
+| `001` | RTZ | Toward zero |
+| `010` | RDN | Toward negative infinity |
+| `011` | RUP | Toward positive infinity |
+| `100` | RMM | Nearest, ties to maximum magnitude |
+| `101`, `110`, `111` | Reserved | Invalid request |
+
+An invalid operation or rounding-mode encoding is not accepted, even when `ready` and `start` are high. It leaves the component idle and does not change `result` or `flags`. The requester is responsible for detecting and handling illegal instructions; this interface has no trap output.
+
+For valid requests, the result is correctly rounded from the exact mathematical result, including subnormal inputs and outputs. Arithmetic NaNs are canonicalized to `x"7FC00000"`.
+
+`flags` contains the flags for **this request only**, not cumulative flags:
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 4 | NV | Invalid operation |
+| 3 | DZ | Divide by zero |
+| 2 | OF | Overflow |
+| 1 | UF | Underflow |
+| 0 | NX | Inexact |
+
+Tininess is detected **after rounding**. UF is set only when the rounded result is tiny and inexact; an exact subnormal does not set UF. OF and NX are set for overflow. Special exact results, including divide-by-zero infinity, do not set NX merely because they are infinite.
+
+The interface exposes the rounded result and flags, not separate guard, round, or sticky outputs.
+
+## Operations
+
+The following 8-bit encodings are normative for this component; all other values are reserved.
+
+| `operation` | Operation | Semantics |
+|---|---|---|
+| `x"0C"` | `FDIV.S` | `operand1 / operand2` |
+| `x"2C"` | `FSQRT.S` | Square root of `operand1`; ignore `operand2` |
+
+For a finite division result, the sign is the XOR of operand signs, including when the result is zero. Division infinities also use that sign. Square root preserves the sign of zero; nonzero valid square-root results are nonnegative.
+
+Overflow selects infinity or the largest finite value of the appropriate sign according to the selected rounding mode and IEEE 754 rules.
+
+## Edge cases
+
+- A signaling NaN in an applicable operand produces canonical NaN and sets NV. A quiet NaN produces canonical NaN without NV unless another applicable invalid condition requires NV.
+- Division `0/0` and infinity/infinity produce canonical NaN and set NV.
+- A finite, nonzero dividend divided by zero produces signed infinity and sets DZ. Infinity divided by zero produces signed infinity without DZ.
+- Finite divided by infinity produces signed zero. Infinity divided by a finite nonzero value produces signed infinity. Zero divided by a finite nonzero value produces signed zero.
+- Square root of a negative nonzero value, including negative infinity, produces canonical NaN and sets NV. Square root of negative zero is negative zero; square root of positive infinity is positive infinity.
+- Flags not required by the applicable case are zero. In particular, NV and DZ special results do not also set OF, UF, or NX.
+- For overflow, RNE and RMM select signed infinity; RTZ selects the signed largest finite value. RDN selects negative infinity for a negative result and the positive largest finite value for a positive result. RUP selects positive infinity for a positive result and the negative largest finite value for a negative result.
+
+## Test strategy
+
+The following is a required executable evidence plan. Compare result bits and all five flags against an independent IEEE 754 oracle using exact arithmetic or equivalently exact comparisons. For square root, the oracle must determine rounding without relying on host binary32 rounding. Apply each test to accepted requests and check the handshake on every clock edge.
+
+1. **Reset and handshake:** Assert reset between edges during idle, execution, and a pending result; immediately check every reset output. Deassert it and verify acceptance on the next edge. For normal requests, check the exclusive idle/busy/done states, completion between edges 1 and 256 after acceptance, retained outputs before completion, and stable outputs during a multi-cycle pending result. Exercise `start` and `consume` separately and together in each state, including `consume` on the completion edge and held-high `start` across consumption. Check that no second request is accepted on the consumption edge.
+
+2. **Decode:** In idle, enumerate all 256 operation encodings and all eight rounding-mode encodings with `start = '1'`. Only the two listed operations paired with modes `000`–`100` may be accepted. For each rejected pair, check idle status and unchanged outputs. For accepted operations, use operands whose division and square-root results differ, so an incorrect operation selection is visible.
+
+3. **Capture and routing:** After accepting each operation, change operation, operands, and mode independently before completion; the output must still match the accepted request. For division, independently vary dividend and divisor using distinguishable values, then swap them and check the corresponding quotients. For square root, hold the radicand fixed while varying `operand2` across zero, finite, infinity, quiet NaN, and signaling NaN; neither result nor flags may change.
+
+4. **Rounding and packing:** For each valid mode, check exact results and inexact results on both sides of representable rounding boundaries, including midpoint cases where attainable, even and odd retained endpoints, both signs for division, normal/subnormal boundaries, and overflow boundaries. Vary the mode while holding operands fixed; compare the packed sign, exponent, fraction, and flags to the oracle. Include cases distinguishing RNE from RMM and directed modes from each other.
+
+5. **Special-value selection:** Cross applicable operand classes for division: positive and negative zero, finite normal, subnormal, infinity, quiet NaN, and signaling NaN. For square root, test each class and sign of `operand1`. Use distinct finite values and NaN payloads so operand swaps or unintended payload propagation are observable. Check canonical NaN, sign, and the exact flag mask against the rules above.
+
+6. **Flag boundaries:** Independently exercise exact subnormal, inexact tiny-after-rounding, inexact result rounded to a normal, overflow in both signs under every mode, divide by zero, invalid operation, and ordinary inexact results. Follow each flag-setting request with an exact request and verify flags are per-request rather than accumulated.
+
+7. **Result retention:** Complete two requests with distinguishable results and flags. Check that the first pair persists through consumption, idle, and execution of the second request, and changes only when the second request completes. Repeat with reset replacing the second completion.

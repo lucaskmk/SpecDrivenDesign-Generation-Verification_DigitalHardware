@@ -1,0 +1,78 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        mem_data : in std_logic_vector(31 downto 0);
+        addr : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        load : in std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Combinational load alignment and extension unit. Selects the requested field out of the 32-bit data_read_data word using the low address bits (addr(1:0) for byte, addr(1) for halfword) and applies sign extension for LB/LH or zero extension for LBU/LHU; LW passes the full word through. When the load is inactive it drives a defined zero result.
+
+## Timing
+
+- The component is purely combinational: it has no clock, no enable edge, and no state-holding element.
+- `result` is a continuous function of the instantaneous values of `mem_data`, `addr`, `funct3`, and `load`. After any input change, `result` settles to its new value within the same simulation delta cycle; there is no latency, no pipeline stage, and no sampling edge.
+- Once all inputs are stable, `result` is stable. Transient values of `result` during simultaneous input transitions are not part of the contract; only the value at settled inputs is normative.
+- The unit performs no memory access itself. `mem_data` is understood as the 32-bit word already fetched from the word whose base address is `addr & 0xFFFFFFFC`; `addr` is the unmasked byte-effective address.
+
+## Reset
+
+- `none`. The component exposes no reset port and holds no state. Its output is fully determined by its current inputs at every simulation time, including while system reset is asserted; no initialization sequence is required, observed, or permitted.
+
+## Behavior
+
+- When `load = '0'`: `result` shall be `X"00000000"` regardless of `mem_data`, `addr`, and `funct3`. The inactive condition dominates all other inputs.
+- When `load = '1'`: `funct3` selects one of the five load operations defined in `## Operations`. The selected field is extracted from `mem_data` using only the low address bits (`addr(1:0)` for byte operations, `addr(1)` for halfword operations; `addr` is not consulted for word operations), then extended to 32 bits per the operation's rule and driven on `result`.
+- Sign extension means the bits above the selected field equal the sign bit of that field (semantics of `resize(signed(field), 32)`). Zero extension means those bits are `'0'` (semantics of `resize(unsigned(field), 32)`).
+- Bits `addr(31 downto 2)` never influence `result` for any operation.
+- The unit has no side effects, produces no exceptions, and performs no alignment checking; `result` depends only on the four inputs at the current instant.
+
+## Operations
+
+Selector encoding on `funct3` (valid only when `load = '1'`):
+
+| `funct3` | Operation | Field selected from `mem_data` | Address bits used | Extension into `result` |
+|---|---|---|---|---|
+| `000` | LB | byte lane: `00`→`(7:0)`, `01`→`(15:8)`, `10`→`(23:16)`, `11`→`(31:24)` | `addr(1:0)` | `result(7:0)` = selected byte; `result(31:8)` = copy of the selected byte's bit 7 (sign) |
+| `001` | LH | halfword: `addr(1)=0`→`(15:0)`, `addr(1)=1`→`(31:16)` | `addr(1)` | `result(15:0)` = selected halfword; `result(31:16)` = copy of the selected halfword's bit 15 (sign) |
+| `010` | LW | entire `mem_data` | none (ignored) | none; `result = mem_data` |
+| `100` | LBU | byte lane, same mapping as LB | `addr(1:0)` | `result(7:0)` = selected byte; `result(31:8)` = `"00000000"` |
+| `101` | LHU | halfword, same mapping as LH | `addr(1)` | `result(15:0)` = selected halfword; `result(31:16)` = `"00000000"` |
+| `011`, `110`, `111` | reserved | — | — | `result = X"00000000"` (defined fallback; no error behavior) |
+
+## Edge cases
+
+- `addr(1:0) = "11"` with LB selects the most-significant byte `mem_data(31:24)`; its sign bit is `mem_data(31)`. Example: `mem_data = X"87654321"` → `result = X"FFFFFF87"`.
+- `addr(1) = '1'` with LH selects the upper halfword `mem_data(31:16)`; its sign bit is `mem_data(31)`. Example: `mem_data = X"87654321"` → `result = X"FFFF8765"`.
+- Negative selected fields extend with ones: LB of `X"80"` yields `X"FFFFFF80"`; LH of `X"8000"` yields `X"FFFF8000"`. Zero-extended operations never produce ones above the selected field.
+- LW ignores `addr` completely: with `funct3 = "010"` and `load = '1'`, `result = mem_data` even when `addr(1:0) /= "00"`.
+- `load = '0'` yields `X"00000000"` even when `funct3`, `addr`, and `mem_data` would otherwise select a nonzero field.
+- `mem_data = X"FFFFFFFF"` and `mem_data = X"00000000"` are valid inputs; extension fill bits derive solely from the selected field, never from other bits of `mem_data`.
+- Reserved `funct3` values with `load = '1'` produce `X"00000000"`, not a pass-through and not an undefined value.
+- Unaligned addresses are not rejected: the low address bits simply steer field selection; no exception or trap exists in this component.
+
+## Test strategy
+
+Normative executable plan. Every test drives the four inputs, waits for settling (at least one simulation delta), samples `result`, and compares against the exact expected 32-bit vector; a failure reports the full input tuple with expected versus actual. Tests are independent and re-runnable; no test may rely on state left by another. Reference word for selection tests: `mem_data = X"87654321"` (all four bytes distinct: `0x21`, `0x43`, `0x65`, `0x87`; lower halfword `0x4321`, upper halfword `0x8765`).
+
+**Class A — Enable gating.** Causal relation: `load = '0'` ⇒ `result = X"00000000"` for every combination of the other inputs. Evidence: hold `mem_data = X"87654321"`, `addr = X"00000003"`, and sweep `funct3` over all eight encodings with `load = '0'`; every sample must be zero. Then toggle only `load` to `'1'` with `funct3 = "000"`; the result must change to `X"FFFFFF87"`, proving the zero is caused by `load` and not by the data.
+
+**Class B — Byte-lane selection (vary `addr(1:0)` only).** Fix `mem_data = X"87654321"`, `load = '1'`, `funct3 = "000"`; sweep `addr` over `X"00000000"`, `X"00000001"`, `X"00000002"`, `X"00000003"`. Required results, in order: `X"00000021"`, `X"00000043"`, `X"00000065"`, `X"FFFFFF87"`. All four are pairwise distinct, so any wrong lane mapping fails. Repeat with `funct3 = "100"`: `X"00000021"`, `X"00000043"`, `X"00000065"`, `X"00000087"`. The pair at `addr(1:0) = "11"` (`X"FFFFFF87"` vs `X"00000087"`) additionally distinguishes sign from zero extension. Address-independence sub-case: hold `addr(1:0) = "11"` and change only the upper bits (`addr = X"80000003"` vs `X"00000003"`); results must be identical.
+
+**Class C — Halfword selection (vary `addr(1)` only).** Fix `mem_data = X"87654321"`, `load = '1'`, and hold `addr(0)` constant; vary only `addr(1)`. With `funct3 = "001"`: `addr(1) = '0'` → `X"00004321"`, `addr(1) = '1'` → `X"FFFF8765"`. With `funct3 = "101"`: `X"00004321"` and `X"00008765"`. The four expected values are pairwise distinct; a selector that consulted `addr(0)` or the wrong bit fails.
+
+**Class D — Extension polarity and field width (vary `funct3` only).** Fix `addr = X"00000003"` (`addr(1:0) = "11"`, `addr(1) = '1'`), `mem_data = X"87654321"`, `load = '1'`; sweep `funct3`: `"000"` → `X"FFFFFF87"`, `"100"` → `X"00000087"`, `"001"` → `X"FFFF8765"`, `"101"` → `X"00008765"`, `"010"` → `X"87654321"`. The five expected values are pairwise distinct, so swapping sign/zero extension, confusing byte with halfword width, or misrouting LW fails.
+
+**Class E — LW passthrough and data tracking.** Fix `funct3 = "010"`, `load = '1'`; vary `addr` over `X"00000000"`, `X"00000001"`, `X"00000002"`, `X"00000003"`, `X"1234567C"` with `mem_data = X"87654321"`; every sample must equal `X"87654321"`. Then fix `addr = X"00000000"` and vary `mem_data` over `X"00000000"`, `X"FFFFFFFF"`, `X"DEADBEEF"`; `result` must track `mem_data` exactly in each case.
+
+**Class F — Reserved encodings.** With `load = '1'`, drive `funct3` over `"011"`, `"110"`, `"111"` using at least two distinct `(mem_data, addr)` pairs each (including `X"FFFFFFFF"`/`X"00000003"`); every sample must be `X"00000000"`.
+
+**Class G — Data-value boundaries for extension fill.** With `load = '1'` and `addr(1:0) = "11"` / `addr(1) = '1'`, drive `mem_data = X"FFFFFFFF"`: LB → `X"FFFFFFFF"`, LBU → `X"000000FF"`, LH → `X"FFFFFFFF"`, LHU → `X"0000FFFF"`, LW → `X"FFFFFFFF"`. Drive `mem_data = X"00000000"`: all five operations → `X"00000000"`. These confirm that fill bits come from the selected field's sign bit (or zero) and never leak from unrelated bits of `mem_data`.

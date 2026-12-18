@@ -1,0 +1,188 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Provide the specified top-level bus interface, hold and asynchronously reset the PC, expose the current PC as instr_addr, and connect the register file and execution block so one instruction commits per rising clock edge.
+
+## Timing
+
+- `instr_addr` always equals the address of the current instruction. `instr_data` is the instruction at that address and is read asynchronously.
+- Instruction results and memory controls are combinational functions of the current inputs and current PC; they must respond without waiting for a clock edge.
+- When `rst = '0'`, one instruction completes on each rising edge of `clk`. At that edge, the instruction’s register write takes effect and the PC updates to the instruction’s selected next address. A store is presented on the bus during its instruction cycle for the external memory to commit at the rising edge.
+- The next PC is selected in this priority order: `JAL` or valid `JALR` target; taken branch target; otherwise `PC + 4`. All PC arithmetic wraps modulo 2³².
+- The CPU shall instantiate exactly one `register_file` and exactly one `rv32i_execute`, and shall not reimplement their behavior.
+
+## Reset
+
+- `rst` is active high and asynchronous. When asserted, the PC becomes `0x00000000` without waiting for a clock edge, and the register file is reset as specified by its contract.
+- While `rst = '1'`, the PC remains zero, register writes are suppressed, and `instr_addr` is zero. Deasserting reset does not itself change the PC or register contents.
+- The combinational instruction and data-bus outputs continue to reflect the current inputs and PC during reset. In particular, if the current instruction is a valid store, the store controls are not suppressed by reset.
+- Reset does not specify or reset the external instruction or data memories.
+
+## Behavior
+
+- The public interface is exactly:
+  ```vhdl
+  entity cpu is
+      port(
+          clk : in std_logic;
+          rst : in std_logic;
+          instr_addr : out std_logic_vector(31 downto 0);
+          instr_data : in std_logic_vector(31 downto 0);
+          data_addr : out std_logic_vector(31 downto 0);
+          data_write : out std_logic;
+          data_width : out std_logic_vector(1 downto 0);
+          data_write_data : out std_logic_vector(31 downto 0);
+          data_read_data : in std_logic_vector(31 downto 0)
+      );
+  end cpu;
+  ```
+- `instr_addr` exposes the current PC. `instr_data` supplies the current 32-bit instruction.
+- `data_addr` is the effective address in bytes for a valid load or store; its low bits are not masked. For other instructions it is zero.
+- `data_read_data` supplies the aligned 32-bit little-endian memory word whose base address is `data_addr & 0xFFFFFFFC`. It is used by loads; it has no effect on other instruction results.
+- `data_write` is high only for a valid `SB`, `SH`, or `SW`. `data_write_data` is the unshifted, unmasked `rs2` value for a valid store and zero otherwise.
+- `data_width` is `"00"` for byte access, `"01"` for halfword access, and `"10"` for word access. It is `"10"` for instructions that are not valid loads or stores.
+- Register `x0` always reads as zero and ignores writes. Other register reads are combinational; permitted writes take effect on a rising edge.
+- Instructions not supported by the operation definitions below have no register or memory side effect and advance to `PC + 4`.
+
+## Operations
+
+Instruction fields are `opcode = instr_data(6 downto 0)`, `rd = instr_data(11 downto 7)`, `funct3 = instr_data(14 downto 12)`, `rs1 = instr_data(19 downto 15)`, `rs2 = instr_data(24 downto 20)`, and `funct7 = instr_data(31 downto 25)`. Signed immediates are sign-extended to 32 bits. Addition, subtraction, address calculation, and PC calculation retain the low 32 bits.
+
+- **Immediate formats**
+  - `I = sext(instr_data(31:20))`.
+  - `S = sext(instr_data(31:25) || instr_data(11:7))`.
+  - `B = sext(instr_data(31) || instr_data(7) || instr_data(30:25) || instr_data(11:8) || 0)`.
+  - `U = instr_data(31:12) || 12'b0`.
+  - `J = sext(instr_data(31) || instr_data(19:12) || instr_data(20) || instr_data(30:21) || 0)`.
+
+- **Upper-immediate instructions**
+  - `LUI` (`opcode 0x37`): write `U` to `rd`.
+  - `AUIPC` (`opcode 0x17`): write `PC + U` to `rd`.
+
+- **Jumps**
+  - `JAL` (`opcode 0x6F`): write `PC + 4` to `rd`; next PC is `PC + J`.
+  - `JALR` (`opcode 0x67`, `funct3 = 0`): write `PC + 4` to `rd`; next PC is `(rs1 + I) & 0xFFFFFFFE`. Other `JALR` `funct3` values are unsupported.
+
+- **Branches** (`opcode 0x63`): do not write a register. The target is `PC + B`.
+  - `funct3 = 0`: `BEQ`, taken when `rs1 = rs2`.
+  - `funct3 = 1`: `BNE`, taken when `rs1 /= rs2`.
+  - `funct3 = 4`: `BLT`, taken when signed `rs1 < rs2`.
+  - `funct3 = 5`: `BGE`, taken when signed `rs1 >= rs2`.
+  - `funct3 = 6`: `BLTU`, taken when unsigned `rs1 < rs2`.
+  - `funct3 = 7`: `BGEU`, taken when unsigned `rs1 >= rs2`.
+  - Other branch `funct3` values are unsupported.
+
+- **Loads** (`opcode 0x03`): effective address is `rs1 + I`; write the loaded value to `rd`.
+  - `funct3 = 0`: `LB`, width `"00"`, select the addressed byte and sign-extend.
+  - `funct3 = 1`: `LH`, width `"01"`, select the addressed halfword and sign-extend.
+  - `funct3 = 2`: `LW`, width `"10"`, return all 32 bits.
+  - `funct3 = 4`: `LBU`, width `"00"`, select the addressed byte and zero-extend.
+  - `funct3 = 5`: `LHU`, width `"01"`, select the addressed halfword and zero-extend.
+  - Other load `funct3` values are unsupported.
+
+- **Stores** (`opcode 0x23`): effective address is `rs1 + S`; assert `data_write` and present `rs2` on `data_write_data`.
+  - `funct3 = 0`: `SB`, width `"00"`.
+  - `funct3 = 1`: `SH`, width `"01"`.
+  - `funct3 = 2`: `SW`, width `"10"`.
+  - Other store `funct3` values are unsupported.
+
+- **Register-register integer operations** (`opcode 0x33`): write the result to `rd`. The required `funct7` is shown for each encoding.
+  - `funct3 = 0`, `funct7 = 0x00`: `ADD`, `rs1 + rs2`.
+  - `funct3 = 0`, `funct7 = 0x20`: `SUB`, `rs1 - rs2`.
+  - `funct3 = 1`, `funct7 = 0x00`: `SLL`, left shift by `rs2(4:0)`.
+  - `funct3 = 2`, `funct7 = 0x00`: `SLT`, signed less-than result, zero-extended.
+  - `funct3 = 3`, `funct7 = 0x00`: `SLTU`, unsigned less-than result, zero-extended.
+  - `funct3 = 4`, `funct7 = 0x00`: `XOR`.
+  - `funct3 = 5`, `funct7 = 0x00`: `SRL`, logical right shift by `rs2(4:0)`.
+  - `funct3 = 5`, `funct7 = 0x20`: `SRA`, arithmetic right shift by `rs2(4:0)`.
+  - `funct3 = 6`, `funct7 = 0x00`: `OR`.
+  - `funct3 = 7`, `funct7 = 0x00`: `AND`.
+  - Other combinations are unsupported.
+
+- **Register-immediate integer operations** (`opcode 0x13`): write the result to `rd`; shifts use `instr_data(24:20)` as the shift amount.
+  - `funct3 = 0`: `ADDI`, `rs1 + I`.
+  - `funct3 = 1`, `instr_data(31:25) = 0x00`: `SLLI`.
+  - `funct3 = 2`: `SLTI`, signed `rs1 < I`, zero-extended.
+  - `funct3 = 3`: `SLTIU`, unsigned `rs1 < I`, zero-extended.
+  - `funct3 = 4`: `XORI`.
+  - `funct3 = 5`, `instr_data(31:25) = 0x00`: `SRLI`.
+  - `funct3 = 5`, `instr_data(31:25) = 0x20`: `SRAI`.
+  - `funct3 = 6`: `ORI`.
+  - `funct3 = 7`: `ANDI`.
+  - Other combinations, including other upper-bit encodings for shift-immediate instructions, are unsupported.
+
+## Edge cases
+
+- `x0` always reads zero; writes to `x0` have no effect.
+- Arithmetic overflow wraps modulo 2³². Signed comparisons interpret operands as two’s-complement values; unsigned comparisons treat them as unsigned 32-bit values.
+- Shift amounts use only five bits. Logical shifts insert zeroes; arithmetic right shifts preserve the sign bit.
+- Byte loads select by `data_addr(1:0)`: `"00"` selects `data_read_data(7:0)`, `"01"` selects `(15:8)`, `"10"` selects `(23:16)`, and `"11"` selects `(31:24)`.
+- Halfword loads at offset `"00"` select `data_read_data(15:0)`; at offset `"10"` they select `(31:16)`. Loads and stores are assumed naturally aligned; behavior for misaligned accesses is unspecified.
+- Branch and jump offsets include their implicit zero low bit. `JALR` clears only target bit 0.
+- For unsupported instructions: no register write, `data_addr = 0`, `data_write = '0'`, `data_write_data = 0`, `data_width = "10"`, and next PC is `PC + 4`.
+
+## Test strategy
+
+Use a Cocotb testbench with a controllable asynchronous instruction ROM and data memory. Drive the public ports, observe all outputs, and compare architectural register and memory effects against the relations below. Use instruction encoders for each format. Use distinct register values, memory bytes, and store data so a wrong selection or routing cannot accidentally match. Unless a step explicitly tests simultaneous behavior, vary one semantic factor at a time.
+
+1. **PC, instruction fetch, and edge timing**
+   - Hold reset asserted and check `instr_addr = 0` without a clock edge; assert reset once while the clock is high and once while it is low.
+   - Deassert reset without a clock edge and check that the PC remains zero. Present a sequential instruction, verify `instr_addr` remains unchanged before the rising edge, then verify the expected next PC after the edge.
+   - Run separate instruction sequences for sequential advance, taken and untaken branches, `JAL`, and valid `JALR`. Check the PC after every edge. Use distinct branch operands and target offsets so target selection cannot match `PC + 4`.
+   - Test wraparound of sequential and control-flow PC addition near `0xFFFFFFFF`, and verify `JALR` clears bit 0 while preserving the other target bits.
+
+2. **Register reset, writes, and reads through the CPU**
+   - Use a program that writes distinct nonzero patterns to registers `x1`–`x31`, then stores each register to a separate known memory location. Verify the stored values to establish register write selection and read routing.
+   - Assert reset asynchronously after registers contain nonzero values. Check the PC immediately and execute reads/stores after reset release to verify registers were cleared. While reset is asserted, attempt a register-writing instruction across a rising edge and verify that it does not change the architectural state.
+   - Test writes to `x0` with nonzero results, then store `x0`; verify the stored value is zero. Test register retention across instructions that do not write a register.
+
+3. **Instruction-field decode and immediate construction**
+   - For each instruction class, encode distinct `rs1`, `rs2`, and `rd` values. Use register patterns chosen so using the wrong source register changes the result or effective address.
+   - For I- and S-format address calculations, vary each immediate field independently, then vary the base register independently. Include zero, positive, negative, minimum, and maximum representable immediates. Check the exact byte address, including low bits.
+   - For B- and J-format targets, vary each immediate source bit independently while holding PC and other instruction fields fixed; then vary PC independently. Check sign, bit placement, implicit low zero, and modulo-2³² addition.
+   - For `LUI` and `AUIPC`, exercise one-hot U-immediate bits, zero, all-one and sign-bit patterns; vary PC independently for `AUIPC` and check the exact result.
+
+4. **ALU decode, arithmetic, comparisons, and shifts**
+   - Execute every listed `OP` and `OP-IMM` encoding and verify the destination through a subsequent store. Use asymmetric operands for logic operations, unequal operands for arithmetic, and distinct source registers. Change one operand at a time.
+   - For `SLT`, `SLTU`, `SLTI`, and `SLTIU`, include equal values, signed boundaries `0x7FFFFFFF` and `0x80000000`, and pairs whose signed and unsigned orderings disagree.
+   - For add/subtract and address calculations, test wraparound at zero and `0xFFFFFFFF`.
+   - For each shift operation, test amounts 0, 1, and 31, plus amounts with equal low five bits and different upper bits. Use positive and negative operands for right shifts to distinguish logical from arithmetic behavior.
+   - For shift-immediate operations, vary only the required upper encoding bits to check the valid `SLLI`, `SRLI`, and `SRAI` classes and unsupported encodings.
+
+5. **Branch decisions and jump link values**
+   - For each branch selector, run taken and not-taken cases with the same PC and immediate, changing only the operands. Include equality and signed/unsigned ordering disagreements. Check both the target and sequential next PC.
+   - For `JAL`, test zero, positive, negative, and boundary offsets. Check the target and the stored link value `PC + 4`; vary PC separately.
+   - For `JALR`, test positive and negative immediates and source sums with bit 0 both set and clear. Check the target and link independently.
+
+6. **Load selection, slicing, and extension**
+   - For `LB` and `LBU`, present a word with four distinct bytes and vary only the effective address offset across all four positions. Use selected bytes with their sign bit clear and set; verify sign-extension versus zero-extension.
+   - For `LH` and `LHU`, use distinct lower and upper halfwords and test aligned offsets `"00"` and `"10"`, with selected halfwords having bit 15 clear and set.
+   - For `LW`, use multiple distinguishable words and verify all 32 bits are returned unchanged.
+   - For each load class, hold instruction and address fixed while changing only `data_read_data`, then hold the word fixed while changing only the address offset where applicable. Verify the destination value by storing it in a later instruction.
+
+7. **Store routing and memory effects**
+   - For `SB`, `SH`, and `SW`, use `rs2` values with distinguishable high and low bits. Check `data_write`, width, exact unrounded byte address, and unshifted `data_write_data` before the committing edge.
+   - Vary store source, base, and immediate separately; verify the external memory receives the low 8, 16, or 32 bits at the specified address. Change `data_read_data` while holding the store instruction and operands fixed; store outputs must not change.
+   - For non-store instructions, verify `data_write = '0'` and `data_write_data = 0`.
+
+8. **Unsupported encodings and combinational response**
+   - Exercise unsupported opcodes and each unsupported `funct3` or required upper-bit class. Check no register or memory side effect, default data-bus outputs, and sequential PC advance.
+   - Independently vary PC, register values, and memory data for unsupported instructions; they must not create side effects.
+   - For representative valid instructions from every operation class, change one input at a time and check only the causally dependent outputs. Apply successive instruction and data vectors without a clock edge and verify outputs follow the current inputs rather than retaining earlier values.

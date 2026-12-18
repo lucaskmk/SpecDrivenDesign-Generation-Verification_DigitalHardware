@@ -1,0 +1,113 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        funct3 : in std_logic_vector(2 downto 0);
+        eff_addr : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        mem_read_data : in std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Memory access shaping. Forwards the unmasked effective byte address from the ALU to data_addr, derives data_width from funct3 (000/100 -> "00" byte, 001/101 -> "01" halfword, 010 -> "10" word), passes rs2 straight to data_write_data for SB/SH/SW, and extracts/extends the read datum: byte lane chosen by addr(1 downto 0), halfword lane by addr(1), with resize(signed(...),32) for LB/LH and resize(unsigned(...),32) for LBU/LHU; LW returns the full word.
+
+## Timing
+
+- Purely combinational. The component has no clock port, no enable, and no internal state.
+- Every output is a total function of the *current* values of `funct3`, `eff_addr`, `rs2_data`, `mem_read_data`. After input propagation (delta cycles / zero simulation time), all four outputs must reflect the new inputs; there is no cycle of latency and no pipeline register.
+- Outputs must remain stable for as long as all inputs are held stable, across any number of external clock edges. Re-applying an identical input vector at any later time must reproduce bit-identical outputs (no hysteresis, no history dependence).
+- All outputs are continuously driven; no output may be left undriven or retain a previous value for any input combination (no latches, no `'U'`/`'Z'` on any output bit for `'0'`/`'1'` inputs).
+
+## Reset
+
+`none`. There is no reset port and no state to initialize. Output values during, before, and after any external reset are determined solely by the input values present at that moment.
+
+## Behavior
+
+Let `A = eff_addr`, `D = mem_read_data`, `S = rs2_data`, `f = funct3`.
+
+**Address forwarding (unconditional).**
+- `data_addr = A`, bit-for-bit, all 32 bits. The two low bits `A(1 downto 0)` are **not** masked, cleared, or aligned. `data_addr` is independent of `f`, `S`, and `D`.
+
+**Store data forwarding (unconditional).**
+- `data_write_data = S`, bit-for-bit, all 32 bits, for every value of `f` (including reserved codes). No masking to 8/16 bits, no byte/halfword replication, no shifting by the address. `data_write_data` is independent of `f`, `A`, and `D`.
+- This component produces no write enable and no read enable; write strobing is outside its responsibility.
+
+**Access width (function of `f` only).**
+- `data_width` is `"00"` (byte) for `f ∈ {000, 100}`, `"01"` (halfword) for `f ∈ {001, 101}`, `"10"` (word) for `f = 010`. It is independent of `A`, `S`, `D`. For reserved `f` (`011`, `110`, `111`) `data_width` is don't-care but must be a fully driven 2-bit `'0'`/`'1'` value.
+
+**Load datum (function of `f`, `A(1 downto 0)`, `D` only).**
+- `D` is the 32-bit little-endian memory word whose base address is `A & 0xFFFFFFFC`. Byte lane *k* (`k = A(1 downto 0)`) is `D(8k+7 downto 8k)`. Halfword lane *h* (`h = A(1)`) is `D(16h+15 downto 16h)`.
+- Byte access (`f = 000` LB, `f = 100` LBU): select lane `A(1 downto 0)`; LB sign-extends the selected byte from bit 7, LBU zero-extends.
+- Halfword access (`f = 001` LH, `f = 101` LHU): select lane `A(1)`; `A(0)` is ignored. LH sign-extends the selected halfword from bit 15, LHU zero-extends.
+- Word access (`f = 010` LW): `load_data = D` unchanged; `A(1 downto 0)` is ignored.
+- For reserved `f` (`011`, `110`, `111`) `load_data` is don't-care but must be fully driven with `'0'`/`'1'` bits.
+- `load_data` is independent of `S`.
+
+**Extension semantics.** Sign extension replicates the selected item's most significant bit into all upper bits of the 32-bit result; zero extension fills upper bits with `0`. The lower 8 (byte) or 16 (halfword) bits of `load_data` equal the selected lane exactly.
+
+## Operations
+
+`funct3` is the only encoded selector.
+
+| `funct3` | Mnemonic | `data_width` | Lane selector | `load_data` |
+|---|---|---|---|---|
+| `000` | LB  | `"00"` | `A(1 downto 0)` → byte lane 0..3 | sign-extend of `D(8k+7 downto 8k)` |
+| `001` | LH  | `"01"` | `A(1)` → halfword lane 0..1 | sign-extend of `D(16h+15 downto 16h)` |
+| `010` | LW  | `"10"` | none (whole word) | `D` |
+| `011` | reserved | don't-care | — | don't-care |
+| `100` | LBU | `"00"` | `A(1 downto 0)` → byte lane 0..3 | zero-extend of `D(8k+7 downto 8k)` |
+| `101` | LHU | `"01"` | `A(1)` → halfword lane 0..1 | zero-extend of `D(16h+15 downto 16h)` |
+| `110` | reserved | don't-care | — | don't-care |
+| `111` | reserved | don't-care | — | don't-care |
+
+Byte-lane map: `A(1 downto 0)=00 → D(7 downto 0)`, `01 → D(15 downto 8)`, `10 → D(23 downto 16)`, `11 → D(31 downto 24)`.
+Halfword-lane map: `A(1)=0 → D(15 downto 0)`, `A(1)=1 → D(31 downto 16)`.
+
+For every row above, `data_addr = A` and `data_write_data = S` hold unchanged.
+
+## Edge cases
+
+- **Unmasked address:** `A = 0x00000001`, `0x00000002`, `0x00000003`, `0xFFFFFFFD`, `0xFFFFFFFE`, `0xFFFFFFFF` must appear on `data_addr` verbatim, including the low bits.
+- **Halfword with `A(0)=1`:** `A(1 downto 0) = 01` selects the low halfword; `11` selects the high halfword. `A(0)` never changes `load_data` for `f ∈ {001,101}`.
+- **Word with any low bits:** `f = 010` returns the whole `D` for `A(1 downto 0) ∈ {00,01,10,11}`.
+- **Sign boundaries:** byte `0x80` → LB `0xFFFFFF80`, LBU `0x00000080`; byte `0x7F` → `0x0000007F` for both. Halfword `0x8000` → LH `0xFFFF8000`, LHU `0x00008000`; halfword `0x7FFF` → `0x00007FFF` for both. Byte `0xFF` → LB `0xFFFFFFFF`, LBU `0x000000FF`; halfword `0xFFFF` → LH `0xFFFFFFFF`, LHU `0x0000FFFF`.
+- **Store data not truncated:** for `f = 000` with `S = 0xDEADBEEF`, `data_write_data = 0xDEADBEEF` (not `0x000000EF`, not lane-replicated, not shifted by `A(1 downto 0)`); likewise for `f = 001`.
+- **High address bits:** `A(31) = 1` has no sign or masking effect on any output; `data_addr` reproduces it.
+- **All-zero / all-one data:** `D = 0x00000000` and `D = 0xFFFFFFFF` must still be routed by lane (results differ per lane only through extension, so these vectors alone cannot prove lane selection — see Test strategy).
+- **Reserved `funct3`:** `011`, `110`, `111` leave `load_data` and `data_width` unspecified; `data_addr` and `data_write_data` invariants still hold and all outputs remain fully driven.
+- **Metavalues:** behavior is specified only for inputs whose bits are `'0'` or `'1'`. Behavior with `'X'`, `'U'`, `'Z'`, `'L'`, `'H'`, `'W'`, `'-'` on any input is unspecified and is not tested.
+
+## Test strategy
+
+All checks are combinational: drive inputs, allow propagation (delta cycles / a fixed settle delay with **no** clock edge), then sample. A Python reference model implementing the tables above is the oracle. Every vector drives all four inputs simultaneously; unspecified outputs (reserved `funct3`) are excluded from value assertions but included in the "fully driven" assertion.
+
+1. **Address passthrough (routing).** Hold `f = 010`. Sweep `A` over `{0x00000000, 0x00000001, 0x00000002, 0x00000003, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFF}` plus all 32 walking-one and all 32 walking-zero patterns. Assert `data_addr == A` exactly (full 32-bit compare, so a masked-low-bits or truncated address fails). For each `A`, drive `S` and `D` to two mutually distinct, non-equal patterns (e.g. `S = 0xA5A5A5A5`, `D = 0x5A5A5A5A`, then swap) and assert `data_addr` is unchanged — proving address does not come from data. Repeat the whole sweep with `f = 000` and `f = 001` to prove `data_addr` is `f`-independent.
+
+2. **Width decode (decoding).** For each `f ∈ {000,001,010,100,101}`, assert `data_width` equals the table value. Vary one factor at a time: for fixed `f`, sweep `A(1 downto 0)` over all four values and `D` over `{0x00000000, 0xFFFFFFFF, 0x12345678}` and `S` over two distinct patterns; `data_width` must not change. This isolates `f` as the sole width cause and catches width derived from address bits.
+
+3. **Store-data passthrough (routing, no truncation).** For each `f ∈ {000,001,010,100,101}`, sweep `S` over `{0x00000000, 0xFFFFFFFF, 0x12345678, 0x80000000, 0x000000FF, 0x0000FFFF, 0xDEADBEEF}` plus all 32 walking-one patterns; assert `data_write_data == S` bit-for-bit. In every vector set `D = not S` and `A(1 downto 0)` to a nonzero value that rotates each cycle, so a wrong source (memory data), a lane shift, or an 8/16-bit truncation is distinguishable and fails. Assert `data_write_data` is unchanged when only `A` or only `D` changes.
+
+4. **Byte lane selection (indexing) — distinguishable lanes.** Use `D = 0xC1807F01` (lanes `0x01, 0x7F, 0x80, 0xC1`: four distinct values, two with sign bit set, two clear, no lane's extension equals another's). With base addresses `0x00000000`, `0x00000100`, `0xFFFFFFFC` (only `A(1 downto 0)` varying within each base), assert for `f = 000`: `00→0x00000001`, `01→0x0000007F`, `10→0xFFFFFF80`, `11→0xFFFFFFC1`; for `f = 100`: `0x00000001, 0x0000007F, 0x00000080, 0x000000C1`. Repeat with a second distinguishable pattern `D = 0xFE028100` (lanes `0x00, 0x81, 0x02, 0xFE`) so a fixed-lane or swapped-lane implementation cannot pass both. Hold `S` at a value different from every expected result. Vary only `A(1 downto 0)` between consecutive vectors (base and `D` fixed) to isolate the index factor; then vary only the base with `A(1 downto 0)` fixed to prove upper address bits do not affect selection.
+
+5. **Halfword lane selection (indexing) — distinguishable lanes.** Use `D = 0x80017FFF` (low `0x7FFF`, high `0x8001`: distinct, opposite sign bits). For `f = 001` assert `A(1)=0 → 0x00007FFF` and `A(1)=1 → 0xFFFF8001`; for `f = 101` assert `0x00007FFF` and `0x00008001`. For each lane, drive both `A(0)=0` and `A(0)=1` and assert identical `load_data` (isolates `A(0)` as a non-factor). Repeat with `D = 0x7FFF8000` (lanes swapped) so a hard-wired lane fails. Sweep bases `0x00000000`, `0x00001000`, `0xFFFFFFFC` with the lane bit fixed to prove base independence.
+
+6. **Word passthrough (routing).** `f = 010`, `D ∈ {0x00000000, 0xFFFFFFFF, 0x80000000, 0x12345678}` plus all 32 walking-one patterns; assert `load_data == D` for each of `A(1 downto 0) ∈ {00,01,10,11}` (16 combinations minimum per pattern). Set `S = not D` in every vector so a store-data source is distinguishable.
+
+7. **Sign vs. zero extension (transform), one factor toggled.** For each byte lane and each halfword lane, hold `A` and `D` fixed and toggle only `f` bit 2 (`000↔100`, `001↔101`). Use items with sign bit set (`0x80`, `0xFF`, `0x8000`, `0xFFFF`) and clear (`0x01`, `0x7F`, `0x0001`, `0x7FFF`). Assert: signed result equals the zero-extended result when the item's MSB is `0`, and differs in exactly the upper 24 (byte) / 16 (halfword) bits when the MSB is `1`; lower 8/16 bits equal the selected lane in both modes. This isolates extension mode from lane selection.
+
+8. **Path independence / simultaneity.** In every vector of tests 4–7 assert simultaneously that `data_write_data == S` and `data_addr == A`, proving load extraction and store forwarding coexist. Additionally, hold `f`, `A`, `D` fixed and sweep `S` over four distinct patterns: `load_data` and `data_width` must be bit-identical across all of them. Then hold `f`, `A`, `S` fixed and sweep `D`: `data_write_data` and `data_addr` must be bit-identical.
+
+9. **Statelessness / no latch (timing).** Apply a fixed sequence of ≥50 vectors, then replay the same sequence in reverse order, then replay the first sequence again; every occurrence of a given input vector must yield identical outputs. Include consecutive repeats of the same vector and alternation between two extreme vectors (`D = 0x00000000` / `0xFFFFFFFF`, `A = 0x00000000` / `0xFFFFFFFF`). Hold one input vector stable across ≥4 harness clock edges (if a clock exists) and assert outputs never change.
+
+10. **Reserved selectors (boundary).** For `f ∈ {011,110,111}`, with at least three distinct `(A, S, D)` vectors each, assert only: `data_addr == A`, `data_write_data == S`, and every bit of `load_data` and `data_width` is `'0'` or `'1'` (no `'U'`, `'X'`, `'Z'`, `'L'`, `'H'`, `'W'`, `'-'`). Do not assert their numeric values.
+
+11. **Randomized model equivalence.** ≥1000 vectors with uniformly random `f` (all 8 codes), `A`, `S`, `D`; compare `data_addr`, `data_write_data` always, and `load_data`/`data_width` only for the five defined codes, against the reference model. Log the failing vector's four inputs and the expected/actual outputs for any mismatch.

@@ -1,0 +1,128 @@
+# Component semantic contract: forwarding_unit
+
+## Public interface
+```vhdl
+entity forwarding_unit is
+    port(
+        id_rs1_addr : in std_logic_vector(4 downto 0);
+        id_rs2_addr : in std_logic_vector(4 downto 0);
+        ex_rs1_addr : in std_logic_vector(4 downto 0);
+        ex_rs2_addr : in std_logic_vector(4 downto 0);
+        ex_mem_reg_write : in std_logic;
+        ex_mem_mem_read : in std_logic;
+        ex_mem_rd_addr : in std_logic_vector(4 downto 0);
+        mem_wb_reg_write : in std_logic;
+        mem_wb_rd_addr : in std_logic_vector(4 downto 0);
+        fwd_a : out std_logic_vector(1 downto 0);
+        fwd_b : out std_logic_vector(1 downto 0);
+        wb_bypass_a : out std_logic;
+        wb_bypass_b : out std_logic
+    );
+end forwarding_unit;
+```
+
+## Responsibility
+Combinational data-hazard forwarding controller generating EX operand mux selects (fwd_a, fwd_b) with strict priority from EX/MEM non-load results then MEM/WB writeback results, and generating WB-to-ID register bypass enables (wb_bypass_a, wb_bypass_b) when MEM/WB writes a non-zero destination read concurrently in ID.
+
+## Timing
+
+`forwarding_unit` is purely combinational: it has no clock input and no sequential state. Every output (`fwd_a`, `fwd_b`, `wb_bypass_a`, `wb_bypass_b`) responds combinational-only to changes on the input ports within the same cycle/delta propagation, with zero-cycle latency.
+
+## Reset
+
+none (`forwarding_unit` has no reset port and holds no state).
+
+## Behavior
+
+`forwarding_unit` evaluates four independent register-address hazard comparisons in parallel: two for `EX`-stage operand forwarding (`fwd_a` for `ex_rs1_addr`, `fwd_b` for `ex_rs2_addr`) and two for `WB`-to-`ID` register-file bypass (`wb_bypass_a` for `id_rs1_addr`, `wb_bypass_b` for `id_rs2_addr`).
+
+### Input Ports
+
+- `id_rs1_addr` (`4 downto 0`): Register index (`x0`–`x31`) of source operand 1 in the `ID` stage.
+- `id_rs2_addr` (`4 downto 0`): Register index (`x0`–`x31`) of source operand 2 in the `ID` stage.
+- `ex_rs1_addr` (`4 downto 0`): Register index (`x0`–`x31`) of source operand 1 in the `EX` stage.
+- `ex_rs2_addr` (`4 downto 0`): Register index (`x0`–`x31`) of source operand 2 in the `EX` stage.
+- `ex_mem_reg_write` (`std_logic`): `'1'` when the instruction in `EX/MEM` writes a destination register; `'0'` otherwise.
+- `ex_mem_mem_read` (`std_logic`): `'1'` when the instruction in `EX/MEM` is a memory load instruction; `'0'` otherwise.
+- `ex_mem_rd_addr` (`4 downto 0`): Destination register index (`x0`–`x31`) of the instruction in `EX/MEM`.
+- `mem_wb_reg_write` (`std_logic`): `'1'` when the instruction in `MEM/WB` writes a destination register; `'0'` otherwise.
+- `mem_wb_rd_addr` (`4 downto 0`): Destination register index (`x0`–`x31`) of the instruction in `MEM/WB`.
+
+### Output Ports and Causal Semantics
+
+1. **`EX` Operand A Forwarding (`fwd_a`)**:
+   - Selects `"10"` (forward `EX/MEM` result) when `ex_mem_reg_write = '1'`, `ex_mem_mem_read = '0'`, `ex_mem_rd_addr /= "00000"`, and `ex_mem_rd_addr = ex_rs1_addr`.
+   - Else selects `"01"` (forward `MEM/WB` writeback data) when `mem_wb_reg_write = '1'`, `mem_wb_rd_addr /= "00000"`, and `mem_wb_rd_addr = ex_rs1_addr`.
+   - Else selects `"00"` (no forwarding; use `ID/EX` operand).
+
+2. **`EX` Operand B Forwarding (`fwd_b`)**:
+   - Follows the exact same priority rule as `fwd_a`, comparing `ex_mem_rd_addr` and `mem_wb_rd_addr` against `ex_rs2_addr` independently of `ex_rs1_addr`.
+
+3. **`WB`-to-`ID` Bypass for Operand A (`wb_bypass_a`)**:
+   - Outputs `'1'` when `mem_wb_reg_write = '1'`, `mem_wb_rd_addr /= "00000"`, and `mem_wb_rd_addr = id_rs1_addr`.
+   - Outputs `'0'` otherwise.
+   - `wb_bypass_a` depends exclusively on `mem_wb_reg_write`, `mem_wb_rd_addr`, and `id_rs1_addr`; `ex_mem_*` and `ex_rs*` inputs have no effect on `wb_bypass_a`.
+
+4. **`WB`-to-`ID` Bypass for Operand B (`wb_bypass_b`)**:
+   - Outputs `'1'` when `mem_wb_reg_write = '1'`, `mem_wb_rd_addr /= "00000"`, and `mem_wb_rd_addr = id_rs2_addr`.
+   - Outputs `'0'` otherwise.
+   - `wb_bypass_b` depends exclusively on `mem_wb_reg_write`, `mem_wb_rd_addr`, and `id_rs2_addr`; `ex_mem_*` and `ex_rs*` inputs have no effect on `wb_bypass_b`.
+
+## Operations
+
+### `EX` Forwarding Selector Encoding (`fwd_a`, `fwd_b`)
+
+| Selector (`2` bits) | Meaning | Normative Priority Condition (for `X` in `{1, 2}`) |
+|---|---|---|
+| `"00"` | No forwarding (`ID/EX` register value) | Neither `EX/MEM` nor `MEM/WB` forwarding condition holds |
+| `"10"` | Forward from `EX/MEM` stage (highest priority) | `ex_mem_reg_write = '1'` AND `ex_mem_mem_read = '0'` AND `ex_mem_rd_addr /= "00000"` AND `ex_mem_rd_addr = ex_rsX_addr` |
+| `"01"` | Forward from `MEM/WB` stage (second priority) | `EX/MEM` condition is false AND `mem_wb_reg_write = '1'` AND `mem_wb_rd_addr /= "00000"` AND `mem_wb_rd_addr = ex_rsX_addr` |
+| `"11"` | Reserved (never driven) | Never produced under any valid `'0'`/`'1'` input combination |
+
+### `WB`-to-`ID` Bypass Enable Encoding (`wb_bypass_a`, `wb_bypass_b`)
+
+| Output (`1` bit) | Meaning | Condition (for `X` in `{1, 2}`) |
+|---|---|---|
+| `'0'` | Use register file read value | `mem_wb_reg_write = '0'` OR `mem_wb_rd_addr = "00000"` OR `mem_wb_rd_addr /= id_rsX_addr` |
+| `'1'` | Bypass `MEM/WB` writeback value into `ID` | `mem_wb_reg_write = '1'` AND `mem_wb_rd_addr /= "00000"` AND `mem_wb_rd_addr = id_rsX_addr` |
+
+## Edge cases
+
+- **Zero register (`x0`, `"00000"`)**: Writes targeting `rd = "00000"` in `EX/MEM` or `MEM/WB` must never trigger forwarding or bypass, even when `reg_write = '1'`, `mem_read = '0'`, and a source address (`id_rs1_addr`, `id_rs2_addr`, `ex_rs1_addr`, or `ex_rs2_addr`) is also `"00000"`. Under all `rd = "00000"` cases, the corresponding `fwd_a`/`fwd_b` must remain `"00"` and `wb_bypass_a`/`wb_bypass_b` must remain `'0'`.
+- **Simultaneous `EX/MEM` and `MEM/WB` match (double data hazard)**: When both `EX/MEM` (with `ex_mem_reg_write = '1'` and `ex_mem_mem_read = '0'`) and `MEM/WB` (with `mem_wb_reg_write = '1'`) target the same non-zero register as `ex_rs1_addr` (or `ex_rs2_addr`), `EX/MEM` strictly wins and `fwd_a` (or `fwd_b`) must be `"10"`, never `"01"`.
+- **Load in `EX/MEM` (`ex_mem_mem_read = '1'`)**: When `ex_mem_reg_write = '1'` and `ex_mem_mem_read = '1'` and `ex_mem_rd_addr = ex_rsX_addr /= "00000"`, `EX/MEM` must not be forwarded (`"10"` is forbidden). If `MEM/WB` does not match `ex_rsX_addr`, `fwd_X` must be `"00"`; if `MEM/WB` concurrently matches `ex_rsX_addr` with `mem_wb_reg_write = '1'`, `fwd_X` must fall back to `"01"`.
+- **Same-instruction dual-operand match**: When `ex_rs1_addr = ex_rs2_addr /= "00000"`, both `fwd_a` and `fwd_b` must resolve identically; likewise, when `id_rs1_addr = id_rs2_addr /= "00000"`, both `wb_bypass_a` and `wb_bypass_b` must resolve identically.
+- **Cross-channel and cross-stage non-interference**:
+  - `EX/MEM` matching `id_rs1_addr` or `id_rs2_addr` must not assert `wb_bypass_a` or `wb_bypass_b`.
+  - `ex_mem_reg_write = '0'` with `ex_mem_rd_addr = ex_rsX_addr /= "00000"` must not assert `"10"` (and must allow `"01"` if `MEM/WB` matches, or `"00"` otherwise).
+  - `mem_wb_reg_write = '0'` with `mem_wb_rd_addr = id_rsX_addr /= "00000"` or `ex_rsX_addr /= "00000"` must not assert `'1'` or `"01"`.
+  - Single-bit address differences in any of the 5 address bits (`0..4`) must be treated as non-matching.
+
+## Test strategy
+
+Every test vector drives all 9 inputs simultaneously with distinguishable, non-zero register indices for unrelated ports so that any swapped port, inverted control polarity, or partial bit comparison fails visibly. Vary one semantic factor at a time from a baseline no-hazard vector (e.g., `id_rs1_addr=1`, `id_rs2_addr=2`, `ex_rs1_addr=3`, `ex_rs2_addr=4`, `ex_mem_rd_addr=5`, `mem_wb_rd_addr=6`, all enables `'0'`, expecting `fwd_a="00"`, `fwd_b="00"`, `wb_bypass_a='0'`, `wb_bypass_b='0'`).
+
+1. **`EX` Forwarding Selection (`fwd_a`, `fwd_b`)**:
+   - **Control classes**:
+     - `no_hazard`: baseline with all enables `'0'`, and with enables `'1'` but all `rd` distinct from `ex_rs1_addr`/`ex_rs2_addr` -> `fwd_a="00"`, `fwd_b="00"`.
+     - `ex_mem_only`: toggle `ex_mem_reg_write='1'`, `ex_mem_mem_read='0'`, and set `ex_mem_rd_addr = ex_rs1_addr` (keeping `ex_rs2_addr` distinct) -> `fwd_a="10"`, `fwd_b="00"`. Repeat symmetrically for `ex_rs2_addr` -> `fwd_a="00"`, `fwd_b="10"`. Repeat with `ex_rs1_addr = ex_rs2_addr = ex_mem_rd_addr` -> `fwd_a="10"`, `fwd_b="10"`.
+     - `mem_wb_only`: toggle `mem_wb_reg_write='1'` and set `mem_wb_rd_addr = ex_rs1_addr` (with `ex_mem_rd_addr` distinct) -> `fwd_a="01"`, `fwd_b="00"`. Repeat symmetrically for `ex_rs2_addr` -> `fwd_a="00"`, `fwd_b="01"`. Repeat with `ex_rs1_addr = ex_rs2_addr = mem_wb_rd_addr` -> `fwd_a="01"`, `fwd_b="01"`.
+     - `cross_stage_simultaneous`: `ex_mem_rd_addr = ex_rs1_addr` (`ex_mem_reg_write='1'`, `ex_mem_mem_read='0'`) and `mem_wb_rd_addr = ex_rs2_addr` (`mem_wb_reg_write='1'`, distinct from `ex_rs1_addr`) -> `fwd_a="10"`, `fwd_b="01"`, and swap `ex_rs1_addr`/`ex_rs2_addr` -> `fwd_a="01"`, `fwd_b="10"`.
+     - `double_hazard_priority`: starting from `mem_wb_only` matching `ex_rs1_addr`, set `ex_mem_reg_write='1'`, `ex_mem_mem_read='0'`, `ex_mem_rd_addr = ex_rs1_addr` -> `fwd_a` must transition `"01"` -> `"10"`. Repeat for `ex_rs2_addr`.
+     - `load_suppression`: from `ex_mem_only`, toggle only `ex_mem_mem_read` from `'0'` to `'1'` -> `fwd_X` must transition `"10"` -> `"00"`. From `double_hazard_priority`, toggle only `ex_mem_mem_read` from `'0'` to `'1'` -> `fwd_X` must transition `"10"` -> `"01"`.
+     - `write_enable_gating`: from `ex_mem_only`, toggle only `ex_mem_reg_write` from `'1'` to `'0'` -> `"10"` -> `"00"`; from `mem_wb_only`, toggle only `mem_wb_reg_write` from `'1'` to `'0'` -> `"01"` -> `"00"`.
+     - `x0_suppression`: set `ex_rs1_addr=0`, `ex_rs2_addr=0`, `ex_mem_rd_addr=0`, `mem_wb_rd_addr=0` with `ex_mem_reg_write='1'`, `ex_mem_mem_read='0'`, `mem_wb_reg_write='1'` -> `fwd_a="00"`, `fwd_b="00"`.
+
+2. **`WB`-to-`ID` Bypass Enable (`wb_bypass_a`, `wb_bypass_b`)**:
+   - **Control classes**:
+     - `no_bypass`: baseline (`mem_wb_reg_write='0'`, or `mem_wb_reg_write='1'` with `mem_wb_rd_addr` distinct from `id_rs1_addr` and `id_rs2_addr`) -> `wb_bypass_a='0'`, `wb_bypass_b='0'`.
+     - `bypass_a_only`: set `mem_wb_reg_write='1'`, `mem_wb_rd_addr = id_rs1_addr` (distinct from `id_rs2_addr`) -> `wb_bypass_a='1'`, `wb_bypass_b='0'`.
+     - `bypass_b_only`: set `mem_wb_reg_write='1'`, `mem_wb_rd_addr = id_rs2_addr` (distinct from `id_rs1_addr`) -> `wb_bypass_a='0'`, `wb_bypass_b='1'`.
+     - `bypass_both`: set `mem_wb_reg_write='1'`, `id_rs1_addr = id_rs2_addr = mem_wb_rd_addr /= 0` -> `wb_bypass_a='1'`, `wb_bypass_b='1'`.
+     - `write_enable_gating`: from `bypass_both`, toggle only `mem_wb_reg_write` from `'1'` to `'0'` -> `wb_bypass_a='0'`, `wb_bypass_b='0'`.
+     - `x0_suppression`: set `id_rs1_addr=0`, `id_rs2_addr=0`, `mem_wb_rd_addr=0`, `mem_wb_reg_write='1'` -> `wb_bypass_a='0'`, `wb_bypass_b='0'`.
+     - `ex_mem_isolation`: keep `mem_wb_rd_addr` non-matching while matching `ex_mem_rd_addr` to `id_rs1_addr` and `id_rs2_addr` with `ex_mem_reg_write='1'`, `ex_mem_mem_read='0'` -> `wb_bypass_a='0'`, `wb_bypass_b='0'`.
+
+3. **Full 5-Bit Address Width and Boundary Sweep**:
+   - For each of `fwd_a`, `fwd_b`, `wb_bypass_a`, and `wb_bypass_b`, sweep all 31 non-zero register indices (`1..31`, verifying boundary registers `x1` and `x31` explicitly) for exact-match assertion, and verify single-bit Hamming-distance-1 mismatches across each bit position `0..4` (e.g., comparing `reg` against `reg XOR (1 << b)` for `b` in `0..4`) to ensure all 5 address bits participate in equality comparison.
+   - Verify across all test vectors that neither `fwd_a` nor `fwd_b` ever assumes `"11"`.

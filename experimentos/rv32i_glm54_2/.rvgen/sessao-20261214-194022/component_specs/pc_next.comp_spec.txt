@@ -1,0 +1,97 @@
+# Component semantic contract: pc_next
+
+## Public interface
+```vhdl
+entity pc_next is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        imm_b : in std_logic_vector(31 downto 0);
+        imm_j : in std_logic_vector(31 downto 0);
+        jalr_target : in std_logic_vector(31 downto 0);
+        branch_taken : in std_logic;
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        next_pc : out std_logic_vector(31 downto 0)
+    );
+end pc_next;
+```
+
+## Responsibility
+Next-PC logic with the contract priority: JAL (pc + J-imm), then JALR ((rs1 + I) & 0xFFFFFFFE, bit 0 cleared here), then taken branch (pc + B-imm), else pc + 4; JAL x0, 0 naturally holds the same PC for the halt loop.
+
+## Timing
+
+`pc_next` is purely combinational and clockless: the entity has no clock port. `next_pc` is at all times a pure function of the current values of `pc`, `imm_b`, `imm_j`, `jalr_target`, `branch_taken`, `is_branch`, `is_jal`, and `is_jalr`. After any input change, `next_pc` assumes the value defined in `## Behavior` after propagation delay and remains stable for as long as all inputs are stable. No state is retained between input changes; there is no sampling edge and no latency in cycles. `next_pc` is always driven with a fully defined 32-bit value for every input combination restricted to `'0'`/`'1'` bits.
+
+## Reset
+
+none. There is no reset port. The output requires no initialization: for any input values applied at any time (including simulation time zero), `next_pc` is defined by the combinational relations below.
+
+## Behavior
+
+`next_pc` is selected by strict priority over the control inputs:
+
+1. If `is_jal = '1'`: `next_pc = pc + imm_j` (32-bit addition, modulo 2³²). `imm_j` is consumed exactly as provided; no bit of it is altered.
+2. Else if `is_jalr = '1'`: `next_pc = jalr_target` with bit 0 forced to `'0'` (i.e., `jalr_target(31 downto 1) & '0'`, equivalent to `jalr_target` AND `0xFFFFFFFE`). The bit-0 clearing is performed by this component, not by its environment.
+3. Else if `is_branch = '1'` and `branch_taken = '1'`: `next_pc = pc + imm_b` (32-bit addition, modulo 2³²). `imm_b` is consumed exactly as provided; no bit of it is altered.
+4. Else: `next_pc = pc + 4` (32-bit addition, modulo 2³²).
+
+All additions wrap modulo 2³² with no overflow indication. Because `JAL x0, 0` presents `is_jal = '1'` with `imm_j = 0x00000000`, rule 1 yields `next_pc = pc`, which holds the PC constant across successive instructions — the halt loop.
+
+Inputs not selected by the active rule are ignored entirely: `imm_j` influences the output only under rule 1; `jalr_target` only under rule 2; `imm_b` only under rule 3; `branch_taken` only when `is_branch = '1'` and neither `is_jal` nor `is_jalr` is set.
+
+## Operations
+
+Encoded control selectors: `is_jal`, `is_jalr`, `is_branch`, `branch_taken` (`'1'` = active). The complete selection table (`x` = don't care):
+
+| `is_jal` | `is_jalr` | `is_branch` | `branch_taken` | `next_pc` |
+|:---:|:---:|:---:|:---:|:---|
+| `1` | `x` | `x` | `x` | `pc + imm_j` |
+| `0` | `1` | `x` | `x` | `jalr_target` with bit 0 = `'0'` |
+| `0` | `0` | `1` | `1` | `pc + imm_b` |
+| `0` | `0` | `1` | `0` | `pc + 4` |
+| `0` | `0` | `0` | `x` | `pc + 4` |
+
+## Edge cases
+
+- **Simultaneous selectors:** when several of `is_jal`, `is_jalr`, `is_branch`/`branch_taken` are `'1'` at once, exactly the highest-priority rule applies; lower-priority inputs have no effect on the output.
+- **`branch_taken = '1'` with `is_branch = '0'`:** no redirect occurs; `next_pc = pc + 4`. `branch_taken` alone never changes the sequential result.
+- **Halt loop:** `is_jal = '1'` with `imm_j = 0x00000000` gives `next_pc = pc` for every `pc` value, so feeding `next_pc` back as `pc` reproduces itself indefinitely.
+- **JALR bit 0:** if `jalr_target(0) = '1'`, the output's bit 0 is `'0'` and bits 31..1 equal `jalr_target(31 downto 1)`; if `jalr_target(0) = '0'`, the output equals `jalr_target` exactly. No other output rule clears bit 0.
+- **Arithmetic wraparound:** all three sums are modulo 2³². Example: `pc = 0xFFFFFFFC` with `imm_j = 0x00000008` yields `0x00000004`; `pc = 0xFFFFFFFC` with no redirect yields `0x00000000`.
+- **Negative immediates:** `imm_j` and `imm_b` arrive sign-extended; adding them as-is produces correct backward targets (e.g., `imm_b = 0xFFFFFFFC` is −4).
+- **Ignored inputs:** when a rule is not active, its data input may carry any value (including values with bit 0 set or non-sign-extended patterns) without affecting `next_pc`.
+- **Metavalues:** the contract is defined only for `'0'`/`'1'` input bits; behavior under `'U'`, `'X'`, `'Z'`, `'-'`, or `'H'`/`'L'` inputs is outside this contract.
+
+## Test strategy
+
+Cocotb testbench driving the entity directly. Procedure per vector: assign all eight inputs, await one settling interval (e.g., 1 ns), sample `next_pc`, assert exact 32-bit equality with the expected value, and additionally assert the sampled vector contains only `'0'`/`'1'` bits (no `'U'`/`'X'`/`'Z'`).
+
+**Baseline distinguishable values** (chosen so all four candidate results are pairwise distinct, making any wrong selection observable):
+
+- `pc = 0x00001000`, `imm_j = 0x00000020` → JAL result `0x00001020`
+- `jalr_target = 0x0000ABCD` → JALR result `0x0000ABCC`
+- `imm_b = 0x0000000C` → branch result `0x0000100C`
+- sequential result `0x00001004`
+
+**Control sweep (selection proof):** iterate all 16 combinations of `(is_jal, is_jalr, is_branch, branch_taken)` with the baseline data values and assert `next_pc` matches the `## Operations` table exactly. This single sweep evidences the full priority order, that `branch_taken = '1'` without `is_branch` does not redirect, and that a non-taken branch falls through to `pc + 4`.
+
+**Data-routing tests (one factor varied at a time from baseline; all other inputs held at baseline):**
+
+1. JAL class (`is_jal='1'`, others `'0'`): change `imm_j` `0x00000020` → `0x00000030`; expect `0x00001030`. Then restore `imm_j` and change `pc` `0x00001000` → `0x00002000`; expect `0x00002020`. Proves the output is `pc + imm_j`, not a constant and not `pc + 4`.
+2. JALR class (`is_jalr='1'`, others `'0'`): with `jalr_target = 0x0000ABCD` expect `0x0000ABCC`; with `0x0000ABCC` expect `0x0000ABCC` (unchanged); with `0xFFFFFFFD` expect `0xFFFFFFFC`. Proves bit-0 clearing and full 32-bit routing of `jalr_target`.
+3. Branch class (`is_branch='1'`, `branch_taken='1'`, others `'0'`): change `imm_b` to `0xFFFFFFFC`; expect `0x00000FFC` (backward branch). Proves the sign-extended immediate is consumed as-is.
+4. Sequential class (all selectors `'0'`): set `pc = 0xFFFFFFFC`; expect `0x00000000` (wraparound of `pc + 4`).
+5. JAL wraparound: `is_jal='1'`, `pc = 0xFFFFFFFC`, `imm_j = 0x00000008`; expect `0x00000004`.
+
+**Priority tests (multiple selectors, one combination at a time):**
+
+- `is_jal='1'`, `is_jalr='1'`, `is_branch='1'`, `branch_taken='1'` → `0x00001020` (JAL wins over everything).
+- `is_jal='0'`, `is_jalr='1'`, `is_branch='1'`, `branch_taken='1'` → `0x0000ABCC` (JALR wins over taken branch).
+
+**Ignored-input tests:** in the sequential class, toggle `imm_j`, `imm_b`, and `jalr_target` to arbitrary values (including bit-0-set patterns) and assert `next_pc` stays `0x00001004`. In the JAL class, toggle `jalr_target` and `imm_b` and assert `0x00001020` is unchanged. In the JALR class, toggle `imm_j` and `imm_b` and assert `0x0000ABCC` is unchanged. In the taken-branch class, toggle `imm_j` and `jalr_target` and assert `0x0000100C` is unchanged. Each toggle varies exactly one input.
+
+**Halt-loop test:** apply `is_jal='1'`, `imm_j = 0x00000000`, `pc = 0x00001000`; assert `next_pc = 0x00001000`. Then iterate at least four times feeding the sampled `next_pc` back as `pc`, asserting equality with the current `pc` each iteration — evidencing the `JAL x0, 0` self-hold.
+
+**Stability test:** hold one vector (e.g., the taken-branch baseline) constant, sample `next_pc` twice separated by an extended interval, and assert both samples are equal and correct — evidencing statelessness and stability under constant inputs.

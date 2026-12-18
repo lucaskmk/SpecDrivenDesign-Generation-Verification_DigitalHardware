@@ -1,0 +1,95 @@
+# Component semantic contract: fp_forwarding_unit
+
+## Public interface
+```vhdl
+entity fp_forwarding_unit is
+    port(
+        fs1_addr : in std_logic_vector(4 downto 0);
+        fs2_addr : in std_logic_vector(4 downto 0);
+        fs3_addr : in std_logic_vector(4 downto 0);
+        fs1_data_in : in std_logic_vector(31 downto 0);
+        fs2_data_in : in std_logic_vector(31 downto 0);
+        fs3_data_in : in std_logic_vector(31 downto 0);
+        ex_mem_fp_write : in std_logic;
+        ex_mem_fp_load : in std_logic;
+        ex_mem_fd : in std_logic_vector(4 downto 0);
+        ex_mem_fp_result : in std_logic_vector(31 downto 0);
+        mem_wb_fp_write : in std_logic;
+        mem_wb_fd : in std_logic_vector(4 downto 0);
+        mem_wb_fp_data : in std_logic_vector(31 downto 0);
+        fs1_data_out : out std_logic_vector(31 downto 0);
+        fs2_data_out : out std_logic_vector(31 downto 0);
+        fs3_data_out : out std_logic_vector(31 downto 0)
+    );
+end fp_forwarding_unit;
+```
+
+## Responsibility
+Forward FP operands from eligible EX/MEM or MEM/WB FP writes, including stores and the third FMA operand; exclude loads from EX/MEM forwarding.
+
+## Timing
+
+- The unit is purely combinational. Each output reflects the current inputs after combinational propagation; there is no clock, cycle latency, handshake, or retained state.
+- No ordering among `fs1`, `fs2`, and `fs3` is implied. All three outputs are determined independently and concurrently.
+
+## Reset
+
+- There is no reset input and no reset behavior. Outputs are determined solely by the current inputs, including immediately after power-up once inputs are valid.
+
+## Behavior
+
+For each source port `i` in `{1, 2, 3}`, the output is selected independently using that port’s address and data:
+
+1. If `ex_mem_fp_write = '1'`, `ex_mem_fp_load = '0'`, and `ex_mem_fd` equals `fsi_addr`, then `fsi_data_out = ex_mem_fp_result`.
+2. Otherwise, if `mem_wb_fp_write = '1'` and `mem_wb_fd` equals `fsi_addr`, then `fsi_data_out = mem_wb_fp_data`.
+3. Otherwise, `fsi_data_out = fsi_data_in`.
+
+Here `i` selects the corresponding port: `fs1`, `fs2`, or `fs3`.
+
+- EX/MEM has priority over MEM/WB when both are eligible and match the same source address.
+- An EX/MEM load is never forwarded, even if its FP-write control is asserted and its destination matches. If MEM/WB also matches, MEM/WB may still forward.
+- Register address `00000` (`f0`) is eligible for forwarding exactly like every other FP register address. No address is reserved or suppressed.
+- Forwarding is based only on the stated controls and address matches. The unit does not interpret the consumer instruction or distinguish arithmetic operands from store data; each source port follows the same rule.
+- The controls are active only when their value is exactly `'1'`. Any other `std_logic` value is treated as deasserted. Addresses are expected to be binary; behavior for addresses containing non-binary values is unspecified. Data inputs may contain any 32-bit pattern.
+
+## Operations
+
+- There is no encoded selector.
+- `ex_mem_fp_write` and `mem_wb_fp_write` are active-high enables.
+- `ex_mem_fp_load` is active-high and disqualifies EX/MEM forwarding.
+- Address matching is exact equality of the five-bit source address and the corresponding five-bit destination address.
+- The selection priority for each output is: eligible matching EX/MEM write, then matching MEM/WB write, then that output’s unforwarded input data.
+
+## Edge cases
+
+- If EX/MEM and MEM/WB both match a source, EX/MEM wins only when `ex_mem_fp_write = '1'` and `ex_mem_fp_load = '0'`; otherwise an eligible matching MEM/WB write wins.
+- If neither stage is eligible and matching, the corresponding input data passes through unchanged.
+- A matching destination address alone does not cause forwarding: its stage’s write enable must also be asserted.
+- `ex_mem_fp_load = '1'` blocks EX/MEM forwarding regardless of the EX/MEM destination or result. It does not block MEM/WB forwarding.
+- Each port has its own match decision. A stage matching one or two source addresses forwards only to those outputs; it does not affect nonmatching outputs.
+- Equal source addresses are permitted. Each matching output independently receives the selected stage’s data.
+- All 32-bit data patterns, including zero, all ones, and values that happen to be equal across sources, are legal. The forwarding decision must not depend on data values.
+
+## Test strategy
+
+Use a combinational Cocotb test: assign inputs, allow signals to settle, then check all three outputs. Use only binary addresses and controls. For every check, choose three distinct source-input words and distinct EX/MEM and MEM/WB data words, for example `0x13579BDF`, `0x2468ACE0`, `0xA5C3697E`, `0x0F1E2D3C`, and `0xC3D2E1F0`, so an incorrect source or stage cannot pass by coincidence. Change one semantic factor at a time from the stated baseline.
+
+1. **Input-data pass-through:** Set both write enables low and vary only one of `fs1_data_in`, `fs2_data_in`, or `fs3_data_in` at a time. Check that only the corresponding output changes and equals its input data; the other outputs remain equal to their respective input data.
+
+2. **EX/MEM forwarding per port:** For each port in turn, set its address equal to `ex_mem_fd`, assert `ex_mem_fp_write`, deassert `ex_mem_fp_load`, and keep MEM/WB disabled. Check that only that port’s output equals `ex_mem_fp_result`. Keep the other two source addresses nonmatching and verify their pass-through values. Repeat independently for `fs1`, `fs2`, and `fs3`.
+
+3. **MEM/WB forwarding per port:** For each port in turn, set its address equal to `mem_wb_fd`, assert `mem_wb_fp_write`, and disable EX/MEM forwarding. Check that only that port’s output equals `mem_wb_fp_data`; check pass-through on the other two ports. Repeat independently for all three ports.
+
+4. **EX/MEM priority:** For each port in turn, make its address match both destinations, assert both write enables, and set `ex_mem_fp_load = '0'`. Use different EX/MEM and MEM/WB data. Check that the matching output equals `ex_mem_fp_result`, not `mem_wb_fp_data`. Change only `ex_mem_fp_load` to `'1'`; check that the same output now equals `mem_wb_fp_data`.
+
+5. **EX/MEM load exclusion:** With a source matching `ex_mem_fd`, assert `ex_mem_fp_write` and set `ex_mem_fp_load = '1'`. With MEM/WB disabled, check pass-through. Then enable a matching MEM/WB write without changing the addresses or EX/MEM inputs; check that MEM/WB data is selected. Repeat for each source port.
+
+6. **Write-enable gating:** For each stage and each source port, create an address match, then vary only that stage’s write enable from `'0'` to `'1'`. Check pass-through while disabled and the stage’s data while enabled, subject to EX/MEM load exclusion and priority. Also drive each enable to a non-`'1'` value such as `'X'` with all other inputs unchanged; check that it behaves as deasserted.
+
+7. **Independent routing:** Enable both stages with distinct destination addresses. Arrange `fs1_addr` to match only EX/MEM, `fs2_addr` to match only MEM/WB, and `fs3_addr` to match neither. Check respectively EX/MEM data, MEM/WB data, and `fs3_data_in`. Then vary one source address at a time to move only that output between match classes; verify the other outputs are unchanged.
+
+8. **Address boundaries and `f0`:** For each port, test matches at addresses `00000` and `11111`, as well as representative interior addresses. Use distinguishable stage data and check the same selection rule at each address. For `f0`, explicitly test EX/MEM, MEM/WB, priority, load exclusion, and pass-through; do not assume zero-valued data or a special register rule.
+
+9. **Duplicate source addresses:** Set two or all three source addresses equal to one eligible destination. Check that every matching output receives the selected stage data and that a nonmatching output still passes through. Repeat with EX/MEM and MEM/WB as the selected stage.
+
+10. **Data independence:** Hold controls and addresses fixed in each of the three selection classes—EX/MEM selected, MEM/WB selected, and pass-through—and vary only the selected data word across `0x00000000`, `0xFFFFFFFF`, `0x80000000`, and a nontrivial pattern. Check that the output equals the selected word exactly and that no other output changes unless its own selected input changes.

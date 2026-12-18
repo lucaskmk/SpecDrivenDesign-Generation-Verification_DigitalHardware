@@ -1,0 +1,421 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+32-bit combinational ALU: ADD, SUB, SLL, SLT (signed), SLTU (unsigned), XOR, SRL, SRA, OR, AND, plus a pass-B operation for LUI. Shift amount is b[4:0]. Results are reduced to 32 bits with numeric_std and explicit signed/unsigned conversions. Used for arithmetic, the load/store effective address (rs1 + imm, unmasked), and the auipc sum (pc + imm).
+
+## Timing
+
+- `alu` is purely combinational. It has no clock, no state and no memory of earlier inputs.
+- `result` depends only on the current values of `a`, `b` and `alu_op`. After any input change and a finite propagation delay, `result` equals the value defined in this contract.
+- Tests must apply the inputs, let them settle (for example, wait a short time step), and only then sample `result`. They must never sample at the same instant as the input change.
+- The same input triple always gives the same output, regardless of the order of earlier input changes.
+- `alu` has no `rst` input and cannot see `rst`.
+- **The `data_write` reset gating is a fixed rule of the parent `cpu`, not an `alu` behavior. This revision states it as one definite rule.**
+  - `result` is never used to produce `data_write`.
+  - The parent `cpu` always drives `data_write = mem_write AND NOT rst`. While `rst = '1'`, `data_write` is `'0'`. The gating is mandatory and unconditional. Any "optional", "may" or "optionally gated" wording elsewhere (including in the `cpu` spec) is superseded by this rule.
+  - The check of this rule is called **T1b**. Its setup holds `rst = '1'` while the ROM presents a store. It expects `data_write = '0'`.
+    - **T1b is a required test of the CPU deliverable.** It is part of the pass criterion of the implementation checks (Group I) and is not optional.
+    - **T1b is not RV32I conformance.** The CPU conformance contract only requires `PC = 0x00000000` and all registers reading as zero while `rst = '1'`. The validator-facing (`spec-riscv-test`) conformance tests must not assert any `data_write` value during reset.
+  - `alu` unit tests do not cover the gating.
+
+## Reset
+
+`none`. There is no reset input and no state to reset.
+
+- The output is defined for every input combination at all times, including while the parent CPU is in reset.
+- The reset requirements on CPU outputs (PC and registers) and the `data_write` gating belong to the parent (see `## Timing`).
+
+## Behavior
+
+Ports (the entity and ports are fixed and unchanged):
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `a` | in | 32 | Operand A. It is the left operand of every operation except PASS_B, which ignores it. It is read as unsigned or as two's-complement signed depending on the operation. |
+| `b` | in | 32 | Operand B. It is the right operand. For shifts only `b[4:0]` is used. PASS_B returns it unchanged. |
+| `alu_op` | in | 4 | Operation selector, encoded as in `## Operations`. |
+| `result` | out | 32 | 32-bit result of the selected operation. |
+
+**What this revision states explicitly.**
+
+- The `alu_op` encoding and the operation semantics are unchanged.
+- **Fetch-address precondition.** The only precondition on fetch addresses at CPU level is 4-byte alignment. There is no "non-negative" or "placed high enough" requirement, because the PC is an unsigned 32-bit value modulo 2^32. Wrapping targets are legal and covered.
+- **`data_write` gating.** The parent always drives `data_write = mem_write AND NOT rst`. This is mandatory, and T1b is a required implementation check (Group I), not RV32I conformance (see `## Timing`).
+- **Hand-assembled layouts.** Register numbers must be computed from the real fields. A claim of "equal operands" must name each field's register number and preset every named register (see test strategy section 8).
+- **Opcode count.** The Group C table lists exactly **9** RV32I opcodes: OP, OP-IMM, LOAD, STORE, AUIPC, LUI, JALR, JAL and BRANCH. FENCE, ECALL and EBREAK are excluded, so the remaining values of `instr[6:0]` number 128 − 9 = **119**.
+- **Group N.** N1–N9 are complete for the Group C table and are reported separately from conformance. The rule "only `instr[30]` selects the operation" is a Group N implementation choice, not RV32I or `cpu` conformance behavior.
+
+General rules:
+
+- Bit 0 is the least significant bit. All results are exactly 32 bits.
+- Arithmetic is modulo 2^32. There is no carry, overflow or exception output, and wraparound is silent.
+- Every 32-bit value is an unsigned quantity in `0 .. 2^32-1`.
+  - "Non-negative" and "negative address" have no meaning for `alu` operands or for the PC.
+  - Only the explicit signed interpretations (SLT, SRA) use two's complement.
+- ADD and SUB produce the same bit pattern whether the operands are viewed as signed or unsigned.
+- **There are no preconditions on `a` or `b`.**
+  - `alu` has no alignment precondition and no range precondition. Any pair of 32-bit patterns is legal.
+  - A sum that wraps through `0x00000000` / `0xFFFFFFFF` is a normal result. For example, `0x00000004 + 0xFFFFFFF0 = 0xFFFFFFF4` and `0x00000000 + 0xFFFFFFFC = 0xFFFFFFFC`.
+  - Wrapping 4-aligned fetch targets (`0xFFFFFFF4`, `0xFFFFFFFC`, or a sequential wrap to `0x00000000`) are legal at CPU level. Whether the surrounding system can serve such an address is not an `alu` question (see test strategy section 8).
+- `alu` never masks or alters the low bits of a sum.
+  - For a load/store effective address (`a` = base register, `b` = already sign-extended immediate), `result` is the full 32-bit `a + b` with bits 1:0 preserved.
+  - For `auipc`, `a` = pc and `b` = the U-immediate value.
+  - Clearing bit 0 of a JALR target is done by the parent, never by `alu`.
+- Operands are always presented as 32-bit vectors. Sign extension of immediates is done by the caller, not by `alu`.
+- `alu` does not distinguish between uses (arithmetic, address, auipc, LUI, pc-relative target). Only `alu_op` determines the result. `alu` looks at no instruction field.
+- **The `alu_op` encoding is private to `alu`.**
+  - It is not funct3 and not any instruction field. For example, funct3 `010` (SLT) maps to `alu_op = 0011`.
+  - `alu` has no generated dependencies, so no encoding adaptation is needed inside this component.
+- **The parent must not assume that `alu_op` equals the selector encoding of any other component (for example `control_unit`).**
+  - Different entities are not required to share a numeric encoding.
+  - If another component uses a different private encoding, the parent applies an explicit mapping onto the `alu_op` values in `## Operations`.
+  - Alternatively, the parent derives `alu_op` directly from the instruction fields, as in the table below.
+  - Neither interface changes.
+
+### Parent derivation of `alu_op` (explicit adaptation from instruction fields)
+
+The parent derives `alu_op` from `opcode`, `funct3` and the funct7 / immediate bits as below. The rows are split into two groups.
+
+**Group C: contract-defined (canonical RV32I encodings).** These rows are pass/fail for conformance. They cover exactly 9 opcodes: OP, OP-IMM, LOAD, STORE, AUIPC, LUI, JALR, JAL and BRANCH.
+
+| Instruction class (opcode) | Selection rule | `alu_op` | Operand `a` / `b` |
+|---|---|---|---|
+| OP `0110011` | funct3 `000`, funct7 `0x00` (ADD) | ADD `0000` | rs1 / rs2 |
+| OP | funct3 `000`, funct7 `0x20` (SUB) | SUB `0001` | rs1 / rs2 |
+| OP | funct3 `001` / `010` / `011` / `100`, funct7 `0x00` | SLL `0010` / SLT `0011` / SLTU `0100` / XOR `0101` | rs1 / rs2 |
+| OP | funct3 `101`, funct7 `0x00` / `0x20` | SRL `0110` / SRA `0111` | rs1 / rs2 |
+| OP | funct3 `110` / `111`, funct7 `0x00` | OR `1000` / AND `1001` | rs1 / rs2 |
+| OP-IMM `0010011` | funct3 `000` (ADDI). `instr[30]` is an immediate bit and is ignored. | ADD `0000` | rs1 / sext(I) |
+| OP-IMM | funct3 `010` / `011` / `100` (SLTI / SLTIU / XORI). `instr[30]` is an immediate bit. | SLT / SLTU / XOR | rs1 / sext(I) |
+| OP-IMM | funct3 `110` / `111` (ORI / ANDI). `instr[30]` is an immediate bit. | OR / AND | rs1 / sext(I) |
+| OP-IMM | funct3 `001`, `instr[31:25] = 0x00` (SLLI) | SLL | rs1 / sext(I) (shamt = `b[4:0]` = `instr[24:20]`) |
+| OP-IMM | funct3 `101`, `instr[31:25] = 0x00` / `0x20` (SRLI / SRAI) | SRL / SRA | rs1 / sext(I) (shamt = `b[4:0]` = `instr[24:20]`) |
+| LOAD `0000011`, funct3 in {`000`, `001`, `010`, `100`, `101`} (LB, LH, LW, LBU, LHU) | always | ADD `0000` | rs1 / sext(I) |
+| STORE `0100011`, funct3 in {`000`, `001`, `010`} (SB, SH, SW) | always | ADD `0000` | rs1 / sext(S) |
+| AUIPC `0010111` | always | ADD `0000` | pc / U |
+| LUI `0110111` | always | PASS_B `1010` | `a` don't care (ignored) / U |
+| JALR `1100111`, funct3 `000` | the ALU forms the target | ADD `0000` | rs1 / sext(I); the parent clears bit 0 of the sum |
+| JAL `1101111` | always | ADD `0000` | **pc** / sext(J) |
+| BRANCH `1100011`, funct3 in {`000`, `001`, `100`, `101`, `110`, `111`} | always | ADD `0000` | **pc** / sext(B) |
+
+Operand and writeback sources. The word "none" appears only where the ALU result is unused:
+
+| Class | ALU operand `a` | ALU operand `b` | ALU result use |
+|---|---|---|---|
+| OP | rs1 | rs2 | `rd` |
+| OP-IMM | rs1 | sext(I) | `rd` |
+| LOAD / STORE | rs1 | sext(I) / sext(S) | data address |
+| AUIPC | pc | U | `rd` |
+| LUI | don't care | U | `rd` (PASS_B) |
+| JAL | pc | sext(J) | next-PC target (`rd` gets `pc + 4`, from the parent) |
+| JALR | rs1 | sext(I) | next-PC target after clearing bit 0 (`rd` gets `pc + 4`, from the parent) |
+| BRANCH | pc | sext(B) | taken target. Unused (don't care) if not taken. |
+
+Notes on the table:
+
+- **JAL and BRANCH.**
+  - For both, the parent drives `alu_src_a_pc = '1'` and `alu_src_b_imm = '1'`. So `alu.a = pc`, `alu.b` = the J or B immediate, and `result = pc + imm`.
+  - JAL is never "A none, B none". BRANCH is never "A = rs1, B = rs2 for the ALU".
+  - The rs1/rs2 comparison for a branch is done by the parent's branch comparison logic (`branch_unit`), not by `alu`. For branches `alu` never receives rs1 and rs2.
+  - The link value `pc + 4` for JAL and JALR is produced by the parent, not by `alu`.
+- **OP-IMM bit 30.**
+  - For OP-IMM instructions other than shifts, `instr[30]` is an immediate bit, not an operation selector.
+  - ADDI with an immediate that has bit 10 set (`instr[30] = 1`, immediates `0xC00`–`0xFFF`, sign-extended `-0x400`…`-1`) must still select ADD.
+  - `-0x7C0` is `0x840` and has bit 10 clear, so it does not exercise this rule.
+- **SRAI.** The immediate is `0x400 | shamt`, so `b[31:5]` is non-zero. `alu` ignores those bits.
+- **Observability.**
+  - The CPU public ports do not expose `alu_op` or any internal selector.
+  - CPU-level tests observe the selection only indirectly, through instruction results.
+  - Direct selector checks belong to the `alu` unit tests.
+
+**Group N: non-canonical encodings (component-defined, outside the RV32I reference).**
+
+- The RV32I reference gives these encodings no defined meaning in the contract profile. Each rule below is only a choice of this implementation, not a claim about RV32I, and not part of the CPU's "Unsupported encodings" or "Instruction-field use" conformance rules.
+- Group N is never part of the conformance pass/fail result. It is reported separately.
+- The labels N1–N9 are used by the test strategy.
+- **Coverage claim.** Within the 9 opcodes of the Group C table, every encoding is either a Group C row or one of N1–N6, N8, N9. Every `instr[6:0]` value that is not one of those 9 opcodes is N7. Together, Group C and N1–N9 partition all encodings that can appear at the CPU instruction input. This claim is about `alu_op` selection only.
+- Selecting an operation from `instr[30]` alone is only an implementation choice. The canonical rule is the funct3 + funct7 table above. Within the choices below, the parent selects SUB only for OP with funct3 `000` and `instr[30] = 1`, and SRA only for funct3 `101` with `instr[30] = 1`.
+
+| Label | Encoding | Implementation choice |
+|---|---|---|
+| N1 | OP with funct7 other than `0x00` / `0x20` (for example `0x01`), any funct3 | `alu_op` follows funct3 and `instr[30]` as in the canonical rows. Funct3 `000` gives SUB if `instr[30] = 1`, else ADD. Funct3 `101` gives SRA if `instr[30] = 1`, else SRL. Other funct3 values follow funct3 only. |
+| N2 | OP with funct3 other than `000` / `101` and funct7 = `0x20` (`instr[30] = 1`): SLL, SLT, SLTU, XOR, OR, AND | `alu_op` follows funct3 only. `instr[30]` does not change the result. |
+| N3 | OP-IMM SLLI (funct3 `001`) with `instr[31:25]` other than `0x00` (including `instr[30] = 1`) | SLL. |
+| N4 | OP-IMM funct3 `101` with `instr[31:25]` other than `0x00` / `0x20` | SRA if `instr[30] = 1`, else SRL. |
+| N5 | JALR with funct3 other than `000` (any of the 7 other values) | ADD, same as canonical JALR. |
+| N6 | BRANCH with the reserved funct3 values `010` and `011` | `alu_op` is ADD, as for every BRANCH. The ALU result is unused because the parent's branch logic defines these encodings as never taken. |
+| N7 | Opcodes that are not one of the **9** RV32I opcodes listed in the Group C table (the other **119** values of `instr[6:0]`) | The parent's choice for `alu_op` is a don't care, with ADD as the default. The ALU result is not used, and no register or memory write occurs. |
+| N8 | LOAD (`0000011`) with the reserved funct3 values `011`, `110`, `111` | `alu_op` is ADD, as for every LOAD. The ALU result is not used for any register write. The parent does not write `rd` and drives `data_write = '0'`. |
+| N9 | STORE (`0100011`) with the reserved funct3 values `011`, `100`, `101`, `110`, `111` | `alu_op` is ADD, as for every STORE. The parent drives `data_write = '0'` and writes no register. |
+
+## Operations
+
+`alu_op` encoding (`a`, `b` as 32-bit vectors; `shamt` = unsigned value of `b[4:0]`, range 0..31). The encoding is private to `alu`.
+
+| `alu_op` | Name | `result` |
+|---|---|---|
+| `0000` | ADD | `(a + b) mod 2^32` |
+| `0001` | SUB | `(a - b) mod 2^32` |
+| `0010` | SLL | `a` shifted left by `shamt`, zero fill on the right, upper bits discarded |
+| `0011` | SLT | `0x00000001` if signed(`a`) < signed(`b`), else `0x00000000` |
+| `0100` | SLTU | `0x00000001` if unsigned(`a`) < unsigned(`b`), else `0x00000000` |
+| `0101` | XOR | bitwise `a xor b` |
+| `0110` | SRL | `a` shifted right by `shamt`, zero fill on the left |
+| `0111` | SRA | `a` shifted right by `shamt`, filling the left with copies of `a[31]` |
+| `1000` | OR | bitwise `a or b` |
+| `1001` | AND | bitwise `a and b` |
+| `1010` | PASS_B | `b` unchanged; `a` has no effect |
+| `1011`–`1111` | reserved | `0x00000000` |
+
+- SLT and SLTU produce a result whose bits 31:1 are all zero.
+- The reserved codes produce `0x00000000` for all `a` and `b`, so that behavior is fully defined.
+- Selection is by `alu_op` alone. `alu` does not look at any instruction field.
+
+## Edge cases
+
+- **Shift amount:** only `b[4:0]` matters. Changing `b[31:5]` while `b[4:0]` and `a` stay fixed must not change the result of SLL, SRL or SRA.
+- **Shift by 0:** SLL, SRL and SRA return `a` unchanged.
+- **Shift by 31:**
+  - SLL leaves only `a[0]`, in bit 31.
+  - SRL leaves only `a[31]`, in bit 0.
+  - SRA yields `0xFFFFFFFF` if `a[31]=1`, else `0x00000000`.
+- **SRA vs SRL:** they differ only when `a[31]=1` and `shamt>0`. When `a[31]=0` they are always equal.
+- **ADD overflow:** `0xFFFFFFFF + 1 = 0x00000000`, and `0x7FFFFFFF + 1 = 0x80000000`.
+- **SUB underflow:** `0 - 1 = 0xFFFFFFFF`, and `0x80000000 - 1 = 0x7FFFFFFF`.
+- **SUB self:** `a - a = 0` for any `a`.
+- **SLT vs SLTU:** they disagree exactly when the sign bits of `a` and `b` differ, and agree otherwise.
+  - For `a=0xFFFFFFFF`, `b=0x00000001`: SLT=1, SLTU=0.
+  - For `a=0x00000001`, `b=0xFFFFFFFF`: SLT=0, SLTU=1.
+- **Equal operands:** SLT and SLTU return 0.
+- **Extreme signed values:** `0x80000000 < 0x7FFFFFFF` is true for SLT, and `0x7FFFFFFF < 0x80000000` is false for SLT.
+- **Non-commutative operations:** SUB, SLL, SLT, SLTU, SRL and SRA are sensitive to operand order. Swapping `a` and `b` changes the result in general (see test strategy section 7).
+- **PASS_B:** returns `b` for any `a`, including `a` all ones or all zeros.
+- **Plain data, no preconditions.**
+  - `alu` is an adder and knows nothing about alignment or the sign of addresses. ADD returns low bits 01, 10 or 11 intact. For example, `0x00001001 + 0x00000002 = 0x00001003`.
+  - A negative offset passed as a 32-bit two's-complement `b` wraps modulo 2^32, with no precondition on the sum:
+    - `0x00001000 + 0xFFFFFFFC = 0x00000FFC`.
+    - `0x00000004 + 0xFFFFFFF0 = 0xFFFFFFF4` (pc = 4, offset -16).
+    - `0x00000000 + 0xFFFFFFFC = 0xFFFFFFFC` (pc = 0, offset -4).
+    - `0xFFFFFFFC + 0x00000004 = 0x00000000`.
+  - These are pure `alu` vectors. They do not imply that the CPU supports misaligned fetches or data accesses, and they do not imply that the virtual ROM/RAM can serve the resulting address.
+- **Undefined inputs:** results for inputs containing values other than `'0'` and `'1'` (such as `'U'` or `'X'`) are unspecified. Tests must drive only `'0'` and `'1'`.
+- **Unused results (N6, N7, N8, N9, not-taken branches):** the parent does not use `result` for these. `alu` still produces the value defined by `alu_op`, and no test may rely on that value being observable at the CPU ports.
+
+## Test strategy
+
+General rules for every test below:
+
+- Drive only `'0'` and `'1'` values.
+- Settle the inputs before sampling `result`.
+- Compare against an independent reference computed in the test. Use Python integers masked to 32 bits, with explicit signed conversion for SLT and an arithmetic shift for SRA.
+- On mismatch, report `alu_op`, `a`, `b`, expected and actual in hex.
+- Vary one semantic factor at a time and keep the others fixed. The factors are: `alu_op`, operand `a`, operand `b`, shift-amount bits `b[4:0]`, and shift-ignored bits `b[31:5]`.
+- Any "pairwise distinct" requirement must be checked by the test setup, with an assertion on the expected values computed by the reference. It must not be assumed from a table.
+- Every operand pair named in this section has been checked against this rule. Do not substitute other operands without re-running the check.
+- **Reporting groups.** Every test is reported in exactly one of three groups.
+  - **Contract-defined (conformance):**
+    - Group C encodings, that is, canonical RV32I instructions of the 9 listed opcodes.
+    - All pure `alu` unit vectors (sections 1–7).
+    - A failure here is a conformance failure.
+  - **Non-canonical (Group N, reported separately):** a failure here is never a failure of the contract-defined behavior. Within the 9 listed opcodes, every encoding that is not a Group C row belongs to one of N1–N6, N8 or N9. Every other opcode value belongs to N7. Any CPU-level sweep that exercises one of the following belongs here:
+    1. **N1:** OP with funct7 other than `0x00` / `0x20`.
+    2. **N2:** OP with funct3 other than `000` / `101` and `instr[30] = 1` (funct7 `0x20`).
+       - This includes any sweep of funct3 × `instr[30]` over all combinations on OP.
+       - Only the canonical cells of such a sweep (funct7 `0x00` for every funct3, funct7 `0x20` for funct3 `000` and `101`) may be counted as conformance.
+    3. **N3:** SLLI with `instr[31:25]` other than `0x00`, including `instr[30] = 1`.
+    4. **N4:** SRLI / SRAI-form encodings (funct3 `101`) with `instr[31:25]` other than `0x00` / `0x20`.
+    5. **N5:** JALR with funct3 other than `000`, including any sweep of funct3 on JALR over 0..7. Only funct3 `000` counts as conformance.
+    6. **N6:** BRANCH with the reserved funct3 values `010` and `011`, including those cells of a sweep of branch funct3 over all 8 values. Only the 6 defined branch funct3 values count as conformance.
+    7. **N7:** any check that the opcodes outside the **9** RV32I opcodes (the other **119** values of `instr[6:0]`) behave as no-ops.
+    8. **N8:** LOAD with funct3 `011`, `110` or `111`, including those cells of a sweep of load funct3 over 0..7. Only the 5 defined load funct3 values (`000`, `001`, `010`, `100`, `101`) count as conformance.
+    9. **N9:** STORE with funct3 `011`–`111`, including those cells of a sweep of store funct3 over 0..7. Only the 3 defined store funct3 values (`000`, `001`, `010`) count as conformance.
+  - The statement "only `instr[30]` selects the operation" is not RV32I behavior and not a `cpu` conformance rule. It only describes the Group N implementation choices.
+  - **Implementation checks (Group I)** are a third, separate reporting category and are not RV32I conformance. They are required for the CPU deliverable.
+    - **T1b** (`data_write` gated by `rst`, see `## Timing`) is a required Group I check.
+    - It is not an `alu` test.
+    - It is not part of the validator-facing conformance result.
+
+### 1. Selector decode (`alu_op` routes to the operation)
+
+- **Control classes:** the 11 defined codes (`0000`–`1010`) and the 5 reserved codes (`1011`–`1111`).
+- **Causal relation:** with `a` and `b` fixed, changing only `alu_op` selects which function of (`a`, `b`) appears on `result`.
+- **Constraint on distinctness:**
+  - SLT and SLTU can differ only if the sign bits of `a` and `b` differ.
+  - SRA and SRL can differ only if `a[31]=1`.
+  - So a pair with `a[31]=0` and `b[31]=1` can never give 11 distinct results, because SRA always equals SRL there. This is why the plan uses two pairs.
+- **Plan:**
+  1. **Pair A (full 11-way distinctness).** Use `a=0x80F00F35`, `b=0x00000047` (`shamt=7`, `a` negative, `b` positive). The setup must assert that these 11 expected values are pairwise distinct (they are):
+
+     | Op | Expected `result` |
+     |---|---|
+     | ADD | `0x80F00F7C` |
+     | SUB | `0x80F00EEE` |
+     | SLL | `0x78079A80` |
+     | SLT | `0x00000001` |
+     | SLTU | `0x00000000` |
+     | XOR | `0x80F00F72` |
+     | SRL | `0x0101E01E` |
+     | SRA | `0xFF01E01E` |
+     | OR | `0x80F00F77` |
+     | AND | `0x00000005` |
+     | PASS_B | `0x00000047` |
+
+     **Forbidden:** `b=0x00000043` (and an I-immediate of `0x043`) with this `a`. It gives AND=`0x00000001`, which equals SLT=`0x00000001`. Pair B is not a replacement for Pair A.
+  2. **Pair B (10-way distinctness, SRA exempt).** Use `a=0x12345678`, `b=0xFEDCBA94` (`shamt=20`, `a` positive, `b` negative). The exempt code is exactly SRA (`0111`), whose expected value must equal SRL. The setup must assert that the other 10 values are pairwise distinct (they are), and that SRA equals SRL:
+
+     | Op | Expected `result` |
+     |---|---|
+     | ADD | `0x1111110C` |
+     | SUB | `0x13579BE4` |
+     | SLL | `0x67800000` |
+     | SLT | `0x00000000` |
+     | SLTU | `0x00000001` |
+     | XOR | `0xECE8ECEC` |
+     | SRL | `0x00000123` |
+     | SRA | `0x00000123` (exempt; must equal SRL) |
+     | OR | `0xFEFCFEFC` |
+     | AND | `0x12141210` |
+     | PASS_B | `0xFEDCBA94` |
+
+     SLT=0 and SLTU=1 stay in the distinctness set. No other code is exempt. SRA versus SRL on a negative `a` is covered by Pair A and by section 5.
+  3. For each pair, sweep all 16 `alu_op` values, changing only `alu_op`, and compare each result to the reference. Reserved codes must give `0x00000000`.
+  4. Sweep the codes in ascending then descending order, to catch any dependence on the previous `alu_op`.
+
+### 2. Arithmetic (ADD, SUB)
+
+- **Control classes:** no carry, carry across byte boundaries, carry out of bit 31, borrow, equal operands, and sign combinations.
+- **Causal relation:** `result = (a ± b) mod 2^32`.
+- **Plan:**
+  - Use `a=0x00000005`, `b=0x00000003`. ADD is 8 and SUB is 2. They differ, so an ADD/SUB mix-up is detected.
+  - Swap to `a=3`, `b=5`. SUB must be `0xFFFFFFFE`.
+  - Apply the carry/borrow boundary vectors from Edge cases.
+  - Use `a=0x0000FFFF`, `b=0x00000001` for a carry across a 16-bit boundary.
+  - Use the address-style vectors (low bits 01, 10 and 11 preserved, and a negative `b` that wraps). These are plain adder vectors with no alignment meaning.
+  - **Wrap vectors (contract-defined, no precondition):**
+    - `0x00000004 + 0xFFFFFFF0 = 0xFFFFFFF4`
+    - `0x00000000 + 0xFFFFFFFC = 0xFFFFFFFC`
+    - `0xFFFFFFFC + 0x00000004 = 0x00000000`
+    - `0x00001000 + 0xFFFFFFFC = 0x00000FFC`
+  - Use `a=pc`, `b=U` (for example `0x00000100 + 0x12345000 = 0x12345100`) for the auipc pattern.
+  - Use `a=pc`, `b=sext(B or J offset)` for the pc-relative target pattern of JAL and BRANCH (for example `0x00000100 + 0xFFFFFFF0 = 0x000000F0`).
+  - Use `a=0x80F00F35`, `b=0xFFFFFC47` (a sign-extended ADDI immediate `0xC47` with `instr[30]=1`). ADD must give `0x80F00B7C`. This documents that `alu` sees only the extended immediate.
+  - Change only `a` (then only `b`) by one bit position at a time, and check that the result changes by exactly that weight.
+
+### 3. Comparisons (SLT, SLTU)
+
+- **Control classes:** (sign bit of `a`, sign bit of `b`) in {++, +−, −+, −−}, crossed with the relation of `a` to `b` in {<, =, >}. The relation is taken in the interpretation of the opcode under test (signed for SLT, unsigned for SLTU).
+- **Realizable combinations.**
+  - Opposite signs can never be equal.
+  - With one fixed interpretation, opposite signs allow only one strict relation.
+  - So 8 of the 12 combinations can be driven and 4 cannot. For SLT:
+
+  | Signs (`a`,`b`) | `<` | `=` | `>` |
+  |---|---|---|---|
+  | ++ | yes | yes | yes |
+  | −− | yes | yes | yes |
+  | +− | no | no | yes |
+  | −+ | yes | no | no |
+
+  For SLTU, the realizable opposite-sign cells swap: (+−) allows only `<` and (−+) allows only `>`. The other 4 combinations are unrealizable and must not be tested.
+- **Causal relation:** the result is `1` iff the relation holds under the signed (SLT) or unsigned (SLTU) interpretation, and bits 31:1 are always 0.
+- **Plan:**
+  - Test all 8 realizable combinations for each of the two opcodes (16 checks), with at least one vector per combination.
+  - Use values where the two interpretations disagree: `(0xFFFFFFFF, 1)`, `(1, 0xFFFFFFFF)`, `(0x80000000, 0x7FFFFFFF)` and `(0x7FFFFFFF, 0x80000000)`. This ensures that mixing up SLT and SLTU fails.
+  - Test same-sign pairs, where the two opcodes agree, to confirm that each still behaves correctly (for example, `0xFFFFFFFE < 0xFFFFFFFF` is true for both).
+  - Test equal operands.
+  - Test operands differing only in bit 0, and only in bit 31.
+  - Swap `a` and `b` for each pair to confirm the direction of the comparison.
+
+### 4. Bitwise (XOR, OR, AND)
+
+- **Control classes:** each opcode, crossed with bit patterns where the three results differ.
+- **Causal relation:** per bit, the result bit is the corresponding function of `a[i]` and `b[i]`.
+- **Plan:**
+  - Use `a=0xF0F0F0F0`, `b=0xFF00FF00`. Expected values are XOR=`0x0FF00FF0`, OR=`0xFFF0FFF0` and AND=`0xF000F000`. They are pairwise distinct, so a wrong selection is detected.
+  - Use a walking-one bit in `a` with `b=0` and with `b=0xFFFFFFFF`.
+  - Use a walking-one bit in `b` with `a=0` and with `a=0xFFFFFFFF`.
+  - Test `a=b` (XOR gives 0, OR and AND give `a`).
+
+### 5. Shifts (SLL, SRL, SRA)
+
+- **Control classes:** the three opcodes, crossed with `shamt` in {0, 1, 4, 15, 16, 30, 31}, and `a[31]` in {0, 1}.
+- **Causal relation:** `result` is `a` moved by `shamt` positions. Fill bits are zero, except for SRA with `a[31]=1`, where they are ones. Left shifts discard the bits shifted out of the top.
+- **Plan:**
+  - Use `a=0x80000001` and `a=0x7FFFFFFE`. Test every `shamt` in the list for each opcode.
+  - Use a distinct-nibble pattern such as `a=0x89ABCDEF` at `shamt=4` and `shamt=8` to detect wrong direction or wrong amount.
+  - Check that SRL and SRA differ for `a[31]=1`, `shamt>0`, and agree for `a[31]=0` or `shamt=0`.
+  - **Shift-amount slicing:** with `a` and `b[4:0]` fixed (for example `shamt=3`), vary `b[31:5]` over 0, all ones, and each single bit from 5 to 31. The result must not change.
+  - Include `b = 0x00000400 | shamt` (the SRAI immediate form with `instr[30]` set) for SRL and SRA. The result must depend only on `shamt`.
+  - With `b[31:5]` fixed to a non-zero value, vary each bit of `b[4:0]` one at a time to confirm each contributes its weight (1, 2, 4, 8, 16).
+  - Use `b=0x00000020` (bit 5 only). The shift must be 0 and the result must equal `a`.
+
+### 6. PASS_B
+
+- **Control classes:** `a` in {0, all ones, unrelated pattern}, and `b` in {0, all ones, patterns with distinct nibbles}.
+- **Causal relation:** `result = b`, independent of `a`.
+- **Plan:**
+  - Fix `b=0xCAFEBABE` and vary `a` over several distinct values. The result must stay `0xCAFEBABE`.
+  - Fix `a=0x13579BDF` and vary `b`. The result must track `b` exactly.
+  - Test `b=0x12345000` (a typical U-immediate).
+  - Use an `a` that differs from `b` in every test, so that passing `a` through, or a combination of both, is detected.
+
+### 7. Operand routing and purity
+
+- **Operand order.** For each non-commutative operation (SUB, SLL, SRL, SRA, SLT, SLTU), run `(a,b)` and then `(b,a)` with values chosen so that the two expected results differ. Check both against the reference. For shifts, the two runs use different `shamt` values, because `b[4:0]` differs from `a[4:0]`:
+  - SLL: `(0x00000001, 0x00000004)` gives `0x00000010`; swapped `(0x00000004, 0x00000001)` gives `0x00000008`.
+  - SRL: `(0x80000000, 0x00000004)` gives `0x08000000`; swapped `(0x00000004, 0x80000000)` has `shamt=0` and gives `0x00000004`.
+  - SRA: `(0x80000000, 0x00000004)` gives `0xF8000000`; swapped gives `0x00000004`.
+  - SUB: `(5, 3)` gives `0x00000002`; swapped gives `0xFFFFFFFE`.
+  - SLT and SLTU: use `(1, 0xFFFFFFFF)` and its swap.
+- Run a randomized regression of at least 2000 vectors per defined opcode (with a fixed seed recorded in the test log).
+  - Include forced corner values (0, 1, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`) with at least 20% probability for each operand.
+  - Also run at least 100 random vectors on each reserved code. All must give `0x00000000`.
+- After each random vector, re-apply an earlier vector. The result must equal the original result, which shows that there is no hidden state.
+
+### 8. Scope relative to the CPU
+
+- The `alu` unit tests are the only place where `alu_op` is driven directly.
+  - The parent's derivation table in `## Behavior` is verified at CPU level only through instruction results on the public ports.
+  - CPU public ports do not expose `alu_op` or any internal selector, and no CPU test may claim to observe one.
+- **Operand-source consistency.**
+  - CPU-level tests and any model of the parent must follow the operand-source table in `## Behavior`. For JAL and BRANCH, A = pc and B = imm (`alu_src_a_pc='1'`, `alu_src_b_imm='1'`).
+  - They must not treat JAL as "A none, B none", nor BRANCH as "A = rs1, B = rs2 compared" for the ALU. The branch comparison belongs to the parent's `branch_unit`.
+  - "None" or "don't care" is allowed only for the unused `a` of LUI and for results that are not used (the STORE data path does not use the ALU result as data, a not-taken branch does not use its target, and N6/N7/N8/N9 encodings do not use it).
+- **PC wrap and alignment (single fetch precondition: 4-byte alignment).**
+  - The PC is a 32-bit unsigned value. Targets are computed modulo 2^32.
+  - Tests and the harness must not assert, assume or require that fetch addresses are "non-negative", and must not place the PC "high enough" to avoid wraps. The only harness assertion allowed on fetch addresses is `instr_addr[1:0] = "00"`.
+  - Wrapping 4-aligned targets are legal and are part of the coverage: pc `0x00000004` with offset `-16` gives `0xFFFFFFF4`; pc `0` with offset `-4` gives `0xFFFFFFFC`; a sequential `0xFFFFFFFC + 4` wraps to `0x00000000`.
+  - A CPU-level trace test may fetch from such an address only if the virtual ROM can serve it. Otherwise the test checks only the value of `instr_addr` after the edge.
+  - The only fetch addresses excluded from CPU-level tests are misaligned ones (a branch or JAL offset of 2 mod 4, or a JALR target with bit 1 set). Misaligned data accesses are likewise excluded. None of these may be derived from the `alu` address vectors.
+- **Hand-assembled layouts.**
+  - When a CPU-level test builds an instruction from raw bit patterns, the register numbers must be computed from the real fields: `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, `rd = instr[11:7]`.
+  - Forcing `instr[21:20] = 00` limits `rs2` to at most `0b11100` (x28). Forcing `instr[8:7] = 00` limits `rd` to at most x28. Only `rs1` (`instr[19:15]`) can be x31 in that layout. In particular, `rd`, `rs1` and `rs2` cannot all be x31 there. A layout that sets all of `instr[31:7]` to one except `instr[21:20]` and `instr[8:7]` gives `rs1 = x31`, `rs2 = x28` and `rd = x28`.
+  - Any claim that operands are equal, or that `rd`, `rs1` and `rs2` are the same register, must state the register number of each field. Either every named field holds the same register number, or every named register is preset to the same value.
+  - Presetting only one register while the other fields name different registers is not allowed.
+  - Example of a valid "BGEU with equal operands is taken" layout: `rs1 = rs2 = x28` (field `11100`) with `x28` preset to a single value. Another valid layout: `rs1 = x31` and `rs2 = x28`, with both `x31` and `x28` preset to `0x00002000`. It is not enough to preset `x31` alone.
+- When CPU-level tests reuse the vectors above (for example Pair A as `rs1`/`rs2` or immediate `0x047`), they must reuse the exact operands from section 1 and keep the distinctness assertion. They must not substitute `0x043`.
+- A CPU-level check that ADDI ignores `instr[30]` must use an immediate with bit 10 set, such as `0xC47` or `0xC00`–`0xFFF`. It must not use `-0x7C0` (`0x840`).
+- CPU-level sweeps that reuse these vectors must not let the destination register alias a source register being swept. This also holds for register-number sweeps. Destination registers must be outside the swept range, or the swept values must be restored or compared against the clobbered value.
+- **Classification of CPU-level sweeps.**
+  - Group N sweeps (N1–N9, see the general rules) are reported in the non-canonical group, separately from conformance. This covers:
+    - the funct3 × `instr[30]` sweep on OP (only the canonical cells count as conformance);
+    - the JALR funct3 sweep over 0..7 (only funct3 `000` counts);
+    - the branch funct3 sweep over all 8 values (only the 6 defined values count);
+    - the load funct3 sweep over 0..7 (only the 5 defined values `000`, `001`, `010`, `100`, `101` count);
+    - the store funct3 sweep over 0..7 (only the 3 defined values `000`, `001`, `010` count);
+    - the "other 119 opcode values are no-ops" check;
+    - the "only `instr[30]` selects the operation" checks.
+  - Any load/store funct3 sweep must therefore split its cells into conformance cells (defined funct3 values) and N8/N9 cells (reserved funct3 values), and report them in separate groups.
+  - **Gating `data_write` with `rst`** is the single definite rule of the parent `cpu`: `data_write = mem_write AND NOT rst`, always (see `## Timing`). T1b, the CPU-level test of this rule, is a required Group I implementation check. It is not RV32I conformance, it is not asserted by the validator-facing conformance tests, and it is not an `alu` test.

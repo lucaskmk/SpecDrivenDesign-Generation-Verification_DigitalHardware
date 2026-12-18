@@ -47,9 +47,15 @@ RUN printf '%s\n' \
       'export PYTHONPATH=/repo/spec-riscv-test${PYTHONPATH:+:$PYTHONPATH}' \
       'exec python3 -m spec_riscv_test.cli "$@"' \
       > /usr/local/bin/spec-riscv-test \
- && chmod +x /usr/local/bin/spec-riscv-test
+ && printf '%s\n' \
+      '#!/bin/sh' \
+      'export PYTHONPATH=/repo/spec-riscv-test${PYTHONPATH:+:$PYTHONPATH}' \
+      'exec python3 -m spec_riscv_test.act "$@"' \
+      > /usr/local/bin/spec-riscv-act \
+ && chmod +x /usr/local/bin/spec-riscv-test /usr/local/bin/spec-riscv-act
 
 ENV RVGEN_SPEC_RISCV_TEST=/usr/local/bin/spec-riscv-test \
+    RVGEN_SPEC_RISCV_ACT=/usr/local/bin/spec-riscv-act \
     RVGEN_RISCV_TESTS=/opt/riscv-tests \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /repo

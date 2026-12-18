@@ -1,0 +1,163 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk, rst : in std_logic;
+        csr_valid : in std_logic;
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_funct3 : in std_logic_vector(2 downto 0);
+        csr_source : in std_logic_vector(31 downto 0);
+        csr_source_is_zero, csr_rd_is_zero, csr_commit : in std_logic;
+        csr_read_data : out std_logic_vector(31 downto 0);
+        csr_illegal : out std_logic;
+        trap_valid : in std_logic;
+        trap_pc, trap_cause, trap_value : in std_logic_vector(31 downto 0);
+        mret_valid, retire_valid, fp_dirty : in std_logic;
+        retire_fp_flags : in std_logic_vector(4 downto 0);
+        frm : out std_logic_vector(2 downto 0);
+        fs : out std_logic_vector(1 downto 0);
+        trap_target, return_target : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+Implement the specified CSR map, aliases, WARL masks, read-only and nonexistent-address legality, atomic CSR read/modify/write, FS state, frm and accrued fflags. Maintain mcycle and minstret, with explicit counter writes taking priority over increments. Accept EX trap and MRET events and valid WB retirement, FP flags and FP-dirty updates; combine simultaneous older retirement and younger trap effects without losing either. Reset asynchronously with MPP=11 and FS=01.
+
+## Timing
+
+- `csr_read_data`, `csr_illegal`, `frm`, `fs`, `trap_target`, and `return_target` are combinational.
+- Outside reset, state changes on rising edges of `clk`. CSR reads and read-modify-write calculations use pre-edge state, **except for the explicitly forwarded `mstatus` overlap below**.
+- A CSR operation writes state only when `csr_valid=1`, `csr_commit=1`, and `csr_illegal=0`.
+- `retire_valid` denotes one retiring instruction. `retire_fp_flags` and `fp_dirty` are ignored when `retire_valid=0`.
+- Outside reset, the environment serializes CSR accesses against older retirements that modify the accessed CSR, with these exceptions:
+  - A legal committed effective write to `mstatus` may overlap an older FP retirement. The CSR read and RMW calculation use `mstatus` **after** the older retirement’s FS update. The younger masked write then determines the final writable `mstatus` fields.
+  - A legal committed effective write to either half of a counter may overlap an older retirement. Its read and RMW use the pre-edge counter value; the write takes priority over that counter’s increment.
+- In particular, accesses to `fflags`, `frm`, or `fcsr` must not overlap an older retirement that changes FP state.
+- Outside reset, `trap_valid` and `mret_valid` must not both be asserted. A legal committed CSR operation must not coincide with either event. An illegal CSR access may coincide with its trap event.
+- An older valid retirement may coincide with a younger trap or MRET; both effects occur.
+- **Reset exempts all event and input preconditions.** While reset is asserted, inputs may have any combination and cannot change state.
+
+## Reset
+
+`rst` is asynchronous and active high. Reset requires no clock edge.
+
+While reset is asserted:
+
+- Internal `mstatus` is `0x00003800`: MPP=`11`, FS=`01`, MIE=`0`, MPIE=`0`.
+- `fcsr`, `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle`, and `minstret` are zero.
+- `frm=000`, `fs=01`, `trap_target=0`, and `return_target=0`.
+- `csr_read_data=0` and `csr_illegal=0`, regardless of CSR inputs. The reset value of `mstatus` is not visible through `csr_read_data` during reset.
+- Commit, retirement, trap, and MRET inputs have no effect.
+
+After reset deassertion, combinational CSR reads can expose reset state immediately, before the next rising edge. Normal state updates resume on rising edges.
+
+## Behavior
+
+### CSR interface
+
+- `csr_addr` selects a 12-bit address; `csr_funct3` selects an operation in **Operations**.
+- `csr_source` is the complete register operand or zero-extended immediate. `csr_source_is_zero` identifies architectural `rs1=x0` or `zimm=0`, not merely a register value of zero. When asserted, `csr_source` must be zero outside reset.
+- `csr_rd_is_zero` identifies `rd=x0`; it suppresses the read only for CSRRW and CSRRWI.
+- Outside reset, when `csr_valid=0`, `csr_read_data=0` and `csr_illegal=0`.
+- An illegal access produces `csr_illegal=1`, `csr_read_data=0`, and no CSR write. An access is illegal for an unsupported selector, nonexistent address, FP CSR access with FS=`00`, or effective write to a read-only CSR.
+- For a legal access, `csr_illegal=0` and `csr_read_data` is the operation’s `old` value defined in **Operations**, except that CSRRW/CSRRWI with `csr_rd_is_zero=1` return zero.
+- Addresses with bits `[11:10]=11` are read-only. A write-suppressed set/clear operation may read a recognized read-only address.
+
+### CSR map and outputs
+
+Unlisted addresses are nonexistent. Unspecified bits read zero and ignore writes unless stated otherwise.
+
+| Address | CSR | Semantics |
+|---|---|---|
+| `001` | `fflags` | Read or replace `fcsr[4:0]`. |
+| `002` | `frm` | Read `fcsr[7:5]` in bits `[2:0]`; writes replace those bits. Retain all eight encodings. |
+| `003` | `fcsr` | Read or replace bits `[7:0]`; upper bits read zero and ignore writes. |
+| `300` | `mstatus` | MIE bit 3, MPIE bit 7, and FS bits `[14:13]` are writable. MPP `[12:11]` always reads `11`. |
+| `301` | `misa` | Reads `0x40001126` for RV32 B, C, F, I, M. Legal writes are ignored. |
+| `305` | `mtvec` | Retain all bits; `trap_target` is `mtvec[31:2]` followed by `00`. |
+| `340` | `mscratch` | Retain all bits. |
+| `341` | `mepc` | Retain bits `[31:1]` and force bit 0 to zero; `return_target` is this value. |
+| `342` | `mcause` | Retain all bits on CSR writes. |
+| `343` | `mtval` | Retain all bits. |
+| `B00`, `B80` | `mcycle`, `mcycleh` | Writable low and high halves of the 64-bit cycle counter. |
+| `B02`, `B82` | `minstret`, `minstreth` | Writable low and high halves of the 64-bit retirement counter. |
+| `C00`, `C80` | `cycle`, `cycleh` | Read-only aliases of the `mcycle` halves. |
+| `C02`, `C82` | `instret`, `instreth` | Read-only aliases of the `minstret` halves. |
+| `F14` | `mhartid` | Read-only constant zero. |
+
+`frm` continuously exposes stored `fcsr[7:5]`; `fs` continuously exposes stored `mstatus[14:13]`. This unit retains invalid `frm` encodings; the FP instruction consumer determines effective-rounding-mode legality.
+
+### FP state
+
+- A valid retirement ORs `retire_fp_flags` into `fflags`. The contribution is zero when that retirement accrues no flags.
+- If pre-edge FS is not `00`, a valid retirement with `fp_dirty=1` or nonzero `retire_fp_flags` sets FS to `11`. `fp_dirty` identifies an FP-state modification even when the flag contribution is zero.
+- An effective legal write to `fflags`, `frm`, or `fcsr` sets FS to `11`, even if the value is unchanged. Such an access is illegal when FS=`00`.
+- Outside reset, the environment must not report a valid FP retirement while pre-edge FS=`00`.
+- An `mstatus` write can set FS to any of the four encodings. In the permitted overlap, first apply the older retirement’s flag and dirty effects; then calculate and apply the younger `mstatus` write using the retirement-updated `mstatus`. Thus a set/clear operation preserves Dirty unless its source explicitly changes the relevant FS bits, while a replace operation can write any FS encoding. The older retirement’s flags are retained.
+
+### Counters
+
+- `mcycle` increments modulo \(2^{64}\) on every rising edge outside reset.
+- `minstret` increments modulo \(2^{64}\) exactly when `retire_valid=1`, subject to the write priority below. Trap or MRET alone does not increment it.
+- An effective write to either half suppresses that counter’s entire increment on the edge. The selected half is written and the other half retains its pre-edge value. The other counter follows its normal rule.
+- Counter aliases read their current corresponding halves.
+
+### Trap and return
+
+On an edge with `trap_valid=1`:
+
+- Set `mepc` to `trap_pc` with bit 0 cleared, `mcause` to `trap_cause`, and `mtval` to `trap_value`.
+- Set MPIE to pre-edge MIE and clear MIE; MPP remains `11`. FS and other CSR state are unaffected except by an older retirement.
+- The caller supplies a synchronous cause with bit 31 clear and the exception-specific `trap_value`, and redirects to `trap_target`.
+
+On an edge with `mret_valid=1`, set MIE to pre-edge MPIE and MPIE to `1`; MPP remains `11`. The caller redirects to `return_target`.
+
+A simultaneous older retirement still increments `minstret` and applies its FP flags and dirty update.
+
+## Operations
+
+Let `source` be `csr_source`. Ordinarily, `old` is the selected pre-edge CSR value. For a **legal, committed, effective write to `mstatus`** overlapping a valid older retirement, form `old` from pre-edge `mstatus`, except set its FS field to `11` if `fp_dirty=1` or `retire_fp_flags` is nonzero. This forwarding is combinational and affects both `csr_read_data`, unless the read is suppressed, and the RMW calculation. It does not itself change the continuously exposed `fs` output before the edge.
+
+Effective writes are subject to the selected CSR’s masks and WARL rules.
+
+| `csr_funct3` | Operation | Write value | Effective write? |
+|---|---|---|---|
+| `001` | CSRRW | `source` | Always |
+| `010` | CSRRS | `old OR source` | Unless `csr_source_is_zero=1` |
+| `011` | CSRRC | `old AND NOT source` | Unless `csr_source_is_zero=1` |
+| `101` | CSRRWI | `source` | Always |
+| `110` | CSRRSI | `old OR source` | Unless `csr_source_is_zero=1` |
+| `111` | CSRRCI | `old AND NOT source` | Unless `csr_source_is_zero=1` |
+| `000`, `100` | Unsupported | None | No; access is illegal |
+
+`csr_commit=0` permits legality and read-data observation but never performs the indicated write. It does not enable the committed-`mstatus` forwarding exception.
+
+## Edge cases
+
+- A nonzero register index holding zero has `csr_source_is_zero=0`; CSRRS/CSRRC still attempt a write and are illegal on a read-only CSR.
+- CSRRW/CSRRWI with `rd=x0` still write. Set/clear operations with `rd=x0` retain their defined read and possible write behavior.
+- On the permitted `mstatus` overlap, `csr_read_data` can show forwarded FS=`11` before the edge while `fs` still shows the stored pre-edge FS. A younger replace write can nevertheless set final FS to `00`.
+- `mepc` writes and trap entry preserve bit 1 and clear bit 0.
+- Accrued FP flags remain sticky until an effective CSR write replaces or clears them; a zero contribution does not clear them.
+- Counter rollover carries into the high half; full-width overflow wraps to zero.
+- Neither trap nor MRET itself constitutes a retirement. An independently asserted `retire_valid` remains effective on that edge.
+- Outside reset, inputs violating the timing or event preconditions have unspecified behavior. During reset, those preconditions do not apply.
+
+## Test strategy
+
+Drive inputs before each active edge, check combinational outputs before it, then check resulting state through CSR reads and dedicated outputs. Compute expected values independently.
+
+1. **Reset and qualification:** Populate writable CSRs and both counters with distinguishable nonzero values. Assert reset between edges and immediately check the specified reset outputs, including zero `csr_read_data` and `csr_illegal` for every selected address. Hold reset across edges with commit, retirement, trap, and MRET simultaneously asserted. Deassert reset and, before another rising edge, read reset values, including `mstatus=0x00003800`. Separately check `csr_valid=0`, `csr_commit=0`, and illegal-access suppression.
+2. **Address routing:** Write distinct patterns to writable CSRs and counter halves. Read every mapped address and alias; probe unlisted addresses in several classes and require illegal with zero read data. Vary the address alone between reads.
+3. **Selectors and atomicity:** Test all six selectors with distinguishable overlapping and nonoverlapping bits, both `csr_rd_is_zero` values, and applicable source-zero classes. Check reads and post-edge replace, OR, or AND-NOT values. Test `000` and `100` as illegal, and a zero-valued source with `csr_source_is_zero=0`.
+4. **Read-only legality:** For every read-only counter alias and `mhartid`, test effective and suppressed writes for all applicable selectors. Verify suppressed reads succeed, effective writes are illegal, and state is unchanged. Verify legal `misa` writes are ignored.
+5. **Masks and aliases:** Write all ones, all zeros, and boundary bits to `mstatus`, `fcsr`, `fflags`, `frm`, and `mepc`. Check individual retained and forced bits, FP alias coherence, `frm`, `fs`, and `mepc[1]`. Use distinct counter halves to check all counter aliases.
+6. **FS and flags:** Exercise all stored FS encodings. With FS=`00`, test reads and writes to each FP CSR as illegal. With FS enabled, test zero and nonzero retired flags, successive disjoint contributions, explicit clearing, dirty retirement with zero flags, and unchanged FP CSR writes.
+   - For overlap tests, start only with enabled pre-edge FS (`01`, `10`, or `11`). Overlap an older dirty FP retirement with a younger effective `mstatus` **replace** write for each of the four FS values being written, including `00`. Check the forwarded read, retained retirement flags, and final written FS.
+   - With pre-edge FS=`01` and separately `10`, test effective CSRRS/CSRRC operations whose source leaves FS untouched: the read must show FS=`11` and the final FS must remain `11`. Also test a clear operation that explicitly clears an FS bit, and check its result against the forwarded `old` value. Check read suppression for a replace operation with `rd=x0`, and verify `fs` remains pre-edge until the edge.
+7. **Counters:** Check increments, low-half carry, and full-width wrap. Write each half on an edge that otherwise increments, including `minstret` with `retire_valid=1`; verify write priority, the unchanged other half, the independently updated other counter, and aliases.
+8. **Trap and MRET:** Use distinguishable targets, trap PC, cause, and value. Vary MIE and MPIE; check entry and return transitions, including a trap PC ending in `10`. Repeat both events with an older retirement carrying nonzero FP flags and dirty state; verify all retirement and event effects.
+9. **Combinational timing:** Change selectors or source without a clock edge and check outputs. Confirm non-reset state changes only on rising edges. Check ordinary pre-edge reads, counter-overlap reads, and the committed `mstatus` forwarding exception separately.

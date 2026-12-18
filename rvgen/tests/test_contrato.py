@@ -316,6 +316,59 @@ class TestPastaDeSpecs(unittest.TestCase):
         with self.assertRaises(ct.ErroContrato):
             ct.texto_de_testes()
 
+    def test_etapa2_rv32imb_zicond_contrato_e_instrucoes(self):
+        pasta = ct.REPO_ROOT / "iteracoes" / "etapa-2" / "specs"
+        cfg = ct.ler_configuracao_cpu(pasta=pasta)
+        self.assertEqual(cfg["isa"], "rv32imb_zicond")
+        self.assertEqual(cfg["microarquitetura"], "monociclo")
+        self.assertEqual(len(ct.instrucoes_da_isa("rv32imb_zicond")), 76)
+        self.assertEqual(ct.isa_do_juiz("rv32imb_zicond"), "rv32im")
+        texto = ct.texto_do_contrato("monociclo", "rv32imb_zicond", pasta=pasta)
+        self.assertIn("RV32M Implementation Reference", texto)
+        self.assertIn("RV32B (Zba, Zbb, Zbs) Implementation Reference", texto)
+        self.assertIn("Zicond Implementation Reference", texto)
+        self.assertIn("CZERO.EQZ", texto)
+        self.assertIn("SH2ADD", texto)
+
+    def test_etapa3_rv32imcb_zicond_zicsr_contrato_e_instrucoes(self):
+        pasta = ct.REPO_ROOT / "iteracoes" / "etapa-3" / "specs"
+        cfg = ct.ler_configuracao_cpu(pasta=pasta)
+        self.assertEqual(cfg["isa"], "rv32imcb_zicond_zicsr")
+        self.assertEqual(cfg["microarquitetura"], "monociclo")
+        self.assertEqual(len(ct.instrucoes_da_isa("rv32imcb_zicond_zicsr")), 112)
+        self.assertEqual(ct.isa_do_juiz("rv32imcb_zicond_zicsr"), "rv32im")
+        texto = ct.texto_do_contrato("monociclo", "rv32imcb_zicond_zicsr", pasta=pasta)
+        self.assertIn("RV32M Implementation Reference", texto)
+        self.assertIn("RV32B (Zba, Zbb, Zbs) Implementation Reference", texto)
+        self.assertIn("Zicond Implementation Reference", texto)
+        self.assertIn("RV32C (Zca) Implementation Reference", texto)
+        self.assertIn("Zicsr + M-mode Implementation Reference", texto)
+        self.assertIn("C.ADDI4SPN", texto)
+        self.assertIn("CSRRW", texto)
+
+    def test_etapa4_pipeline_rv32imb_zicond_contrato(self):
+        pasta = ct.REPO_ROOT / "iteracoes" / "etapa-4-pipeline" / "specs"
+        cfg = ct.ler_configuracao_cpu(pasta=pasta)
+        self.assertEqual(cfg["isa"], "rv32imb_zicond")
+        self.assertEqual(cfg["microarquitetura"], "pipeline")
+        texto = ct.texto_do_contrato("pipeline", "rv32imb_zicond", pasta=pasta)
+        self.assertIn("Microarchitecture declared in specs/cpu.md: pipeline.", texto)
+        self.assertIn("IF / ID / EX / MEM / WB", texto)
+        self.assertIn("divisor/resto iterativo", texto.lower())
+
+    def test_etapa5_pipeline_rv32imfcb_zicond_zicsr_contrato(self):
+        pasta = ct.REPO_ROOT / "iteracoes" / "etapa-5-rv32imfcb" / "specs"
+        cfg = ct.ler_configuracao_cpu(pasta=pasta)
+        self.assertEqual(cfg["isa"], "rv32imfcb_zicond_zicsr")
+        self.assertEqual(cfg["microarquitetura"], "pipeline")
+        self.assertEqual(len(ct.instrucoes_da_isa("rv32imfcb_zicond_zicsr")), 142)
+        self.assertEqual(ct.isa_do_juiz("rv32imfcb_zicond_zicsr"), "rv32im")
+        texto = ct.texto_do_contrato("pipeline", "rv32imfcb_zicond_zicsr", pasta=pasta)
+        self.assertIn("RV32F (IEEE 754 binary32) Implementation Reference", texto)
+        self.assertIn("FMADD.S", texto)
+        self.assertIn("C.FLW", texto)
+        self.assertIn("mstatus.FS", texto)
+
 
 if __name__ == "__main__":
     unittest.main()

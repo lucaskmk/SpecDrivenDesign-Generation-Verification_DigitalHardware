@@ -1,0 +1,208 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        addr : in std_logic_vector(31 downto 0);
+        store_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        mem_read : in std_logic;
+        mem_write : in std_logic;
+        data_read_data : in std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Memory-side adapter. Drives data_addr with the unmasked byte effective address computed by the ALU (rs1+I for loads, rs1+S for stores). Derives data_width from funct3(1 downto 0): "00" byte, "01" halfword, "10" word. Asserts data_write = mem_write (only for SB/SH/SW) and forwards rs2 on data_write_data unchanged. For loads it selects the little-endian slice of data_read_data using addr(1 downto 0): byte offsets 00/01/10/11 pick bits 7:0 / 15:8 / 23:16 / 31:24, halfword offset bit addr(1) picks 15:0 or 31:16, word takes the full word; LB/LH sign-extend with resize(signed(...), 32) while LBU/LHU zero-extend with resize(unsigned(...), 32), selected by funct3(2).
+
+## Timing
+
+- The component is combinational and stateless. There is no clock port, no enable port, and no sequential element.
+- Every output is a total, single-valued function of the current input values only. After any input change, all outputs settle to the values defined in this contract within combinational propagation delay; no clock edge is required or awaited.
+- Latency is zero cycles: for a stable input vector, the outputs are valid in the same simulation delta region (after propagation) and remain unchanged for as long as the inputs are held.
+- No output depends on input history, on the order in which inputs were applied, or on elapsed time. Re-applying a previously applied input vector must reproduce bit-identical outputs.
+- No output may retain its previous value when the inputs change (no latched or held behavior); every output is defined for every legal input combination, including the idle case `mem_read = '0'`, `mem_write = '0'`.
+- The contract is defined for inputs whose bits are all `'0'` or `'1'`. Behavior with metavalue bits (`'U'`, `'X'`, `'Z'`, `'W'`, `'L'`, `'H'`, `'-'`) is unspecified and is not tested.
+
+## Reset
+
+`none`. There is no reset port and no reset-sensitive behavior. The input-to-output relations below hold at all times, including while the surrounding system is held in reset. The component never needs initialization and never spontaneously forces any output to a fixed value.
+
+## Behavior
+
+Inputs:
+
+- `addr(31 downto 0)` — the effective byte address already computed upstream (`rs1 + I` for loads, `rs1 + S` for stores). It is consumed as an opaque 32-bit value; the component adds nothing to it, subtracts nothing from it, and masks nothing.
+- `store_data(31 downto 0)` — the store operand (`rs2`) to be forwarded to the bus.
+- `funct3(2 downto 0)` — the access-type selector. `funct3(1 downto 0)` selects the access width; `funct3(2)` selects zero-extension versus sign-extension for sub-word loads.
+- `mem_read` — load request indicator. It has **no effect on any output**; it is accepted for interface completeness. In particular it does not gate, clear, or qualify `load_data`.
+- `mem_write` — store request indicator. It is the sole determinant of `data_write`.
+- `data_read_data(31 downto 0)` — the little-endian 32-bit memory word whose base address is `addr and 0xFFFFFFFC`, supplied asynchronously by the memory side.
+
+Outputs:
+
+- `data_addr(31 downto 0)` = `addr`, bit-for-bit, always. Low address bits are never cleared, high bits are never truncated, and the value is driven even when `mem_read = '0'` and `mem_write = '0'`.
+- `data_width(1 downto 0)` = `funct3(1 downto 0)`, always, independent of `addr`, `mem_read`, `mem_write`, `store_data`, and `data_read_data`. This rule is **normative and unconditional**: it is a direct bit-slice, with no special case for any `funct3` code. Encoding: `"00"` byte, `"01"` halfword, `"10"` word, `"11"` the reserved width value defined under Edge cases.
+  - **Corrected rule (explicit change, retained):** `funct3 = "110"` yields `data_width = "10"` (word), *not* `"11"`. `"110"` is an unused ISA code, but on the declared width axis it is a word-width code. The only codes producing `data_width = "11"` are `"011"` and `"111"`.
+- `data_write` = `mem_write`, always, independent of `funct3`, `mem_read`, `addr`, and data values. It is `'0'` whenever `mem_write = '0'`.
+- `data_write_data(31 downto 0)` = `store_data`, bit-for-bit, always. The operand is never shifted by the byte offset, never replicated across lanes, never masked to the access width, and never sign- or zero-extended. It is driven even when `mem_write = '0'`. Width truncation to 8/16 bits is performed by the memory side, not here.
+- `load_data(31 downto 0)` — the extracted and extended load value, computed unconditionally from `data_read_data`, `addr(1 downto 0)`, and `funct3` as follows:
+  1. **Slice selection** (little-endian, driven *only* by `funct3(1 downto 0)` and `addr(1 downto 0)`):
+     - Byte (`"00"`): `addr(1 downto 0)` = `"00"` → `data_read_data(7 downto 0)`; `"01"` → `(15 downto 8)`; `"10"` → `(23 downto 16)`; `"11"` → `(31 downto 24)`.
+     - Halfword (`"01"`): `addr(1)` = `'0'` → `data_read_data(15 downto 0)`; `addr(1)` = `'1'` → `data_read_data(31 downto 16)`. `addr(0)` is ignored.
+     - Word (`"10"`): the whole `data_read_data(31 downto 0)`. `addr(1 downto 0)` is ignored entirely. This applies to **both** `funct3 = "010"` and `funct3 = "110"`.
+     - Reserved width (`"11"`): the whole `data_read_data(31 downto 0)`, `addr(1 downto 0)` ignored (see Edge cases). This applies to `funct3 = "011"` and `funct3 = "111"`.
+  2. **Extension** to 32 bits, selected by `funct3(2)` for sub-word widths only:
+     - Byte/halfword with `funct3(2) = '0'` (LB, LH): arithmetic sign-extension via `resize(signed(slice), 32)` — bits above the selected slice all equal the most significant bit of the selected slice (bit 7 of the byte, bit 15 of the halfword).
+     - Byte/halfword with `funct3(2) = '1'` (LBU, LHU): zero-extension via `resize(unsigned(slice), 32)` — all bits above the selected slice are `'0'`.
+     - Widths `"10"` and `"11"`: no extension; `load_data` equals `data_read_data` regardless of `addr` low bits and regardless of `funct3(2)`.
+  3. The low 8 bits (byte) or low 16 bits (halfword) of `load_data` always equal the selected slice exactly.
+  4. **Lane rule is normative over any example (explicit clarification).** The sign bit used for extension is the MSB of the *selected* slice, never the MSB of `data_read_data` and never the MSB of lane 0. In particular, with `data_read_data = 0x3AC37E81` and `funct3 = "000"` (LB): offset `"00"` → `0xFFFFFF81`, offset `"01"` → `0x0000007E`, offset `"10"` → `0xFFFFFFC3`, offset `"11"` → `0x0000003A`. Any worked example or test vector elsewhere in this contract that disagrees with this rule is wrong; the rule wins.
+- **Total-function consequence (explicit):** because width selection, slice selection, and extension all depend on `funct3` only through `funct3(1 downto 0)` and (for sub-word widths) `funct3(2)`, the codes `"010"` and `"110"` are output-identical for every input vector: same `data_width = "10"`, same `load_data = data_read_data`. Likewise `"011"` and `"111"` are output-identical (`data_width = "11"`, pass-through). No rule in this contract may assign a second, different value to any code.
+- `addr(31 downto 2)` never influences `load_data`; only `addr(1 downto 0)` participates in slice selection, and only `addr(1)` for halfwords.
+- The five outputs are mutually independent: no output is qualified by another output's condition. Load extraction and store forwarding are computed simultaneously and do not interfere.
+- The component provides no alignment check, no fault/exception indication, no busy/ready handshake, and no address decoding or chip select.
+
+## Operations
+
+`funct3` is the only encoded selector. Complete encoding (all eight codes, for both access directions). The `data_width` column is exactly `funct3(1 downto 0)` in every row:
+
+| `funct3` | Load mnemonic (`mem_read='1'`) | Store mnemonic (`mem_write='1'`) | `data_width` | Slice selected from `data_read_data` | Extension of `load_data` |
+|---|---|---|---|---|---|
+| `000` | LB | SB | `00` | byte at `addr(1 downto 0)` | sign-extend from bit 7 of the selected byte |
+| `001` | LH | SH | `01` | halfword at `addr(1)` | sign-extend from bit 15 of the selected halfword |
+| `010` | LW | SW | `10` | full word | none (pass-through) |
+| `011` | unused ISA code, reserved width | unused ISA code, reserved width | `11` | full word (see Edge cases) | none |
+| `100` | LBU | unused (no store) | `00` | byte at `addr(1 downto 0)` | zero-extend |
+| `101` | LHU | unused (no store) | `01` | halfword at `addr(1)` | zero-extend |
+| `110` | unused ISA code, **word width** | unused ISA code, **word width** | `10` | full word | none (pass-through) |
+| `111` | unused ISA code, reserved width | unused ISA code, reserved width | `11` | full word (see Edge cases) | none |
+
+**Changed row (explicit, retained):** `110` previously listed `data_width = 11` / "reserved width". It is `data_width = 10`, full-word pass-through, `funct3(2)` ignored — behaviorally identical to `010`. The distinction between `010` and `110` is ISA legality only, which this component does not check and does not encode.
+
+Sub-selector encodings, restated as independent axes:
+
+- Width axis `funct3(1 downto 0)`: `00` = byte (8 bits), `01` = halfword (16 bits), `10` = word (32 bits), `11` = reserved width (deterministic pass-through). Codes mapping to `11`: `{011, 111}` only. Codes mapping to `10`: `{010, 110}`.
+- Extension axis `funct3(2)`: `0` = sign-extend, `1` = zero-extend. Meaningful only for widths `00` and `01`; ignored for widths `10` and `11`.
+- Byte lane axis `addr(1 downto 0)`: `00` → bits 7:0, `01` → bits 15:8, `10` → bits 23:16, `11` → bits 31:24.
+- Halfword lane axis `addr(1)`: `0` → bits 15:0, `1` → bits 31:16.
+- Write-enable axis `mem_write`: `0` → `data_write='0'`, `1` → `data_write='1'`. `mem_read` is a non-participating input.
+
+This component has no generated dependencies, so no selector-encoding adaptation between sub-blocks is required or implied. The `funct3` encoding above is private to this component and is derived directly from the instruction field; it imposes no numeric encoding on any other entity.
+
+## Edge cases
+
+- **Idle bus** (`mem_read='0'`, `mem_write='0'`): `data_write='0'`; `data_addr`, `data_width`, `data_write_data`, and `load_data` still follow their unconditional definitions. Nothing is forced to zero.
+- **Simultaneous requests** (`mem_read='1'`, `mem_write='1'`): not produced by RV32I, but deterministic — `data_write='1'`, store operand forwarded, and `load_data` still extracted/extended per `funct3`. No mutual exclusion, no priority, no suppression.
+- **`mem_read='0'` with a load `funct3`**: `load_data` is still the extracted/extended value; it is not cleared.
+- **`mem_write='1'` with a load-only or non-store `funct3`** (`011`, `100`, `101`, `110`, `111`): `data_write` still equals `'1'` and `data_width` still equals `funct3(1 downto 0)` (so `"10"` for `110`, `"11"` for `011`/`111`, `"00"` for `100`, `"01"` for `101`). The component does not veto illegal combinations; upstream is responsible for asserting `mem_write` only for SB/SH/SW.
+- **Reserved width `funct3(1 downto 0) = "11"`, i.e. codes `011` and `111` only** (`110` is not in this set): `data_width = "11"` and `load_data = data_read_data` unchanged (no slice, no extension), for every value of `funct3(2)` and every `addr(1 downto 0)`. This is deterministic but is not an ISA access; conforming programs never present it with `mem_read` or `mem_write` asserted.
+- **Unused word-width code `funct3 = "110"`**: `data_width = "10"`, `load_data = data_read_data` unchanged for every `addr(1 downto 0)`, `funct3(2)` ignored. All five outputs are bit-identical to those produced with `funct3 = "010"` under the same remaining inputs. It is not an ISA access, but it is *not* the reserved-width case.
+- **Non-zero low address bits with wider accesses**: for width `10` (codes `010` and `110`) and width `11` (codes `011` and `111`), `addr(1 downto 0)` = `01`, `10`, `11` produce exactly the same `load_data` as `00`; for halfword accesses, `addr(0)='1'` produces exactly the same `load_data` as `addr(0)='0'` with the same `addr(1)`. No rotation, no alignment correction, no error. `data_addr` still carries the unmasked bits in all these cases.
+- **Byte access at the top lane** (explicit, this is the case that T10 exercises): `addr(1 downto 0) = "11"` selects `data_read_data(31 downto 24)`. With `data_read_data = 0x3AC37E81` the selected byte is `0x3A`, whose bit 7 is `'0'`, so LB gives `0x0000003A` and LBU gives `0x0000003A`. The value `0xFFFFFF81` belongs to offset `"00"` only and must never be produced at offset `"11"` for this pattern.
+- **Sign-boundary payloads**: byte `0x80` sign-extends to `0xFFFFFF80` and zero-extends to `0x00000080`; byte `0x7F` yields `0x0000007F` under both modes. Halfword `0x8000` sign-extends to `0xFFFF8000` and zero-extends to `0x00008000`; halfword `0x7FFF` yields `0x00007FFF` under both modes. Word `0x80000000` is passed through unchanged.
+- **Extreme addresses**: `0x00000000`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFC`, `0xFFFFFFFF` are forwarded verbatim; no wrap, no truncation, no sign interpretation of the address.
+- **Store operand extremes**: `store_data = 0xFFFFFFFF` with byte width forwards `0xFFFFFFFF` (not `0x000000FF`, not replicated, not shifted to the addressed lane); `store_data = 0x000000FF` with word width forwards `0x000000FF` unchanged.
+- **All-zero / all-ones memory word**: `data_read_data = 0x00000000` gives `load_data = 0x00000000` for every `funct3` and offset; `0xFFFFFFFF` gives `0xFFFFFFFF` for LB/LH/LW (`000`/`001`/`010`), for the unused word code `110`, and for the reserved-width codes `011`/`111`, and `0x000000FF` / `0x0000FFFF` for LBU/LHU.
+- **No address arithmetic**: the component never computes `addr ± anything`; an address that would overflow 32 bits if incremented is simply forwarded as given.
+
+## Test strategy
+
+All tests are combinational component-level tests: the cocotb testbench drives this component's own ports directly, applies an input vector, allows propagation to settle (a fixed settle delay with no clock running), then compares all five outputs against the expected values below. Every listed vector is mandatory and must be checked with exact 32-bit equality (and exact 1-bit/2-bit equality for `data_write`/`data_width`). These are internal-component observations; no claim is made that CPU public-port tests observe `funct3`, `data_width`, or any other internal selector.
+
+Reference patterns:
+
+- `P = 0x3AC37E81` → byte lanes: byte0 `0x81` (MSB set), byte1 `0x7E` (MSB clear), byte2 `0xC3` (MSB set), byte3 `0x3A` (MSB clear); halfword low `0x7E81` (MSB clear), halfword high `0x3AC3` (MSB clear). All four lanes and both halfwords are pairwise distinguishable.
+- `Q = 0x80007FFF` → halfword low `0x7FFF` (MSB clear), halfword high `0x8000` (MSB set); byte lanes byte0 `0xFF` (set), byte1 `0x7F` (clear), byte2 `0x00` (clear), byte3 `0x80` (set). Supplies the boundary payloads `0x80`/`0x7F` and both halfword sign polarities.
+- `R = 0x807F807F` (mandatory) → byte lanes byte0 `0x7F` (MSB clear), byte1 `0x80` (MSB set), byte2 `0x7F` (MSB clear), byte3 `0x80` (MSB set). `R` is the per-lane MSB-polarity complement of `P`. It exists because `P` and `Q` alone do **not** flip polarity in every lane: lane 0 is set in both (`0x81`, `0xFF`) and lane 1 is clear in both (`0x7E`, `0x7F`).
+- `Z = 0x00000000`, `F = 0xFFFFFFFF`.
+
+Per-lane byte MSB polarity coverage actually delivered by `{P, Q, R}`:
+
+| lane | `P` | `Q` | `R` | both polarities covered |
+|---|---|---|---|---|
+| 0 | `0x81` set | `0xFF` set | `0x7F` clear | yes (via `R`) |
+| 1 | `0x7E` clear | `0x7F` clear | `0x80` set | yes (via `R`) |
+| 2 | `0xC3` set | `0x00` clear | `0x7F` clear | yes (via `P`/`Q`) |
+| 3 | `0x3A` clear | `0x80` set | `0x80` set | yes (via `P`/`Q`) |
+
+**T1 — Byte lane selection (isolates `addr(1 downto 0)`).**
+Fix `data_read_data = P`, `mem_read='1'`, `mem_write='0'`, `store_data = 0x00000000`, base `addr = 0x00001000`. For `funct3 = 000` and, separately, `funct3 = 100`, sweep offset `0,1,2,3` (one factor changed per step). Expected `load_data`:
+
+| offset | LB (`000`) | LBU (`100`) |
+|---|---|---|
+| 0 | `0xFFFFFF81` | `0x00000081` |
+| 1 | `0x0000007E` | `0x0000007E` |
+| 2 | `0xFFFFFFC3` | `0x000000C3` |
+| 3 | `0x0000003A` | `0x0000003A` |
+
+Because all four lanes differ, any wrong lane index fails. Additionally assert `data_width = "00"` and `data_addr = 0x00001000 + offset` in every row.
+
+**T2 — Byte extension mode (isolates `funct3(2)`).**
+For each offset `0..3`, and for `data_read_data` in `{P, Q, R}` (all three patterns are mandatory), toggle only `funct3` between `000` and `100`. Assert the low 8 bits of `load_data` are identical in each pair, and that bits 31:8 are `0xFFFFFF` exactly when the selected lane's bit 7 is `'1'` and `funct3(2)='0'`, and `0x000000` otherwise. With `{P, Q, R}` each of the four lanes is exercised with both a set and a clear MSB, as tabulated above; in particular lane 0 with a clear MSB (`R`, `0x7F` → `0x0000007F` under both modes) and lane 1 with a set MSB (`R`, `0x80` → `0xFFFFFF80` for `000`, `0x00000080` for `100`) are directed-tested. Boundary payloads `0x80` and `0x7F` appear in `Q` and in every lane of `R`. Assert `data_width = "00"` throughout.
+
+**T3 — Halfword lane selection (isolates `addr(1)`, proves `addr(0)` is ignored).**
+Fix `mem_read='1'`, `mem_write='0'`. For `funct3 = 001` and `101`, and for `data_read_data` in `{P, Q}`, drive `addr(1 downto 0)` = `00`, `01`, `10`, `11` at base `0x00002000`. Expected:
+
+| pattern | `addr(1)='0'` (offsets 0,1) LH | LHU | `addr(1)='1'` (offsets 2,3) LH | LHU |
+|---|---|---|---|---|
+| `P` | `0x00007E81` | `0x00007E81` | `0x00003AC3` | `0x00003AC3` |
+| `Q` | `0x00007FFF` | `0x00007FFF` | `0xFFFF8000` | `0x00008000` |
+
+The two halfwords of each pattern differ, so a swapped halfword selection fails; offsets 0 vs 1 and 2 vs 3 must give bit-identical results, so an erroneous dependence on `addr(0)` fails. Assert `data_width = "01"` throughout.
+
+**T4 — Halfword extension mode (isolates `funct3(2)` at width 01).**
+With `data_read_data = Q` and `addr(1)='1'`, toggle only `funct3` between `001` and `101`: results must be `0xFFFF8000` vs `0x00008000`, with identical low 16 bits. Repeat with `addr(1)='0'` (both modes `0x00007FFF`) to prove the sign bit of the *selected* halfword, not of the full word, controls extension.
+
+**T5 — Word pass-through (isolates width 10 and proves low address bits are ignored).**
+`funct3 = 010`, `mem_read='1'`, `mem_write='0'`, `data_read_data` in `{P, Q, Z, F, 0x80000000}`, `addr(1 downto 0)` swept over `00,01,10,11`. `load_data` must equal `data_read_data` in all 20 vectors; `data_width = "10"`; `data_addr` equals the driven address including its low bits.
+
+**T6 — Width decode (isolates `funct3(1 downto 0)` and `funct3(2)`).**
+Hold `addr = 0x00000004`, `store_data = 0xA5A55A5A`, `data_read_data = P`, `mem_read='1'`, `mem_write='0'`. Sweep `funct3` over all eight codes `000..111`. Assert `data_width = funct3(1 downto 0)` exactly, i.e. the sequence **`(00, 01, 10, 11, 00, 01, 10, 11)`** (the 7th entry, `110`, is `10`, not `11`). Pairwise checks: `000`↔`100`, `001`↔`101`, `010`↔`110`, `011`↔`111` must leave `data_width` unchanged (the extension bit does not affect width); `000`↔`001`↔`010`↔`011` must change it. Additionally assert that the `010` and `110` vectors produce bit-identical values on **all five** outputs (`load_data = P`, `data_width = "10"`), and likewise for `011` and `111` (`load_data = P`, `data_width = "11"`).
+
+**T7 — Address forwarding (proves no masking, truncation, or arithmetic).**
+For `addr` in `{0x00000000, 0x00000001, 0x00000002, 0x00000003, 0x00000004, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFF, 0x12345678, 0xDEADBEEF}`, and for each control pair `(mem_read, mem_write)` in `{00,01,10,11}`, with `funct3 = 010`: assert `data_addr = addr` bit-for-bit. Repeat the full sweep with `funct3 = 000`, `funct3 = 001`, and `funct3 = 110` to prove that no width code causes masking.
+
+**T8 — High-address independence of load extraction.**
+With `data_read_data = P`, `funct3` in `{000,001,010,100,101,110}`, and low bits fixed at `10`, drive `addr` = `0x00000002`, `0x00001002`, `0x80000002`, `0xFFFFFFFE`. `load_data` must be bit-identical across the four addresses in each `funct3` group, while `data_addr` must track each address exactly.
+
+**T9 — Store operand forwarding (proves no shift, replication, or masking).**
+For `store_data` in `{0x00000000, 0xFFFFFFFF, 0x12345678, 0x80000000, 0x000000FF, 0xA5A55A5A}`, `funct3` in `{000,001,010}`, `addr(1 downto 0)` in `{00,01,10,11}` at base `0x00003000`, `mem_write='1'`, `mem_read='0'`: assert `data_write_data = store_data` exactly and `data_write='1'` in all 72 vectors. The asymmetric patterns `0x12345678` and `0xA5A55A5A` make any lane shift or replication detectable; `0x000000FF` and `0xFFFFFFFF` make width masking detectable.
+
+**T10 — Write-enable and control independence (isolates `mem_write`, proves `mem_read` is inert). CORRECTED expected values.**
+
+- **T10a — top byte lane (changed vector).** Fix `addr = 0x00000003` (so `addr(1 downto 0) = "11"`), `store_data = 0x12345678`, `data_read_data = P = 0x3AC37E81`, `funct3 = 000` (LB). Drive all four `(mem_read, mem_write)` combinations. Assert `data_write = mem_write` in each, and assert that `load_data`, `data_addr`, `data_width`, `data_write_data` are bit-identical across all four vectors, with the exact values:
+  - `load_data = 0x0000003A` — lane `"11"` selects `P(31 downto 24) = 0x3A`, whose bit 7 is `'0'`, so sign-extension adds zeros.
+  - `data_addr = 0x00000003`, `data_width = "00"`, `data_write_data = 0x12345678`.
+
+  **Explicit change:** this vector previously mandated `load_data = 0xFFFFFF81`, which is the offset-`"00"` result for `P` and contradicts the byte-lane rule (it would fail a correct implementation and pass a lane-0-stuck one). The driven address is unchanged; only the expected value is corrected to `0x0000003A`.
+
+- **T10b — same controls at lane 0 (new, preserves the intended negative-byte coverage).** Identical to T10a except `addr = 0x00000000`. Across all four `(mem_read, mem_write)` combinations assert `data_write = mem_write` and the invariant values `load_data = 0xFFFFFF81` (lane `"00"` = `0x81`, bit 7 set), `data_addr = 0x00000000`, `data_width = "00"`, `data_write_data = 0x12345678`. T10a and T10b together prove that `load_data` follows the lane index while the control inputs stay inert.
+
+- **T10c — repeat at other widths.** Repeat the four-combination control sweep at `addr = 0x00000003`, `store_data = 0x12345678`, `data_read_data = P` with:
+  - `funct3 = 101` (LHU): `addr(1)='1'` selects `P(31 downto 16) = 0x3AC3`, zero-extended → `load_data = 0x00003AC3`, `data_width = "01"`.
+  - `funct3 = 010` (LW): `load_data = 0x3AC37E81`, `data_width = "10"`.
+  In both groups `data_addr = 0x00000003`, `data_write_data = 0x12345678`, `data_write = mem_write`, and the other four outputs are bit-identical across the four control combinations.
+
+- Finally, with `mem_write='0'`, toggle only `mem_read` in each of T10a/T10b/T10c and confirm no output changes.
+
+**T11 — Non-ISA encodings (deterministic), split by width class.**
+
+- **T11a — Reserved width, codes `{011, 111}`.** `data_read_data` in `{P, Q, F}`, `addr(1 downto 0)` swept `00..11`, `mem_read='1'`, `mem_write='0'`: assert `load_data = data_read_data`, **`data_width = "11"`**, `data_addr = addr`. Repeat with `mem_write='1'` and `store_data = 0xA5A55A5A`: assert `data_write='1'`, `data_write_data = 0xA5A55A5A`, `data_width = "11"`.
+- **T11b — Unused word-width code `110`.** Same sweeps as T11a with `funct3 = 110`: assert `load_data = data_read_data`, **`data_width = "10"`** (not `"11"`), `data_addr = addr`; and with `mem_write='1'`, `store_data = 0xA5A55A5A`: `data_write='1'`, `data_write_data = 0xA5A55A5A`, `data_width = "10"`. Additionally, for every vector in T11b, re-run the identical vector with `funct3 = 010` and require bit-identical values on all five outputs.
+
+**T12 — Degenerate memory words.**
+`data_read_data` in `{Z, F}`, all eight `funct3` codes, all four offsets: `Z` → `load_data = 0x00000000` everywhere; `F` → `0xFFFFFFFF` for `000/001/010/011/110/111`, `0x000000FF` for `100`, `0x0000FFFF` for `101`. Assert `data_width` per T6's sequence in every vector.
+
+**T13 — Statelessness and latch-freedom evidence.**
+Apply the sequence T1(offset 0) → T5(word) → T9(store, `funct3=001`) → T1(offset 0) again → T3(halfword high) → T5(word) again → T11b(`110`) → T5(word) again, with a settle delay between vectors and no clock. The repeated vectors must produce bit-identical outputs to their first application. Additionally, hold one vector (e.g. `funct3=100`, `addr=0x00000001`, `data_read_data=P`) stable across several successive settle delays and confirm all outputs remain constant. Finally, for each output, exhibit at least one input change from the tests above that forces that output to change while all other inputs are held (`load_data` by T1/T2 and by the T10a↔T10b address change, `data_width` by T6, `data_addr` by T7, `data_write` by T10, `data_write_data` by T9) — an output that never changes across its designated vectors indicates a stuck or latched output and is a failure.
+
+**T14 — Randomized cross-check against the contract model.**
+Run at least 500 vectors with independently randomized `addr`, `store_data`, `data_read_data`, `funct3` (all eight codes reachable, with `110` and `{011,111}` each sampled at least 20 times), `mem_read`, `mem_write`. Compute expected outputs from the rules in *Behavior*/*Operations*: width class `w = funct3(1 downto 0)`; `w="00"` → byte slice by `addr(1 downto 0)`; `w="01"` → halfword slice by `addr(1)`; `w="10"` or `w="11"` → full-word pass-through; extension by `funct3(2)` for `w="00"`/`"01"` only, using the MSB of the selected slice; `data_addr = addr`; `data_width = funct3(1 downto 0)`; `data_write = mem_write`; `data_write_data = store_data`. Compare all five outputs exactly. Log any mismatch with the full input vector and both observed and expected output values.

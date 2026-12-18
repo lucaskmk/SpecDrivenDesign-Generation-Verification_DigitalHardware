@@ -1,0 +1,278 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Single-cycle RV32IMB_Zicond top-level CPU holding the 32-bit PC register with asynchronous active-high reset to zero, next-PC priority muxing (JAL/JALR, taken branch, PC+4), operand/writeback muxing, external instruction/data bus interfacing, and instantiation of all datapath and control blocks.
+
+## Timing
+
+- **Single-cycle execution**: Outside of reset (`rst = '0'`), every instruction fetches, decodes, executes, accesses data memory (if applicable), and commits its architectural state update within one clock cycle, completing on the rising edge of `clk`.
+- **Instruction fetch**: `instr_addr` continuously drives the current 32-bit PC register. `instr_data` is an asynchronous read from external instruction memory at `instr_addr`; changes to `instr_data` propagate combinationally through instruction decode, immediate extraction, register reads, ALU/branch/address calculation, and data bus outputs (`data_addr`, `data_write`, `data_width`, `data_write_data`) prior to the rising edge of `clk`.
+- **Data memory access**:
+  - Reads are asynchronous: `data_read_data` supplies the 32-bit little-endian word at aligned base address `data_addr and 0xFFFFFFFC`, which propagates combinationally through `lsu` to the register writeback path before the rising edge of `clk`.
+  - Writes are synchronous: for valid store instructions when `rst = '0'`, `data_write`, `data_width`, `data_addr`, and `data_write_data` settle combinationally during the cycle so external data memory commits the store on the rising edge of `clk`.
+- **Architectural state updates**: The PC register and general-purpose register bank (`reg_file`) update strictly on the rising edge of `clk` when `rst = '0'`. Falling edges of `clk` and intra-cycle changes between rising edges do not alter stored architectural state.
+- **Read-before-write ordering**: Within a cycle, register operands (`rs1`, `rs2`) reflect the state prior to the rising clock edge; any register writeback to `rd` becomes visible on the read ports immediately after that rising edge.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`'1'`).
+- Whenever `rst = '1'`, immediately and without waiting for a clock edge:
+  - The 32-bit PC register is cleared to `0x00000000`, so `instr_addr` outputs `0x00000000`.
+  - All 32 general-purpose registers (`x0` through `x31`) read as `0x00000000`.
+  - `data_write` is deasserted (`'0'`), preventing any unintended memory write while in reset.
+  - Rising edges of `clk` occurring while `rst = '1'` are ignored for both PC updates and register writes.
+- When `rst` returns to `'0'`, execution begins from `instr_addr = 0x00000000` with all registers initialized to `0x00000000`.
+
+## Behavior
+
+### External Port Semantics
+
+- **`clk`**: System clock; rising edge commits PC, register writeback, and store operations when `rst = '0'`.
+- **`rst`**: Asynchronous active-high reset.
+- **`instr_addr(31 downto 0)`**: Current 32-bit byte address of the executing instruction (current PC).
+- **`instr_data(31 downto 0)`**: 32-bit instruction word fetched asynchronously at `instr_addr`.
+- **`data_addr(31 downto 0)`**: Effective 32-bit byte address computed by the ALU (`rs1 + imm_i` for loads; `rs1 + imm_s` for stores). The two least significant bits (`data_addr(1 downto 0)`) are never masked off.
+- **`data_write`**: Store write enable driven to `'1'` when `rst = '0'` and the current instruction is a valid store (`SB`, `SH`, `SW`); driven to `'0'` for all non-store instructions, unrecognized encodings, and whenever `rst = '1'`.
+- **`data_width(1 downto 0)`**: Data access width from `control_unit`: `"00"` for byte (`LB`, `LBU`, `SB`), `"01"` for halfword (`LH`, `LHU`, `SH`), `"10"` for word (`LW`, `SW`). Defaults to `"00"` for non-memory instructions.
+- **`data_write_data(31 downto 0)`**: Unmodified 32-bit value of source register `rs2` from `reg_file`. External data memory writes the low 8, 16, or 32 bits according to `data_width` at byte address `data_addr`.
+- **`data_read_data(31 downto 0)`**: 32-bit little-endian word from external data memory at aligned address `data_addr and 0xFFFFFFFC`. Byte offsets `"00"`, `"01"`, `"10"`, `"11"` correspond to bits `7:0`, `15:8`, `23:16`, `31:24`, respectively; halfword offsets `"00"` and `"10"` correspond to bits `15:0` and `31:16`, respectively.
+
+### Datapath Routing and Next-PC Priority
+
+For each instruction word `instr_data(31 downto 0)` when `rst = '0'`:
+
+1. **Decode and Immediate Extraction**:
+   - `control_unit` decodes `instr_data` into ALU, operand mux, writeback, memory, and branch/jump control signals.
+   - `imm_gen` extracts `imm_i`, `imm_s`, `imm_b`, `imm_u`, and `imm_j` from `instr_data`.
+2. **Register Reads**:
+   - `reg_file` reads `rs1_data` at `instr_data(19 downto 15)` and `rs2_data` at `instr_data(24 downto 20)`.
+3. **ALU Operand Multiplexing**:
+   - Operand A (`alu_src_a`): `'0'` selects `rs1_data`; `'1'` selects current `pc`.
+   - Operand B (`alu_src_b`): `"00"` selects `rs2_data`; `"01"` selects `imm_i`; `"10"` selects `imm_s`; `"11"` selects `imm_u`.
+   - `alu` computes the 32-bit result `alu_result`, which also feeds `data_addr`.
+4. **Branch Evaluation and Load Alignment**:
+   - `branch_unit` evaluates `branch_taken` from `rs1_data`, `rs2_data`, `branch_op`, and `is_branch`.
+   - `lsu` produces 32-bit aligned and sign/zero-extended `load_data` from `data_addr(1 downto 0)`, `data_width`, `load_unsigned`, and `data_read_data`.
+5. **Register Writeback Multiplexing**:
+   - Writeback data (`wb_sel`): `"00"` selects `alu_result`; `"01"` selects `load_data`; `"10"` selects `pc + 4` (32-bit modular sum). Reserved encoding `"11"` is never emitted for valid instructions.
+   - On the rising edge of `clk` (`rst = '0'`), `reg_file` writes the selected value to `rd = instr_data(11 downto 7)` when `reg_write = '1'` and `rd /= "00000"`. Writes to `x0` are always ignored.
+6. **Next-PC Selection Priority**:
+   On the rising edge of `clk` (`rst = '0'`), the PC updates according to strict priority:
+   1. **Jump (`is_jal = '1'` or `is_jalr = '1'`)**:
+      - If `is_jal = '1'`: `next_pc = pc + imm_j` (32-bit modular addition).
+      - If `is_jalr = '1'`: `next_pc = (rs1_data + imm_i) and 0xFFFFFFFE` (bit 0 forced to `'0'`, equivalent to `alu_result(31 downto 1) & '0'`).
+   2. **Taken Branch (`branch_taken = '1'`)**: `next_pc = pc + imm_b` (32-bit modular addition).
+   3. **Sequential (`otherwise`)**: `next_pc = pc + 4` (32-bit modular addition).
+
+Execution of `JAL x0, 0` (`instr_data = 0x0000006F`) yields `imm_j = 0x00000000`, so `next_pc = pc`, holding the same `instr_addr` across successive clock edges (the halt loop).
+
+## Operations
+
+The `cpu` executes all 76 instructions of RV32IMB_Zicond encoded in `instr_data(31 downto 0)`, plus safe no-op behavior for unrecognized encodings. Every operation reduces arithmetic results modulo $2^{32}$ with no traps, CSRs, or exceptions.
+
+### Datapath Control Selectors
+
+#### `data_width` (External Bus Output)
+| Encoding | Access Width | Used By |
+|---|---|---|
+| `"00"` | Byte (8-bit) / non-memory default | `LB`, `LBU`, `SB`, non-load/store |
+| `"01"` | Halfword (16-bit) | `LH`, `LHU`, `SH` |
+| `"10"` | Word (32-bit) | `LW`, `SW` |
+| `"11"` | Reserved (never emitted) | — |
+
+#### Next-PC Priority Rules
+| Priority | Condition | Next PC | Link Writeback (`rd /= x0`) |
+|---|---|---|---|
+| 1 | `is_jal = '1'` | `pc + imm_j` | `pc + 4` |
+| 1 | `is_jalr = '1'` | `(rs1 + imm_i) and 0xFFFFFFFE` | `pc + 4` |
+| 2 | `branch_taken = '1'` (`is_branch = '1'`) | `pc + imm_b` | None (`reg_write = '0'`) |
+| 3 | Default / branch not taken / illegal | `pc + 4` | Per instruction (`reg_write`) |
+
+### Complete 76-Instruction ISA Summary
+
+#### RV32I Base Integer Instructions (37 Instructions)
+| Instruction | Format | `opcode` | `funct3` | `funct7` | Architectural Effect |
+|---|---|---|---|---|---|
+| `LUI` | U | `0110111` | `---` | `-------` | `rd := imm_u`; `pc := pc + 4` |
+| `AUIPC` | U | `0010111` | `---` | `-------` | `rd := pc + imm_u`; `pc := pc + 4` |
+| `JAL` | J | `1101111` | `---` | `-------` | `rd := pc + 4`; `pc := pc + imm_j` |
+| `JALR` | I | `1100111` | `000` | `-------` | `rd := pc + 4`; `pc := (rs1 + imm_i) and 0xFFFFFFFE` |
+| `BEQ` | B | `1100011` | `000` | `-------` | `pc := pc + imm_b` if `rs1 = rs2` else `pc + 4` |
+| `BNE` | B | `1100011` | `001` | `-------` | `pc := pc + imm_b` if `rs1 /= rs2` else `pc + 4` |
+| `BLT` | B | `1100011` | `100` | `-------` | `pc := pc + imm_b` if `signed(rs1) < signed(rs2)` else `pc + 4` |
+| `BGE` | B | `1100011` | `101` | `-------` | `pc := pc + imm_b` if `signed(rs1) >= signed(rs2)` else `pc + 4` |
+| `BLTU` | B | `1100011` | `110` | `-------` | `pc := pc + imm_b` if `unsigned(rs1) < unsigned(rs2)` else `pc + 4` |
+| `BGEU` | B | `1100011` | `111` | `-------` | `pc := pc + imm_b` if `unsigned(rs1) >= unsigned(rs2)` else `pc + 4` |
+| `LB` | I | `0000011` | `000` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "00"`; `rd := sext(mem8)` |
+| `LH` | I | `0000011` | `001` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "01"`; `rd := sext(mem16)` |
+| `LW` | I | `0000011` | `010` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "10"`; `rd := mem32` |
+| `LBU` | I | `0000011` | `100` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "00"`; `rd := zext(mem8)` |
+| `LHU` | I | `0000011` | `101` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "01"`; `rd := zext(mem16)` |
+| `SB` | S | `0100011` | `000` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "00"`; `data_write := '1'`; `data_write_data := rs2` |
+| `SH` | S | `0100011` | `001` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "01"`; `data_width` halfword; `data_write := '1'`; `data_write_data := rs2` |
+| `SW` | S | `0100011` | `010` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "10"`; `data_write := '1'`; `data_write_data := rs2` |
+| `ADDI` | I | `0010011` | `000` | `-------` | `rd := rs1 + imm_i` |
+| `SLTI` | I | `0010011` | `010` | `-------` | `rd := 1` if `signed(rs1) < signed(imm_i)` else `0` |
+| `SLTIU` | I | `0010011` | `011` | `-------` | `rd := 1` if `unsigned(rs1) < unsigned(imm_i)` else `0` |
+| `XORI` | I | `0010011` | `100` | `-------` | `rd := rs1 xor imm_i` |
+| `ORI` | I | `0010011` | `110` | `-------` | `rd := rs1 or imm_i` |
+| `ANDI` | I | `0010011` | `111` | `-------` | `rd := rs1 and imm_i` |
+| `SLLI` | I | `0010011` | `001` | `0000000` | `rd := rs1 << instr_data(24 downto 20)` |
+| `SRLI` | I | `0010011` | `101` | `0000000` | `rd := logical_right(rs1, instr_data(24 downto 20))` |
+| `SRAI` | I | `0010011` | `101` | `0100000` | `rd := arith_right(rs1, instr_data(24 downto 20))` |
+| `ADD` | R | `0110011` | `000` | `0000000` | `rd := rs1 + rs2` |
+| `SUB` | R | `0110011` | `000` | `0100000` | `rd := rs1 - rs2` |
+| `SLL` | R | `0110011` | `001` | `0000000` | `rd := rs1 << rs2(4 downto 0)` |
+| `SLT` | R | `0110011` | `010` | `0000000` | `rd := 1` if `signed(rs1) < signed(rs2)` else `0` |
+| `SLTU` | R | `0110011` | `011` | `0000000` | `rd := 1` if `unsigned(rs1) < unsigned(rs2)` else `0` |
+| `XOR` | R | `0110011` | `100` | `0000000` | `rd := rs1 xor rs2` |
+| `SRL` | R | `0110011` | `101` | `0000000` | `rd := logical_right(rs1, rs2(4 downto 0))` |
+| `SRA` | R | `0110011` | `101` | `0100000` | `rd := arith_right(rs1, rs2(4 downto 0))` |
+| `OR` | R | `0110011` | `110` | `0000000` | `rd := rs1 or rs2` |
+| `AND` | R | `0110011` | `111` | `0000000` | `rd := rs1 and rs2` |
+
+#### RV32M Multiply/Divide Instructions (8 Instructions, `opcode = 0110011`, `funct7 = 0000001`)
+| Instruction | `funct3` | Architectural Effect |
+|---|---|---|
+| `MUL` | `000` | `rd := (rs1 * rs2)(31 downto 0)` |
+| `MULH` | `001` | `rd := (signed(rs1) * signed(rs2))(63 downto 32)` |
+| `MULHSU` | `010` | `rd := (signed(rs1) * unsigned(rs2))(63 downto 32)` |
+| `MULHU` | `011` | `rd := (unsigned(rs1) * unsigned(rs2))(63 downto 32)` |
+| `DIV` | `100` | `rd := signed(rs1) / signed(rs2)` toward 0 (`0xFFFFFFFF` if `rs2=0`; `0x80000000` if `rs1=0x80000000` and `rs2=0xFFFFFFFF`) |
+| `DIVU` | `101` | `rd := unsigned(rs1) / unsigned(rs2)` (`0xFFFFFFFF` if `rs2=0`) |
+| `REM` | `110` | `rd := signed(rs1) rem signed(rs2)` (`rs1` if `rs2=0`; `0` if `rs1=0x80000000` and `rs2=0xFFFFFFFF`) |
+| `REMU` | `111` | `rd := unsigned(rs1) rem unsigned(rs2)` (`rs1` if `rs2=0`) |
+
+#### Zba Address-Generation Instructions (3 Instructions, `opcode = 0110011`, `funct7 = 0010000`)
+| Instruction | `funct3` | Architectural Effect |
+|---|---|---|
+| `SH1ADD` | `010` | `rd := (rs1 << 1) + rs2` |
+| `SH2ADD` | `100` | `rd := (rs1 << 2) + rs2` |
+| `SH3ADD` | `110` | `rd := (rs1 << 3) + rs2` |
+
+#### Zbb Basic Bit-Manipulation Instructions (18 Instructions)
+| Instruction | `opcode` | `funct3` | `instr_data(31:25)` | `instr_data(24:20)` | Architectural Effect |
+|---|---|---|---|---|---|
+| `ANDN` | `0110011` | `111` | `0100000` | `rs2` | `rd := rs1 and (not rs2)` |
+| `ORN` | `0110011` | `110` | `0100000` | `rs2` | `rd := rs1 or (not rs2)` |
+| `XNOR` | `0110011` | `100` | `0100000` | `rs2` | `rd := not (rs1 xor rs2)` |
+| `MIN` | `0110011` | `100` | `0000101` | `rs2` | `rd := min_signed(rs1, rs2)` |
+| `MINU` | `0110011` | `101` | `0000101` | `rs2` | `rd := min_unsigned(rs1, rs2)` |
+| `MAX` | `0110011` | `110` | `0000101` | `rs2` | `rd := max_signed(rs1, rs2)` |
+| `MAXU` | `0110011` | `111` | `0000101` | `rs2` | `rd := max_unsigned(rs1, rs2)` |
+| `ZEXT.H` | `0110011` | `100` | `0000100` | `00000` | `rd := 0x0000 & rs1(15 downto 0)` |
+| `ROL` | `0110011` | `001` | `0110000` | `rs2` | `rd := rotate_left(rs1, rs2(4 downto 0))` |
+| `ROR` | `0110011` | `101` | `0110000` | `rs2` | `rd := rotate_right(rs1, rs2(4 downto 0))` |
+| `CLZ` | `0010011` | `001` | `0110000` | `00000` | `rd := leading_zeros(rs1)` (`0..32`) |
+| `CTZ` | `0010011` | `001` | `0110000` | `00001` | `rd := trailing_zeros(rs1)` (`0..32`) |
+| `CPOP` | `0010011` | `001` | `0110000` | `00010` | `rd := popcount(rs1)` (`0..32`) |
+| `SEXT.B` | `0010011` | `001` | `0110000` | `00100` | `rd := sext(rs1(7 downto 0))` |
+| `SEXT.H` | `0010011` | `001` | `0110000` | `00101` | `rd := sext(rs1(15 downto 0))` |
+| `RORI` | `0010011` | `101` | `0110000` | `shamt` | `rd := rotate_right(rs1, shamt)` |
+| `ORC.B` | `0010011` | `101` | `0010100` | `00111` | `rd` byte `i := 0xFF` if `rs1` byte `i /= 0` else `0x00` |
+| `REV8` | `0010011` | `101` | `0110100` | `11000` | `rd := byte_reverse(rs1)` |
+
+#### Zbs Single-Bit Instructions (8 Instructions)
+| Instruction | `opcode` | `funct3` | `instr_data(31:25)` | Index `idx` | Architectural Effect |
+|---|---|---|---|---|---|
+| `BCLR` / `BCLRI` | `0110011` / `0010011` | `001` | `0100100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 and not (1 << idx)` |
+| `BEXT` / `BEXTI` | `0110011` / `0010011` | `101` | `0100100` | `rs2(4:0)` / `instr(24:20)` | `rd := (rs1 >> idx) and 1` |
+| `BINV` / `BINVI` | `0110011` / `0010011` | `001` | `0110100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 xor (1 << idx)` |
+| `BSET` / `BSETI` | `0110011` / `0010011` | `001` | `0010100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 or (1 << idx)` |
+
+#### Zicond Conditional-Zero Instructions (2 Instructions, `opcode = 0110011`, `funct7 = 0000111`)
+| Instruction | `funct3` | Architectural Effect |
+|---|---|---|
+| `CZERO.EQZ` | `101` | `rd := 0x00000000` if `rs2 = 0x00000000` else `rs1` |
+| `CZERO.NEZ` | `111` | `rd := 0x00000000` if `rs2 /= 0x00000000` else `rs1` |
+
+## Edge cases
+
+- **Reset supremacy**: When `rst = '1'`, `instr_addr` immediately becomes `0x00000000` and `data_write` becomes `'0'` even if `instr_data` at `0x00000000` encodes a store, branch, or jump; rising clock edges during `rst = '1'` must not advance PC or write any register.
+- **Hardwired `x0` immutability**: Any instruction with `rd = "00000"` (`LUI x0, ...`, `AUIPC x0, ...`, `JAL x0, ...`, `JALR x0, ...`, `LW x0, ...`, `ADDI x0, ...`, `MUL x0, ...`, etc.) must leave `x0` at `0x00000000` while still performing its PC update (for jumps) and without affecting other registers.
+- **Halt loop (`JAL x0, 0` = `0x0000006F`)**: Holds `instr_addr` constant on every rising clock edge (`pc := pc + 0`), with `data_write = '0'` and `x0` unchanged.
+- **`JALR` target alignment and `rd = rs1` hazard**: For `JALR rd, rs1, imm_i` where `rs1 + imm_i` is odd (bit 0 = `'1'`), `next_pc` must clear bit 0 (`(rs1 + imm_i) and 0xFFFFFFFE`). When `rd = rs1` (`rd /= x0`), the target address is computed from the pre-edge value of `rs1` while `rd` receives `pc + 4` on the rising edge.
+- **32-bit PC wraparound**: When `pc = 0xFFFFFFFC`, a sequential instruction advances `instr_addr` to `0x00000000`; negative branch/jump offsets crossing `0x00000000` wrap modulo $2^{32}$.
+- **Unmasked effective data address**: For `LB`, `LBU`, `LH`, `LHU`, `SB`, `SH`, `data_addr` must expose the exact byte address `rs1 + imm`, preserving `data_addr(1 downto 0)` (`"00"`, `"01"`, `"10"`, `"11"`), while `lsu` selects the corresponding little-endian slice from `data_read_data`.
+- **`data_write` suppression**: For all non-store instructions (including loads, branches, jumps, ALU ops, and illegal/unsupported encodings such as `0x00000000`, `0xFFFFFFFF`, `FENCE`, `ECALL`, `EBREAK`, and RV64 `REV8` `0x6B805093`), `data_write` must be `'0'`.
+- **Store `data_write_data` forwarding**: `SB` and `SH` place the full 32-bit `rs2` value on `data_write_data` without masking or shifting; `data_width` distinguishes byte (`"00"`), halfword (`"01"`), and word (`"10"`).
+- **`AUIPC` vs. `LUI` at non-zero PC**: `AUIPC` adds current `pc` to `imm_u`, whereas `LUI` writes `imm_u` independently of both `pc` and `rs1`.
+- **RV32M corner cases**: `DIV`/`DIVU` by `0` return `0xFFFFFFFF`, `REM`/`REMU` by `0` return `rs1`, `DIV(0x80000000, 0xFFFFFFFF)` returns `0x80000000`, `REM(0x80000000, 0xFFFFFFFF)` returns `0x00000000`, and `MULHSU` treats `rs1` as signed and `rs2` as unsigned—all completing in one clock cycle.
+- **Zbb/Zbs/Zicond corner cases**: `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, `CPOP(0xFFFFFFFF) = 32`, `ROL`/`ROR`/`RORI` by `0` preserve `rs1`, `BEXT`/`BEXTI` zero bits `31 downto 1`, `REV8` uses RV32 immediate `0x698`, `ZEXT.H` requires `rs2 = "00000"`, and `CZERO.EQZ`/`CZERO.NEZ` treat `rs2 = 0x80000000` as non-zero.
+- **Unrecognized encodings**: Illegal instructions produce no register write, no memory write (`data_write = '0'`), and advance PC by `4`.
+
+## Test strategy
+
+The Cocotb test plan drives `cpu` via its public ports (`clk`, `rst`, `instr_data`, `data_read_data`) with a behavioral virtual ROM (responding combinationally to `instr_addr`) and behavioral virtual RAM (returning aligned little-endian words on `data_read_data` for `data_addr and 0xFFFFFFFC`, and committing 8/16/32-bit little-endian writes on rising `clk` when `data_write = '1'`). Because general-purpose registers are internal, every architectural result is observed either directly on `instr_addr` / `data_addr` / `data_write` / `data_width` / `data_write_data` or via a subsequent `SW` instruction storing the target register to virtual RAM. Every test varies one semantic factor at a time and uses distinct, non-zero source values so wrong mux selections, swapped operands, or incorrect PC priorities cannot pass.
+
+1. **Asynchronous Reset, Post-Reset Initial State, and Reset Suppression**
+   - *Control classes*: `rst = '1'` vs `rst = '0'`; `clk` static vs rising edge during `rst = '1'`; ROM at `0x00000000` holding a `SW` instruction vs `JAL`.
+   - *Causal relation*: Asserting `rst = '1'` forces `instr_addr = 0x00000000`, `data_write = '0'`, and clears all registers to zero without a clock edge; clock edges during `rst = '1'` leave PC at `0x00000000` and registers at `0`.
+   - *Procedure*: Run instructions until `instr_addr /= 0x00000000` and registers `x1`, `x5`, `x31` hold distinct non-zero values (`0x11111111`, `0x22222222`, `0x33333333`). Place a `SW x1, 0(x5)` instruction at ROM address `0x00000000`. With `clk = '0'`, assert `rst = '1'` and verify `instr_addr = 0x00000000` and `data_write = '0'` immediately before any clock edge. Apply 3 rising clock edges while keeping `rst = '1'`, verifying `instr_addr` stays `0x00000000` and RAM at `0x22222222` is not written. Deassert `rst = '0'` and execute `SW x1, 0(x0)`, `SW x5, 4(x0)`, `SW x31, 8(x0)` to verify all three registers read `0x00000000`.
+
+2. **Sequential PC Progression, 32-Bit PC Wrap, and `JAL x0, 0` Halt Loop**
+   - *Control classes*: Normal sequential instruction (`ADDI`), 32-bit boundary (`0xFFFFFFFC -> 0x00000000`), and `JAL x0, 0` (`0x0000006F`).
+   - *Causal relation*: Non-branch/non-jump instructions advance `instr_addr` by `+4` modulo $2^{32}$ per rising clock edge; `JAL x0, 0` holds `instr_addr` constant.
+   - *Procedure*: Execute 4 `ADDI` instructions from `0x00000000`, verifying `instr_addr` steps `0x00000000 -> 0x00000004 -> 0x00000008 -> 0x0000000C -> 0x00000010`. Then jump via `JALR` to `0xFFFFFFFC`, execute an `ADDI` at `0xFFFFFFFC`, and verify `instr_addr` wraps to `0x00000000`. Finally execute `JAL x0, 0` at a non-zero PC (`0x00000020`) across 5 rising clock edges and verify `instr_addr` remains `0x00000020` and `data_write = '0'` on every edge.
+
+3. **Next-PC Priority Mux and Control Transfers (`JAL`, `JALR`, and All 6 `BRANCH` Types)**
+   - *Control classes*: `is_jal = '1'`, `is_jalr = '1'`, `is_branch = '1'` with `branch_taken in {'0', '1'}` across `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`.
+   - *Causal relation*: `JAL` updates PC to `pc + imm_j` and writes `pc + 4` to `rd`; `JALR` updates PC to `(rs1 + imm_i) and 0xFFFFFFFE` and writes `pc + 4` to `rd`; taken branches update PC to `pc + imm_b` and untaken branches update PC to `pc + 4` without writing `rd` or RAM.
+   - *Distinguishability & single-factor variation*:
+     - **`JAL`**: Place `JAL x1, +0x20` at `pc = 0x00000010` (target `0x00000030`) and `JAL x2, -0x10` at `pc = 0x00000030` (target `0x00000020`). Verify `instr_addr` transitions and store `x1`, `x2` to verify `0x00000014` and `0x00000034` (`pc + 4`, distinguishable from `0` and from targets).
+     - **`JALR`**: Load `x3 = 0x00000101` (odd base) and execute `JALR x4, x3, 2` at `pc = 0x00000040` -> raw sum `0x00000103` must clear bit 0 to `instr_addr = 0x00000102` and write `x4 = 0x00000044`. Repeat with negative offset `imm_i = -4` (`0x00000101 + (-4) = 0x000000FD` -> `0x000000FC`). Test `rd = rs1` hazard (`JALR x3, x3, 4` with `x3 = 0x00000200` at `pc = 0x000000F0`): verify PC jumps to `0x00000204` (old `x3 + 4`) and `x3` subsequently stores `0x000000F4` (`pc + 4`).
+     - **`BRANCH` (all 6 opcodes)**: Use `x5 = 0xFFFFFFFF` (`-1` signed, `4294967295` unsigned), `x6 = 0x00000001` (`+1`), and `x7 = 0xFFFFFFFF` (`= x5`) at `pc = 0x00000300` with forward (`+0x14`) and backward (`-0x08`) offsets. For each of `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`, run one taken case (`branch_taken = '1'`, verifying `pc + imm_b`) and one not-taken case (`branch_taken = '0'`, verifying `pc + 4`), holding `x5`/`x6`/`x7` unchanged to isolate signedness (`BLT`/`BGE` vs `BLTU`/`BGEU`) and equality (`BEQ`/`BNE`).
+
+4. **Operand A/B Multiplexing and Writeback Multiplexing (`LUI`, `AUIPC`, `OP`, `OP-IMM`, `LOAD`)**
+   - *Control classes*: `alu_src_a in {'0', '1'}`, `alu_src_b in {"00", "01", "10", "11"}`, `wb_sel in {"00", "01", "10"}`.
+   - *Causal relation*: Selecting `LUI` routes `imm_u` (`PASS_B`); `AUIPC` routes `pc + imm_u`; `OP` routes `(rs1, rs2)`; `OP-IMM` routes `(rs1, imm_i)`; `STORE` routes `(rs1, imm_s)` to `data_addr`; `LOAD` routes `lsu` output via `wb_sel = "01"`.
+   - *Distinguishability & single-factor variation*:
+     - At non-zero `pc = 0x00000100` with `x1 = 0x55555555`, execute `LUI x2, 0x12345` (`x2 = 0x12345000`, proving `alu_src_b = "11"` and `PASS_B` ignores `pc` and `x1`) and `AUIPC x3, 0x12345` at `pc = 0x00000104` (`x3 = 0x12345104`, differing from `LUI` by `pc = 0x104`).
+     - With `x1 = 0x00001000`, `x2 = 0x00000200`, and `imm_i = 0x003` (`ADDI x4, x1, 3` vs `ADD x5, x1, x2`), verify `x4 = 0x00001003` and `x5 = 0x00001200` (distinct values proving `alu_src_b = "01"` vs `"00"`).
+     - Execute `LW x6, 4(x1)` where RAM at `0x00001004` holds `0xCAFEBABE` (`/= alu_result 0x00001004` and `/= pc + 4`), verifying `x6 = 0xCAFEBABE` (`wb_sel = "01"` vs `"00"` and `"10"`).
+
+5. **Data Bus Interfacing: Loads (`LB`, `LH`, `LW`, `LBU`, `LHU`) and Stores (`SB`, `SH`, `SW`)**
+   - *Control classes*: `data_width in {"00", "01", "10"}`, `data_write in {'0', '1'}`, `addr_low in {"00", "01", "10", "11"}`, `load_unsigned in {'0', '1'}`.
+   - *Causal relation*: Stores drive `data_write = '1'`, unmasked `data_addr = rs1 + imm_s`, `data_width`, and `data_write_data = rs2`; loads drive `data_write = '0'`, unmasked `data_addr = rs1 + imm_i`, `data_width`, and load the aligned, appropriately extended slice of `data_read_data` into `rd`.
+   - *Distinguishability & single-factor variation*:
+     - **Store bus checks**: Pre-load `x8 = 0x00002000`, `x9 = 0xA1B2C3D4`. Execute `SB x9, 1(x8)`, `SH x9, 2(x8)`, `SW x9, 4(x8)` (and negative `imm_s`: `SB x9, -1(x8)` at `0x00001FFF`). During each store cycle, assert directly on CPU ports: `data_write = '1'`, exact unmasked `data_addr` (`0x00002001`, `0x00002002`, `0x00002004`, `0x00001FFF`), `data_width` (`"00"`, `"01"`, `"10"`, `"00"`), and `data_write_data = 0xA1B2C3D4`. Confirm virtual RAM updates only the addressed byte/halfword/word and no general-purpose register changes.
+     - **Load lane & extension checks**: Seed virtual RAM word at `0x00002000` with `0x81_72_93_34` (four distinct bytes with alternating MSBs: byte 0 = `0x34` (+), byte 1 = `0x93` (-), byte 2 = `0x72` (+), byte 3 = `0x81` (-); halfword 0 = `0x9334` (-), halfword 1 = `0x8172` (-)). With `x8 = 0x00002000`, execute:
+       - `LB` at offsets `0, 1, 2, 3` -> expect `0x00000034`, `0xFFFFFF93`, `0x00000072`, `0xFFFFFF81`.
+       - `LBU` at offsets `0, 1, 2, 3` -> expect `0x00000034`, `0x00000093`, `0x00000072`, `0x00000081`.
+       - `LH` at offsets `0, 2` (plus word `0x8000_7FFF` at `0x00002004`) -> expect `0xFFFF9334`, `0xFFFF8172`, `0x00007FFF`, `0xFFFF8000`.
+       - `LHU` at offsets `0, 2` -> expect `0x00009334`, `0x00008172`.
+       - `LW` at offset `0` -> expect `0x81729334`.
+       During every load cycle, assert `data_write = '0'` and exact unmasked `data_addr` (`0x00002000..0x00002003`).
+
+6. **Complete 76-Instruction ISA Execution Matrix**
+   - *Control classes*: All arithmetic, logic, shift, comparison, multiply/divide, Zba, Zbb, Zbs, and Zicond instructions.
+   - *Causal relation*: Every decoded instruction executes its exact 32-bit operation in one cycle and commits to `rd`, verifiable via `SW` to virtual RAM.
+   - *Procedure* (using distinguishable non-zero operands per instruction group, holding operands fixed while sweeping operations):
+     - **RV32I `OP` & `OP-IMM`**: Execute all 19 register/immediate ALU instructions (`ADD`, `SUB`, `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND`, `ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`, `SLLI`, `SRLI`, `SRAI`) using signed-negative vs positive operands (e.g., `0x80000015` and `0x00000003` / `0xFFFFFFFD`) so signed/unsigned and logical/arithmetic shifts yield distinct results.
+     - **RV32M**: Execute `MUL`, `MULH`, `MULHSU`, `MULHU` with `(0xFFFFFFFF, 0x00000002)`, `(0x00000002, 0xFFFFFFFF)`, `(0x80000000, 0x80000000)` to prove `MULHSU` operand-signedness asymmetry; execute `DIV`, `DIVU`, `REM`, `REMU` on `(-7, 2)`, `(7, -2)`, `(0x12345678, 0)` (div-by-zero), and `(0x80000000, 0xFFFFFFFF)` (overflow), verifying single-cycle completion and exact ISA results.
+     - **Zba**: Execute `SH1ADD`, `SH2ADD`, `SH3ADD` with `rs1 = 0xE0000003`, `rs2 = 0x00000010` to verify distinct shifts (`1, 2, 3`) and 32-bit wraparound.
+     - **Zbb**: Execute `ANDN`, `ORN`, `XNOR`, `MIN`, `MINU`, `MAX`, `MAXU` (with `0x80000000` vs `0x7FFFFFFF`), `ZEXT.H`, `ROL`, `ROR`, `RORI` (including shift `0` and `4` on `0x80000001`), `CLZ` (`0` and `0x00100000`), `CTZ` (`0` and `0x00100000`), `CPOP` (`0`, `0xA5A5000F`, `0xFFFFFFFF`), `SEXT.B`, `SEXT.H`, `ORC.B` (`0x00010080`), and `REV8` (`0x12345678`).
+     - **Zbs**: Execute `BCLR`, `BCLRI`, `BEXT`, `BEXTI`, `BINV`, `BINVI`, `BSET`, `BSETI` at indices `0`, `15`, and `31` on `0xAAAAAAAA` and `0x55555555`, confirming `BEXT`/`BEXTI` clear bits `31..1`.
+     - **Zicond**: Execute `CZERO.EQZ` and `CZERO.NEZ` with `rs1 = 0xDEADBEEF` and `rs2` in `{0x00000000, 0x00000001, 0x80000000}`, plus `rd = rs1` and `rd = rs2` in-place overwrites.
+
+7. **`x0` Protection and Illegal Instruction Safety**
+   - *Control classes*: `rd = "00000"` across register-writing instructions; illegal/unsupported encodings (`0x00000000`, `0xFFFFFFFF`, `FENCE` `0x0000000F`, `ECALL` `0x00000073`, RV64 `REV8` `0x6B805093`, `ZEXT.H` with `rs2 = 1`).
+   - *Causal relation*: Writes to `x0` leave `x0 = 0x00000000`; illegal encodings suppress `data_write` and register writes while advancing `instr_addr` by `+4`.
+   - *Procedure*: Pre-load `x1 = 0xCAFEBABE`, execute `ADDI x0, x1, 5`, `LUI x0, 0xFFFFF`, `LW x0, 0(x0)`, and `JAL x0, 8`; verify `SW x0, 0(x0)` stores `0x00000000` and `x1` remains `0xCAFEBABE`. Then drive each illegal encoding on `instr_data`, asserting `data_write = '0'`, `instr_addr` advances by `+4`, and pre-loaded `x1` remains `0xCAFEBABE`.

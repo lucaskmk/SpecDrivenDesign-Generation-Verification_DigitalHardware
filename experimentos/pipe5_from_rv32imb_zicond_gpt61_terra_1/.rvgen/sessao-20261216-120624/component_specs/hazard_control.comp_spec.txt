@@ -1,0 +1,94 @@
+# Component semantic contract: hazard_control
+
+## Public interface
+```vhdl
+entity hazard_control is
+    port(
+        id_valid : in std_logic;
+        id_rs1_index : in std_logic_vector(4 downto 0);
+        id_rs2_index : in std_logic_vector(4 downto 0);
+        id_uses_rs1 : in std_logic;
+        id_uses_rs2 : in std_logic;
+        ex_valid : in std_logic;
+        ex_rd : in std_logic_vector(4 downto 0);
+        ex_mem_read : in std_logic;
+        ex_is_div : in std_logic;
+        div_done : in std_logic;
+        ex_redirect : in std_logic;
+        pc_hold : out std_logic;
+        pc_redirect : out std_logic;
+        if_id_hold : out std_logic;
+        if_id_flush : out std_logic;
+        id_ex_hold : out std_logic;
+        id_ex_flush : out std_logic;
+        ex_mem_flush : out std_logic
+    );
+end hazard_control;
+```
+
+## Responsibility
+Generate pipeline controls with priority divider wait, EX redirect, load-use hazard, normal advance; asynchronous reset is handled by the state registers. Divider wait means a valid ID/EX division whose result is not yet done, including its launch cycle. On wait hold PC, IF/ID and ID/EX and bubble EX/MEM. On redirect update PC, flush IF/ID and ID/EX, and allow the redirecting instruction into EX/MEM. On load-use hold PC and IF/ID and bubble ID/EX. MEM/WB always advances outside reset.
+
+## Timing
+
+`hazard_control` is a combinational component with no clock. Its outputs reflect the current inputs after combinational settling; it retains no state.
+
+The controls are intended to be sampled by pipeline state registers on a rising clock edge. `div_done = '0'` causes a divider wait from the division’s launch cycle onward; no prior busy indication is required.
+
+## Reset
+
+None. This component has no reset input. Asynchronous reset is handled by the state registers; this component does not override its outputs during reset.
+
+## Behavior
+
+All conditions below apply to binary input values (`'0'` and `'1'`):
+
+- **Divider wait**: `ex_valid = '1'`, `ex_is_div = '1'`, and `div_done = '0'`.
+- **EX redirect**: `ex_valid = '1'` and `ex_redirect = '1'`.
+- **Load-use hazard**: `id_valid = '1'`, `ex_valid = '1'`, `ex_mem_read = '1'`, `ex_rd` is not zero, and at least one of:
+  - `id_uses_rs1 = '1'` and `id_rs1_index = ex_rd`;
+  - `id_uses_rs2 = '1'` and `id_rs2_index = ex_rd`.
+
+Select the first applicable class in this priority order: divider wait, EX redirect, load-use hazard, normal advance.
+
+| Selected class | `pc_hold` | `pc_redirect` | `if_id_hold` | `if_id_flush` | `id_ex_hold` | `id_ex_flush` | `ex_mem_flush` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Divider wait | 1 | 0 | 1 | 0 | 1 | 0 | 1 |
+| EX redirect | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
+| Load-use hazard | 1 | 0 | 1 | 0 | 0 | 1 | 0 |
+| Normal advance | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Output meanings:
+
+- `pc_hold`: retain the current PC.
+- `pc_redirect`: update the PC to the externally supplied EX redirect target. The target itself is outside this interface.
+- `if_id_hold`: retain IF/ID.
+- `if_id_flush`: replace IF/ID with a bubble.
+- `id_ex_hold`: retain ID/EX.
+- `id_ex_flush`: replace ID/EX with a bubble.
+- `ex_mem_flush`: replace EX/MEM with a bubble. When clear, EX/MEM is allowed to advance, including the redirecting instruction.
+
+`MEM/WB` always advances outside reset; this interface has no MEM/WB control.
+
+## Operations
+
+There is no opcode input or operation selector. The five-bit register indices use unsigned binary encodings `00000` through `11111` for `x0` through `x31`. `id_uses_rs1` and `id_uses_rs2` indicate independently whether the corresponding ID index participates in load-use detection.
+
+## Edge cases
+
+- `ex_rd = 00000` never causes a load-use hazard, even if either ID index is zero.
+- An unused ID source cannot cause a load-use hazard, even when its index matches `ex_rd`.
+- An invalid ID instruction cannot cause a load-use hazard. An invalid EX instruction cannot cause any of the three exceptional classes.
+- `div_done = '1'` removes the divider wait. Any simultaneously asserted, valid EX redirect then has priority over a load-use hazard; otherwise a load-use hazard may apply.
+- A divider wait overrides redirect and load-use indications. A redirect overrides a load-use indication.
+- Outputs for inputs containing non-binary `std_logic` values are unspecified.
+
+## Test strategy
+
+Use a Cocotb oracle implementing the conditions, priority, and output table above. Drive inputs, wait for combinational settling, and compare all seven outputs on every observation; no clock or reset is required.
+
+1. **Priority and control classes:** Exhaustively vary the eight one-bit inputs over binary values for representative index triples covering: neither source matching, only `rs1` matching, only `rs2` matching, both matching, and `ex_rd = x0` with both indices zero. Use distinct nonzero indices for matching and nonmatching sources. Check every output against the oracle. This includes simultaneous wait/redirect/hazard, redirect/hazard, and the release of wait by `div_done`.
+2. **Register index selection:** For every `ex_rd` from `x1` through `x31`, establish a valid load and valid ID instruction. Separately make only `rs1`, only `rs2`, and both sources match; use a different index for each nonmatching source. Toggle each corresponding `id_uses` input while holding the other factors fixed. Require a hazard exactly when a used source matches. Repeat with `ex_rd = x0` and zero-valued ID indices and require no hazard.
+3. **Validity and qualification:** Starting from an otherwise active instance of each exceptional class, independently toggle `ex_valid`; for load-use also independently toggle `id_valid` and `ex_mem_read`. Require the corresponding class to disappear when its qualifier is clear. Independently vary irrelevant source indices and use flags during divider wait and redirect and require the selected outputs to remain unchanged.
+4. **Combinational transitions:** Without clocking, move from normal advance to a valid division with `div_done = '0'`, keep that condition asserted across multiple observations, then set `div_done = '1'`. Check immediate entry, persistence, and exit from wait. Repeat with redirect and load-use asserted at completion to verify their respective priority. Change inputs again without a clock and verify the outputs follow the new class.
+5. **System integration:** Outside reset, verify that MEM/WB advances in each control class. Verify separately that the state registers implement asynchronous reset; no reset-driven output behavior is required of this component.

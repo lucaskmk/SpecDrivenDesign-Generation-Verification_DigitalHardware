@@ -1,0 +1,169 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Own the IF PC and assemble the pipeline. Fetch asynchronously, connect IF/ID and ID/EX, perform ID register reads with WB bypass, forward EX operands, control divider requests and stalls, route EX/MEM through MEM and MEM/WB, write the register file in WB, and suppress external stores for invalid instructions and bubbles.
+
+## Timing
+
+- The public `cpu` entity and ports are fixed; the CPU contains no ROM or RAM. Instruction and data inputs are supplied by asynchronous external memories.
+- The approved decomposition is mandatory: instantiate each of `register_file`, `decode_unit`, `if_id_reg`, `id_ex_reg`, `forwarding_unit`, `iterative_divider`, `execute_unit`, `ex_mem_reg`, `memory_stage`, `mem_wb_reg`, and `hazard_control` exactly once. Do not reimplement their behavior.
+- The CPU uses a five-stage `IF / ID / EX / MEM / WB` pipeline separated by the specified pipeline registers. `instr_addr` exposes the current IF PC. On an advancing rising edge, IF/ID captures that PC and `instr_data`, and the PC advances by four unless redirected.
+- ID reads the IF/ID instruction’s source registers asynchronously. WB writes the register file on a rising edge. Matching ID reads receive the current valid MEM/WB write data through the register file’s WB-to-ID bypass.
+- EX uses the operands selected by `forwarding_unit`. EX/MEM captures the EX transaction on a rising edge; MEM operates on that registered transaction and asynchronous `data_read_data`; MEM/WB captures the selected load or non-load result on a rising edge. WB writes valid register-writing MEM/WB transactions on a rising edge.
+- `data_addr`, `data_write`, `data_width`, and `data_write_data` reflect the MEM-stage transaction held in EX/MEM. The external memory observes a valid store during its MEM cycle and commits it on the rising edge.
+- DIV, DIVU, REM, and REMU use `iterative_divider`; EX must not use combinational 32-bit division or remainder. The divider accepts a request on a rising edge, remains busy for 32 clock periods, and asserts `done` and updates `result` on the completion edge. The CPU cannot capture that newly updated `result` into EX/MEM on that same edge. It holds the division in ID/EX and bubbles EX/MEM through the completion edge. Once `done` and the updated result are visible, the CPU advances the division into EX/MEM on the following rising edge, then resumes the pipeline.
+- The CPU issues exactly one divider request for each valid EX division. It asserts the hazard-control `div_pending` condition on the initial request edge and keeps it asserted while that division is unfinished. It deasserts `div_pending` only after observing completion (`done = '1'`). It suppresses `start` after acceptance, while busy, and while `done` is high, so the held EX instruction is not restarted before it advances. Reset aborts any pending request.
+- Dependency selector encodings are private contracts. The CPU derives each dependency’s controls from instruction fields or explicitly adapts between semantic controls; it does not require separate entities to share a numeric encoding. In particular, the CPU connects `execute_unit.div_signed` and `execute_unit.div_remainder` to the corresponding divider mode inputs by meaning.
+- Control events at a rising edge have this priority: asynchronous reset; divider stall; EX redirect; load-use stall; normal advance. Divider stall holds PC, IF/ID, and ID/EX and bubbles EX/MEM. Redirect updates PC, flushes IF/ID, and bubbles ID/EX while allowing the redirecting EX instruction to advance. Load-use stall holds PC and IF/ID and bubbles ID/EX.
+
+## Reset
+
+- `rst` is active high and asynchronous.
+- Assertion of reset immediately sets PC and `instr_addr` to zero, clears the register file, clears all four pipeline registers to invalid bubbles, idles the divider, and suppresses external writes. These effects do not wait for a clock edge.
+- A rising edge while reset is asserted does not advance the PC, write a register, or accept a divider request. Deasserting reset alone changes no state; execution starts at address zero on a subsequent rising edge.
+- Reset during a pending division aborts it. Reset during execution suppresses any pending or speculative store while reset is asserted.
+
+## Behavior
+
+- PC values, arithmetic results, addresses, and control-transfer targets are 32-bit values wrapping modulo \(2^{32}\). Instruction fields are `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`.
+- IF/ID validity distinguishes real instructions from bubbles. A captured NOP encoding is valid; reset and flush entries are invalid. Invalid entries and unsupported encodings must not cause register writes, memory writes, redirects, or divider requests.
+- ID uses `decode_unit` source-use flags for dependency detection. WB-to-ID bypass applies independently to both read ports when valid MEM/WB writes a matching nonzero destination. Register-file write and bypass enable are qualified by MEM/WB validity and write enable.
+- EX forwarding applies independently to `rs1` and `rs2`. Eligible EX/MEM forwarding has priority over MEM/WB forwarding. EX/MEM forwarding requires `reg_write = '1'`, nonzero `rd`, and a non-load transaction. MEM/WB forwarding requires `reg_write = '1'` and nonzero `rd`. Forwarded values feed every EX consumer, including branches, JALR, multiplication/division, address generation, and store data.
+- A load-use hazard exists when a valid ID/EX load has nonzero `rd` and a valid IF/ID instruction uses that register as `rs1` or `rs2`. Compare only sources that the decoded instruction actually uses. On the hazard edge, hold PC and IF/ID and inject an invalid bubble into ID/EX for one cycle.
+- A valid EX branch redirects only when taken. A valid EX JAL or JALR always redirects. Targets are `pc + B`, `pc + J`, and `(rs1 + I) & 0xFFFFFFFE`, respectively. Redirect flushes younger IF/ID and ID/EX instructions; the redirecting JAL or JALR advances normally and may write `pc + 4` to `rd`.
+- Loads and stores calculate effective byte addresses in EX: loads use `rs1 + I`, stores use `rs1 + S`. Preserve the low two address bits.
+- **Memory-stage selector adaptation:** `ex_mem_reg` does not carry `funct3`, but `memory_stage` requires it to distinguish load sign extension and validate memory operations. For valid loads, preserve the original load `funct3` in the low three bits of the EX/MEM `store_data` field; that field is otherwise unused by loads. For stores, retain the unmodified store data and derive the MEM-stage `funct3` from the registered width (`"00"` → `"000"`, `"01"` → `"001"`, `"10"` → `"010"`). For non-memory transactions, supply an unsupported selector. This parent-side adaptation does not change either dependency interface or the store-data value visible for valid stores.
+- Data memory is little-endian. `data_read_data` is the 32-bit word aligned to `data_addr(31 downto 2)`. MEM selects and extends load data as specified under **Operations**, then captures the result into MEM/WB.
+- `data_write` is asserted only for a valid, well-formed SB, SH, or SW in MEM. `data_write_data` is the unshifted forwarded `rs2` value; external memory uses the width and byte address to select its low 8, 16, or 32 bits. Bubbles, invalid entries, loads, and non-stores have `data_write = '0'`.
+- `data_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word. For a well-formed load or store it reflects that transaction’s width; otherwise it is `"00"`.
+- The register file has 32 registers; x0 always reads as zero and ignores writes. Branches and stores do not write a register. Unrecognized opcodes, reserved selector combinations, and unsupported encodings advance sequentially unless flushed or stalled, with no side effects.
+
+## Operations
+
+All listed encodings are required. Hexadecimal fields are instruction-field values. Immediate fields are:
+
+- `I = sext(instr[31:20])`
+- `S = sext(instr[31:25] || instr[11:7])`
+- `B = sext(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`
+- `U = instr[31:12] || 12'b0`
+- `J = sext(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`
+
+**Register-register instructions, opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Result |
+|---|---:|---:|---|
+| ADD | `0x0` | `0x00` | `rs1 + rs2` |
+| SUB | `0x0` | `0x20` | `rs1 - rs2` |
+| SLL | `0x1` | `0x00` | Logical left shift by `rs2[4:0]` |
+| SLT / SLTU | `0x2` / `0x3` | `0x00` | Signed / unsigned less-than, as 0 or 1 |
+| XOR | `0x4` | `0x00` | Bitwise XOR |
+| SRL / SRA | `0x5` | `0x00` / `0x20` | Logical / arithmetic right shift by `rs2[4:0]` |
+| OR / AND | `0x6` / `0x7` | `0x00` | Bitwise OR / AND |
+| MUL / MULH / MULHSU / MULHU | `0x0` / `0x1` / `0x2` / `0x3` | `0x01` | Low product / high signed×signed / high signed×unsigned (`rs1` signed) / high unsigned×unsigned |
+| DIV / DIVU / REM / REMU | `0x4` / `0x5` / `0x6` / `0x7` | `0x01` | Signed quotient / unsigned quotient / signed remainder / unsigned remainder, using the iterative divider |
+| SH1ADD / SH2ADD / SH3ADD | `0x2` / `0x4` / `0x6` | `0x10` | `(rs1 << 1/2/3) + rs2` |
+| XNOR / ORN / ANDN | `0x4` / `0x6` / `0x7` | `0x20` | `NOT(rs1 XOR rs2)` / `rs1 OR NOT rs2` / `rs1 AND NOT rs2` |
+| MIN / MINU / MAX / MAXU | `0x4` / `0x5` / `0x6` / `0x7` | `0x05` | Signed minimum / unsigned minimum / signed maximum / unsigned maximum |
+| ZEXT.H | `0x4` | `0x04` | Zero-extend `rs1[15:0]`; requires `rs2 = 0` |
+| ROL / ROR | `0x1` / `0x5` | `0x30` | Rotate left / right by `rs2[4:0]` |
+| BCLR / BEXT / BINV / BSET | `0x1` / `0x5` / `0x1` / `0x1` | `0x24` / `0x24` / `0x34` / `0x14` | Clear / extract / invert / set bit `rs2[4:0]` |
+| CZERO.EQZ / CZERO.NEZ | `0x5` / `0x7` | `0x07` | Zero `rs1` when `rs2` is zero / nonzero, respectively |
+
+**Immediate instructions, opcode `0x13`:**
+
+| Instruction | Selector | Result |
+|---|---|---|
+| ADDI, SLTI, SLTIU, XORI, ORI, ANDI | `funct3 = 0x0, 0x2, 0x3, 0x4, 0x6, 0x7` | Arithmetic/logical operation using sign-extended `I`; comparisons use the specified signedness |
+| SLLI | `funct3 = 0x1`, `instr[31:25] = 0x00` | Logical left shift by `instr[24:20]` |
+| SRLI / SRAI | `funct3 = 0x5`, `instr[31:25] = 0x00 / 0x20` | Logical / arithmetic right shift by `instr[24:20]` |
+| CLZ / CTZ / CPOP | `funct3 = 0x1`, `instr[31:25] = 0x30`, `instr[24:20] = 0x00 / 0x01 / 0x02` | Count leading zeros / trailing zeros / one bits |
+| SEXT.B / SEXT.H | `funct3 = 0x1`, `instr[31:25] = 0x30`, `instr[24:20] = 0x04 / 0x05` | Sign-extend low byte / halfword |
+| RORI | `funct3 = 0x5`, `instr[31:25] = 0x30` | Rotate right by `instr[24:20]` |
+| ORC.B | `funct3 = 0x5`, `instr[31:25] = 0x14`, `instr[24:20] = 0x07` | Each nonzero byte becomes `0xFF`; each zero byte becomes `0x00` |
+| REV8 | `funct3 = 0x5`, `instr[31:25] = 0x34`, `instr[24:20] = 0x18` | Reverse the order of the four bytes |
+| BCLRI / BEXTI / BINVI / BSETI | `funct3 = 0x1 / 0x5 / 0x1 / 0x1`, `instr[31:25] = 0x24 / 0x24 / 0x34 / 0x14` | Clear / extract / invert / set bit `instr[24:20]` |
+
+For bit extract operations, the result is only 0 or 1. Shift amounts, rotation amounts, and bit indices use five bits.
+
+**Control transfers:**
+
+| Instruction | Encoding | Behavior |
+|---|---|---|
+| JAL | opcode `0x6F` | Write `pc + 4`; redirect to `pc + J` |
+| JALR | opcode `0x67`, `funct3 = 0x0` | Write `pc + 4`; redirect to `(rs1 + I) & 0xFFFFFFFE` |
+| BEQ / BNE | opcode `0x63`, `funct3 = 0x0 / 0x1` | Redirect to `pc + B` if equal / unequal |
+| BLT / BGE | opcode `0x63`, `funct3 = 0x4 / 0x5` | Redirect to `pc + B` if signed less-than / greater-or-equal |
+| BLTU / BGEU | opcode `0x63`, `funct3 = 0x6 / 0x7` | Redirect to `pc + B` if unsigned less-than / greater-or-equal |
+
+A not-taken branch advances sequentially and does not write a register. Branch results are zero.
+
+**Upper-immediate instructions:**
+
+| Instruction | Encoding | Result |
+|---|---|---|
+| LUI | opcode `0x37` | `U` |
+| AUIPC | opcode `0x17` | `pc + U` |
+
+**Loads, opcode `0x03`:**
+
+| Instruction | `funct3` | Width | Result |
+|---|---:|---|---|
+| LB / LBU | `0x0 / 0x4` | `"00"` | Sign-extend / zero-extend selected byte |
+| LH / LHU | `0x1 / 0x5` | `"01"` | Sign-extend / zero-extend selected halfword |
+| LW | `0x2` | `"10"` | Full `data_read_data` word |
+
+Loads write `rd` and use byte address `rs1 + I`.
+
+**Stores, opcode `0x23`:**
+
+| Instruction | `funct3` | Width |
+|---|---:|---|
+| SB | `0x0` | `"00"` |
+| SH | `0x1` | `"01"` |
+| SW | `0x2` | `"10"` |
+
+Stores use byte address `rs1 + S`, provide unshifted `rs2` data, and do not write a register.
+
+## Edge cases
+
+- Arithmetic, PC increments, addresses, and targets wrap modulo \(2^{32}\). JALR clears target bit 0 only; bit 1 is preserved.
+- SH1ADD/SH2ADD/SH3ADD discard shifted-out high bits before addition. Rotations and shifts by zero return the source unchanged.
+- `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, and `CPOP(0xFFFFFFFF) = 32`.
+- SEXT.B and SEXT.H use only the low byte or halfword and extend its sign bit. ZEXT.H uses only the low halfword and zero-extends it. ORC.B operates independently on each byte; REV8 reverses byte order.
+- MUL returns the low 32 product bits. MULH, MULHSU, and MULHU use the signedness specified under **Operations**.
+- Division by zero produces `0xFFFFFFFF` for DIV/DIVU and the original dividend for REM/REMU. Signed overflow produces `DIV(0x80000000, 0xFFFFFFFF) = 0x80000000` and `REM(0x80000000, 0xFFFFFFFF) = 0`. Signed quotient truncates toward zero; a nonzero signed remainder has the dividend’s sign.
+- CZERO.EQZ and CZERO.NEZ test all 32 bits of `rs2`; `0x80000000` is nonzero.
+- Byte loads select offsets 0–3 from bits `[7:0]`, `[15:8]`, `[23:16]`, and `[31:24]`. Halfword loads select `[15:0]` when address bit 1 is zero and `[31:16]` when it is one. Signed loads sign-extend; unsigned loads zero-extend. Naturally aligned accesses are the supported domain.
+- Stores expose unshifted `rs2`; the byte address and width identify the low-order portion written.
+- A valid store may assert `data_write` only in its MEM cycle. A redirect must flush younger work so wrong-path stores never reach external memory. `JAL x0, 0` repeatedly fetches the same address without causing spurious writes.
+- Divider stall overrides redirect and load-use stall; redirect overrides load-use stall. Divider requests are never issued for bubbles, invalid entries, unsupported encodings, or instructions discarded by flush.
+- x0 always reads zero and ignores writes.
+
+## Test strategy
+
+Use an asynchronous instruction source addressed by `instr_addr` and a little-endian memory model addressed by `data_addr`. Supply the aligned read word on `data_read_data`, observe the public data bus during MEM, and commit stores only on a rising edge. Initialize registers through executed instructions and observe architectural results through later stores, branches, or computed values. CPU public-port tests must not claim to directly observe internal selectors or internal control signals; verify selector-dependent behavior through architectural effects.
+
+1. **Reset and startup:** Assert reset between edges; check immediate PC reset and store suppression. Hold reset across an edge and verify no side effect. Deassert without a clock and check that PC remains zero until the next rising edge. Reassert reset during execution and check that pending stores are suppressed.
+2. **Pipeline flow and dependencies:** Run independent arithmetic instructions and check sequential fetch increments. Exercise EX/MEM forwarding, MEM/WB forwarding, EX/MEM priority, independent forwarding of both operands, and WB-to-ID bypass through architectural results. Include x0 dependencies.
+3. **Load-use and control flow:** Follow loads with consumers of `rs1` and `rs2`; check the one-cycle load-use stall and correct results. Include nondependent consumers and loads to x0. Exercise redirects and load-use stalls in separately constructed, realizable programs; verify wrong-path stores do not commit. Do not require CPU-level tests to force arbitrary simultaneous internal control inputs: load-use, EX redirect, and divider stall are not independently controllable through the public interface, and the same ID/EX instruction cannot be a load, redirect, and division at once. Test the complete control-priority truth table at the `hazard_control` dependency’s own interface, not as a CPU public-port scenario.
+4. **Divider timing and results:** Test all four operations, signed and unsigned operands, zero dividend, divisor zero, signed overflow, and truncation toward zero. Verify each result architecturally. Exercise forwarded divider operands. Check that instructions are neither duplicated nor lost around the 32-period operation and its subsequent EX/MEM advance; do not require the CPU to capture the result on the divider completion edge.
+5. **Control transfers:** Test every branch selector taken and not taken, positive and negative offsets, JAL/JALR link values, and JALR bit clearing. Place stores and register-writing instructions on wrong paths and verify they have no architectural effect. Test `JAL x0, 0`.
+6. **Instruction and memory coverage:** Execute every encoding in **Operations**, including selector-sensitive M, B, Zicond, load, and store operations. Test unsupported selector combinations for sequential execution without side effects. Check byte/halfword selection, signed and unsigned extension, exact byte addresses, widths, unshifted store data, and committed low-order store bytes. Do not attempt to observe internal selector values through CPU public ports.
+7. **Repeatability:** Repeat identical programs and memory inputs after reset and after unrelated instructions. Verify identical public bus behavior and architectural results for identical program state and inputs.

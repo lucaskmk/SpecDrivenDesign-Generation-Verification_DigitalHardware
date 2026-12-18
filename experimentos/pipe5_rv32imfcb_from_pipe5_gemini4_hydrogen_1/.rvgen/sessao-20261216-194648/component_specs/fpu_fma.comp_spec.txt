@@ -1,0 +1,135 @@
+# Component semantic contract: fpu_fma
+
+## Public interface
+```vhdl
+entity fpu_fma is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        c : in std_logic_vector(31 downto 0);
+        op : in std_logic_vector(2 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        fflags : out std_logic_vector(4 downto 0)
+    );
+end fpu_fma;
+```
+
+## Responsibility
+Single-cycle IEEE-754 binary32 fused multiply-add, add, subtract, and multiply unit (FADD.S, FSUB.S, FMUL.S, FMADD.S, FMSUB.S, FNMSUB.S, FNMADD.S) performing single exact rounding with G/R/S bits across all 5 rounding modes, full subnormal support, canonical qNaN 0x7FC00000, and NV/OF/UF/NX flags.
+
+## Timing
+
+`fpu_fma` is purely combinational (zero-cycle latency). `result` and `fflags` reflect the inputs `a`, `b`, `c`, `op`, and `rm` continuously without clock edges, enabling single-cycle execution within the enclosing pipeline stage.
+
+## Reset
+
+none (`fpu_fma` is stateless and has no `clk` or `rst` port).
+
+## Behavior
+
+`fpu_fma` performs IEEE 754-2008 binary32 arithmetic for the seven RV32F computational operations (`FADD.S`, `FSUB.S`, `FMUL.S`, `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S`) using the rounding mode selected by `rm` and returning the 32-bit binary32 `result` and 5-bit exception flag vector `fflags`.
+
+### Binary32 Operand Classification
+
+Each 32-bit input (`a`, `b`, `c`) is interpreted as IEEE 754-2008 binary32: sign `s = x(31)`, biased exponent `e = x(30 downto 23)` (bias `127`), and fraction `f = x(22 downto 0)`:
+
+- `e = 0` and `f = 0`: signed zero `(-1)^s * 0.0` (`+0.0 = 0x00000000`, `-0.0 = 0x80000000`).
+- `e = 0` and `f /= 0`: subnormal number `(-1)^s * 0.f * 2^(-126)` (full subnormal support; inputs and outputs are never flushed to zero).
+- `1 <= e <= 254`: normal number `(-1)^s * 1.f * 2^(e - 127)`.
+- `e = 255` and `f = 0`: infinity `(-1)^s * ∞` (`+∞ = 0x7F800000`, `-∞ = 0xFF800000`).
+- `e = 255` and `f /= 0`: NaN (`f(22) = '1'` is quiet NaN `qNaN`; `f(22) = '0'` is signaling NaN `sNaN`).
+
+### Single-Rounding Exact Semantics
+
+- For `FADD.S`, `FSUB.S`, and `FMUL.S`, only `a` and `b` are active operands; `c` is ignored and has no effect on `result` or `fflags`.
+- For `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, and `FNMADD.S`, `a`, `b`, and `c` are all active operands. The mathematical value `±(a * b) ± c` is evaluated at full exact precision (with no intermediate rounding, overflow, or underflow on `a * b`) and rounded once according to `rm`.
+- Whenever any operation produces a NaN, `result` is the RISC-V canonical quiet NaN `0x7FC00000` (operand NaN payloads and signs are never propagated).
+
+### Exception Flags (`fflags`)
+
+`fflags(4 downto 0)` maps to IEEE 754 / RISC-V `fflags` bits:
+
+- `fflags(4)` — `NV` (Invalid Operation): set when an active operand is `sNaN`, when `0 * ∞` or `∞ * 0` occurs in `FMUL.S` or the `a * b` term of an FMA operation (even if `c` is `qNaN`), or when two infinities with opposite effective signs are combined (`(+∞) + (-∞)`). In all `NV` cases, `result = 0x7FC00000` and `OF = UF = NX = '0'`.
+- `fflags(3)` — `DZ` (Divide by Zero): always `'0'`.
+- `fflags(2)` — `OF` (Overflow): set when finite active operands produce a rounded magnitude exceeding `FLT_MAX = (2 - 2^(-23)) * 2^127` (`0x7F7FFFFF`). Always accompanied by `NX = '1'` and `UF = '0'`.
+- `fflags(1)` — `UF` (Underflow): detected after rounding per IEEE 754-2008 / RISC-V. Set if and only if the magnitude of the value rounded with unbounded exponent range is strictly less than `2^(-126)` **and** the rounded result is inexact (`NX = '1'`). Exact subnormal results, exact zeros, and inexact results that round up to `±2^(-126)` (`0x00800000` / `0x80800000`) leave `UF = '0'`.
+- `fflags(0)` — `NX` (Inexact): set when the rounded finite result differs from the exact mathematical value, or when overflow occurs from finite operands.
+
+## Operations
+
+### Operation Selector (`op`)
+
+| `op` | Operation | Mathematical Expression | Active Operands |
+|---|---|---|---|
+| `"000"` | `FADD.S` | `a + b` | `a`, `b` (`c` ignored) |
+| `"001"` | `FSUB.S` | `a - b` | `a`, `b` (`c` ignored) |
+| `"010"` | `FMUL.S` | `a * b` | `a`, `b` (`c` ignored) |
+| `"011"` | `FMADD.S` | `+(a * b) + c` | `a`, `b`, `c` |
+| `"100"` | `FMSUB.S` | `+(a * b) - c` | `a`, `b`, `c` |
+| `"101"` | `FNMSUB.S` | `-(a * b) + c` | `a`, `b`, `c` |
+| `"110"` | `FNMADD.S` | `-(a * b) - c` | `a`, `b`, `c` |
+| `"111"` | Reserved | `result = 0x7FC00000`, `fflags = "00000"` | none |
+
+### Rounding Mode Selector (`rm`)
+
+| `rm` | Mode | Rule |
+|---|---|---|
+| `"000"` | `RNE` | Round to nearest, ties to even least-significant significand bit |
+| `"001"` | `RTZ` | Round towards zero (truncate magnitude) |
+| `"010"` | `RDN` | Round down (towards `-∞`) |
+| `"011"` | `RUP` | Round up (towards `+∞`) |
+| `"100"` | `RMM` | Round to nearest, ties to maximum magnitude (away from zero) |
+| `"101"`, `"110"`, `"111"` | Reserved | Invalid at FPU boundary; outputs `result = 0x7FC00000`, `fflags = "00000"` |
+
+## Edge cases
+
+- **Sign of zero:**
+  - `FMUL.S`: `(+0.0)` or `(-0.0)` times any finite or zero operand produces zero with sign `a(31) xor b(31)` in all rounding modes.
+  - Addition/subtraction cancellation of nonzero finite values (`x + (-x)`, `a * b + c` where `±(a * b) = - (±c)`): produces `-0.0` (`0x80000000`) when `rm = "010"` (`RDN`), and `+0.0` (`0x00000000`) for all other valid `rm` values (`RNE`, `RTZ`, `RUP`, `RMM`), with `fflags = "00000"`.
+  - Addition/subtraction of two signed zeros: if both effective zero terms have the same sign `s`, the result is `(-1)^s * 0.0` in all rounding modes; if their effective signs differ, the result is `-0.0` under `RDN` and `+0.0` under `RNE`/`RTZ`/`RUP`/`RMM`.
+  - Underflow to zero (nonzero exact magnitude `< 2^(-126)` that rounds to zero): preserves the sign of the exact mathematical result (`+0.0` or `-0.0`) and sets `UF = '1'`, `NX = '1'`.
+- **Overflow from finite operands (`OF = '1'`, `NX = '1'`):**
+  - `RNE` and `RMM`: positive overflows to `+∞` (`0x7F800000`), negative overflows to `-∞` (`0xFF800000`).
+  - `RTZ`: positive overflows to `+FLT_MAX` (`0x7F7FFFFF`), negative overflows to `-FLT_MAX` (`0xFF7FFFFF`).
+  - `RDN`: positive overflows to `+FLT_MAX` (`0x7F7FFFFF`), negative overflows to `-∞` (`0xFF800000`).
+  - `RUP`: positive overflows to `+∞` (`0x7F800000`), negative overflows to `-FLT_MAX` (`0xFF7FFFFF`).
+- **NaN precedence and `NV`:**
+  - Any active `sNaN` sets `NV = '1'` and returns `0x7FC00000`.
+  - `0 * ∞` (or `∞ * 0`) in `FMUL.S` or in the `a * b` product of FMA sets `NV = '1'` and returns `0x7FC00000`, even when `c` is a `qNaN`.
+  - Combining `±∞` with `∓∞` (opposite effective signs) sets `NV = '1'` and returns `0x7FC00000`.
+  - Any active `qNaN` when none of the above `NV` conditions hold returns `0x7FC00000` with `fflags = "00000"`.
+- **Infinity without `NV`:**
+  - `∞` combined with finite values or `∞` of the same effective sign yields `±∞` with the corresponding sign and `fflags = "00000"`.
+- **Invalid `op` or `rm`:**
+  - `op = "111"` or `rm in {"101", "110", "111"}` produces `result = 0x7FC00000` and `fflags = "00000"`.
+
+## Test strategy
+
+Every test varies one semantic factor at a time against a reference IEEE 754 binary32 model (exact real/rational evaluation with single rounding) and asserts exact bit-for-bit equality on both `result` and `fflags(4 downto 0)`.
+
+1. **Operation decoding and operand isolation (`op`):**
+   - Control classes: all eight encodings `op = "000"` through `"111"` at fixed `rm = "000"`.
+   - Stimulus: choose distinguishable finite operands (`a = 3.0`, `b = 4.0`, `c = 2.0`) yielding seven pairwise-distinct outputs (`7.0`, `-1.0`, `12.0`, `14.0`, `10.0`, `-10.0`, `-14.0` for `op = "000".."110"`, and `0x7FC00000` for `"111"`).
+   - Operand `c` isolation for `"000"`, `"001"`, `"010"`: repeat with `c` set to `0x7F800001` (`sNaN`), `0x7FC00000` (`qNaN`), `0x7F800000` (`+∞`), and `100.0`, verifying `result` and `fflags` remain identical to `c = 0x00000000`.
+2. **Rounding mode selection (`rm`):**
+   - Control classes: all valid `rm` encodings `"000"`..`"100"` and invalid `"101"`..`"111"` across `FADD.S`, `FMUL.S`, and `FMADD.S`.
+   - Stimulus: hold operands fixed and sweep `rm` across four distinct rounding situations for both positive and negative results: (a) exact halfway tie with even LSB, (b) exact halfway tie with odd LSB, (c) positive residual strictly below `0.5 ulp`, and (d) positive residual strictly above `0.5 ulp`. Verify distinct rounded LSBs, signs, and `NX = '1'` (and `0x7FC00000`, `fflags = "00000"` for `"101"`..`"111"`).
+3. **Single-rounding FMA precision and range:**
+   - Control classes: `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S` with `rm = "000".."100"`.
+   - Cancellation beyond 24 product bits: choose `a` and `b` whose exact 48-bit product has nonzero low bits below bit 23, and `c` cancelling the upper 24 bits of `a * b` so the surviving result depends on the exact lower product bits (`result` differs from two-step `round(a * b) ± c`).
+   - Intermediate product overflow absorbed by `c`: e.g., `a = 2^100`, `b = 2^28` (`a * b = 2^128 > FLT_MAX`) with `c = -2^127` in `FMADD.S`, verifying `result = +2^127` (`0x7F000000`) and `fflags = "00000"`.
+   - Intermediate product underflow absorbed by `c`: e.g., `a = 2^(-80)`, `b = 2^(-80)` (`a * b = 2^(-160)`) with `c = 2^(-149)` (smallest positive subnormal) under `RUP` and `RNE`, verifying exact single rounding (`2^(-148)` under `RUP`, `2^(-149)` under `RNE`) and `UF = '1', NX = '1'`.
+4. **Subnormal arithmetic and post-rounding tininess (`UF`, `NX`):**
+   - Control classes: subnormal inputs, subnormal outputs, and normal-to-subnormal boundary across `FADD.S`, `FSUB.S`, `FMUL.S`, and `FMADD.S`.
+   - Exact subnormal: `0x00400000 + 0x00400000 -> 0x00800000` (`UF = '0', NX = '0'`), and `0x00000004 * 0.5 -> 0x00000002` (`UF = '0', NX = '0'`).
+   - Inexact subnormal: `0x00000003 * 0.5` across `RNE`/`RTZ`/`RDN`/`RUP`/`RMM`, verifying `UF = '1', NX = '1'`.
+   - Tininess-after-rounding boundary: an inexact value strictly less than `2^(-126)` that rounds up to `2^(-126)` (`0x00800000`), verifying `UF = '0', NX = '1'`.
+   - Underflow to signed zero: negative tiny value rounding to zero (`-0x00000001 * 0.25` in `RNE`/`RTZ`), verifying `result = 0x80000000` (`-0.0`) and `UF = '1', NX = '1'`.
+5. **Zero-sign rules:**
+   - Control classes: all five valid `rm` encodings on cancellation (`x + (-x)`, `a*b - a*b`), same-sign zero combinations (`(-0.0) + (-0.0)`, `(+0.0) - (-0.0)`), opposite-sign zero combinations (`(+0.0) + (-0.0)`, `(+0.0 * -1.0) + (+0.0)`), and `FMUL.S` sign combinations (`(+0.0) * (-1.0)`, `(-0.0) * (-0.0)`).
+6. **Overflow saturation vs. infinity (`OF`, `NX`):**
+   - Control classes: all five valid `rm` encodings for both positive and negative overflowing finite results (e.g., `2^100 * 2^30`, `-2^100 * 2^30`, `FLT_MAX + 2^104`), verifying `±∞` vs `±FLT_MAX` per `rm` and `fflags = "00101"` (`OF = '1', NX = '1'`).
+7. **NaN, `0 * ∞`, and `∞ - ∞` precedence (`NV`):**
+   - Control classes: `sNaN` vs non-canonical `qNaN` payloads (e.g., `0x7F800001` vs `0x7FC01234`) in each active operand slot (`a`, `b`, `c`), `0 * ∞` in `FMUL.S` and in FMA with `c ∈ {+0.0, 1.0, qNaN}`, `∞` cancellation (`(+∞) + (-∞)` in `FADD.S`, `(+∞) - (+∞)` in `FSUB.S`, and `∞ + (-∞)` in FMA), and non-invalid infinities (`∞ + finite`, `∞ * finite_nonzero`).
+   - Verify canonical `0x7FC00000`, `NV = '1'` strictly on invalid cases (`0x10`), `NV = '0'` on `qNaN`-only and valid infinity cases, and `DZ = '0'` on every vector.

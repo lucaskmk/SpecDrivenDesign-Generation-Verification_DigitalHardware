@@ -167,11 +167,13 @@ def ok(n=2, prefixo="rv32i"):
 class ExecutorFalso(Executor):
     nome = "falso"
 
-    def __init__(self, relatorios: list[dict], componentes: list[dict] | None = None) -> None:
+    def __init__(self, relatorios: list[dict], componentes: list[dict] | None = None,
+                 act_relatorios: list[dict] | None = None) -> None:
         super().__init__()
         self.relatorios = list(relatorios)
         self.chamadas: list[dict] = []
         self.componentes = list(componentes or [])
+        self.act_relatorios = list(act_relatorios or [])
 
     def rodar(self, pasta, *, json_saida, workdir, build_root, casos=None,
               etapa="ambas", timeout=0, ondas=False, traco_completo=False):
@@ -195,6 +197,17 @@ class ExecutorFalso(Executor):
         json_saida.write_text(json.dumps(rel), encoding="utf-8")
         return Execucao(["component_runner"], 0 if rel["passed"] else 1,
                          rel, "", 1.0, json_saida)
+
+    def rodar_act(self, pasta, *, act_elfs, json_saida, workdir, build_root,
+                  extensoes=None, casos=None, referencias=None, max_ciclos=100_000,
+                  timeout=0, ondas=False, traco_completo=False):
+        self.chamadas.append({"act_elfs": act_elfs, "extensoes": extensoes,
+                               "rotulo": json_saida.parent.name})
+        rel = self.act_relatorios.pop(0)
+        json_saida.parent.mkdir(parents=True, exist_ok=True)
+        json_saida.write_text(json.dumps(rel), encoding="utf-8")
+        return Execucao(["spec-riscv-act"], 0 if rel.get("status") == "passed" else 1,
+                        rel, "", 1.5, json_saida)
 
 
 PLANO_VALIDO = json.dumps({"blocks": [
@@ -929,6 +942,186 @@ new strategy
         eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
         triagem = next(e for e in eventos if e["evento"] == "triagem_componente")
         self.assertEqual(triagem["evidencias"], ["O reset falhou."])
+        self.assertEqual(triagem["causa_llm"], "vhdl")
+        self.assertIsNone(triagem["sobrescrita"])
+        decisoes = [e for e in eventos if e["evento"] == "decisao"]
+        self.assertTrue(any(d["decisor"] == "triagem_componente" and d["resultado"] == "vhdl"
+                            and d["origem"] == "llm" for d in decisoes))
+        etapas = [(e["etapa"], e["acao"]) for e in eventos if e["evento"] == "etapa"]
+        self.assertIn(("planejamento", "inicio"), etapas)
+        self.assertIn(("planejamento", "fim"), etapas)
+        self.assertIn(("juiz", "inicio"), etapas)
+        self.assertIn(("juiz", "fim"), etapas)
+
+    def test_triagem_registra_override_deterministico_quando_discorda_da_llm(self):
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "triagem_componente": ['{"causa":"vhdl","evidencias":["suspeita no DUT"]}'],
+        })
+        falhou = {"compilacao": {"ok": True}, "passed": False,
+                  "diagnostico": "TypeError: int() can't convert non-string with explicit base"}
+        passou = {"compilacao": {"ok": True}, "passed": True, "detail": "ok"}
+        ex = ExecutorFalso([ok(1), ok(1), ok(24), ok(35)],
+                            [falhou] + [passou] * 6)
+        r = self.agente(modelo, ex, testes_componentes=True).gerar()
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        triagem = next(e for e in eventos if e["evento"] == "triagem_componente")
+        self.assertEqual(triagem["causa"], "testbench")
+        self.assertEqual(triagem["causa_llm"], "vhdl")
+        self.assertEqual(triagem["sobrescrita"], "cocotb_int_base")
+        dec = next(e for e in eventos
+                   if e["evento"] == "decisao" and e["decisor"] == "triagem_componente")
+        self.assertEqual(dec["origem"], "override_deterministico")
+        self.assertEqual(dec["decisao_llm"], "vhdl")
+        self.assertEqual(dec["resultado"], "testbench")
+        self.assertEqual(dec["sobrescrita"], "cocotb_int_base")
+
+    def test_act4_roda_como_ultima_camada_apos_aprovacao_no_spec_riscv_test(self):
+        act_dir = self.pasta.parent / "act-elfs"
+        act_dir.mkdir(parents=True)
+        act_ok = {"status": "passed", "suite": "riscv-arch-test act4",
+                  "executed": 10, "passed": 10, "failed": 0, "results": []}
+        ex = ExecutorFalso([ok(1), ok(40)], act_relatorios=[act_ok])
+        r = self.agente(ModeloFalso({"decomposicao": [PLANO_VALIDO]}), ex,
+                        act_elfs=act_dir, act_extensoes=["I"]).gerar()
+        self.assertEqual(r.veredito, "aprovado")
+        self.assertTrue(r.objetivo_atingido)
+        self.assertIsNotNone(r.act)
+        self.assertEqual(r.act["placar"], "10/10 casos")
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        nomes = [e["evento"] for e in eventos]
+        self.assertLess(nomes.index("spec-riscv-test"), nomes.index("spec-riscv-act"))
+        self.assertTrue(any(e["evento"] == "decisao" and e["decisor"] == "portao_act4"
+                            and e["resultado"] == "aprovado" for e in eventos))
+
+    def test_act4_reprova_veredito_final_quando_spec_riscv_test_passa_e_act_falha(self):
+        act_dir = self.pasta.parent / "act-elfs"
+        act_dir.mkdir(parents=True, exist_ok=True)
+        act_fail = {"status": "failed", "suite": "riscv-arch-test act4",
+                    "executed": 10, "passed": 9, "failed": 1, "results": []}
+        ex = ExecutorFalso([ok(1), ok(40)], act_relatorios=[act_fail])
+        r = self.agente(ModeloFalso({"decomposicao": [PLANO_VALIDO]}), ex,
+                        act_elfs=act_dir, act_extensoes=["I"]).gerar()
+        self.assertEqual(r.veredito, "reprovado_act")
+        self.assertFalse(r.objetivo_atingido)
+        self.assertEqual(r.placar.texto(), "40/40 casos")
+        self.assertEqual(r.act["placar"], "9/10 casos")
+
+    def test_act4_nao_roda_quando_spec_riscv_test_reprova(self):
+        act_dir = self.pasta.parent / "act-elfs"
+        act_dir.mkdir(parents=True, exist_ok=True)
+        falha = relatorio(casos=[("rv32i/c0", False, "valor")])
+        ex = ExecutorFalso([ok(1), falha, falha], act_relatorios=[])
+        r = self.agente(ModeloFalso({"decomposicao": [PLANO_VALIDO]}), ex,
+                        iteracoes=0, act_elfs=act_dir).gerar()
+        self.assertFalse(r.objetivo_atingido)
+        self.assertIsNone(r.act)
+        self.assertFalse(any("act_elfs" in c for c in ex.chamadas))
+
+    def test_revisao_semantica_nao_queima_tentativa_com_resposta_vazia(self):
+        # Com apenas 1 tentativa semantica, uma resposta vazia do provedor
+        # deve ser repetida dentro da mesma tentativa e ainda aprovar.
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "revisao_semantica_especificacao": ["", "APPROVED", "APPROVED", "APPROVED"],
+        })
+        ex = ExecutorFalso([ok(1), ok(40)])
+        r = self.agente(modelo, ex, tentativas_revisao_semantica=1).gerar()
+        self.assertTrue(r.objetivo_atingido)
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["evento"] == "decisao"
+                            and e["decisor"] == "revisao_semantica_especificacao"
+                            and e["resultado"] == "resposta_invalida"
+                            and e["motivo"] == "resposta_vazia" for e in eventos))
+
+    def test_revise_em_cpu_citando_dependencia_nao_dispara_cascata(self):
+        # Antes do fix, mencionar "contradicts alu" em um REVISE de cpu disparava
+        # cascata para alu e pulava a revisao de cpu.
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "revisao_semantica_especificacao": [
+                "APPROVED",  # alu
+                "APPROVED",  # regfile
+                "REVISE\n- cpu T2 table contradicts alu contract",  # cpu tent 1
+                "APPROVED",  # cpu tent 2
+            ],
+        })
+        ex = ExecutorFalso([ok(1), ok(40)])
+        r = self.agente(modelo, ex, tentativas_revisao_semantica=3).gerar()
+        self.assertTrue(r.objetivo_atingido)
+        revisoes = [a for f, a, _ in modelo.pedidos if f == "revisao_especificacao"]
+        self.assertEqual(len(revisoes), 1)
+        self.assertIn("cpu", revisoes[0])
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        self.assertFalse(any(e["evento"] == "dependencia_semantica_revisada" for e in eventos))
+
+    def test_revise_dependency_explicito_permite_ate_duas_vezes_e_depois_cai_em_cpu(self):
+        # Permite 2 revisoes da mesma dependencia e bloqueia a 3a, revisando cpu.
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "revisao_semantica_especificacao": [
+                "APPROVED",  # alu inicial
+                "APPROVED",  # regfile inicial
+                "REVISE_DEPENDENCY alu\n- bug 1 em alu",  # cpu tent 1 -> alu (#1)
+                "APPROVED",  # alu revalidado (#1)
+                "REVISE_DEPENDENCY alu\n- bug 2 em alu",  # cpu tent 2 -> alu (#2)
+                "APPROVED",  # alu revalidado (#2)
+                "REVISE_DEPENDENCY alu\n- bug 3 em alu",  # cpu tent 3 -> bloqueado -> revisa cpu
+                "APPROVED",  # cpu tent 4
+            ],
+        })
+        ex = ExecutorFalso([ok(1), ok(40)])
+        r = self.agente(modelo, ex, tentativas_revisao_semantica=5).gerar()
+        self.assertTrue(r.objetivo_atingido)
+        revisoes = [a for f, a, _ in modelo.pedidos if f == "revisao_especificacao"]
+        self.assertEqual(sum("alu" in a for a in revisoes), 2)
+        self.assertEqual(sum("cpu" in a for a in revisoes), 1)
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["evento"] == "decisao"
+                            and e["decisor"] == "revisao_semantica_especificacao"
+                            and e["resultado"] == "revise"
+                            and e.get("sobrescrita") == "limite_revisoes_dependencia"
+                            for e in eventos))
+
+    def test_revise_dependency_bloqueia_dependencia_ja_congelada(self):
+        # Quando alu ja esta congelado (componentes_aprovados/alu.json), nao reabre alu.
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "revisao_semantica_especificacao": [
+                "REVISE_DEPENDENCY alu\n- conflito com alu",
+                "APPROVED",
+            ],
+        })
+        ex = ExecutorFalso([ok(1), ok(40)])
+        ag = self.agente(modelo, ex, tentativas_revisao_semantica=3)
+        ag.sessao.mkdir(parents=True, exist_ok=True)
+        (ag.sessao / "componentes_aprovados").mkdir(parents=True, exist_ok=True)
+        (ag.sessao / "componentes_aprovados" / "alu.json").write_text("{}", encoding="utf-8")
+        arq = {
+            "blocks": [
+                {"name": "alu", "file": "src/alu.vhd", "responsibility": "alu", "ports": [], "depends_on": []},
+                {"name": "cpu", "file": "src/cpu.vhd", "responsibility": "top", "ports": [], "depends_on": ["alu"]},
+            ],
+            "notes": "ok",
+        }
+        for bloco in arq["blocks"]:
+            p = ag._caminho_especificacao(bloco)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# Component semantic contract: " + bloco["name"] + "\n\n"
+                         "## Public interface\n```vhdl\nentity " + bloco["name"] + " is end;\n```\n\n"
+                         "## Responsibility\nresp\n\n## Timing\nc\n## Reset\nr\n## Behavior\nb\n"
+                         "## Operations\no\n## Edge cases\ne\n## Test strategy\nt\n",
+                         encoding="utf-8")
+        ag._validar_especificacao_por_agente(arq["blocks"][-1], arq)
+        revisoes = [a for f, a, _ in modelo.pedidos if f == "revisao_especificacao"]
+        self.assertEqual(len(revisoes), 1)
+        self.assertIn("cpu", revisoes[0])
+        eventos = [json.loads(l) for l in (ag.sessao / "sessao.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["evento"] == "decisao"
+                            and e["decisor"] == "revisao_semantica_especificacao"
+                            and e["resultado"] == "revise"
+                            and e.get("sobrescrita") == "dependencia_congelada"
+                            for e in eventos))
 
     def test_resumo_do_plano_incremental_indica_fator_e_estimulo(self):
         plano = ("Behavior: decode J-format immediate\n"
@@ -1475,6 +1668,377 @@ class TestValidarArquitetura(unittest.TestCase):
         self.assertIsNone(blocos)
         self.assertIn("ciclo", motivo)
 
+
+class TestRoteamentoHibrido(unittest.TestCase):
+
+    def test_roteia_rtl_separado_do_orquestrador_e_registra_no_log(self):
+        from rvgen.agente import papel_da_fase
+        from rvgen.llm import Resposta
+
+        class _Stub:
+            provedor = "openrouter"
+            def __init__(self, modelo: str) -> None:
+                self.modelo = modelo
+            def conversar(self, mensagens, *, schema=None, temperatura=None):
+                return Resposta(texto="ok", provedor=self.provedor, modelo=self.modelo,
+                                tokens_entrada=10, tokens_saida=5, segundos=0.1)
+
+        orq = _Stub("openai/gpt-6-luna")
+        rtl = _Stub("qwen/qwen4-35b-a3b")
+        with tempfile.TemporaryDirectory() as d:
+            ag = Agente(
+                cliente=orq,
+                clientes_por_papel={"rtl": rtl},
+                executor=ExecutorFalso([]),
+                pasta=Path(d),
+                microarquitetura="monociclo",
+                isa="rv32i",
+                relatar=lambda _: None,
+                protegidos=lambda: "selo",
+            )
+            ag.sessao.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(papel_da_fase("escrita"), "rtl")
+            self.assertEqual(papel_da_fase("correcao"), "rtl")
+            self.assertEqual(papel_da_fase("decomposicao"), "arquiteto")
+            self.assertEqual(papel_da_fase("revisao_semantica_especificacao"), "revisor")
+            self.assertEqual(papel_da_fase("orquestracao_expansao_testbench"), "orquestrador_testes")
+            self.assertEqual(papel_da_fase("testbench"), "testes")
+            self.assertEqual(papel_da_fase("caso_publico_isolado"), "testes")
+            self.assertEqual(papel_da_fase("triagem_componente"), "depurador")
+
+            r1 = ag._chamar("decomposicao", "architecture.json", [{"role": "user", "content": "a"}])
+            r2 = ag._chamar("escrita", "src/alu.vhd", [{"role": "user", "content": "b"}])
+            r3 = ag._chamar("correcao", "src/alu.vhd", [{"role": "user", "content": "c"}])
+            r4 = ag._chamar("triagem_componente", "test_alu.py", [{"role": "user", "content": "d"}])
+            self.assertEqual((r1.modelo, r2.modelo, r3.modelo, r4.modelo), (
+                "openai/gpt-6-luna", "qwen/qwen4-35b-a3b",
+                "qwen/qwen4-35b-a3b", "openai/gpt-6-luna",
+            ))
+            eventos = [json.loads(ln) for ln in
+                       (ag.sessao / "sessao.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(e["fase"], e["papel"], e["modelo"]) for e in eventos], [
+                ("decomposicao", "arquiteto", "openai/gpt-6-luna"),
+                ("escrita", "rtl", "qwen/qwen4-35b-a3b"),
+                ("correcao", "rtl", "qwen/qwen4-35b-a3b"),
+                ("triagem_componente", "depurador", "openai/gpt-6-luna"),
+            ])
+            with self.assertRaises(ValueError):
+                Agente(cliente=orq, clientes_por_papel={"inexistente": rtl},
+                       executor=ExecutorFalso([]), pasta=Path(d),
+                       microarquitetura="monociclo", isa="rv32i")
+
+    def test_contratos_dependencias_na_correcao_somente_quando_habilitado(self):
+        from rvgen.llm import Resposta
+
+        enviados: list[str] = []
+
+        class _Cap:
+            provedor = "openrouter"
+            modelo = "stub"
+            def conversar(self, mensagens, *, schema=None, temperatura=None):
+                enviados.append(mensagens[-1]["content"])
+                return Resposta(texto="```vhdl\nentity cpu is end cpu;\n```",
+                                provedor="openrouter", modelo="stub",
+                                tokens_entrada=1, tokens_saida=1, segundos=0.01)
+
+        arq = {"blocks": [
+            {"name": "alu", "file": "src/alu.vhd", "responsibility": "alu", "ports": [], "depends_on": []},
+            {"name": "cpu", "file": "src/cpu.vhd", "responsibility": "top", "ports": [], "depends_on": ["alu"]},
+        ]}
+        for ativo in (False, True):
+            enviados.clear()
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d)
+                (p / "src").mkdir()
+                (p / "src/alu.vhd").write_text("entity alu is end alu;\n", encoding="utf-8")
+                (p / "src/cpu.vhd").write_text("entity cpu is end cpu;\n", encoding="utf-8")
+                ag = Agente(
+                    cliente=_Cap(), executor=ExecutorFalso([]), pasta=p,
+                    microarquitetura="monociclo", isa="rv32i",
+                    contratos_dependencias_na_correcao=ativo,
+                    relatar=lambda _: None, protegidos=lambda: "selo",
+                )
+                (ag.sessao / "component_specs").mkdir(parents=True)
+                (ag.sessao / "component_specs/alu.comp_spec.txt").write_text("SPEC_SECRETA_ALU", encoding="utf-8")
+                (ag.sessao / "component_specs/cpu.comp_spec.txt").write_text("SPEC_CPU", encoding="utf-8")
+                ag._reescrever("src/cpu.vhd", "erro teste", arq, None)
+                self.assertEqual("SPEC_SECRETA_ALU" in enviados[0], ativo)
+
+    def test_act_no_loop_opt_in_e_preservacao_do_blind(self):
+        from rvgen.agente import Placar
+        from rvgen.executor import Execucao
+        from rvgen.llm import Resposta
+
+        class _ActStubCliente:
+            provedor = "openrouter"
+            modelo = "stub"
+            def conversar(self, mensagens, *, schema=None, temperatura=None):
+                if schema is not None:
+                    return Resposta(texto='{"file": "src/alu.vhd", "reason": "fix fma", "lines": [1]}',
+                                    provedor="openrouter", modelo="stub",
+                                    tokens_entrada=1, tokens_saida=1, segundos=0.01)
+                return Resposta(
+                    texto="```vhdl\nentity alu is\nend entity alu;\narchitecture rtl of alu is\nbegin\n-- fixed\nend architecture rtl;\n```",
+                    provedor="openrouter", modelo="stub",
+                    tokens_entrada=1, tokens_saida=1, segundos=0.01)
+
+        class _ActExec:
+            nome = "local"
+            def __init__(self):
+                self.chamadas_act = []
+                self.chamadas_oficial = 0
+                self._corrigido = False
+
+            def rodar(self, pasta, *, json_saida, workdir, build_root, casos=None, etapa="rv32i", **kw):
+                self.chamadas_oficial += 1
+                json_saida.parent.mkdir(parents=True, exist_ok=True)
+                rel = {"status": "passed", "executed": 48, "passed": 48, "failed": 0, "results": []}
+                json_saida.write_text(json.dumps(rel), encoding="utf-8")
+                return Execucao(comando=["spec-riscv-test"], codigo=0, relatorio=rel,
+                                saida="", segundos=0.1, json_path=json_saida)
+
+            def rodar_act(self, pasta, *, act_elfs, json_saida, workdir, build_root,
+                          extensoes=None, casos=None, referencias=None, **kw):
+                self.chamadas_act.append(casos)
+                src = (Path(pasta) / "src/alu.vhd").read_text(encoding="utf-8")
+                corrigido = "-- fixed" in src
+                json_saida.parent.mkdir(parents=True, exist_ok=True)
+                if casos:
+                    res = [{
+                        "test": c,
+                        "status": "passed" if corrigido else "failed",
+                        "message": "ok" if corrigido else "fail",
+                        "cycle": 100,
+                        "pc": "0x00001000",
+                        **({} if corrigido else {"act_failure": {
+                            "kind": "fflags", "pc": "0x0000c040", "instruction": "0x918ab1c3",
+                            "observed": "0x00000001", "expected": "0x00000003",
+                            "case": "F_fmadd.s_cg",
+                        }}),
+                    } for c in casos]
+                else:
+                    res = [
+                        {"test": "rv32i__I__I-add-00", "status": "passed"},
+                        {"test": "rv32i__F__F-fmadd.s-06",
+                         "status": "passed" if corrigido else "failed",
+                         "message": "fail"},
+                    ]
+                falhou = sum(1 for r in res if r["status"] != "passed")
+                rel = {
+                    "status": "passed" if falhou == 0 else "failed",
+                    "executed": len(res),
+                    "passed": len(res) - falhou,
+                    "failed": falhou,
+                    "results": res,
+                }
+                json_saida.write_text(json.dumps(rel), encoding="utf-8")
+                return Execucao(comando=["spec-riscv-act"], codigo=0 if falhou == 0 else 1,
+                                relatorio=rel, saida="", segundos=0.1, json_path=json_saida)
+
+        arq = {"blocks": [
+            {"name": "alu", "file": "src/alu.vhd", "responsibility": "alu", "ports": [], "depends_on": []},
+            {"name": "cpu", "file": "src/cpu.vhd", "responsibility": "top", "ports": [], "depends_on": ["alu"]},
+        ]}
+
+        cpu_ok_vhdl = (
+            "library ieee; use ieee.std_logic_1164.all;\n"
+            "entity cpu is port(\n"
+            "  clk : in std_logic; rst : in std_logic;\n"
+            "  instr_addr : out std_logic_vector(31 downto 0);\n"
+            "  instr_data : in std_logic_vector(31 downto 0);\n"
+            "  data_addr : out std_logic_vector(31 downto 0);\n"
+            "  data_write : out std_logic;\n"
+            "  data_width : out std_logic_vector(1 downto 0);\n"
+            "  data_write_data : out std_logic_vector(31 downto 0);\n"
+            "  data_read_data : in std_logic_vector(31 downto 0)\n"
+            "); end entity cpu;\n"
+            "architecture rtl of cpu is begin end architecture rtl;\n"
+        )
+
+        # 1) Opt-out (--act-blind -> act_no_loop=False): blind puro, sem corrigir
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "src").mkdir()
+            (p / "src/alu.vhd").write_text("entity alu is end alu;\n", encoding="utf-8")
+            (p / "src/cpu.vhd").write_text(cpu_ok_vhdl, encoding="utf-8")
+            ex = _ActExec()
+            ag = Agente(
+                cliente=_ActStubCliente(), executor=ex, pasta=p,
+                microarquitetura="monociclo", isa="rv32i", iteracoes=3,
+                act_elfs=p, act_no_loop=False,
+                relatar=lambda _: None, protegidos=lambda: "selo",
+            )
+            ag.sessao.mkdir(parents=True, exist_ok=True)
+            (ag.sessao / "component_specs").mkdir(parents=True, exist_ok=True)
+            (ag.sessao / "component_specs/alu.comp_spec.txt").write_text("SPEC_ALU", encoding="utf-8")
+            (ag.sessao / "component_specs/cpu.comp_spec.txt").write_text("SPEC_CPU", encoding="utf-8")
+            v, ok, resumo = ag._aplicar_camada_act(Placar(True, 48, 48, "aprovado"), True, arq)
+            self.assertEqual(v, "reprovado_act")
+            self.assertFalse(ok)
+            self.assertEqual(resumo["modo"], "blind")
+            self.assertEqual(resumo["iteracoes_act"], 0)
+            self.assertEqual(len(ex.chamadas_act), 1)
+
+        # 2) Padrao (act_no_loop=True): preserva blind, corrige foco, revalida oficial e certifica completa
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "src").mkdir()
+            (p / "src/alu.vhd").write_text("entity alu is end alu;\n", encoding="utf-8")
+            (p / "src/cpu.vhd").write_text(cpu_ok_vhdl, encoding="utf-8")
+            ex = _ActExec()
+            ag = Agente(
+                cliente=_ActStubCliente(), executor=ex, pasta=p,
+                microarquitetura="monociclo", isa="rv32i", iteracoes=3,
+                act_elfs=p,
+                relatar=lambda _: None, protegidos=lambda: "selo",
+            )
+            ag.sessao.mkdir(parents=True, exist_ok=True)
+            (ag.sessao / "component_specs").mkdir(parents=True, exist_ok=True)
+            (ag.sessao / "component_specs/alu.comp_spec.txt").write_text("SPEC_ALU", encoding="utf-8")
+            (ag.sessao / "component_specs/cpu.comp_spec.txt").write_text("SPEC_CPU", encoding="utf-8")
+            v, ok, resumo = ag._aplicar_camada_act(Placar(True, 48, 48, "aprovado"), True, arq)
+            self.assertEqual(v, "aprovado")
+            self.assertTrue(ok)
+            self.assertEqual(resumo["modo"], "closed_loop")
+            self.assertEqual(resumo["placar_blind"], "1/2 casos")
+            self.assertEqual(resumo["placar"], "2/2 casos")
+            self.assertEqual(resumo["iteracoes_act"], 1)
+            self.assertGreaterEqual(ex.chamadas_oficial, 1)
+
+    def test_selecionar_foco_act_prioriza_extensoes_distintas(self):
+        falhas = [
+            {"test": "rv32i__F__F-fadd.s-00"},
+            {"test": "rv32i__F__F-fadd.s-01"},
+            {"test": "rv32i__Zbs__Zbs-bexti-00"},
+            {"test": "rv32i__Zca__Zca-c.li-00"},
+            {"test": "rv32i__Zcf__Zcf-c.flw-00"},
+        ]
+        foco = Agente._selecionar_foco_act(falhas, limite=3)
+        self.assertEqual(foco, [
+            "rv32i__F__F-fadd.s-00",
+            "rv32i__Zbs__Zbs-bexti-00",
+            "rv32i__Zca__Zca-c.li-00",
+        ])
+
+    def test_quartus_no_loop_corrige_fitter_e_certifica_act4(self):
+        from rvgen.agente import Placar
+        from rvgen.executor import Execucao
+        from rvgen.llm import Resposta
+        from rvgen.quartus import parse_erros_quartus
+
+        erros_parsed = parse_erros_quartus(
+            "Info: Running Quartus Prime Fitter\n"
+            "Error (170065): Cannot split carry or cascade chain crossing 556 logic cells\n"
+            "Error (11802): Can't fit design in device.\n"
+        )
+        self.assertEqual([(e["etapa"], e["id"]) for e in erros_parsed],
+                         [("Fitter", "170065"), ("Fitter", "11802")])
+
+        class _QStubCliente:
+            provedor = "openrouter"
+            modelo = "stub"
+            def conversar(self, mensagens, *, schema=None, temperatura=None):
+                if schema is not None:
+                    return Resposta(texto='{"file": "src/fp_arithmetic.vhd", "reason": "bounded fma", "lines": [1]}',
+                                    provedor="openrouter", modelo="stub",
+                                    tokens_entrada=1, tokens_saida=1, segundos=0.01)
+                return Resposta(
+                    texto="```vhdl\nentity fp_arithmetic is\nend entity fp_arithmetic;\n"
+                          "architecture rtl of fp_arithmetic is\nbegin\n-- bounded_fma\nend architecture rtl;\n```",
+                    provedor="openrouter", modelo="stub",
+                    tokens_entrada=1, tokens_saida=1, segundos=0.01)
+
+        class _QExec:
+            nome = "local"
+            def __init__(self):
+                self.q_calls = 0
+                self.act_calls = 0
+                self.of_calls = 0
+
+            def rodar(self, pasta, *, json_saida, workdir, build_root, casos=None, etapa="rv32i", **kw):
+                self.of_calls += 1
+                json_saida.parent.mkdir(parents=True, exist_ok=True)
+                rel = {"status": "passed", "executed": 48, "passed": 48, "failed": 0, "results": []}
+                json_saida.write_text(json.dumps(rel), encoding="utf-8")
+                return Execucao(comando=["spec-riscv-test"], codigo=0, relatorio=rel,
+                                saida="", segundos=0.1, json_path=json_saida)
+
+            def rodar_act(self, pasta, *, act_elfs, json_saida, workdir, build_root,
+                          extensoes=None, casos=None, referencias=None, **kw):
+                self.act_calls += 1
+                json_saida.parent.mkdir(parents=True, exist_ok=True)
+                rel = {"status": "passed", "executed": 2, "passed": 2, "failed": 0,
+                       "results": [{"test": "rv32i__F__F-fmadd.s-06", "status": "passed"},
+                                   {"test": "rv32i__I__I-add-00", "status": "passed"}]}
+                json_saida.write_text(json.dumps(rel), encoding="utf-8")
+                return Execucao(comando=["spec-riscv-act"], codigo=0, relatorio=rel,
+                                saida="", segundos=0.1, json_path=json_saida)
+
+            def rodar_quartus(self, pasta, *, saida_dir, dispositivo="5CEBA4F23C7", **kw):
+                self.q_calls += 1
+                saida_dir.mkdir(parents=True, exist_ok=True)
+                ok = "-- bounded_fma" in (Path(pasta) / "src/fp_arithmetic.vhd").read_text(encoding="utf-8")
+                rpt = saida_dir / "report.json"
+                rel = {
+                    "status": "passed" if ok else "failed",
+                    "compiles": ok,
+                    "device": dispositivo,
+                    "elapsed_s": 0.2,
+                    "fmax_mhz": 24.5 if ok else None,
+                    "alms": 6100 if ok else None,
+                    "alms_percent": 33.0 if ok else None,
+                    "registers": 3200 if ok else None,
+                    "dsp_blocks": 10 if ok else None,
+                    "errors": [] if ok else [{"etapa": "Fitter", "id": "170065",
+                                              "mensagem": "Cannot split carry or cascade chain crossing 556 logic cells in fp_arithmetic"}],
+                    "report": str(rpt),
+                }
+                rpt.write_text(json.dumps(rel), encoding="utf-8")
+                return rel
+
+        cpu_ok_vhdl = (
+            "library ieee; use ieee.std_logic_1164.all;\n"
+            "entity cpu is port(\n"
+            "  clk : in std_logic; rst : in std_logic;\n"
+            "  instr_addr : out std_logic_vector(31 downto 0);\n"
+            "  instr_data : in std_logic_vector(31 downto 0);\n"
+            "  data_addr : out std_logic_vector(31 downto 0);\n"
+            "  data_write : out std_logic;\n"
+            "  data_width : out std_logic_vector(1 downto 0);\n"
+            "  data_write_data : out std_logic_vector(31 downto 0);\n"
+            "  data_read_data : in std_logic_vector(31 downto 0)\n"
+            "); end entity cpu;\n"
+            "architecture rtl of cpu is begin end architecture rtl;\n"
+        )
+        arq = {"blocks": [
+            {"name": "fp_arithmetic", "file": "src/fp_arithmetic.vhd", "responsibility": "fma", "ports": [], "depends_on": []},
+            {"name": "cpu", "file": "src/cpu.vhd", "responsibility": "top", "ports": [], "depends_on": ["fp_arithmetic"]},
+        ]}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "src").mkdir()
+            (p / "src/fp_arithmetic.vhd").write_text("entity fp_arithmetic is end fp_arithmetic;\n", encoding="utf-8")
+            (p / "src/cpu.vhd").write_text(cpu_ok_vhdl, encoding="utf-8")
+            ex = _QExec()
+            ag = Agente(
+                cliente=_QStubCliente(), executor=ex, pasta=p,
+                microarquitetura="monociclo", isa="rv32i", iteracoes=3,
+                act_elfs=p, quartus=True, quartus_no_loop=True, quartus_max_iteracoes=2,
+                relatar=lambda _: None, protegidos=lambda: "selo",
+            )
+            (ag.sessao / "component_specs").mkdir(parents=True, exist_ok=True)
+            (ag.sessao / "component_specs/fp_arithmetic.comp_spec.txt").write_text("SPEC_FMA", encoding="utf-8")
+            (ag.sessao / "component_specs/cpu.comp_spec.txt").write_text("SPEC_CPU", encoding="utf-8")
+            v, ok, qres, act_pos = ag._aplicar_camada_quartus("aprovado", True, arq)
+            self.assertEqual(v, "aprovado")
+            self.assertTrue(ok)
+            self.assertEqual(qres["iteracoes_quartus"], 1)
+            self.assertEqual(qres["fmax_mhz"], 24.5)
+            self.assertFalse(qres["aprovado_inicial"])
+            self.assertIsNotNone(act_pos)
+            self.assertEqual(ex.q_calls, 2)
+            self.assertEqual(ex.of_calls, 1)
+            self.assertEqual(ex.act_calls, 1)
 
 
 if __name__ == "__main__":

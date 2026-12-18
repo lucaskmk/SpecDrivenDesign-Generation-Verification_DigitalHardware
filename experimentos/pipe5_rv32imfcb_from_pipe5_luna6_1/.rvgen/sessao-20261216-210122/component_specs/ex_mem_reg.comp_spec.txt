@@ -1,0 +1,131 @@
+# Component semantic contract: ex_mem_reg
+
+## Public interface
+```vhdl
+entity ex_mem_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        bubble : in std_logic;
+        valid_in : in std_logic;
+        rd_addr_in : in std_logic_vector(4 downto 0);
+        result_in : in std_logic_vector(31 downto 0);
+        reg_write_in : in std_logic;
+        fp_write_in : in std_logic;
+        is_load_in : in std_logic;
+        is_fp_load_in : in std_logic;
+        mem_write_in : in std_logic;
+        mem_width_in : in std_logic_vector(1 downto 0);
+        funct3_in : in std_logic_vector(2 downto 0);
+        mem_addr_in : in std_logic_vector(31 downto 0);
+        store_data_in : in std_logic_vector(31 downto 0);
+        fp_flags_in : in std_logic_vector(4 downto 0);
+        fp_flags_valid_in : in std_logic;
+        valid_out : out std_logic;
+        rd_addr_out : out std_logic_vector(4 downto 0);
+        result_out : out std_logic_vector(31 downto 0);
+        reg_write_out : out std_logic;
+        fp_write_out : out std_logic;
+        is_load_out : out std_logic;
+        is_fp_load_out : out std_logic;
+        mem_write_out : out std_logic;
+        mem_width_out : out std_logic_vector(1 downto 0);
+        funct3_out : out std_logic_vector(2 downto 0);
+        mem_addr_out : out std_logic_vector(31 downto 0);
+        store_data_out : out std_logic_vector(31 downto 0);
+        fp_flags_out : out std_logic_vector(4 downto 0);
+        fp_flags_valid_out : out std_logic
+    );
+end ex_mem_reg;
+```
+
+## Responsibility
+Pipeline completed EX results and controls into MEM, including destination bank, load/store details, FP flags, validity, and retirement information.
+
+## Timing
+
+- Inputs are sampled on the rising edge of `clk`.
+- When `rst = '0'`, the register captures a transaction only if `bubble = '0'` and `valid_in = '1'`. If `bubble = '1'`, it takes priority over `valid_in`.
+- Outputs update after the rising edge and remain stable until the next rising edge or asynchronous reset. Changes to inputs between rising edges do not affect outputs.
+
+## Reset
+
+- `rst` is active-high and asynchronous, and takes priority over all other inputs.
+- While `rst = '1'`, outputs clear immediately and remain clear:
+  - `valid_out`, `reg_write_out`, `fp_write_out`, `is_load_out`, `is_fp_load_out`, `mem_write_out`, and `fp_flags_valid_out` are `'0'`.
+  - `rd_addr_out`, `result_out`, `mem_width_out`, `funct3_out`, `mem_addr_out`, `store_data_out`, and `fp_flags_out` are zero.
+- After reset is deasserted, outputs remain clear until the next rising edge.
+
+## Behavior
+
+- On a rising edge with `rst = '0'`, `bubble = '0'`, and `valid_in = '1'`, capture the complete transaction:
+  - Set `valid_out` to `'1'`.
+  - Pass each payload and control through unchanged: `rd_addr`, `result`, `reg_write`, `fp_write`, `is_load`, `is_fp_load`, `mem_write`, `mem_width`, `funct3`, `mem_addr`, `store_data`, `fp_flags`, and `fp_flags_valid`.
+- On a rising edge with `rst = '0'` and either `bubble = '1'` or `valid_in = '0'`, clear every output as specified under Reset. No payload or control from the current inputs or prior transaction remains observable.
+- `valid_out` indicates only whether the captured transaction is valid. This interface has no retirement metadata, instruction counter, or program-counter field, and carries no retirement information.
+- `reg_write_out` and `fp_write_out` are independent captured controls. `rd_addr_out` passes through unchanged for either register bank, including `"00000"`. Downstream logic is responsible for suppressing writes to integer `x0`; FP `f0` remains writable.
+- `is_load_out` and `is_fp_load_out` pass through independently. This component does not generate load data.
+- `funct3_out` and `store_data_out` pass through unchanged, including the full store operand for FP stores.
+- `fp_flags_out` and `fp_flags_valid_out` pass through unchanged. Flag bits are `NV=bit 4`, `DZ=bit 3`, `OF=bit 2`, `UF=bit 1`, and `NX=bit 0`. This component does not accumulate flags or update `fflags`.
+- Upstream logic must prevent a faulting instruction from being captured as valid: assert `bubble` or deassert `valid_in` for that instruction.
+
+## Operations
+
+- This is a pipeline register only. It has no generated dependencies, selector ports, or selector encodings. It does not calculate addresses, transform results, select memory lanes, extend load data, interpret `funct3`, or apply register-file semantics.
+- `mem_addr_out` preserves the complete effective byte address, including bits `[1:0]`.
+- `store_data_out` preserves all 32 input bits without byte/halfword selection or truncation.
+- `mem_width_out` passes through the two-bit memory-width encoding unchanged:
+
+  | Encoding | Meaning |
+  |---|---|
+  | `"00"` | Byte |
+  | `"01"` | Halfword |
+  | `"10"` | Word |
+  | `"11"` | Reserved; captured unchanged and not interpreted by this component |
+
+- `funct3_out` passes through `funct3_in` unchanged. Downstream logic may interpret `"000"` as byte, `"001"` as halfword, and `"010"` as word for conventional RV32 loads/stores; load `"100"` and `"101"` denote unsigned byte and unsigned halfword. FP word loads/stores use `funct3 = "010"`. This component does not validate or reconcile `funct3` with `mem_width`.
+
+## Edge cases
+
+- A valid transaction may assert or deassert any combination of `reg_write_in`, `fp_write_in`, `is_load_in`, `is_fp_load_in`, and `mem_write_in`. The component captures each independently without inferring or correcting other controls.
+- `fp_write_in = '1'` with `rd_addr_in = "00000"` is captured normally, permitting writes to `f0`. Integer write control and destination address also pass through unchanged, including integer destination zero.
+- All binary `funct3_in` and `mem_width_in` patterns, including reserved encodings, are captured unchanged for a valid transaction.
+- Any binary `fp_flags_in` value is captured unchanged on a valid transaction, whether or not `fp_flags_valid_in` is asserted. A bubble clears both.
+- If `bubble = '1'` and `valid_in = '1'`, the outputs are a bubble. If `valid_in = '0'` and `bubble = '0'`, the outputs are also a bubble, regardless of other inputs.
+- A bubble clears every output field, not just `valid_out` and write controls.
+- Behavior for non-binary `std_logic` values such as `'X'` or `'Z'` is unspecified.
+
+## Test strategy
+
+Use component-level Cocotb tests. Drive inputs away from rising edges, check outputs after each rising edge has settled, and verify that outputs hold between edges. Check every output on each capture and bubble test. Tests exercise the component’s public ports; they do not directly observe internal selectors or retirement metadata.
+
+1. **Asynchronous reset**
+   - First capture a valid transaction with distinct nonzero payloads, asserted destination controls, exercised load/store controls, and nonzero FP flags with `fp_flags_valid_in = '1'`.
+   - Assert `rst` between rising edges. Require all outputs to clear immediately, without a clock edge.
+   - Keep reset asserted across a rising edge and require outputs to remain clear. Deassert reset between edges and require outputs to remain clear until the next rising edge.
+
+2. **Valid capture and field routing**
+   - Capture a transaction with distinct values on every payload and control input. Verify `valid_out = '1'` and every other output equals its corresponding input.
+   - With `bubble = '0'` and `valid_in = '1'`, vary one payload or control input at a time, capture it, and verify that only its corresponding output changes while all other outputs retain their captured values. Cover every non-gating input, including `fp_write_in`, `is_fp_load_in`, `funct3_in`, `fp_flags_in`, and `fp_flags_valid_in`.
+   - After a valid capture, change inputs between rising edges and verify that all outputs remain unchanged.
+
+3. **Validity gating and bubble priority**
+   - With `bubble = '0'`, set `valid_in = '0'` and drive nonzero payloads and asserted controls. Verify every output is clear after the rising edge.
+   - With both `bubble = '1'` and `valid_in = '1'`, drive a distinct valid-looking transaction and verify every output is clear.
+   - Also test `bubble = '1'` with `valid_in = '0'`. Confirm that a bubble clears a previously captured transaction and that a later valid edge captures normally.
+
+4. **Destination banks and loads**
+   - Capture integer-destination and FP-destination transactions separately, verifying that `reg_write_out` and `fp_write_out` pass through independently.
+   - Test destination address `"00000"` with `fp_write_in = '1'`; verify that `fp_write_out` remains asserted and the address is preserved. Also verify that integer destination zero passes through without component-side suppression.
+   - Exercise `is_load_in` and `is_fp_load_in` independently and together; verify each output matches its input.
+
+5. **Memory fields and encodings**
+   - For valid transactions, test every `mem_width_in` encoding (`"00"`, `"01"`, `"10"`, `"11"`) and verify exact pass-through.
+   - Test every `funct3_in` encoding from `"000"` through `"111"` and verify exact pass-through independently of memory width.
+   - Use addresses with each low-bit combination, such as `0x00000000` through `0x00000003`, and addresses with nonzero upper bits. Verify all 32 address bits are preserved.
+   - Use distinct store-data patterns for byte, halfword, word, and reserved width encodings. Verify all 32 bits are preserved in every case.
+
+6. **FP flags and fault bubbles**
+   - Capture representative flag patterns, including each single-bit flag and a multi-bit pattern, with `fp_flags_valid_in` both low and high. Verify the flags and validity output pass through unchanged.
+   - Assert a bubble after a valid transaction with `mem_write_in`, `reg_write_in`, `fp_write_in`, and `fp_flags_valid_in` asserted. Verify all outputs clear, including `mem_write_out`, both register-write controls, and `fp_flags_valid_out`.
+   - Model a faulting EX instruction by asserting a bubble or deasserting `valid_in` while its inputs request a store or register write. Verify it cannot emerge as a valid transaction or retain any write-enable output.

@@ -1,0 +1,215 @@
+# Component semantic contract: instruction_decoder
+
+## Public interface
+```vhdl
+entity instruction_decoder is
+    port(
+        valid : in std_logic;
+        instr : in std_logic_vector(31 downto 0);
+        rs1_index : out std_logic_vector(4 downto 0);
+        rs2_index : out std_logic_vector(4 downto 0);
+        rd_index : out std_logic_vector(4 downto 0);
+        uses_rs1 : out std_logic;
+        uses_rs2 : out std_logic;
+        immediate : out std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        mem_read : out std_logic;
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_unsigned : out std_logic;
+        is_div : out std_logic
+    );
+end instruction_decoder;
+```
+
+## Responsibility
+Decode a valid IF/ID instruction into register indices, source-use flags, destination and memory controls, DIV classification, and the appropriate sign-extended I, S, B or J immediate or U immediate. Unsupported encodings produce inactive side-effect controls.
+
+## Timing
+
+The component is combinational. Outputs reflect the current inputs after combinational settling; there is no clock, transaction handshake, or retained state.
+
+## Reset
+
+None.
+
+## Behavior
+
+For binary `instr`, the fields are:
+
+- `opcode = instr(6 downto 0)`
+- `rd = instr(11 downto 7)`
+- `funct3 = instr(14 downto 12)`
+- `rs1 = instr(19 downto 15)`
+- `rs2 = instr(24 downto 20)`
+- `funct7 = instr(31 downto 25)`
+
+`rs1_index`, `rs2_index`, and `rd_index` always reproduce those three instruction fields, respectively, including when `valid = '0'` or the encoding is unsupported. They do not indicate whether a field is used.
+
+An instruction is **supported** only if `valid = '1'` and its complete encoding matches one of the entries in Operations. For supported instructions:
+
+- `uses_rs1` and `uses_rs2` indicate whether the instruction semantically reads each source. They remain asserted when the corresponding source index is zero.
+- `reg_write` indicates an architectural destination, including when `rd_index` is zero. Suppression of writes to `x0` is the responsibility of the consumer.
+- `mem_read` identifies a load; `mem_write` identifies a store. They are never both asserted.
+- For a load or store, `mem_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word. `load_unsigned` is asserted only for `LBU` and `LHU`.
+- `is_div` is asserted for `DIV`, `DIVU`, `REM`, and `REMU`, including when `rd_index` is zero.
+- `immediate` is selected by instruction class:
+
+| Class | Immediate |
+|---|---|
+| Loads, JALR, OP-IMM | I |
+| Stores | S |
+| Branches | B |
+| LUI, AUIPC | U |
+| JAL | J |
+| OP | zero |
+
+For all OP-IMM instructions, including shifts and bit-manipulation instructions, the output is the complete sign-extended I immediate, not just the shift amount.
+
+Immediate construction is:
+
+| Type | 32-bit result |
+|---|---|
+| I | Sign-extend `instr(31 downto 20)` |
+| S | Sign-extend `instr(31 downto 25) & instr(11 downto 7)` |
+| B | Sign-extend `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` |
+| U | `instr(31 downto 12) & 12'b0` |
+| J | Sign-extend `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` |
+
+For a supported non-memory instruction, `mem_width = "00"` and `load_unsigned = '0'`.
+
+If `valid` is anything other than `'1'`, or if a binary instruction is unsupported, `uses_rs1`, `uses_rs2`, `reg_write`, `mem_read`, `mem_write`, `load_unsigned`, and `is_div` are all `'0'`; `mem_width = "00"` and `immediate = x"00000000"`. The index outputs still reproduce their fields.
+
+When `valid = '1'` and `instr` contains non-binary values, behavior is unspecified.
+
+## Operations
+
+Numbers in the tables are hexadecimal. Any encoding not listed is unsupported. Unless a table restricts a field, all values of that field are permitted.
+
+### Non-OP instruction classes
+
+| Opcode | Selector | Instruction | Sources used | `reg_write` | Memory controls |
+|---|---|---|---|---:|---|
+| `37` | — | LUI | none | 1 | none |
+| `17` | — | AUIPC | none | 1 | none |
+| `6F` | — | JAL | none | 1 | none |
+| `67` | `funct3=0` | JALR | rs1 | 1 | none |
+| `63` | `funct3=0` | BEQ | rs1, rs2 | 0 | none |
+| `63` | `funct3=1` | BNE | rs1, rs2 | 0 | none |
+| `63` | `funct3=4` | BLT | rs1, rs2 | 0 | none |
+| `63` | `funct3=5` | BGE | rs1, rs2 | 0 | none |
+| `63` | `funct3=6` | BLTU | rs1, rs2 | 0 | none |
+| `63` | `funct3=7` | BGEU | rs1, rs2 | 0 | none |
+| `03` | `funct3=0` | LB | rs1 | 1 | read, byte |
+| `03` | `funct3=1` | LH | rs1 | 1 | read, halfword |
+| `03` | `funct3=2` | LW | rs1 | 1 | read, word |
+| `03` | `funct3=4` | LBU | rs1 | 1 | read, unsigned byte |
+| `03` | `funct3=5` | LHU | rs1 | 1 | read, unsigned halfword |
+| `23` | `funct3=0` | SB | rs1, rs2 | 0 | write, byte |
+| `23` | `funct3=1` | SH | rs1, rs2 | 0 | write, halfword |
+| `23` | `funct3=2` | SW | rs1, rs2 | 0 | write, word |
+
+All entries in this table have `is_div = '0'`. “None” in the memory-controls column means `mem_read = '0'`, `mem_write = '0'`, `mem_width = "00"`, and `load_unsigned = '0'`.
+
+### OP: opcode `33`
+
+Every supported OP instruction asserts `reg_write`, uses `rs1`, and has zero immediate and inactive memory controls. It also uses `rs2`, except `ZEXT.H`, which does not. Only the four DIV/REM entries assert `is_div`.
+
+| `funct7` | `funct3` | Additional restriction | Instruction |
+|---:|---:|---|---|
+| `00` | `0` | — | ADD |
+| `00` | `1` | — | SLL |
+| `00` | `2` | — | SLT |
+| `00` | `3` | — | SLTU |
+| `00` | `4` | — | XOR |
+| `00` | `5` | — | SRL |
+| `00` | `6` | — | OR |
+| `00` | `7` | — | AND |
+| `20` | `0` | — | SUB |
+| `20` | `4` | — | XNOR |
+| `20` | `5` | — | SRA |
+| `20` | `6` | — | ORN |
+| `20` | `7` | — | ANDN |
+| `01` | `0` | — | MUL |
+| `01` | `1` | — | MULH |
+| `01` | `2` | — | MULHSU |
+| `01` | `3` | — | MULHU |
+| `01` | `4` | — | DIV |
+| `01` | `5` | — | DIVU |
+| `01` | `6` | — | REM |
+| `01` | `7` | — | REMU |
+| `10` | `2` | — | SH1ADD |
+| `10` | `4` | — | SH2ADD |
+| `10` | `6` | — | SH3ADD |
+| `05` | `4` | — | MIN |
+| `05` | `5` | — | MINU |
+| `05` | `6` | — | MAX |
+| `05` | `7` | — | MAXU |
+| `04` | `4` | `rs2=00` | ZEXT.H |
+| `30` | `1` | — | ROL |
+| `30` | `5` | — | ROR |
+| `24` | `1` | — | BCLR |
+| `24` | `5` | — | BEXT |
+| `34` | `1` | — | BINV |
+| `14` | `1` | — | BSET |
+| `07` | `5` | — | CZERO.EQZ |
+| `07` | `7` | — | CZERO.NEZ |
+
+### OP-IMM: opcode `13`
+
+Every supported OP-IMM instruction uses `rs1`, does not use `rs2`, asserts `reg_write`, selects the I immediate, and has inactive memory controls and `is_div = '0'`. The `rs2` field below denotes instruction bits `24:20`; it is an encoding selector or shift amount, not a register source.
+
+| `funct3` | `funct7` | `rs2` restriction | Instruction |
+|---:|---:|---|---|
+| `0` | any | any | ADDI |
+| `2` | any | any | SLTI |
+| `3` | any | any | SLTIU |
+| `4` | any | any | XORI |
+| `6` | any | any | ORI |
+| `7` | any | any | ANDI |
+| `1` | `00` | any | SLLI |
+| `5` | `00` | any | SRLI |
+| `5` | `20` | any | SRAI |
+| `1` | `30` | `00` | CLZ |
+| `1` | `30` | `01` | CTZ |
+| `1` | `30` | `02` | CPOP |
+| `1` | `30` | `04` | SEXT.B |
+| `1` | `30` | `05` | SEXT.H |
+| `5` | `30` | any | RORI |
+| `5` | `14` | `07` | ORC.B |
+| `5` | `34` | `18` | REV8 |
+| `1` | `24` | any | BCLRI |
+| `5` | `24` | any | BEXTI |
+| `1` | `34` | any | BINVI |
+| `1` | `14` | any | BSETI |
+
+## Edge cases
+
+- `x0` in a source or destination field does not itself deactivate the corresponding use or write control.
+- A branch or store has no destination even though bits `11:7` are still presented as `rd_index`.
+- `ZEXT.H` requires its encoded `rs2` field to be zero and does not use that source. Other unsupported `funct7=04`, `funct3=4` OP encodings are inactive.
+- B and J immediates have bit 0 clear; U immediates have bits `11:0` clear. Sign extension includes negative minimum and maximum positive representable offsets.
+- FENCE, ECALL, EBREAK, CSR instructions, and every other unlisted encoding are unsupported and have the inactive outputs specified above.
+- `mem_width = "00"` alone does not identify a byte access: consumers must also inspect `mem_read` or `mem_write`.
+
+## Test strategy
+
+The following is a required Cocotb evidence plan. For every vector, drive inputs, allow combinational settling, and compare **every output** against an independent reference based on the tables and immediate definitions above. No clock or reset is required.
+
+1. **Validity and defaults.** For each supported instruction entry and representative unsupported encodings, apply the same instruction with `valid` equal to `'1'`, then `'0'`. With `'0'`, require inactive controls and zero immediate while all three indices remain unchanged. Also test each other `std_logic` value for `valid` with a binary instruction and require the same inactive behavior.
+
+2. **Complete selector classification.**
+   - Sweep all 128 opcode values and all eight `funct3` values with fixed binary remaining fields; compare against the reference, including inactive outputs for unsupported combinations.
+   - For opcode `33`, sweep all 128 `funct7` values, all eight `funct3` values, and all 32 `rs2` values. This includes both the legal and illegal `ZEXT.H` selectors and all M and Zicond classifications.
+   - For opcode `13`, sweep all 128 `funct7` values, all eight `funct3` values, and all 32 bits-`24:20` values. Require unrestricted non-shift immediates to remain supported and unary and special selectors to match exactly.
+   - For every supported entry, independently vary each unrestricted field while retaining a legal encoding. Confirm that controls depend only on the specified selectors, except that indices and the applicable immediate follow the changed instruction bits.
+
+3. **Index routing and source-use controls.** For each instruction class, sweep each freely variable register field through `0..31` one field at a time, keeping the other fields at distinct nonzero values where encoding permits. Require each index output to equal its own field and the use/write flags to match the instruction, including indices `0` and `31`. For fields constrained by an encoding, check their fixed value and verify that changing a constrained selector to an illegal value yields inactive controls. Include branches and stores whose `rd`-field bits differ from both source indices.
+
+4. **Immediate reconstruction.** For I, S, B, U, and J, use supported instructions and an independent bit-placement reference. Toggle each freely variable immediate source bit individually from a legal baseline, then test all-zero, all-one, positive-boundary, and negative-boundary patterns. For each toggle, require the corresponding result bit and sign extension to change as specified, without changing unrelated outputs except raw indices that share instruction bits. Use distinguishable patterns across split fields so swapped or omitted fields cannot pass. Test OP-IMM shift and special encodings separately to establish that the full I immediate, including selector bits, is output. Require OP and unsupported instructions to output zero immediate.
+
+5. **Memory controls.** Test every listed load and store `funct3`, holding other fields fixed. Require the exact read/write, width, unsigned-load, source-use, and destination controls in the tables. Sweep the unlisted `funct3` values for each memory opcode and require inactive outputs. In particular, distinguish signed from unsigned byte and halfword loads while confirming their widths match.
+
+6. **DIV classification and boundaries.** With opcode and `funct7` fixed to M, sweep `funct3=0..7`: only `4..7` assert `is_div`, while all eight assert `reg_write` and use both sources. Repeat with `rd=0`, `rs1=0`, and `rs2=0` one at a time. Change `funct7` away from M and confirm that `is_div` deasserts, whether the resulting encoding is another supported operation or unsupported.
+
+7. **Combinational transitions.** Without a clock, alternate a load, store, DIV, branch, unsupported encoding, and `valid='0'` input, using distinct instruction fields. After each change and settling, require all outputs to match the new input, including deassertion of controls and replacement of the previous immediate.

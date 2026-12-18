@@ -56,6 +56,32 @@ class TestComandos(unittest.TestCase):
         cmd, _ = ExecutorLocal(self.raiz).comando(self.pasta, casos=["rv32i/add"], **self._args())
         self.assertEqual(cmd[-2:], ["--tests", "add"])
 
+    def test_local_comando_act_usa_binario_ou_modulo_e_filtra_extensoes(self):
+        act_elfs = self.raiz / "act-elfs"
+        out = self.sessao / "spec-riscv-act" / "act4" / "report.json"
+        # Sem executavel spec-riscv-act ao lado do testador: cai em python -m spec_riscv_test.act
+        cmd, env = ExecutorLocal(self.raiz).comando_act(
+            self.pasta, act_elfs=act_elfs, json_saida=out, extensoes=["I", "M"])
+        self.assertEqual(cmd[1:3], ["-m", "spec_riscv_test.act"])
+        self.assertIn("--act-elfs", cmd)
+        self.assertIn("I,M", cmd)
+        self.assertIn("spec-riscv-test", env.get("PYTHONPATH", ""))
+
+        # Com binario spec-riscv-act existente: invoca-o diretamente
+        bin_act = self.raiz / "bin" / "spec-riscv-act"
+        bin_act.parent.mkdir(parents=True)
+        bin_act.write_text("#!/bin/sh\n", encoding="utf-8")
+        cmd2, env2 = ExecutorLocal(self.raiz, testador_act=bin_act).comando_act(
+            self.pasta, act_elfs=act_elfs, json_saida=out)
+        self.assertEqual(cmd2[0], str(bin_act))
+        self.assertEqual(env2, {})
+
+    def test_docker_recusa_act(self):
+        with self.assertRaisesRegex(ErroExecutor, "executado localmente"):
+            ExecutorDocker("img", self.raiz).comando_act(
+                self.pasta, act_elfs=self.raiz / "elfs",
+                json_saida=self.sessao / "spec-riscv-act" / "act4" / "report.json")
+
     def test_componente_repassa_artefato_vcd_ao_runner(self):
         executor = ExecutorLocal(self.raiz)
         capturado = {}

@@ -1,0 +1,142 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_ctrl : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        zero : out std_logic;
+        lt_signed : out std_logic;
+        lt_unsigned : out std_logic
+    );
+end alu;
+```
+
+## Responsibility
+Combinational ALU performing add/sub, logical ops, shifts, set-less-than (signed/unsigned), and pass-B; outputs result, zero flag, and comparison flags lt_signed/lt_unsigned.
+
+## Timing
+- The `alu` is purely combinational: it has no clock, no internal state, and no feedback.
+- Every output (`result`, `zero`, `lt_signed`, `lt_unsigned`) is a function of the current values of `a`, `b`, and `alu_ctrl` only.
+- Outputs become valid after the propagation delay of the combinational logic; there are no setup, hold, or clock-edge requirements.
+- Any change on any input causes the affected outputs to change after propagation delay.
+
+## Reset
+- None. The entity has no reset port and contains no state to reset.
+- With all inputs driven to defined logic values, all outputs are defined; no reset sequence is required.
+
+## Behavior
+- Inputs:
+  - `a`, `b`: 32-bit operands.
+  - `alu_ctrl`: 4-bit selector that determines the operation applied to `a` and `b` to produce `result`.
+- Outputs:
+  - `result`: 32-bit result of the selected operation (see `## Operations`).
+  - `zero`: `'1'` if and only if `result = 0x00000000`; otherwise `'0'`.
+  - `lt_signed`: `'1'` if and only if the signed interpretation of `a` is strictly less than the signed interpretation of `b`; otherwise `'0'`. This flag is independent of `alu_ctrl`.
+  - `lt_unsigned`: `'1'` if and only if the unsigned interpretation of `a` is strictly less than the unsigned interpretation of `b`; otherwise `'0'`. This flag is independent of `alu_ctrl`.
+- All outputs are valid simultaneously after combinational settling.
+
+## Operations
+The 4-bit `alu_ctrl` encoding is normative:
+
+| `alu_ctrl` | Operation | `result` |
+|---|---|---|
+| `"0000"` | ADD | `a + b` modulo 2³² (32-bit wrap-around) |
+| `"0001"` | SUB | `a - b` modulo 2³² (32-bit wrap-around) |
+| `"0010"` | AND | bitwise `a AND b` |
+| `"0011"` | OR | bitwise `a OR b` |
+| `"0100"` | XOR | bitwise `a XOR b` |
+| `"0101"` | SLL | logical left shift of `a` by `b(4 downto 0)`; zeros shifted in |
+| `"0110"` | SRL | logical right shift of `a` by `b(4 downto 0)`; zeros shifted in |
+| `"0111"` | SRA | arithmetic right shift of `a` by `b(4 downto 0)`; sign bit of `a` replicated |
+| `"1000"` | SLT | `0x00000001` if signed(`a`) < signed(`b`), else `0x00000000` |
+| `"1001"` | SLTU | `0x00000001` if unsigned(`a`) < unsigned(`b`), else `0x00000000` |
+| `"1010"` | PASS_B | `b` |
+| `"1011"` – `"1111"` | Reserved | `result = 0x00000000` |
+
+Notes:
+- For SLL, SRL, and SRA, only the low 5 bits of `b` (`b(4 downto 0)`) are used as the shift amount; `b(31 downto 5)` is ignored. A shift amount of 0 returns `a` unchanged.
+- `zero` is derived from `result`, not from `a` or `b`.
+- `lt_signed` and `lt_unsigned` are derived from `a` and `b` only and are valid for every `alu_ctrl` value, including reserved codes.
+
+## Edge cases
+- ADD/SUB wrap-around: `0xFFFFFFFF + 1 = 0x00000000`; `0x00000000 - 1 = 0xFFFFFFFF`.
+- Shifts:
+  - Shift amount 0: result equals `a` for SLL, SRL, SRA.
+  - Shift amount 31: SLL of `0x00000001` yields `0x80000000`; SRL of `0x80000000` yields `0x00000001`; SRA of `0x80000000` yields `0xFFFFFFFF`.
+  - SRA vs SRL: for `a` with sign bit `'1'` (e.g., `0x80000000`), SRA fills with `'1'`s, SRL fills with `'0'`s.
+  - Shift amounts ≥ 32 are not possible because only `b(4 downto 0)` is used; e.g., `b = 0x00000020` (32) is treated as shift by 0.
+- SLT vs SLTU: for `a = 0xFFFFFFFF` (signed −1, unsigned 4294967295) and `b = 0x00000001` (signed 1, unsigned 1): SLT yields 1, SLTU yields 0. For `a = 0x00000001`, `b = 0xFFFFFFFF`: SLT yields 0, SLTU yields 1.
+- Equal operands (`a = b`): `lt_signed = '0'`, `lt_unsigned = '0'`; for SUB, `result = 0` so `zero = '1'`.
+- `zero` flag: `'1'` exactly when `result = 0x00000000`, regardless of operation; e.g., AND of complementary patterns yields 0, reserved codes yield 0.
+- PASS_B with `b = 0x00000000`: `result = 0`, `zero = '1'`.
+- Reserved `alu_ctrl` codes (`"1011"`–`"1111"`): `result = 0x00000000`, `zero = '1'`, while `lt_signed`/`lt_unsigned` still reflect the comparison of `a` and `b`.
+
+## Test strategy
+The following is an executable evidence plan using cocotb. Drive `a`, `b`, `alu_ctrl`; wait a short time (e.g., 1 ns) for combinational settling; sample `result`, `zero`, `lt_signed`, `lt_unsigned`; compare against expected values. Vary one semantic factor at a time within each group.
+
+1. **ADD (`alu_ctrl = "0000"`)**
+   - Fix `a = 0x00000000`, vary `b`: `0x00000000` → result `0x00000000`, zero `'1'`; `0x00000001` → result `0x00000001`, zero `'0'`; `0xFFFFFFFF` → result `0xFFFFFFFF`, zero `'0'`.
+   - Fix `a = 0xFFFFFFFF`, `b = 0x00000001` → result `0x00000000`, zero `'1'` (wrap-around).
+   - Fix `a = 0x7FFFFFFF`, `b = 0x00000001` → result `0x80000000`, zero `'0'`.
+
+2. **SUB (`alu_ctrl = "0001"`)**
+   - `a = 0x00000000`, `b = 0x00000001` → result `0xFFFFFFFF`, zero `'0'`.
+   - `a = 0x00000005`, `b = 0x00000005` → result `0x00000000`, zero `'1'`.
+   - `a = 0x80000000`, `b = 0x00000001` → result `0x7FFFFFFF`, zero `'0'`.
+
+3. **AND / OR / XOR (`alu_ctrl = "0010"`, `"0011"`, `"0100"`)**
+   - Use `a = 0xAAAAAAAA`, `b = 0x55555555`:
+     - AND → `0x00000000`, zero `'1'`.
+     - OR → `0xFFFFFFFF`, zero `'0'`.
+     - XOR → `0xFFFFFFFF`, zero `'0'`.
+   - Use `a = 0xAAAAAAAA`, `b = 0xAAAAAAAA`:
+     - AND → `0xAAAAAAAA`, zero `'0'`.
+     - OR → `0xAAAAAAAA`, zero `'0'`.
+     - XOR → `0x00000000`, zero `'1'`.
+   - These two vectors together distinguish all three operations.
+
+4. **SLL (`alu_ctrl = "0101"`)**
+   - Fix `a = 0x00000001`, vary `b(4 downto 0)`: 0 → `0x00000001`; 1 → `0x00000002`; 31 → `0x80000000`.
+   - Fix `a = 0x00000001`, `b = 0x00000020` (shift amount 32, low 5 bits = 0) → result `0x00000001` (verifies upper bits of `b` ignored).
+
+5. **SRL (`alu_ctrl = "0110"`)**
+   - Fix `a = 0x80000000`, vary `b(4 downto 0)`: 0 → `0x80000000`; 1 → `0x40000000`; 31 → `0x00000001`.
+
+6. **SRA (`alu_ctrl = "0111"`)**
+   - Fix `a = 0x80000000` (negative), vary `b(4 downto 0)`: 0 → `0x80000000`; 1 → `0xC0000000`; 31 → `0xFFFFFFFF`.
+   - Fix `a = 0x40000000` (positive), `b = 1` → `0x20000000` (sign fill is `'0'`).
+   - Compare SRA vs SRL on `a = 0x80000000`, `b = 1`: SRA gives `0xC0000000`, SRL gives `0x40000000`.
+
+7. **SLT (`alu_ctrl = "1000"`)**
+   - `a = 0xFFFFFFFF`, `b = 0x00000001` → result `0x00000001`, `lt_signed = '1'`.
+   - `a = 0x00000001`, `b = 0xFFFFFFFF` → result `0x00000000`, `lt_signed = '0'`.
+   - `a = 0x12345678`, `b = 0x12345678` → result `0x00000000`, `lt_signed = '0'`.
+
+8. **SLTU (`alu_ctrl = "1001"`)**
+   - `a = 0xFFFFFFFF`, `b = 0x00000001` → result `0x00000000`, `lt_unsigned = '0'`.
+   - `a = 0x00000001`, `b = 0xFFFFFFFF` → result `0x00000001`, `lt_unsigned = '1'`.
+   - `a = 0x12345678`, `b = 0x12345678` → result `0x00000000`, `lt_unsigned = '0'`.
+
+9. **PASS_B (`alu_ctrl = "1010"`)**
+   - `a = 0xDEADBEEF`, `b = 0x12345678` → result `0x12345678`, zero `'0'`.
+   - `a = 0xDEADBEEF`, `b = 0x00000000` → result `0x00000000`, zero `'1'`.
+
+10. **Zero flag across operations**
+    - For each defined `alu_ctrl`, include at least one vector with `result = 0` (zero `'1'`) and one with `result ≠ 0` (zero `'0'`). Examples: ADD `a=0,b=0`; SUB `a=b`; AND complementary patterns; PASS_B `b=0`; reserved code any `a,b`.
+
+11. **lt_signed / lt_unsigned independence from alu_ctrl**
+    - Set `alu_ctrl = "0000"` (ADD) and verify flags still reflect `a` vs `b`:
+      - `a = 0x80000000`, `b = 0x00000001` → `lt_signed = '1'`, `lt_unsigned = '0'`.
+      - `a = 0x00000001`, `b = 0x80000000` → `lt_signed = '0'`, `lt_unsigned = '1'`.
+      - `a = b = 0x12345678` → both `'0'`.
+
+12. **Reserved codes (`"1011"` through `"1111"`)**
+    - For each reserved code, set `a = 0xFFFFFFFF`, `b = 0x00000001` → result `0x00000000`, zero `'1'`, `lt_signed = '1'`, `lt_unsigned = '0'` (flags still computed from `a`,`b`).
+
+13. **One-factor-at-a-time variation**
+    - Shifts: fix `a`, sweep `b(4 downto 0)` from 0 to 31; then fix `b = 1`, sweep `a` across `0x00000000`, `0x40000000`, `0x80000000`, `0xFFFFFFFF` to separate SRA/SRL behavior.
+    - SLT/SLTU: fix `b = 0x00000001`, sweep `a` across `0x00000000`, `0x00000001`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`; record `lt_signed` and `lt_unsigned` transitions.

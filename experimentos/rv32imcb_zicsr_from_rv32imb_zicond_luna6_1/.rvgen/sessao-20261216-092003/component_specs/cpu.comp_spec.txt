@@ -1,0 +1,107 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Expose the current PC on instr_addr and connect the external instruction/data buses. Instantiate the register_file, instruction_decompressor, execute_unit and csr_unit exactly once. Route canonical instruction register fields to the register file and provide the current PC and data bus to execution. Combine decompressor, execution and CSR legality exceptions; suppress partial register or store effects on trap; provide trap metadata to the CSR unit; and select mtvec, mepc or the execution next PC according to priority. Reset PC and architectural state asynchronously, and ensure data_write is low during reset and trap cycles.
+
+## Timing
+
+- The public `cpu` entity and its ports are fixed as specified. `instr_addr` continuously exposes the current instruction PC. The instruction and data interfaces are combinational; instruction fetch supplies four consecutive little-endian bytes beginning at `instr_addr`, and loads use the current asynchronous `data_read_data`.
+- Instruction length is determined by `instr_data[1:0]`: values other than `"11"` mean a 16-bit instruction; `"11"` means a 32-bit instruction. Outside reset, one instruction completes at each rising edge. Sequential PC and link increments are `+2` for compressed instructions and `+4` otherwise.
+- Register-file and CSR state update at the rising edge. The external memory model samples store controls and commits a store at that edge.
+- The approved decomposition is mandatory: instantiate `register_file`, `instruction_decompressor`, `execute_unit`, and `csr_unit` exactly once each. The CPU must not reimplement their behavior.
+- Route `instr_data` to the decompressor. Route its canonical instruction and compressed indication to the execute unit; also provide the raw fetched instruction, current PC, register operands, memory read data, and CSR read data. Route the canonical instruction’s `rs1` and `rs2` fields to the register-file read addresses. Route the execute unit’s destination, result, and gated write enable to the register file.
+- Route the execute unit’s CSR request information to the CSR unit. The request must represent the same CSR operation and operands at both components. Selector encodings are private to their component contracts: derive the CSR unit selector from the canonical instruction fields or explicitly adapt the execute-unit selector to the CSR-unit encoding. Do not require the components to share a numeric encoding.
+- Combine decompressor illegality, execute-unit exceptions, and CSR illegality into the trap decision. Provide the selected trap PC, cause, and `tval` to the CSR unit. Drive `trap_enter`, `mret`, and `retire` consistently with the selected instruction outcome.
+- The PC updates on a rising edge with priority: synchronous trap to `mtvec_base`; otherwise MRET to `mepc_value`; otherwise jump; otherwise taken branch; otherwise sequential PC. Trap entry overrides all other PC choices.
+- A synchronous trap suppresses register-file writes and stores. `data_write` is low during reset and every trap cycle.
+
+## Reset
+
+- `rst` is active high and asynchronous. Assertion immediately sets the PC to zero, resets the register file, and resets the CSR unit; no clock edge is required. The register file keeps x0 at zero.
+- CSR reset state is `mstatus.MIE=0`, `mstatus.MPIE=0`, `mstatus.MPP="11"`, fixed `misa`, and zero for `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle`, and `minstret`.
+- While reset is asserted, the PC remains zero and `data_write` is low. Clock edges during reset must not execute an instruction, write a register or CSR, retire, enter a trap, apply MRET, increment counters, or commit a store.
+- Deasserting reset does not advance the PC; execution resumes at address zero on the next rising edge.
+- The CPU has no public CSR read port. Reset CSR values are therefore verified indirectly by executing post-reset CSR reads and exposing their results architecturally, not by claiming they are directly observable without a clock edge.
+
+## Behavior
+
+- Arithmetic results, addresses, and targets wrap modulo \(2^{32}\). With `C` enabled, instruction addresses are halfword-aligned: `instr_addr(0)='0'`; bit 1 may be either value.
+- The decompressor passes 32-bit instructions through unchanged, expands legal compressed instructions into canonical RV32 encodings, and reports compressed length and illegality. Legal compressed HINTs expand to `0x00000013`. Illegal compressed encodings also output that NOP encoding, but their illegal indication must suppress execution.
+- Register-file reads are asynchronous; writes take effect only on a rising edge. x0 always reads as zero and writes to x0 have no architectural effect.
+- The execute unit supplies the normal next-PC candidate, register result and write enable, memory controls, CSR request, exception metadata, and MRET indication. The CPU uses these outputs rather than duplicating decompression, execution, or CSR behavior.
+- Any decompressor illegal indication, execute-unit exception, or CSR-unit illegal indication causes a synchronous trap. Trap entry saves the current instruction PC, cause, and `tval` in the CSR unit and updates trap status as specified under **Operations**. No register or store side effect from the trapping instruction is allowed.
+- A non-trapping instruction retires on its edge. A trapping instruction does not retire. MRET is a completed, non-trapping instruction for retirement purposes.
+- `data_addr` is the unmasked effective byte address for a load or store: `rs1 + I` for loads and `rs1 + S` for stores. It is zero for non-memory instructions. The memory supplies the 32-bit little-endian word based at `data_addr` rounded down to a four-byte boundary.
+- `data_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word accesses; non-memory instructions use `"10"`. For a successful store, `data_write_data` is the unshifted `rs2` value. It is zero otherwise; the memory consumer uses the low 8, 16, or 32 bits as appropriate.
+- Loads select byte offsets 0–3 from bits `[7:0]`, `[15:8]`, `[23:16]`, and `[31:24]`; halfword offsets 0 and 2 select `[15:0]` and `[31:16]`. `LB` and `LH` sign-extend; `LBU` and `LHU` zero-extend.
+- `data_write` is asserted only for a successful store. It is low for non-stores, during reset, and on any synchronous-trap cycle. A misaligned load or store must not partially write a register or memory.
+
+## Operations
+
+The canonical instruction fields are `opcode=instr[6:0]`, `rd=instr[11:7]`, `funct3=instr[14:12]`, `rs1=instr[19:15]`, `rs2=instr[24:20]`, and `funct7=instr[31:25]`. The decompressor maps compressed prime registers to x8–x15 and supplies the canonical fields used for register-file routing.
+
+Immediate formats are:
+
+- `I = sext(instr[31:20])`
+- `S = sext(instr[31:25] || instr[11:7])`
+- `B = sext(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`
+- `U = instr[31:12] || 12'b0`
+- `J = sext(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`
+
+The CPU shall provide the required RV32IMCB_Zicond_Zicsr architectural behavior:
+
+- **RV32I:** `LUI`, `AUIPC`, `JAL`, `JALR`, all six conditional branches, `LB`, `LH`, `LW`, `LBU`, `LHU`, `SB`, `SH`, `SW`, and the specified register-register and immediate arithmetic, comparison, shift, and logical instructions. Their standard RV32 encodings and signedness apply.
+- **RV32M:** `MUL`, `MULH`, `MULHSU`, `MULHU`, `DIV`, `DIVU`, `REM`, and `REMU`. Products use the specified signedness; division truncates toward zero. Division by zero returns `0xFFFFFFFF` for DIV/DIVU and `rs1` for REM/REMU. Signed overflow gives `DIV(0x80000000,0xFFFFFFFF)=0x80000000` and `REM(0x80000000,0xFFFFFFFF)=0`.
+- **Zba/Zbb/Zbs:** implement `SH1ADD`, `SH2ADD`, `SH3ADD`; `ANDN`, `ORN`, `XNOR`, `MIN`, `MINU`, `MAX`, `MAXU`, `ZEXT.H`, `ROL`, `ROR`, `CLZ`, `CTZ`, `CPOP`, `SEXT.B`, `SEXT.H`, `RORI`, `ORC.B`, `REV8`, `BCLR`, `BCLRI`, `BEXT`, `BEXTI`, `BINV`, `BINVI`, `BSET`, and `BSETI`. Use the instruction encodings and reserved-field constraints specified for these operations. In particular, RV32 `ZEXT.H` requires `rs2=0`; CLZ/CTZ of zero are 32; shifts, rotates, and bit indices use five bits; and BEXT/BEXTI return only 0 or 1.
+- **Zicond:** `CZERO.EQZ` (`opcode 0x33`, `funct7 0x07`, `funct3 0x5`) returns zero when `rs2=0`, otherwise `rs1`; `CZERO.NEZ` (same opcode and `funct7`, `funct3 0x7`) returns zero when `rs2≠0`, otherwise `rs1`.
+- **RV32C/Zca:** the decompressor expands the required 27 compressed operations into their canonical forms. Compressed jumps and branches use their specified signed, scattered immediates. C.JAL and C.JALR link to `pc+2`. The execute unit uses compressed length for sequential execution and links. The decompressor owns compressed encoding legality and immediate packing.
+- **Zicsr:** implement CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, and CSRRCI. Reads return the pre-edge CSR value. CSRRW/CSRRWI always request writes, including with a zero source. CSRRS/CSRRC and immediate variants omit the write only when their source is zero.
+- **System operations:** exact ECALL traps with cause 11 and `tval=0`; EBREAK and C.EBREAK trap with cause 3 and `tval=pc`; exact MRET returns to `mepc_value`, restores MIE from MPIE, and sets MPIE.
+- **CSR map:** support `mstatus` (0x300), `misa` (0x301), `mtvec` (0x305), `mscratch` (0x340), `mepc` (0x341), `mcause` (0x342), `mtval` (0x343), `mcycle/mcycleh` (0xB00/0xB80), `minstret/minstreth` (0xB02/0xB82), `cycle/cycleh` (0xC00/0xC80), `instret/instreth` (0xC02/0xC82), and `mhartid` (0xF14). Other addresses are illegal. `misa` is fixed with MXL=`"01"` and I, M, C, and B set. `mstatus` exposes MIE at bit 3, MPIE at bit 7, and fixed MPP=`"11"` at bits `[12:11]`; other bits read zero. `mepc` clears bit 0 and preserves bit 1; `mcause` clears bit 31. `mtvec_base` is `mtvec[31:2] || "00"`; synchronous traps always target that base.
+- An effective write to a read-only CSR is illegal. CSRRS/CSRRC with `rs1=x0` and CSRRSI/CSRRCI with `zimm=0` are reads without writes and may legally read read-only CSRs. Invalid CSR operation encodings and unsupported CSR addresses are illegal.
+- On trap entry, save the current PC to `mepc`, the cause to `mcause`, and the auxiliary value to `mtval`; set MPIE to the pre-trap MIE, clear MIE, and retain MPP=`"11"`. MRET sets MIE to the pre-edge MPIE, sets MPIE to one, and retains MPP=`"11"`. Trap entry takes priority over MRET and simultaneous CSR writes to trap-updated CSRs.
+- `mcycle` increments on every non-reset rising edge. `minstret` increments only when `retire='1'` and `trap_enter='0'`. An effective explicit write to either counter half takes priority over that counter’s increment for the edge; only the addressed half is written, with no increment or carry to the other half.
+- Synchronous exceptions include illegal instruction (cause 2, `tval=raw instruction`), breakpoint (cause 3, `tval=pc`), misaligned load (cause 4, `tval=effective address`), misaligned store (cause 6, `tval=effective address`), and ECALL from M-mode (cause 11, `tval=0`). Halfword accesses with address bit 0 set and word accesses with either low address bit set are misaligned.
+- Every FENCE encoding with opcode `0x0F` and `funct3=0` is a NOP, including FENCE.TSO and encodings with nonzero `fm`, `rs1`, or `rd`. Architectural RV32I/RV32C HINTs are NOPs, do not trap, and use the instruction length for sequencing. This includes the specified compressed HINT encodings with `rd=x0`, C.ADDI with zero immediate, and zero-shift HINTs.
+
+## Edge cases
+
+- `JAL x0,0` (`0x0000006F`) and C.J 0 (`0xA001`) keep the PC unchanged on successive rising edges.
+- A 32-bit instruction at PC `0x2` advances sequentially to `0x6`; compressed instructions advance by two bytes, and 32-bit instructions by four.
+- JAL/JALR links use the instruction length. JALR clears target bit 0 only; bit 1 is preserved.
+- Illegal instructions, illegal CSR accesses, misaligned accesses, ECALL, and EBREAK suppress register and store effects. A trap edge still increments `mcycle`, but does not increment `minstret`.
+- The decompressor determines compressed legality. Illegal compressed encodings include zero-offset C.ADDI4SPN, zero-immediate C.ADDI16SP or C.LUI where applicable, RV32-invalid compressed shifts, C.LWSP with `rd=x0`, and C.JR with `rs1=x0`. Legal HINTs must not be classified as illegal.
+- Shift and rotate by zero return the original value. SHxADD discards shifted-out high bits before addition. SEXT.B/H use only the low byte/halfword; ZEXT.H zero-extends only the low halfword. ORC.B operates independently on each byte; REV8 reverses byte order.
+- Signed/unsigned comparisons, MIN/MAX, multiplication-high, division, and remainder use the operation’s specified signedness. CZERO tests all 32 bits; `0x80000000` is nonzero.
+- Byte accesses never misalign. Faulting halfword/word accesses retain the unmasked effective address in `tval`.
+- A trap saves the current instruction PC and overrides MRET, jumps, branches, and sequential execution. `mtvec` mode bits do not change the synchronous trap target.
+- Unsupported encodings must not partially execute. Unsupported floating-point, RV64-only, atomic, interrupt, and non-M privilege instructions are not implemented.
+
+## Test strategy
+
+Use a Cocotb testbench with asynchronous instruction ROM and little-endian data memory. Allow combinational propagation before sampling; observe public bus outputs before each rising edge and commit stores at the edge. Check architectural state through subsequent instructions that expose results via stores, branches, or computed values. CPU public-port tests must not claim to observe internal selectors; verify selector-dependent behavior through architectural effects.
+
+1. **Reset and timing:** Assert reset between edges and check `instr_addr=0` and `data_write=0` immediately. Hold reset across an edge and verify no instruction effects. After deassertion, verify the PC remains zero until the next rising edge. Verify reset CSR values indirectly by executing CSR reads after reset and exposing their results architecturally; account for the cycles elapsed when checking counters.
+2. **PC and control flow:** Test sequential 16-bit and 32-bit execution, including a 32-bit instruction at PC `0x2`; positive and negative jump/branch offsets; taken and untaken branches; links for both instruction lengths; JALR targets with low bits set; stable JAL x0,0 and C.J 0 loops; and wraparound.
+3. **Instruction coverage and legality:** Exercise every required RV32I, M, Zba, Zbb, Zbs, Zicond, RV32C/Zca, Zicsr, and M-mode operation, including selector and reserved-field boundaries. Test compressed register mappings and scattered immediates, illegal compressed encodings, legal HINTs, and FENCE variants. Check illegal cases trap without register or memory side effects.
+4. **Integer and bit operations:** Test signed/unsigned comparisons, immediate sign extension, shifts and rotates at amounts 0, 1, and 31, bit indices 0 and 31, M-operation signedness, divide-by-zero and overflow, CLZ/CTZ/CPOP boundaries, SEXT/ZEXT, ORC.B, REV8, and both Zicond conditions.
+5. **Loads, stores, and alignment:** Check all byte lanes and halfword lanes for each load width and signedness. Check effective addresses, widths, unshifted store data, and stores for SB/SH/SW/C.SW/C.SWSP. Verify misaligned accesses produce the required cause and `tval` and suppress effects.
+6. **CSR, traps, and MRET:** Exercise all six CSR operations, old-value reads, write suppression, WARL fields, aliases, counters, and read-only/unknown CSR cases. Check trap metadata and MIE/MPIE updates for ECALL, EBREAK, illegal instructions and CSR accesses, and alignment faults. Verify trap-over-MRET/control-flow priority, counter behavior, and no partial register or store effects.
+7. **Combinational outputs and repeatability:** Before relevant edges, check `instr_addr`, `data_addr`, `data_width`, `data_write`, and `data_write_data`; after edges, check next PC and architectural effects. Vary relevant inputs independently and repeat sequences to detect unintended dependencies or state.

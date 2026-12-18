@@ -1,0 +1,168 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        branch : in std_logic;
+        jump : in std_logic;
+        jalr : in std_logic;
+        pc_plus4 : out std_logic_vector(31 downto 0);
+        pc_next : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+Condition evaluation and next-PC selection. Computes pc_plus4 = pc + 4. Evaluates BEQ/BNE by bitwise equality, BLT/BGE with signed operands and BLTU/BGEU with unsigned operands, using funct3. Computes the branch target pc + B and the JAL target pc + J from the immediate, and the JALR target (rs1 + I) with bit 0 forced to '0'. Output priority: jalr or jump first, then a taken branch, otherwise pc_plus4. JAL with imm = 0 therefore reproduces the same PC on successive edges (halt loop).
+
+## Timing
+
+- Purely combinational. There is no clock port, no enable, and no sequential element.
+- Latency is 0 clock cycles: `pc_plus4` and `pc_next` are functions of the *current* values of `pc`, `rs1_data`, `rs2_data`, `imm`, `funct3`, `branch`, `jump`, `jalr` only.
+- Outputs must be settled and valid within the same cycle in which the inputs are presented, so that the enclosing datapath can commit `pc_next` on a rising clock edge.
+- Outputs must remain stable for as long as all inputs are stable, and must re-evaluate whenever any input changes, with no history dependence.
+- Both outputs are defined for every combination of fully-driven binary inputs; no input combination may leave an output undriven or conditionally driven.
+
+## Reset
+
+`none`. The component has no reset port and no state to clear. Applying or removing system reset elsewhere must not be required for `branch_unit` outputs to be correct: after reset deassertion the outputs are already correct for the then-current inputs, and while reset is asserted the outputs still follow the same combinational function of the presented inputs.
+
+## Behavior
+
+**Inputs**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `pc` | 32 | Byte address of the instruction currently being executed. Treated as an unsigned 32-bit quantity for all additions. Not required to be aligned by this component. |
+| `rs1_data` | 32 | First source operand value. Used as a signed/unsigned comparison operand for branch conditions and as the base address for `jalr`. Ignored for the jump path and for the fall-through path. |
+| `rs2_data` | 32 | Second source operand value. Used **only** as the second comparison operand for branch conditions. Never used as an address base. |
+| `imm` | 32 | Already sign-extended 32-bit displacement supplied by the producer: the B immediate when a branch is being evaluated, the J immediate when `jump` selects a PC-relative jump, the I immediate when `jalr` selects an indirect jump. This component does **not** extract, shift, re-extend, or re-interpret immediate fields; it consumes `imm` as a full 32-bit two's-complement addend. |
+| `funct3` | 3 | Branch condition selector (see `## Operations`). Ignored unless the branch path is the selected path. |
+| `branch` | 1 | `'1'` declares that the current instruction is a conditional branch and that `funct3`, `rs1_data`, `rs2_data`, `imm` describe it. `'0'` forbids any branch redirection. |
+| `jump` | 1 | `'1'` declares a PC-relative unconditional jump (`JAL`): target is `pc + imm`. |
+| `jalr` | 1 | `'1'` declares an indirect jump (`JALR`): target is `(rs1_data + imm)` with bit 0 forced to `'0'`. |
+
+**Outputs**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `pc_plus4` | 32 | `(pc + 4) mod 2^32`. Always computed and always valid, independent of `branch`, `jump`, `jalr`, `funct3`, `rs1_data`, `rs2_data`, `imm`. It is the sequential fall-through address and the link value for jumps. |
+| `pc_next` | 32 | The selected next PC, per the priority below. |
+
+**Selection priority (highest first)**
+
+1. `jalr = '1'` → `pc_next = (rs1_data + imm) mod 2^32`, then bit 0 of that result forced to `'0'`. `jump`, `branch`, `funct3`, `rs2_data` and `pc` have no effect on `pc_next` in this case.
+2. else `jump = '1'` → `pc_next = (pc + imm) mod 2^32`. `branch`, `funct3`, `rs1_data`, `rs2_data` have no effect.
+3. else `branch = '1'` **and** the condition selected by `funct3` evaluates true → `pc_next = (pc + imm) mod 2^32`.
+4. else → `pc_next = pc_plus4`.
+
+**Arithmetic and comparison rules**
+
+- All additions are 32-bit two's-complement/unsigned bit-identical additions reduced modulo `2^32`. Overflow is silent: no saturation, no flag, no exception, no trap, no extra output.
+- BEQ/BNE compare the two operands bitwise for full 32-bit equality.
+- BLT/BGE interpret both operands as 32-bit two's-complement signed values.
+- BLTU/BGEU interpret both operands as 32-bit unsigned values.
+- Equality is never sign- or magnitude-sensitive; ordering always is.
+- The `jalr` bit-0 clearing is applied to the **sum**, after the addition and after any wrap, not to `rs1_data` or `imm` individually.
+- For the jump and taken-branch paths, no low-bit masking or alignment correction is applied: `pc_next` is exactly `pc + imm` modulo `2^32`. (Producers supply B/J immediates whose bit 0 is `'0'`; this component does not enforce it.)
+- The component performs no register write, no memory access, and produces no side effect of any kind.
+
+## Operations
+
+**Path selector encoding (`jalr`, `jump`, `branch`), evaluated in this priority order**
+
+| `jalr` | `jump` | `branch` | Selected path | `pc_next` |
+|---|---|---|---|---|
+| 1 | – | – | indirect jump | `(rs1_data + imm) mod 2^32` with bit 0 = 0 |
+| 0 | 1 | – | PC-relative jump | `(pc + imm) mod 2^32` |
+| 0 | 0 | 1 | conditional branch | `(pc + imm) mod 2^32` if condition true, else `pc_plus4` |
+| 0 | 0 | 0 | fall-through | `pc_plus4` |
+
+`–` = don't care: the value must not influence `pc_next`.
+
+**Condition selector encoding (`funct3`), meaningful only on the conditional-branch path**
+
+| `funct3` | Mnemonic | Condition (true ⇒ taken) | Operand interpretation |
+|---|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` (bitwise, 32 bits) | bit pattern |
+| `001` | BNE | `rs1_data ≠ rs2_data` (bitwise, 32 bits) | bit pattern |
+| `010` | *reserved* | **false** (never taken) | n/a |
+| `011` | *reserved* | **false** (never taken) | n/a |
+| `100` | BLT | `signed(rs1_data) < signed(rs2_data)` | signed |
+| `101` | BGE | `signed(rs1_data) ≥ signed(rs2_data)` | signed |
+| `110` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` | unsigned |
+| `111` | BGEU | `unsigned(rs1_data) ≥ unsigned(rs2_data)` | unsigned |
+
+Reserved encodings `010` and `011` must behave as "not taken" for **all** operand pairs, including equal operands; they must not alias to BEQ, BNE, or any ordering condition. On the selected branch path, `pc_next` is `pc_plus4` when the condition is false.
+
+## Edge cases
+
+- **Halt loop:** `jalr='0'`, `jump='1'`, `imm = 0x00000000` ⇒ `pc_next = pc` for every `pc`. Re-applying `pc_next` as `pc` must reproduce the same value indefinitely (fixed point). `pc_plus4` still equals `pc + 4`.
+- **PC wrap:** `pc = 0xFFFFFFFC` ⇒ `pc_plus4 = 0x00000000`; `pc = 0xFFFFFFFF` ⇒ `pc_plus4 = 0x00000003`. Unaligned `pc` values are accepted and simply added.
+- **Target wrap:** `pc = 0x80000000`, `imm = 0x7FFFFFFF`, taken ⇒ `pc_next = 0xFFFFFFFF`; `pc = 0x7FFFFFFC`, `imm = 0x00000004` ⇒ `0x80000000`; `pc = 0x00000000`, `imm = 0xFFFFFFFC` (−4) ⇒ `0xFFFFFFFC`. No saturation or clamping.
+- **JALR odd sum:** the sum's bit 0 is cleared. `rs1_data = 0x00001001`, `imm = 0` ⇒ `0x00001000`; `rs1_data = 0x00001000`, `imm = 1` ⇒ `0x00001000`; `rs1_data = 0x00001001`, `imm = 1` ⇒ `0x00001002`.
+- **JALR wrap then clear:** `rs1_data = 0xFFFFFFFF`, `imm = 1` ⇒ sum `0x00000000` ⇒ `0x00000000`; `rs1_data = 0xFFFFFFFF`, `imm = 2` ⇒ sum `0x00000001` ⇒ `0x00000000`; `rs1_data = 0xFFFFFFFE`, `imm = 1` ⇒ sum `0xFFFFFFFF` ⇒ `0xFFFFFFFE`.
+- **JALR is PC-independent:** with `rs1_data` and `imm` fixed, sweeping `pc` must leave `pc_next` unchanged while `pc_plus4` changes.
+- **Sign-discriminating comparisons:** `rs1_data = 0xFFFFFFFF`, `rs2_data = 0x00000001` ⇒ BLT taken, BLTU not taken, BGE not taken, BGEU taken. `rs1_data = 0x80000000`, `rs2_data = 0x7FFFFFFF` ⇒ BLT taken, BLTU not taken. Equal operands with the top bit set (`0x80000000`/`0x80000000`) ⇒ BEQ taken, BNE not taken, BLT not taken, BGE taken, BLTU not taken, BGEU taken.
+- **Simultaneous controls:** all three control bits `'1'` ⇒ indirect-jump result, regardless of condition truth. `jump='1'` with a false condition ⇒ still `pc + imm`.
+- **Branch disabled:** `branch='0'`, `jump='0'`, `jalr='0'` ⇒ `pc_next = pc_plus4` for every `funct3` and every operand pair, even when the condition would be true.
+- **All-zero inputs:** `pc_plus4 = 0x00000004`, `pc_next = 0x00000004`.
+- **`x0` semantics** are upstream: this component receives the value `0x00000000` for `x0` operands and applies no special-casing of operand values.
+- Inputs are always fully driven to `'0'`/`'1'` by the enclosing datapath; behavior for metavalues is outside this contract.
+
+## Test strategy
+
+Normative executable evidence plan (Cocotb against the DUT, no clock required). Every vector drives all nine inputs, waits for combinational settling, then checks **both** `pc_plus4` and `pc_next` against a Python reference model:
+
+```
+ref_plus4 = (pc + 4) & 0xFFFFFFFF
+if jalr:      ref_next = ((rs1 + imm) & 0xFFFFFFFF) & ~1
+elif jump:    ref_next = (pc + imm) & 0xFFFFFFFF
+elif branch and cond(funct3, rs1, rs2): ref_next = (pc + imm) & 0xFFFFFFFF
+else:         ref_next = ref_plus4
+```
+`cond` uses signed interpretation for `100`/`101`, unsigned for `110`/`111`, bitwise equality for `000`/`001`, and `False` for `010`/`011`.
+
+**T0 — Distinguishability precondition (mandatory guard).**
+For every selection test, the test itself asserts that the candidate results are pairwise distinct before checking the DUT: indirect target `((rs1+imm)&~1)`, PC-relative target `(pc+imm)`, and `pc+4`. Baseline vector achieving this: `pc=0x00001000`, `imm=0x00000100`, `rs1_data=rs2_data=0x00002000` ⇒ candidates `0x00002100`, `0x00001100`, `0x00001004`. A test whose candidates collide is a test failure, not a pass.
+
+**T1 — `pc_plus4` transform and independence.**
+Sweep `pc ∈ {0x00000000, 0x00000004, 0x7FFFFFFC, 0x80000000, 0xFFFFFFF8, 0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFF}`. For each `pc`, start from the T0 baseline and vary **one** non-`pc` factor at a time (`imm`, `rs1_data`, `rs2_data`, `funct3`, `branch`, `jump`, `jalr`) through at least two distinct values each. Causal requirement: `pc_plus4 = (pc+4) mod 2^32` in every vector, including the three wrap cases. This kills a `pc_plus4` that is gated by control bits or confused with a target.
+
+**T2 — Path-selection priority matrix (routing).**
+All 8 combinations of `(jalr, jump, branch)` on the T0 baseline with `funct3=000` and `rs1_data = rs2_data` (condition true). Expected: any `jalr=1` ⇒ `0x2100`; `jalr=0,jump=1` ⇒ `0x1100`; `0,0,1` ⇒ `0x1100`; `0,0,0` ⇒ `0x1004`.
+Then repeat the whole matrix with the condition made false by changing **only** `rs2_data` to `0x00002001`: `0,0,1` must become `0x1004` while `0,1,1` must stay `0x1100` and `1,*,*` must stay `0x2100`. This separates "jump wins over condition" from "branch taken".
+Then repeat with `funct3=010` (reserved) to prove the reserved encoding cannot redirect.
+
+**T3 — Condition decode truth table (one factor at a time).**
+Operand pair set `P`, chosen so signed and unsigned orderings disagree and equality is exercised at both extremes:
+`(5,5)`, `(1,2)`, `(2,1)`, `(0xFFFFFFFF,0x00000001)`, `(0x00000001,0xFFFFFFFF)`, `(0x80000000,0x7FFFFFFF)`, `(0x7FFFFFFF,0x80000000)`, `(0x80000000,0x80000000)`, `(0xFFFFFFFF,0xFFFFFFFE)`, `(0x00000000,0x00000000)`, `(0x00000000,0x80000000)`.
+Fix `pc=0x00001000`, `imm=0x00000100`, `branch=1`, `jump=0`, `jalr=0`.
+(a) Hold each pair fixed and sweep `funct3` through all 8 encodings; (b) hold each `funct3` fixed and sweep all pairs. Expected `pc_next` = `0x1100` when the reference condition is true, `0x1004` otherwise. Requirements: `010`/`011` never taken for any pair (including equal operands); BLT/BLTU and BGE/BGEU must differ on the sign-discriminating pairs; BEQ/BNE must be exact complements on every pair.
+
+**T4 — Branch gating.**
+`branch=0`, `jump=0`, `jalr=0`; cross all 8 `funct3` × all pairs of `P`. `pc_next` must equal `pc_plus4` in every vector, proving a true condition alone cannot redirect.
+
+**T5 — PC-relative target arithmetic (jump and taken branch).**
+`jump=1, jalr=0` and, separately, `branch=1, funct3=000, rs1_data=rs2_data` (taken). Cross `pc ∈ {0x00000000, 0x00001000, 0x7FFFFFFC, 0x80000000, 0xFFFFFFFC}` with `imm ∈ {0x00000000, 0x00000004, 0xFFFFFFFC, 0x00000800, 0xFFFFF800, 0x7FFFFFFF, 0x80000000}`. Check exact modular sum, including the wrap and negative-displacement cases. In the jump arm additionally vary `funct3`, `rs1_data`, `rs2_data`, `branch` one at a time and require `pc_next` unchanged.
+
+**T6 — Halt fixed point.**
+For `pc ∈ {0x00000000, 0x00001000, 0xFFFFFFFC}`, set `jump=1, jalr=0, branch=0, imm=0`; assert `pc_next == pc` and `pc_plus4 == (pc+4) mod 2^32`. Then feed the observed `pc_next` back as `pc` for 8 iterations and assert the value never changes.
+
+**T7 — JALR base+displacement and bit-0 clearing (transform).**
+`jalr=1`. Directed `(rs1_data, imm)` pairs: `(0x1000,0)`, `(0x1001,0)`, `(0x1000,1)`, `(0x1001,1)`, `(0x1000,3)`, `(0,0)`, `(0,0xFFFFFFFF)`, `(0xFFFFFFFF,1)`, `(0xFFFFFFFF,2)`, `(0xFFFFFFFE,1)`, `(0x7FFFFFFF,0x7FFFFFFF)`, `(0x80000000,0x80000000)`. Expected `((rs1+imm) mod 2^32) & 0xFFFFFFFE`; the odd-sum and wrap-then-odd cases are mandatory.
+Independence sweeps, one factor at a time from a fixed baseline: sweep `pc` (target constant, `pc_plus4` changes), and vary `rs2_data`, `funct3`, `branch`, `jump` (target constant).
+
+**T8 — History independence / no state.**
+Apply vector A (T0 baseline, branch taken), then vector B (indirect jump), then A again, then vector C (fall-through), then B again. Each re-application must reproduce bit-identical outputs to its first application. Additionally hold inputs constant across two separate settling waits and assert outputs do not change.
+
+**T9 — Seeded randomized cross-check.**
+2000 vectors from a fixed seed: `pc`, `rs1_data`, `rs2_data`, `imm` uniform over 32 bits (with `rs1_data == rs2_data` forced in ~25% of vectors and small-magnitude `imm` in ~25% to hit equality/near-boundary conditions), `funct3` uniform over all 8 encodings, and `(jalr, jump, branch)` cycling through all 8 combinations plus random fills. Compare both outputs to the reference model on every vector; log the failing vector (all nine inputs, both expected and observed outputs) on any mismatch.
+
+**Pass criterion.** T0–T9 all pass with zero mismatches; T2/T3/T5/T7 must additionally report that their distinguishability guards held, so that a wrong-path or wrong-operand selection cannot pass by coincidence.

@@ -44,11 +44,12 @@ __all__ = [
     "instrucoes_da_isa",
     "arquivos_da_isa",
     "descrever_isa",
+    "isa_do_juiz",
     "PROGRAMAS_DO_JUIZ",
 ]
 
 TOP = "cpu"
-ISAS = ("rv32i", "rv32im")
+ISAS = ("rv32i", "rv32im", "rv32imb_zicond", "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr")
 
 FORNECIDOS_DIR = REPO_ROOT / "cpus" / "rv32i_pipeline" / "src"
 # Caminhos padrao (specs/ da raiz). O que o rvgen le de fato vem de
@@ -60,7 +61,7 @@ RV32I_SPEC = SPECS_DIR / "riscv-rv32i.md"
 RV32M_SPEC = SPECS_DIR / "riscv-rv32m.md"
 TESTES_SPEC = SPECS_DIR / "testes.md"
 VAR_SPECS = "RVGEN_SPECS_DIR"
-_ISA_CPU_RE = re.compile(r"\bRV32I(?:M)?\b", re.IGNORECASE)
+_ISA_CPU_RE = re.compile(r"\bRV32I(?:MFCB_ZICOND_ZICSR|MCB_ZICOND_ZICSR|MB_ZICOND|M)?\b", re.IGNORECASE)
 _MICROARQUITETURAS_CPU_RE = {
     "monociclo": re.compile(r"\bsingle[- ]cycle\b", re.IGNORECASE),
     "multiciclo": re.compile(r"\bmulticycle\b", re.IGNORECASE),
@@ -160,7 +161,8 @@ def ler_configuracao_cpu(caminho: Path | None = None, *, pasta: Path | None = No
               if padrao.search(texto)}
     if len(isas) != 1:
         raise ErroContrato(
-            f"{caminho}: declare exatamente uma ISA reconhecida (RV32I ou RV32IM)"
+            f"{caminho}: declare exatamente uma ISA reconhecida "
+            "(RV32I, RV32IM, RV32IMB_Zicond, RV32IMCB_Zicond_Zicsr ou RV32IMFCB_Zicond_Zicsr)"
         )
     if len(microarquiteturas) != 1:
         raise ErroContrato(
@@ -212,20 +214,69 @@ _RV32I = ("lui auipc jal jalr beq bne blt bge bltu bgeu lb lh lw lbu lhu sb sh s
           "addi slti sltiu xori ori andi slli srli srai "
           "add sub sll slt sltu xor srl sra or and")
 _RV32M = "mul mulh mulhsu mulhu div divu rem remu"
+_RV32B = ("sh1add sh2add sh3add "
+          "andn orn xnor min minu max maxu zext.h rol ror "
+          "clz ctz cpop sext.b sext.h rori orc.b rev8 "
+          "bclr bclri bext bexti binv binvi bset bseti")
+_ZICOND = "czero.eqz czero.nez"
+_RV32C = ("c.addi4spn c.lw c.sw "
+          "c.nop c.addi c.jal c.li c.addi16sp c.lui c.srli c.srai c.andi "
+          "c.sub c.xor c.or c.and c.j c.beqz c.bnez "
+          "c.slli c.lwsp c.jr c.mv c.ebreak c.jalr c.add c.swsp")
+_ZICSR = "csrrw csrrs csrrc csrrwi csrrsi csrrci ecall ebreak mret"
+_RV32F = ("flw fsw fmadd.s fmsub.s fnmsub.s fnmadd.s "
+          "fadd.s fsub.s fmul.s fdiv.s fsqrt.s "
+          "fsgnj.s fsgnjn.s fsgnjx.s fmin.s fmax.s "
+          "feq.s flt.s fle.s fcvt.w.s fcvt.wu.s fcvt.s.w fcvt.s.wu "
+          "fmv.x.w fmv.w.x fclass.s "
+          "c.flw c.fsw c.flwsp c.fswsp")
 
 
 def instrucoes_da_isa(isa: str) -> tuple[str, ...]:
     """Mnemônicos que a arquitetura deve documentar e implementar."""
     validar_isa(isa)
-    return tuple(_RV32I.split()) + (tuple(_RV32M.split()) if isa == "rv32im" else ())
+    base = tuple(_RV32I.split())
+    if isa == "rv32im":
+        return base + tuple(_RV32M.split())
+    if isa == "rv32imb_zicond":
+        return base + tuple(_RV32M.split()) + tuple(_RV32B.split()) + tuple(_ZICOND.split())
+    if isa == "rv32imcb_zicond_zicsr":
+        return (base + tuple(_RV32M.split()) + tuple(_RV32B.split())
+                + tuple(_ZICOND.split()) + tuple(_RV32C.split()) + tuple(_ZICSR.split()))
+    if isa == "rv32imfcb_zicond_zicsr":
+        return (base + tuple(_RV32M.split()) + tuple(_RV32B.split())
+                + tuple(_ZICOND.split()) + tuple(_RV32C.split())
+                + tuple(_ZICSR.split()) + tuple(_RV32F.split()))
+    return base
 
 
-# Arquivos de referencia de cada ISA: RV32IM = RV32I + M.
-_ARQUIVOS_ISA = {"rv32i": ("riscv-rv32i.md",),
-                 "rv32im": ("riscv-rv32i.md", "riscv-rv32m.md")}
+# Arquivos de referencia de cada ISA.
+_ARQUIVOS_ISA = {
+    "rv32i": ("riscv-rv32i.md",),
+    "rv32im": ("riscv-rv32i.md", "riscv-rv32m.md"),
+    "rv32imb_zicond": ("riscv-rv32i.md", "riscv-rv32m.md", "riscv-rv32b.md", "riscv-zicond.md"),
+    "rv32imcb_zicond_zicsr": (
+        "riscv-rv32i.md", "riscv-rv32m.md", "riscv-rv32b.md",
+        "riscv-zicond.md", "riscv-rv32c.md", "riscv-zicsr.md",
+    ),
+    "rv32imfcb_zicond_zicsr": (
+        "riscv-rv32i.md", "riscv-rv32m.md", "riscv-rv32b.md",
+        "riscv-zicond.md", "riscv-rv32c.md", "riscv-zicsr.md", "riscv-rv32f.md",
+    ),
+}
 # Programas riscv-tests que o spec-riscv-test roda em cada perfil (--isa);
 # conferido contra spec-riscv-test/spec_riscv_test/cli.py nos testes.
 PROGRAMAS_DO_JUIZ = {"rv32i": 40, "rv32im": 48}
+
+
+def isa_do_juiz(isa: str) -> str:
+    """Perfil `--isa` correspondente no spec-riscv-test (rv32i ou rv32im)."""
+    validar_isa(isa)
+    return (
+        "rv32im"
+        if isa in ("rv32im", "rv32imb_zicond", "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr")
+        else "rv32i"
+    )
 
 
 def arquivos_da_isa(isa: str) -> tuple[str, ...]:
@@ -237,6 +288,18 @@ def arquivos_da_isa(isa: str) -> tuple[str, ...]:
 def descrever_isa(isa: str) -> str:
     """Uma linha para o terminal: o que a ISA inclui e o que o juiz vai rodar."""
     validar_isa(isa)
+    if isa == "rv32imfcb_zicond_zicsr":
+        return (f"{isa.upper()} = RV32I + M + F (IEEE-754) + C (Zca+Zcf) + B (Zba, Zbb, Zbs) + Zicond + Zicsr/M-mode "
+                f"(142 instrucoes); spec-riscv-test roda {PROGRAMAS_DO_JUIZ[isa_do_juiz(isa)]} "
+                f"programas (rv32ui + rv32um) e ACT4 julga I, M, F, Zca, Zcf, Zba, Zbb, Zbs, Zicond e Zicsr")
+    if isa == "rv32imcb_zicond_zicsr":
+        return (f"{isa.upper()} = RV32I + M + C (Zca) + B (Zba, Zbb, Zbs) + Zicond + Zicsr/M-mode "
+                f"(112 instrucoes); spec-riscv-test roda {PROGRAMAS_DO_JUIZ[isa_do_juiz(isa)]} "
+                f"programas (rv32ui + rv32um) e ACT4 julga I, M, Zca, Zba, Zbb, Zbs, Zicond e Zicsr")
+    if isa == "rv32imb_zicond":
+        return (f"{isa.upper()} = RV32I + M + B (Zba, Zbb, Zbs) + Zicond "
+                f"(76 instrucoes); spec-riscv-test roda {PROGRAMAS_DO_JUIZ[isa_do_juiz(isa)]} "
+                f"programas (rv32ui + rv32um) e ACT4 julga I, M, Zba, Zbb, Zbs e Zicond")
     if isa == "rv32im":
         partes = "RV32I (riscv-rv32i.md) + M (riscv-rv32m.md)"
         suites = "rv32ui + rv32um"
@@ -251,20 +314,87 @@ def texto_do_contrato(microarquitetura: str, isa: str, pasta: Path | None = None
     """O prompt de sistema: o contrato inteiro, em ingles.
 
     Le cpu.md, vhdl.md e riscv-rv32i.md de ``pasta`` (ou de ``pasta_specs()``);
-    com RV32IM le tambem riscv-rv32m.md.
+    carrega tambem as referencias das extensoes declaradas na ISA.
     """
     vhdl_spec = _arquivo_spec("vhdl.md", pasta)
     rv32i_spec = _arquivo_spec("riscv-rv32i.md", pasta)
     cpu_spec_arq = _arquivo_spec("cpu.md", pasta)
     referencia_rv32m = ""
-    if isa == "rv32im":
+    referencia_rv32b = ""
+    referencia_zicond = ""
+    referencia_rv32c = ""
+    referencia_zicsr = ""
+    referencia_rv32f = ""
+    if isa in ("rv32im", "rv32imb_zicond", "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr"):
         rv32m_spec = _arquivo_spec("riscv-rv32m.md", pasta)
         try:
             referencia_rv32m = rv32m_spec.read_text(encoding="utf-8").strip()
         except OSError as e:
             raise ErroContrato(
-                f"cpu.md declara RV32IM, mas a referencia do M {rv32m_spec} nao pode ser "
+                f"cpu.md declara {isa.upper()}, mas a referencia do M {rv32m_spec} nao pode ser "
                 f"lida: {e}") from e
+    if isa in ("rv32imb_zicond", "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr"):
+        rv32b_spec = _arquivo_spec("riscv-rv32b.md", pasta)
+        zicond_spec = _arquivo_spec("riscv-zicond.md", pasta)
+        try:
+            referencia_rv32b = rv32b_spec.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise ErroContrato(
+                f"cpu.md declara {isa.upper()}, mas a referencia de B {rv32b_spec} nao pode ser "
+                f"lida: {e}") from e
+        try:
+            referencia_zicond = zicond_spec.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise ErroContrato(
+                f"cpu.md declara {isa.upper()}, mas a referencia de Zicond {zicond_spec} nao pode ser "
+                f"lida: {e}") from e
+    if isa in ("rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr"):
+        rv32c_spec = _arquivo_spec("riscv-rv32c.md", pasta)
+        zicsr_spec = _arquivo_spec("riscv-zicsr.md", pasta)
+        try:
+            referencia_rv32c = rv32c_spec.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise ErroContrato(
+                f"cpu.md declara {isa.upper()}, mas a referencia de C {rv32c_spec} nao pode ser "
+                f"lida: {e}") from e
+        try:
+            referencia_zicsr = zicsr_spec.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise ErroContrato(
+                f"cpu.md declara {isa.upper()}, mas a referencia de Zicsr {zicsr_spec} nao pode ser "
+                f"lida: {e}") from e
+    if isa == "rv32imfcb_zicond_zicsr":
+        rv32f_spec = _arquivo_spec("riscv-rv32f.md", pasta)
+        try:
+            referencia_rv32f = rv32f_spec.read_text(encoding="utf-8").strip()
+        except OSError as e:
+            raise ErroContrato(
+                f"cpu.md declara RV32IMFCB_Zicond_Zicsr, mas a referencia de F {rv32f_spec} nao pode ser "
+                f"lida: {e}") from e
+        extensao = (
+            f"RV32M ({_RV32M}), RV32F / IEEE-754 binary32 + Zcf ({_RV32F}), RV32B / Zba+Zbb+Zbs ({_RV32B}), "
+            f"Zicond ({_ZICOND}), RV32C / Zca ({_RV32C}), and Zicsr + M-mode minimal ({_ZICSR}) "
+            f"are ALL required. Implement all 142 instructions, the 32x32-bit floating-point register file "
+            f"(f0..f31, where f0 is writable), fcsr/frm/fflags CSRs, IALIGN=16, and the minimal M-mode "
+            f"CSR/exception contract strictly as specified in the Implementation References below. "
+            f"The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md."
+        )
+    elif isa == "rv32imcb_zicond_zicsr":
+        extensao = (
+            f"RV32M ({_RV32M}), RV32B / Zba+Zbb+Zbs ({_RV32B}), Zicond ({_ZICOND}), "
+            f"RV32C / Zca ({_RV32C}), and Zicsr + M-mode minimal ({_ZICSR}) are ALL required. "
+            f"Implement all 112 instructions, IALIGN=16 (pc+2 for 16-bit compressed instructions), "
+            f"and the minimal M-mode CSR/exception contract strictly as specified in the Implementation "
+            f"References below. The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md."
+        )
+    elif isa == "rv32imb_zicond":
+        extensao = (
+            f"RV32M ({_RV32M}), RV32B / Zba+Zbb+Zbs ({_RV32B}), and Zicond ({_ZICOND}) "
+            f"are ALL required. Implement all 76 instructions in generated VHDL strictly "
+            f"as specified in the Implementation References below. "
+            f"The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md."
+        )
+    elif isa == "rv32im":
         # O comportamento das operacoes (inclusive casos especiais como
         # divisao por zero) vem so de riscv-rv32m.md: uma dica escrita aqui
         # entraria no prompt mesmo com a spec reduzida e contaminaria a
@@ -298,15 +428,26 @@ def texto_do_contrato(microarquitetura: str, isa: str, pasta: Path | None = None
     }
     for marcador, valor in valores.items():
         cpu_spec = cpu_spec.replace(marcador, valor)
-    secao_rv32m = (f"\n# RV32M Implementation Reference\n{referencia_rv32m}\n"
-                   if referencia_rv32m else "")
+    secoes_ext = ""
+    if referencia_rv32m:
+        secoes_ext += f"\n# RV32M Implementation Reference\n{referencia_rv32m}\n"
+    if referencia_rv32b:
+        secoes_ext += f"\n# RV32B (Zba, Zbb, Zbs) Implementation Reference\n{referencia_rv32b}\n"
+    if referencia_zicond:
+        secoes_ext += f"\n# Zicond Implementation Reference\n{referencia_zicond}\n"
+    if referencia_rv32c:
+        secoes_ext += f"\n# RV32C (Zca) Implementation Reference\n{referencia_rv32c}\n"
+    if referencia_zicsr:
+        secoes_ext += f"\n# Zicsr + M-mode Implementation Reference\n{referencia_zicsr}\n"
+    if referencia_rv32f:
+        secoes_ext += f"\n# RV32F (IEEE 754 binary32) Implementation Reference\n{referencia_rv32f}\n"
     detalhes_derivados = f"""# Requirements derived from the CPU declaration
 ISA base: RV32I ({_RV32I}).
 {extensao}
 Microarchitecture declared in specs/cpu.md: {microarquitetura}.
 """
     return f"""You write VHDL for a RISC-V CPU that an automatic conformance suite
-    (GHDL + cocotb, the `spec-riscv-test` validator) will judge by running
+    (GHDL + cocotb, the `spec-riscv-test` validator and ACT4) will judge by running
     official real RISC-V programs. Follow this
 contract exactly: a CPU that deviates from it cannot be observed and fails.
 
@@ -317,7 +458,7 @@ contract exactly: a CPU that deviates from it cannot be observed and fails.
 
 # RV32I Implementation Reference
 {referencia_rv32i}
-{secao_rv32m}
+{secoes_ext}
 # Essential VHDL Generation Specification
 You MUST follow this specification.
 {regras_vhdl}

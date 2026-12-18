@@ -1,0 +1,77 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rd_write : in std_logic;
+        wb_forward_enable : in std_logic;
+        wb_forward_addr : in std_logic_vector(4 downto 0);
+        wb_forward_data : in std_logic_vector(31 downto 0)
+    );
+end register_file;
+```
+
+## Responsibility
+Store architectural registers x1–x31, keep x0 hardwired to zero, perform synchronous WB writes, and provide two asynchronous reads with MEM/WB bypass.
+
+## Timing
+
+- `rs1_data` and `rs2_data` are asynchronous outputs. Each reflects its selected register, subject to the WB-to-ID bypass rules below, without waiting for a clock edge.
+- A write occurs only on a rising edge of `clk` when `rd_write = '1'`, `rst = '0'`, and `rd_addr` is nonzero. The write takes effect after that edge.
+- **WB-to-ID bypass:** When `wb_forward_enable = '1'`, `wb_forward_addr` is nonzero, and a read-port address matches `wb_forward_addr`, that port returns `wb_forward_data` immediately, before any write edge. The match and bypass selection apply independently to `rs1_data` and `rs2_data`.
+- A matching enabled bypass takes priority over the stored value, including when the matching register is also the destination of a synchronous write. Without a matching enabled bypass, a read of a register being written returns its old value before the rising edge and its new stored value after the write takes effect.
+- Reset has priority over writes and bypass: while `rst = '1'`, both read outputs return zero, regardless of addresses or input values. No write is performed on a rising edge while reset is asserted.
+
+## Reset
+
+- `rst` is active high and asynchronous. Asserting it clears x1–x31 without requiring a clock edge; all register reads return zero.
+- x0 reads as zero at all times, including during and after reset, and is never bypassed.
+- Deasserting reset does not itself write or restore any register. After reset is deasserted, registers remain zero until written.
+- Register contents before reset has been asserted are unspecified.
+
+## Behavior
+
+- `rs1_addr` selects the register returned on `rs1_data`; `rs2_addr` independently selects the register returned on `rs2_data`.
+- Both read ports operate concurrently. Either read address may change independently of the other, and each output reflects its own address.
+- `rd_addr` selects the destination of a synchronous write. `rd_data` is the complete 32-bit value written when the write conditions in **Timing** are met.
+- Writes to x0 are ignored. x0 always reads as `x"00000000"`, regardless of write or bypass inputs.
+- When enabled and matched, WB-to-ID bypass supplies `wb_forward_data` for the matching read port without changing stored register contents. It does not affect a read port whose address does not match `wb_forward_addr`.
+- Read and write addresses are five-bit unsigned register numbers. All 32 encodings are valid.
+
+## Operations
+
+- For `rs1_addr`, `rs2_addr`, `rd_addr`, and `wb_forward_addr`, the five-bit unsigned encoding selects the correspondingly numbered register: `00000` selects x0, `00001` selects x1, and `11111` selects x31. All intervening encodings select the register with the matching number.
+- A write is selected by `rd_write = '1'`; `rd_write = '0'` selects no write. A write selection of x0 is ignored.
+- WB-to-ID bypass is selected by `wb_forward_enable = '1'`, a nonzero `wb_forward_addr`, and an address match on the read port. `wb_forward_enable = '0'` selects no bypass. A bypass selection of x0 is ignored.
+
+## Edge cases
+
+- Reads from x0 return zero even if `rd_write = '1'` with `rd_addr` set to x0, or if bypass is enabled with `wb_forward_addr` set to x0 and nonzero `wb_forward_data`.
+- Writes with `rd_write = '0'` do not change any register, regardless of `rd_addr` or `rd_data`.
+- Writes to x1–x31 take effect only at a rising edge; changing `rd_addr`, `rd_data`, or `rd_write` between rising edges does not itself change stored values.
+- If both read ports select the same nonzero register, both return the same value, including when both match an enabled bypass.
+- If only one read-port address matches an enabled, nonzero bypass address, only that port returns `wb_forward_data`; the other continues to reflect its own selected register.
+- A matching enabled bypass returns `wb_forward_data` before the write edge, even if the stored value differs. Disabling the bypass or changing the bypass address so it no longer matches restores the stored value unless another bypass match applies.
+- Reset assertion clears all writable registers immediately and suppresses bypass, regardless of clock state or input values. A write attempted while reset is asserted is ignored.
+- After reset deassertion, a write is accepted only at a subsequent rising edge with `rd_write = '1'` and a nonzero `rd_addr`.
+
+## Test strategy
+
+- **Representative read-address selection:** After reset, write distinct, nonzero patterns to a small, fixed set of writable registers representing the low, interior, and high portions of the indexed domain—for example x1, x17, and x31. Do not enumerate register numbers or write every writable register. Select x0 and each chosen register in turn on `rs1_addr`, checking for zero at x0 and the assigned pattern otherwise. Repeat independently for `rs2_addr` and `rs2_data`. Use distinct patterns so a selection error among the sampled registers is detectable.
+- **Concurrent independent reads:** With distinct patterns stored in at least two sampled nonzero registers, select one on `rs1_addr` and another on `rs2_addr`; verify both outputs simultaneously. Change only `rs1_addr` and verify only its selected value changes; restore it, then change only `rs2_addr` and verify only its selected value changes. Include x0 on each port while the other port selects a nonzero register.
+- **Synchronous write timing and data routing:** Choose a nonzero destination and a pattern distinct from its current value and from the other sampled register values. With `rd_write = '1'`, set `rd_addr` and `rd_data` and verify the destination still reads its old stored value before a rising edge when bypass is disabled. Apply one rising edge and verify both read ports return the new value when selecting that destination. Repeat with a different destination and data.
+- **Write enable:** With a nonzero destination and `rd_write = '0'`, vary `rd_data` and `rd_addr` without a rising-edge write, then apply a rising edge and verify the previously stored destination value is unchanged. Compare with a trial using the same destination and data but `rd_write = '1'`, which must update the selected destination after a rising edge.
+- **x0 write suppression:** Set `rd_addr` to x0, `rd_write` to `'1'`, and `rd_data` to a nonzero pattern; apply a rising edge and verify both read ports return zero when addressed to x0. Verify that a separately sampled nonzero register retains its prior pattern.
+- **WB-to-ID bypass, per-port and pre-edge:** Store a value in a sampled nonzero register, then enable bypass to that register with a distinct `wb_forward_data`. Before any rising edge, select the matching address on `rs1_addr` and verify `rs1_data` returns the bypass value. Repeat independently on `rs2_addr`. Verify a nonmatching read port continues to return its stored value, then make both ports match and verify both return the bypass value.
+- **Bypass selection and write interaction:** With bypass enabled, verify that changing `wb_forward_data` changes matching asynchronous outputs without a clock edge, and that disabling bypass restores stored data. Also assert `rd_write` for the same destination and verify the bypass value is visible before the rising edge and the newly stored value is visible after the edge when bypass is disabled.
+- **x0 bypass suppression:** Enable bypass with `wb_forward_addr` set to x0 and nonzero `wb_forward_data`; verify both read ports still return zero when addressed to x0.
+- **Asynchronous reset:** First store distinct nonzero patterns in multiple writable registers and confirm them through both read ports. Assert `rst` between clock edges and verify both read outputs become zero without a clock transition, including when bypass inputs are enabled and match a read address. Keep write inputs active during reset and apply a rising edge; verify reset still dominates. Deassert reset without a clock edge and verify reads remain zero. Then write a sampled nonzero register on a rising edge and verify that register acquires the new pattern while another unwritten sampled register remains zero.

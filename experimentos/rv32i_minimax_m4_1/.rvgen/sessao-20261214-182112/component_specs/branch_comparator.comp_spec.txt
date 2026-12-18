@@ -1,0 +1,212 @@
+# Component semantic contract: branch_comparator
+
+## Public interface
+```vhdl
+entity branch_comparator is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        branch_enable : in std_logic;
+        branch_cond : in std_logic_vector(2 downto 0);
+        branch_taken : out std_logic
+    );
+end branch_comparator;
+```
+
+## Responsibility
+Evaluate beq, bne, blt, bge, bltu, and bgeu from the two register operands. Signed and unsigned comparisons are selected explicitly, and branch_taken remains low when branch_enable is low.
+
+## Timing
+
+- `branch_comparator` is combinational. `branch_taken` is determined solely by the current values of `rs1_data`, `rs2_data`, `branch_enable`, and `branch_cond`.
+- No clock edge is required. An input change may affect `branch_taken` in the same simulation timestep after combinational settling.
+- There is no sequential latency, setup/hold requirement, history dependence, or hysteresis.
+- If multiple inputs change, only the final settled input values define the contract. Intermediate delta-cycle or glitch values are not contractual.
+- A testbench must allow the output to settle before sampling it.
+
+## Reset
+
+- None.
+- The component has no reset input and requires no initialization sequence.
+- Once inputs are in the specified domain, the output is determined immediately by those inputs, independent of any previous values.
+
+## Behavior
+
+- `rs1_data` and `rs2_data` are complete 32-bit operands. Every bit participates in equality and ordering comparisons.
+- `branch_enable` is active-high:
+  - When `branch_enable = '0'`, `branch_taken` must be `'0'`, regardless of `branch_cond` and both operands.
+  - When `branch_enable = '1'`, `branch_taken` reports the predicate selected by `branch_cond`.
+- For all defined binary inputs:
+
+  `branch_taken = '1'` if and only if `branch_enable = '1'` and the selected predicate is true; otherwise it is `'0'`.
+
+- Equality compares the complete 32-bit patterns and is identical under signed and unsigned interpretation.
+- Signed comparisons interpret each operand as a 32-bit two's-complement integer.
+- Unsigned comparisons interpret each operand as an integer in the range `0` through `2^32 - 1`.
+- `branch_cond` is the only operation selector. No opcode is present or inferred.
+- The output has no branch target or other side effect; it is only the one-bit taken/not-taken decision.
+- The binary input domain consists of resolved `'0'` and `'1'` values.
+  - `branch_enable = '0'` must still force `branch_taken = '0'` if the other inputs contain non-binary values.
+  - Exact reserved selectors `"010"` and `"011"` must produce `'0'` when enabled, independent of operand values.
+  - Other combinations involving non-binary values on `branch_enable`, a valid selector with unknown operands, or an unknown selector are outside the contract and require no deterministic result.
+
+## Operations
+
+The selector encoding is:
+
+| `branch_cond` | Operation | Predicate for `branch_taken = '1'` when enabled |
+|---|---|---|
+| `"000"` | `BEQ` | `rs1_data = rs2_data` |
+| `"001"` | `BNE` | `rs1_data /= rs2_data` |
+| `"010"` | Reserved | Never taken; `branch_taken = '0'` |
+| `"011"` | Reserved | Never taken; `branch_taken = '0'` |
+| `"100"` | `BLT` | signed `rs1_data < rs2_data` |
+| `"101"` | `BGE` | signed `rs1_data >= rs2_data` |
+| `"110"` | `BLTU` | unsigned `rs1_data < rs2_data` |
+| `"111"` | `BGEU` | unsigned `rs1_data >= rs2_data` |
+
+For every selector in the table, `branch_enable = '0'` has priority and forces `branch_taken = '0'`.
+
+## Edge cases
+
+- Equal operands:
+  - `BEQ`, `BGE`, and `BGEU` are taken.
+  - `BNE`, `BLT`, and `BLTU` are not taken.
+  - This applies to all equal patterns, including `0x00000000`, `0x7FFFFFFF`, `0x80000000`, and `0xFFFFFFFF`.
+- Signed and unsigned ordering can disagree:
+  - `0x80000000` versus `0x7FFFFFFF` is signed less-than but unsigned greater-than.
+  - `0x7FFFFFFF` versus `0x80000000` is signed greater-than but unsigned less-than.
+  - `0xFFFFFFFF` versus `0x00000000` is signed less-than but unsigned greater-than.
+- Ordering is defined on the complete numeric interpretations. Overflow, wraparound, or truncation must not alter a result.
+- Every operand bit is significant. A difference in only one bit, including bit 0 or bit 31, makes `BEQ` false and `BNE` true.
+- Valid complementary selector pairs always produce opposite decisions for resolved operands when enabled:
+  - `"000"` versus `"001"`.
+  - `"100"` versus `"101"`.
+  - `"110"` versus `"111"`.
+- Reserved selectors `"010"` and `"011"` never assert `branch_taken`, even when an equality or ordering relation between the operands is true.
+- A false selected predicate produces `'0'` even when `branch_enable = '1'`.
+- The same settled inputs always produce the same output, regardless of the order in which earlier inputs were applied.
+
+## Test strategy
+
+Use a direct cocotb testbench for `branch_comparator`. Do not use a clock or reset. For each vector, drive all public inputs, wait `1 ns` for combinational settling, and sample `branch_taken`.
+
+The control classes are:
+
+- disabled and enabled;
+- equality and inequality;
+- signed less-than and signed greater-than-or-equal;
+- unsigned less-than and unsigned greater-than-or-equal;
+- equal, less-than, and greater-than operand classes;
+- signed/unsigned disagreement;
+- valid and reserved selectors.
+
+Use the following independent reference model for resolved inputs:
+
+```python
+def signed32(value):
+    return value - (1 << 32) if value & (1 << 31) else value
+
+def expected(enable, cond, rs1, rs2):
+    if enable == 0:
+        return 0
+    if cond == 0b000:
+        return int(rs1 == rs2)
+    if cond == 0b001:
+        return int(rs1 != rs2)
+    if cond == 0b100:
+        return int(signed32(rs1) < signed32(rs2))
+    if cond == 0b101:
+        return int(signed32(rs1) >= signed32(rs2))
+    if cond == 0b110:
+        return int(rs1 < rs2)
+    if cond == 0b111:
+        return int(rs1 >= rs2)
+    if cond in (0b010, 0b011):
+        return 0
+    raise ValueError("unsupported test selector")
+```
+
+For every valid test vector, assert that `branch_taken` is resolved and equals the reference result exactly.
+
+1. **Directed relation-class evidence**
+
+   With `branch_enable = '1'`, run every row below. Expected vectors are ordered as `BEQ, BNE, BLT, BGE, BLTU, BGEU`. For each row, also apply `"010"` and `"011"` and require `0`.
+
+   | `rs1_data` | `rs2_data` | Semantic class | Expected valid-selector vector |
+   |---|---|---|---|
+   | `0x00000000` | `0x00000000` | Equal | `1, 0, 0, 1, 0, 1` |
+   | `0x00000000` | `0x00000001` | Signed and unsigned less | `0, 1, 1, 0, 1, 0` |
+   | `0x00000001` | `0x00000000` | Signed and unsigned greater | `0, 1, 0, 1, 0, 1` |
+   | `0x80000000` | `0x7FFFFFFF` | Signed less, unsigned greater | `0, 1, 1, 0, 0, 1` |
+   | `0x7FFFFFFF` | `0x80000000` | Signed greater, unsigned less | `0, 1, 0, 1, 1, 0` |
+   | `0x80000000` | `0xFFFFFFFF` | Signed and unsigned less | `0, 1, 1, 0, 1, 0` |
+   | `0xFFFFFFFF` | `0x80000000` | Signed and unsigned greater | `0, 1, 0, 1, 0, 1` |
+   | `0xFFFFFFFF` | `0xFFFFFFFF` | Equal | `1, 0, 0, 1, 0, 1` |
+
+   These values distinguish equality from ordering, less-than from greater-than-or-equal, and signed from unsigned selection.
+
+2. **Boundary cross-product**
+
+   Form every ordered pair from:
+
+   `0x00000000`, `0x00000001`, `0x7FFFFFFE`, `0x7FFFFFFF`, `0x80000000`, `0x80000001`, `0xFFFFFFFE`, and `0xFFFFFFFF`.
+
+   This gives 64 operand pairs. For each pair:
+
+   - Hold both operands fixed and visit all eight `branch_cond` values with `branch_enable = '1'`.
+   - For each selector, change only `branch_enable` from `'1'` to `'0'` and require `branch_taken = '0'`.
+   - Compare every enabled result with the reference model.
+
+   This produces 1,024 boundary cases and covers equal values, adjacent values, signed extrema, unsigned extrema, and the signed/unsigned boundary.
+
+3. **One-bit significance**
+
+   Run these two families:
+
+   - For each bit `n` from 0 through 31, use `rs1_data = 0x00000000` and `rs2_data = 1 << n`.
+   - For each bit `n` from 0 through 31, use `rs1_data = 0xFFFFFFFF` and `rs2_data = 0xFFFFFFFF XOR (1 << n)`.
+
+   Each vector changes exactly one `rs2_data` bit from its baseline. For every vector, run all eight selectors with `branch_enable = '1'`, then repeat them with `branch_enable = '0'`. Require the reference result when enabled and `0` when disabled.
+
+4. **Selector-isolation checks**
+
+   Keep operands and enable fixed while changing only `branch_cond`:
+
+   - For `0x80000000` versus `0x7FFFFFFF`, require `BLT = 1`, `BLTU = 0`, `BGE = 0`, and `BGEU = 1`.
+   - For `0x7FFFFFFF` versus `0x80000000`, require `BLT = 0`, `BLTU = 1`, `BGE = 1`, and `BGEU = 0`.
+   - For equal operands, require `BEQ = 1`, `BNE = 0`, `BLT = 0`, `BGE = 1`, `BLTU = 0`, and `BGEU = 1`.
+   - For every resolved operand pair, require these invariants when enabled:
+     - `BEQ XOR BNE = 1`.
+     - `BLT XOR BGE = 1`.
+     - `BLTU XOR BGEU = 1`.
+   - Require `"010"` and `"011"` to remain `0` for every operand pair.
+
+5. **Enable qualification and history independence**
+
+   For each valid selector, choose at least one vector for which its predicate is true. Apply it with `branch_enable = '1'`, confirm `1`, change only `branch_enable` to `'0'`, confirm `0`, and return only `branch_enable` to `'1'`, confirming `1` again.
+
+   Replay the complete boundary cross-product in reverse order after running it forward. Every repeated vector must produce the same result, demonstrating that the output does not depend on prior inputs.
+
+6. **Defined non-binary gating cases**
+
+   Verify the explicit fail-low rules:
+
+   - `branch_enable = '0'`, `branch_cond = "XXX"`, all-`X` `rs1_data`, and all-`Z` `rs2_data` must produce `'0'`.
+   - `branch_enable = '1'`, `branch_cond = "010"`, and operands containing `X` and `Z` values must produce `'0'`.
+   - Repeat with `branch_cond = "011"`.
+
+   Do not require a result for unknown `branch_enable`, an unknown selector with `branch_enable = '1'`, or unknown operands under a valid selector.
+
+7. **Deterministic randomized regression**
+
+   Use `random.Random(0x5EEDC0DE)` to generate 2,000 operand pairs. For every fourth pair, make `rs2_data = rs1_data`; otherwise generate both operands independently as uniform 32-bit values.
+
+   For each pair, hold the operands fixed and:
+
+   - run all eight selectors with `branch_enable = '1'`;
+   - run all eight selectors with `branch_enable = '0'`.
+
+   This produces 32,000 checks. Every enabled result must match the independent reference model, and every disabled result must be `0`.
+
+The evidence passes only if every valid output is resolved, all expected values match, no disabled vector asserts `branch_taken`, no reserved selector asserts `branch_taken`, and replayed vectors are history-independent.

@@ -1,0 +1,872 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top-level single-cycle CPU. It connects the current PC to instr_addr, distributes instr_data to decoding and immediate generation, reads the register file, selects rs1 or PC for the ALU, selects rs2 or the immediate for the ALU, routes ALU results to memory addresses, selects ALU, load, or pc-plus-four for writeback, and exposes the exact validator bus. It instantiates no ROM or RAM and has no generics.
+
+## Timing
+
+- `cpu` is a single-cycle RV32I processor. Outside reset, one instruction is architecturally committed on each rising edge of `clk`.
+- A rising edge is a transition of `clk` from `'0'` to `'1'`. Falling edges and stable clock levels do not commit register writes, PC updates, or external stores.
+- `instr_addr` continuously exposes the current 32-bit PC. It is not a next-PC output.
+- `instr_data` is an asynchronous instruction input. The current instruction is the value of `instr_data` associated with the current `instr_addr` immediately before the committing rising edge.
+- `data_addr`, `data_write`, `data_width`, and `data_write_data` are settled combinational functions of the current PC, current instruction, current register contents, and `rst`. They do not retain values from a previous instruction.
+- `data_read_data` is asynchronous. For a load, the value used for register writeback is the settled value present immediately before the rising edge.
+- At a rising edge with `rst = '0'`, the CPU uses the pre-edge values of:
+  - the current PC;
+  - `instr_data`;
+  - all register read operands;
+  - `data_read_data`;
+  - the current data-bus outputs.
+- The same rising edge commits:
+  - the next PC;
+  - the register write, if the instruction writes a nonzero `rd`;
+  - the external store, when `data_write = '1'`.
+- Register reads have no write-through or forwarding path. An instruction observes the architectural register values that existed before its committing edge. The following instruction observes the updated values after the edge and normal settling.
+- A store is presented as a level-sensitive request during the instruction cycle. The external memory samples `data_write`, `data_addr`, `data_width`, and `data_write_data` at the rising edge. A store is not retained by the CPU after that edge.
+- After a rising edge, `instr_addr` and all combinational bus outputs settle for the next instruction without another clock edge.
+- There is no pipeline, stall, wait state, ready signal, interrupt, exception, or memory-response latency.
+- No physical propagation delay is specified. Only settled values are normative; transient glitches are not.
+- Valid stimuli shall use resolved `'0'` and `'1'` values and shall be stable around the rising edge. Changes to `instr_data`, `data_read_data`, or other semantically relevant inputs exactly at the rising edge are outside the contract.
+- A reset deassertion coincident with a rising clock edge is outside the contract.
+
+## Reset
+
+- `rst` is active high and asynchronous.
+- Whenever `rst = '1'`, without waiting for a clock edge and regardless of the clock level:
+  - the PC is `0x00000000`;
+  - `instr_addr` is `0x00000000`;
+  - all architectural registers read as `0x00000000`;
+  - `x0` reads as zero;
+  - `data_write` is `'0'`.
+- Reset has priority over:
+  - every rising clock edge;
+  - every register-write request;
+  - every PC redirect;
+  - every store request.
+- A rising edge while `rst = '1'` does not commit a register write, PC update, or store, and does not retain a pending request.
+- A reset pulse occurring entirely between clock edges clears the PC and registers.
+- Reset release does not itself update the PC or registers. The PC remains `0x00000000` until the first later rising edge with `rst = '0'`.
+- After reset release, all registers remain zero until a valid instruction writes them.
+- Reset does not clear or modify external ROM or RAM. The CPU contains no memory.
+- While reset is active, the non-write bus outputs remain combinational:
+  - `data_addr` is the current instruction’s datapath result evaluated with `PC = 0` and all register reads equal to zero;
+  - `data_width` is the width decoded from the current instruction at address zero;
+  - `data_write_data` is zero because every register read is zero.
+- If the instruction at address zero is a store, `data_width` still reflects that store’s width, but `data_write` remains `'0'` throughout reset.
+- When `rst` changes to `'0'`, `data_write` is determined immediately from the current instruction and current controls. A store instruction at the current PC may therefore become visible before the next rising edge; this is a new combinational request, not a request retained from reset.
+- No initial PC or register value is promised before reset has been asserted.
+- Only resolved reset values are normative. Behavior with unresolved or weak `std_logic` values is outside the contract.
+
+## Behavior
+
+### Public interface
+
+The required entity is exactly:
+
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+`cpu` has no generics and shall not require a wrapper entity. It shall not instantiate ROM or RAM.
+
+### Architectural state
+
+The architectural state consists of:
+
+- one 32-bit PC;
+- registers `x0` through `x31`;
+- `x0`, which is always zero and ignores writes.
+
+The CPU has no architectural memory, CSR state, interrupt state, exception state, or retained memory transaction.
+
+The approved structural decomposition is mandatory: `cpu` shall instantiate each of `instruction_decoder`, `immediate_unit`, `register_file`, `alu`, `branch_comparator`, `memory_interface`, and `pc_unit` exactly once, and shall not reimplement their specified behavior.
+
+### Port semantics
+
+| Port | Semantics |
+|---|---|
+| `clk` | Rising-edge timing reference for PC updates and register writes. |
+| `rst` | Active-high asynchronous reset. |
+| `instr_addr` | Current PC, continuously exposed. |
+| `instr_data` | Current instruction word supplied asynchronously for `instr_addr`. |
+| `data_addr` | Current 32-bit datapath result, used as the effective byte address for loads and stores. |
+| `data_write` | Active only for a valid store while `rst = '0'`. |
+| `data_width` | Access width: `"00"` byte, `"01"` halfword, `"10"` word. |
+| `data_write_data` | Complete current value of the register selected by raw instruction bits `instr(24 downto 20)`. |
+| `data_read_data` | Asynchronous 32-bit memory word supplied for the word containing `data_addr`. |
+
+### Current instruction and register fields
+
+For the current instruction:
+
+```text
+opcode = instr(6 downto 0)
+rd     = instr(11 downto 7)
+funct3 = instr(14 downto 12)
+rs1    = instr(19 downto 15)
+rs2    = instr(24 downto 20)
+funct7 = instr(31 downto 25)
+```
+
+The raw `rs1` and `rs2` slices select register read values even when those bits are immediate bits in the instruction format. The raw `rd` slice is used for a register write only when the instruction is a valid register-writing instruction.
+
+Let `R[i]` denote the current architectural value of `xi`, with `R[0] = 0`.
+
+### Data-address output
+
+`data_addr` is always the current instruction’s datapath result. It is not gated by memory validity and is never masked.
+
+| Current instruction class | `data_addr` |
+|---|---|
+| LUI | `U` |
+| AUIPC | `add32(PC, U)` |
+| JAL | `add32(PC, J)` |
+| JALR | `add32(R[rs1], I)`; bit 0 is not cleared on `data_addr` |
+| Branch | `add32(PC, B)`, whether or not the branch is taken |
+| Load | `add32(R[rs1], I)` |
+| Store | `add32(R[rs1], S)` |
+| OP-IMM | The exact OP-IMM operation result |
+| OP | The exact OP operation result |
+| Unsupported or invalid encoding | `add32(R[rs1], R[rs2])` |
+
+All additions are modulo \(2^{32}\). `data_addr` preserves all 32 bits, including bits `1 downto 0`.
+
+For JALR, the next-PC target is masked to clear bit 0, but the current instruction’s `data_addr` remains the raw `rs1 + I` sum.
+
+### Data-width output
+
+`data_width` is determined by the current instruction as follows:
+
+| Instruction | `data_width` |
+|---|---|
+| LB, LBU, SB | `"00"` |
+| LH, LHU, SH | `"01"` |
+| LW, SW | `"10"` |
+| Every other valid instruction | `"00"` |
+| Every invalid instruction | `"00"` |
+
+`data_width = "11"` is reserved and shall never be emitted by the CPU.
+
+### Store outputs
+
+`data_write` is `'1'` if and only if:
+
+- `rst = '0'`;
+- the current instruction is a valid SB, SH, or SW.
+
+For every load, branch, jump, arithmetic instruction, invalid instruction, and reset state, `data_write` is `'0'`.
+
+`data_write_data` is always the complete 32-bit value `R[instr(24 downto 20)]`. It is not shifted, masked, replicated, or placed into a byte lane. The external memory uses:
+
+- `data_write_data(7 downto 0)` for SB;
+- `data_write_data(15 downto 0)` for SH;
+- all 32 bits for SW.
+
+### Read-data input
+
+`data_read_data` is expected to be the little-endian 32-bit word whose base byte address is:
+
+```text
+data_addr(31 downto 2) & "00"
+```
+
+The CPU does not fetch or retain this word. A load uses the current settled `data_read_data` value. A non-load instruction has no architectural use for it.
+
+### Register writeback
+
+A valid register-writing instruction writes `rd` at the committing rising edge. The write source is:
+
+| Instruction class | Writeback value |
+|---|---|
+| LUI, AUIPC, OP-IMM, OP | Datapath result |
+| LB, LH, LW, LBU, LHU | Formatted load value |
+| JAL, JALR | `add32(PC, 4)` |
+
+Branches, stores, and invalid instructions never write a register.
+
+A write to `x0` is ignored. `reg_write` intent for a valid instruction is not reduced by `rd = 0`; the architectural x0 rule is applied by the register state.
+
+### PC update
+
+For a rising edge with `rst = '0'`, the next PC is selected using the pre-edge PC:
+
+```text
+sequential_target = add32(PC, 4)
+pc_relative_target = add32(PC, immediate)
+jalr_target = clear_bit0(add32(R[rs1], immediate))
+```
+
+The priority is:
+
+1. JALR;
+2. JAL;
+3. taken branch;
+4. sequential `PC + 4`.
+
+No valid RV32I instruction requests both a jump and a branch. If competing controls were ever present, the stated priority still applies.
+
+JAL and taken branches use `PC + immediate` without additional masking. JALR clears only target bit 0. No alignment exception or target correction is performed.
+
+`JAL x0, 0` writes no architectural register because `rd = x0`, and its next PC equals its current PC. It is the required halt loop.
+
+### Instruction completion
+
+At each committing edge:
+
+- the current register operands are read before the edge;
+- the current immediate and datapath result are computed before the edge;
+- a load uses the current `data_read_data`;
+- a store is presented on the bus before the edge;
+- the register file and PC update at the edge;
+- the next instruction becomes visible through `instr_addr` after settling.
+
+There is no architectural state change on a falling edge or on a combinational input change.
+
+## Operations
+
+### Immediate formats
+
+Let `sext32(v)` denote sign extension of the signed value `v` to 32 bits.
+
+| Format | Exact 32-bit immediate |
+|---|---|
+| I | `sext32(instr(31 downto 20))` |
+| S | `sext32(instr(31 downto 25) & instr(11 downto 7))` |
+| B | `sext32(instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0')` |
+| U | `instr(31 downto 12) & "000000000000"` |
+| J | `sext32(instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0')` |
+
+For I, S, B, and J, the sign source is exactly `instr(31)`. U is not sign-extended. B and J always have immediate bit 0 equal to zero.
+
+### Supported opcode classes
+
+| Class | Opcode binary | Opcode hex | Immediate format |
+|---|---:|---:|---|
+| LUI | `0110111` | `0x37` | U |
+| AUIPC | `0010111` | `0x17` | U |
+| JAL | `1101111` | `0x6F` | J |
+| JALR | `1100111` | `0x67` | I |
+| Branch | `1100011` | `0x63` | B |
+| Load | `0000011` | `0x03` | I |
+| Store | `0100011` | `0x23` | S |
+| OP-IMM | `0010011` | `0x13` | I |
+| OP | `0110011` | `0x33` | None |
+
+All other opcodes are unsupported, including FENCE, SYSTEM, ECALL, EBREAK, CSR, and RV32M opcodes.
+
+### LUI, AUIPC, JAL, and JALR
+
+| Instruction | Register result | Next PC |
+|---|---|---|
+| LUI | `rd = U` | `PC + 4` |
+| AUIPC | `rd = PC + U` | `PC + 4` |
+| JAL | `rd = PC + 4` | `PC + J` |
+| JALR | `rd = PC + 4` | `clear_bit0(R[rs1] + I)` |
+
+JALR is valid only when `funct3 = "000"`. Every nonzero JALR `funct3` is invalid.
+
+### Branch encodings
+
+| Instruction | `funct3` | Taken condition |
+|---|---:|---|
+| BEQ | `000` | `R[rs1] = R[rs2]` |
+| BNE | `001` | `R[rs1] /= R[rs2]` |
+| BLT | `100` | signed `R[rs1] < R[rs2]` |
+| BGE | `101` | signed `R[rs1] >= R[rs2]` |
+| BLTU | `110` | unsigned `R[rs1] < R[rs2]` |
+| BGEU | `111` | unsigned `R[rs1] >= R[rs2]` |
+
+Branch `funct3` values `010` and `011` are invalid.
+
+A taken branch sets the next PC to `PC + B`. A not-taken branch sets it to `PC + 4`. Branches never write a register.
+
+### Load and store encodings
+
+| Instruction | `funct3` | Access | Extension |
+|---|---:|---|---|
+| LB | `000` | Byte | Sign |
+| LH | `001` | Halfword | Sign |
+| LW | `010` | Word | None |
+| LBU | `100` | Byte | Zero |
+| LHU | `101` | Halfword | Zero |
+| SB | `000` | Byte | Store |
+| SH | `001` | Halfword | Store |
+| SW | `010` | Word | Store |
+
+Load `funct3` values `011`, `110`, and `111` are invalid. Store `funct3` values `011` through `111` are invalid.
+
+Loads use `R[rs1] + I` as the effective byte address. Stores use `R[rs1] + S`.
+
+### OP-IMM encodings
+
+For all OP-IMM instructions, `B = I`.
+
+| Instruction | `funct3` | `instr(31 downto 25)` | Result |
+|---|---:|---:|---|
+| ADDI | `000` | Any | `R[rs1] + I` |
+| SLLI | `001` | `0000000` | `R[rs1] << instr(24 downto 20)` |
+| SLTI | `010` | Any | `1` if signed `R[rs1] < I`, else `0` |
+| SLTIU | `011` | Any | `1` if unsigned `R[rs1] < I`, else `0` |
+| XORI | `100` | Any | `R[rs1] xor I` |
+| SRLI | `101` | `0000000` | logical `R[rs1] >> instr(24 downto 20)` |
+| SRAI | `101` | `0100000` | arithmetic `R[rs1] >>> instr(24 downto 20)` |
+| ORI | `110` | Any | `R[rs1] or I` |
+| ANDI | `111` | Any | `R[rs1] and I` |
+
+For SLLI, SRLI, and SRAI, the shift amount is exactly `instr(24 downto 20)`. Any upper-seven-bit value not listed for `funct3 = 001` or `101` is invalid. For all non-shift OP-IMM instructions, `instr(31 downto 25)` is ordinary immediate data.
+
+`SLTIU` compares the unsigned 32-bit register value with the sign-extended 32-bit I immediate. It does not zero-extend the immediate.
+
+### OP encodings
+
+| Instruction | `funct3` | `funct7` | Result |
+|---|---:|---:|---|
+| ADD | `000` | `0000000` | `R[rs1] + R[rs2]` |
+| SUB | `000` | `0100000` | `R[rs1] - R[rs2]` |
+| SLL | `001` | `0000000` | `R[rs1] << R[rs2](4 downto 0)` |
+| SLT | `010` | `0000000` | signed comparison |
+| SLTU | `011` | `0000000` | unsigned comparison |
+| XOR | `100` | `0000000` | bitwise XOR |
+| SRL | `101` | `0000000` | logical right shift |
+| SRA | `101` | `0100000` | arithmetic right shift |
+| OR | `110` | `0000000` | bitwise OR |
+| AND | `111` | `0000000` | bitwise AND |
+
+Every other OP `funct3`/`funct7` combination is invalid. In particular, `funct7 = "0000001"` is not an RV32M alias.
+
+### Arithmetic and logical result rules
+
+All results are 32 bits wide.
+
+| Operation | Result rule |
+|---|---|
+| ADD | `(A + B) mod 2^32` |
+| SUB | `(A - B) mod 2^32` |
+| SLL | `A` shifted left by `B(4 downto 0)`; vacated bits are zero |
+| SLT | `0x00000001` iff signed `A < B`, otherwise zero |
+| SLTU | `0x00000001` iff unsigned `A < B`, otherwise zero |
+| XOR | Bitwise `A xor B` |
+| SRL | Logical right shift by `B(4 downto 0)` |
+| SRA | Arithmetic right shift by `B(4 downto 0)` |
+| OR | Bitwise `A or B` |
+| AND | Bitwise `A and B` |
+| LUI result | Exact U immediate; no register or PC addition |
+
+Shift amounts use only the low five bits of the second operand. Upper bits have no effect on a shift result. There are no carry, overflow, zero, negative, or exception outputs.
+
+### Load formatting
+
+The supplied `data_read_data` word is little-endian.
+
+| `data_addr(1 downto 0)` | Selected byte |
+|---:|---|
+| `00` | `data_read_data(7 downto 0)` |
+| `01` | `data_read_data(15 downto 8)` |
+| `10` | `data_read_data(23 downto 16)` |
+| `11` | `data_read_data(31 downto 24)` |
+
+For a byte load:
+
+- LB sign-extends the selected byte to 32 bits;
+- LBU zero-extends the selected byte to 32 bits.
+
+For a halfword load, `data_addr(1)` selects the halfword:
+
+| `data_addr(1 downto 0)` | Selected halfword |
+|---:|---|
+| `00` or `01` | `data_read_data(15 downto 0)` |
+| `10` or `11` | `data_read_data(31 downto 16)` |
+
+- LH sign-extends the selected halfword;
+- LHU zero-extends the selected halfword;
+- LW returns all 32 bits of `data_read_data`.
+
+The CPU does not mask `data_addr` and does not generate an alignment exception.
+
+### Store formatting
+
+For every store, `data_write_data` is the complete `R[rs2]` value.
+
+| Instruction | `data_width` | External write interpretation |
+|---|---:|---|
+| SB | `"00"` | Low 8 bits |
+| SH | `"01"` | Low 16 bits |
+| SW | `"10"` | All 32 bits |
+
+The CPU does not shift store data according to `data_addr(1 downto 0)`.
+
+### Unsupported and invalid encodings
+
+An unsupported opcode or unsupported `funct3`/`funct7` combination is architecturally inert:
+
+- no register is written;
+- no branch or jump is taken;
+- no memory command is issued;
+- the next PC is `PC + 4`;
+- `data_write = '0'`;
+- `data_width = "00"`;
+- `data_addr = add32(R[instr(19 downto 15)], R[instr(24 downto 20)])`;
+- `data_write_data = R[instr(24 downto 20)]`.
+
+No exception, trap, halt, or interrupt is generated.
+
+## Edge cases
+
+- All PC, address, and arithmetic additions wrap modulo \(2^{32}\). For example, `0xFFFFFFFC + 4 = 0x00000000`.
+- JALR clears only bit 0 of its next-PC target. Bits `31 downto 1` are preserved.
+- JAL and branch targets are not additionally masked.
+- `JAL x0, 0`, encoded as `0x0000006F`, remains at the same PC on successive rising edges and is the halt loop.
+- A taken branch with a zero B immediate also forms a PC-relative self-loop.
+- `x0` always reads zero, including during reset and after attempted writes.
+- A valid instruction with `rd = x0` may request a write, but no architectural register changes.
+- A branch or store never writes a register, regardless of the raw value of `instr(11 downto 7)`.
+- Register reads observe pre-edge values. A write to a register is visible only after the committing edge.
+- A store followed immediately by a load from the same address observes the externally committed store in the next instruction cycle.
+- I and S immediates represent signed 12-bit values from `-2048` through `2047`.
+- B immediates represent signed even 13-bit offsets from `-4096` through `4094`.
+- J immediates represent signed even 21-bit offsets from `-1048576` through `1048574`.
+- U immediates are multiples of `0x1000` and are not sign-extended.
+- The immediate boundary results are exact:
+  - I/S `0x800` becomes `0xFFFFF800`;
+  - I/S `0xFFF` becomes `0xFFFFFFFF`;
+  - B `0x1000` becomes `0xFFFFF000`;
+  - B `0x1FFE` becomes `0xFFFFFFFE`;
+  - U `0x80000` becomes `0x80000000`;
+  - U `0xFFFFF` becomes `0xFFFFF000`;
+  - J `0x100000` becomes `0xFFF00000`;
+  - J `0x1FFFFE` becomes `0xFFFFFFFE`.
+- Shift amounts are five bits. Shift counts of 32 or greater cannot be selected by a valid RV32I shift encoding.
+- Signed and unsigned comparisons can disagree when operand bit 31 differs.
+- Comparison results always have upper bits `31 downto 1` equal to zero.
+- `data_addr` is never aligned or masked. Values ending in `1`, `2`, or `3` remain visible.
+- Byte loads support all four low-address offsets.
+- Halfword formatting uses address bit 1; address bit 0 does not alter the selected halfword.
+- Word loads return the supplied word for every low-address offset.
+- The reserved width `"11"` is never emitted.
+- `data_write` is never asserted for a load, branch, jump, arithmetic instruction, invalid instruction, or reset state.
+- `data_write_data` is never lane-shifted or masked by the CPU.
+- A supplied `data_read_data` word that does not correspond to `data_addr` is still formatted as supplied; no error is reported.
+- No alignment exception, memory fault, illegal-instruction exception, ECALL behavior, EBREAK behavior, CSR behavior, or interrupt behavior is defined.
+- Unsupported instructions, including FENCE, SYSTEM, ECALL, EBREAK, CSR, and RV32M encodings, advance to `PC + 4` without architectural side effects.
+- `instr_data = 0x00000000` is invalid. With all registers zero, its `data_addr` is zero, `data_width` is `"00"`, `data_write` is `'0'`, and `data_write_data` is zero.
+- `instr_data = 0xFFFFFFFF` is invalid. Its raw register fields select `x31`; `data_addr` is `add32(R[31], R[31])`, `data_width` is `"00"`, `data_write` is `'0'`, and `data_write_data` is `R[31]`.
+- Inputs containing `U`, `X`, `Z`, `W`, `L`, `H`, or `-` are outside the normative binary input domain. No sequential behavior may be inferred from them.
+
+## Test strategy
+
+### Executable harness and reference model
+
+The Cocotb testbench shall instantiate only the public `cpu` entity. It shall not access internal signals or component instances.
+
+Use:
+
+- a 10 ns clock starting low;
+- a sparse asynchronous ROM model;
+- a sparse asynchronous little-endian RAM model;
+- resolved binary values only;
+- exact comparisons for every public output;
+- a timeout for every program;
+- no tolerance or masking in output comparisons.
+
+The ROM model shall continuously provide:
+
+```text
+instr_data = ROM[instr_addr]
+```
+
+The RAM model shall continuously provide:
+
+```text
+base = data_addr & 0xFFFFFFFC
+data_read_data = little_endian_word(RAM[base .. base+3])
+```
+
+At a rising edge, the RAM model shall commit a store using the pre-edge bus values:
+
+- width `"00"`: write `data_write_data[7:0]` at `data_addr`;
+- width `"01"`: write `data_write_data[15:0]` at `data_addr` and `data_addr + 1`;
+- width `"10"`: write all four bytes beginning at `data_addr`.
+
+The RAM model shall not clear memory when CPU reset is asserted.
+
+The independent scoreboard shall contain:
+
+- expected PC;
+- expected `R[0..31]`, with `R[0] = 0`;
+- expected external RAM contents.
+
+At reset assertion, the scoreboard shall immediately set PC and `R[1..31]` to zero. At each rising edge with `rst = '0'`, it shall use pre-edge values to:
+
+1. decode the current instruction;
+2. read `R[rs1]` and `R[rs2]`;
+3. form the immediate;
+4. compute the expected datapath result;
+5. compute expected `data_addr`, `data_width`, `data_write`, and `data_write_data`;
+6. format a load from the current `data_read_data`;
+7. update external RAM for a store;
+8. update the expected register file for a valid nonzero `rd`;
+9. select and update the expected next PC.
+
+The scoreboard shall compare all public outputs after combinational settling both before and after each rising edge. It shall also compare the next-cycle outputs after the new PC and any external RAM update have settled.
+
+For tests that need to observe register contents, append a deterministic register-dump program that stores `x0` through `x31` at distinct RAM addresses. Compare the resulting RAM bytes with the scoreboard.
+
+### Distinguishable source values
+
+Use the following pairwise-distinct register baseline for address and field-selection tests:
+
+```text
+S_i = ((0x10 + i) << 24)
+    OR ((0x40 + i) << 16)
+    OR ((0x80 + i) << 8)
+    OR (0xC0 + i)
+```
+
+for `i = 1..31`, with `S_0 = 0`.
+
+The testbench shall assert that all `S_i` are nonzero and pairwise distinct. Use `T_i = S_i XOR 0xFFFFFFFF` as poison values where an unused source must be distinguishable.
+
+For source-routing tests, use:
+
+```text
+PC       = 0x10000000
+R[9]     = 0x11111111
+R[18]    = 0x22222222
+R[5]     = 0x33333333
+I/S/B/J  = 0x00000222
+U        = 0x12345000
+```
+
+For memory tests, use:
+
+```text
+read_word  = 0xA4B3C2D1
+store_data = 0x11223344
+```
+
+For unused-source isolation, use values such as `0xDEADBEEF`, `0xAAAAAAAA`, `0x55555555`, and `0xFFFFFFFF`.
+
+Each directed sweep shall vary one semantic factor at a time. Setup and register-dump instructions shall not be changed during the sweep.
+
+### Public behavior evidence matrix
+
+| Public behavior | Control classes | Required causal relation |
+|---|---|---|
+| PC fetch | Sequential, JAL, JALR, taken branch, not-taken branch | `instr_addr` exposes current PC; next PC follows the specified target or `PC+4` |
+| Register indexing | `rd`, `rs1`, `rs2` values `0..31` | `data_addr` uses the selected `rs1`/`rs2` values; `data_write_data` uses raw `rs2`; writeback targets raw `rd` |
+| Immediate selection | I, S, B, U, J | The selected immediate affects exactly the address, result, or target specified by the instruction |
+| ALU operand A | Register versus PC | AUIPC, JAL, and branches use PC; other address/result forms use `R[rs1]` |
+| ALU operand B | Register versus immediate | OP uses `R[rs2]`; OP-IMM, loads, stores, JALR, branches, and LUI use the selected immediate |
+| ALU operation | ADD, SUB, shifts, comparisons, logic, LUI pass-through | The register result and `data_addr` equal the exact operation result |
+| Branch decision | BEQ, BNE, BLT, BGE, BLTU, BGEU | Only the selected relation controls whether the branch target is used |
+| Writeback | ALU, load, PC+4 | The selected source is written to `rd`; `x0` remains zero |
+| Load formatting | Byte/halfword/word, lane, signed/unsigned | The selected little-endian lane is extended exactly as specified |
+| Store formatting | Byte/halfword/word | `data_width` selects the external width; `data_write_data` remains the full `rs2` value |
+| Reset | Reset low/high, clock low/high, reset during store | PC and registers clear asynchronously; `data_write` is suppressed |
+| Invalid decode | Unsupported opcode, `funct3`, `funct7` | No state change, no memory command, no redirect, PC+4 |
+
+### Interface and reset evidence
+
+1. Elaborate `cpu` with the exact entity and port widths. Confirm that no generic is required.
+2. Initialize ROM address zero with `SW x31, 0(x0)`, initialize RAM to zero, assert `rst = '1'`, and hold `clk = '0'`.
+3. After 1 ns, require:
+   - `instr_addr = 0x00000000`;
+   - `data_addr = 0x00000000`;
+   - `data_width = "10"`;
+   - `data_write = '0'`;
+   - `data_write_data = 0x00000000`.
+4. Run a setup program that writes nonzero `S_i` values to `x1..x31`, then jump to a separate instruction `SW x31, 0(x0)`. Before reset, require `data_write = '1'` and `data_write_data = S_31`.
+5. Assert `rst = '1'` while `clk = '0'` without producing an edge. After 1 ns, require `instr_addr = 0`, `data_write = '0'`, and `data_write_data = 0`.
+6. Repeat reset assertion while `clk = '1'`. The same immediate result is required.
+7. Hold reset through rising and falling edges. Require no PC, register, or RAM change.
+8. While reset remains high, drive a store instruction on `instr_data`, then replace it with a non-store instruction before releasing reset. After release, require no store and no retained write.
+9. Release reset away from a clock edge. Require PC to remain zero until the next rising edge.
+10. Execute a register-dump program and require every register, including `x0`, to be zero.
+11. Assert and release reset entirely between two rising edges. Require all registers and the PC to be cleared.
+12. Confirm that external RAM contents are unchanged by reset.
+
+### Timing and history evidence
+
+1. Execute a straight-line program containing `ADDI x5, x0, 1`, `ADDI x6, x5, 1`, and `ADDI x7, x6, 1`.
+2. Before each rising edge, require `instr_addr` to be the current instruction address and require the corresponding bus outputs for that instruction.
+3. After each rising edge, require the next PC to be exactly `previous PC + 4`.
+4. Change `instr_data` while the PC is stable through this sequence, with a 1 ns settling interval after each change:
+   - `0x00000013` (`ADDI x0, x0, 0`);
+   - `SW x18, 0(x9)`;
+   - `0x00000000`;
+   - `0x00000013`.
+5. Require the outputs to correspond only to the current `instr_data` value. The first and fourth samples shall be identical, and the two invalid samples shall be identical.
+6. Change `data_read_data` while a load instruction, address, width, and extension controls remain fixed. Use `0xA4B3C2D1`, then `0x7E02FD04`, with a settling interval after each change. The final pre-edge value shall be the value committed by the load.
+7. Execute a load followed by a store of the loaded register. The stored result shall correspond to the final `data_read_data` value, not an earlier one.
+8. Apply a falling edge without a rising edge and require no PC, register, bus-write, or RAM change.
+9. Execute `ADDI x5, x5, 1` with `x5` initially `0x10`. Before the edge, require `data_addr = 0x11`; after the edge, require the next instruction to read `x5 = 0x11`. This proves absence of same-cycle write-through.
+10. Execute a store followed immediately by a load from the same address. The load shall observe the store committed at the intervening rising edge.
+
+### Register-field and opcode evidence
+
+1. Use a valid ADD instruction with `funct7 = 0`, `funct3 = 0`, and all register fields zero.
+2. Sweep `rd` through all values `0..31` while holding `rs1` and `rs2` fixed. Only the writeback destination may change. Confirm that `data_addr` and `data_write_data` remain unchanged.
+3. Sweep `rs1` through all values `0..31` while holding `rd` and `rs2` fixed. `data_addr` shall follow `R[rs1] + R[rs2]`.
+4. Sweep `rs2` through all values `0..31` while holding `rd` and `rs1` fixed. `data_addr` shall follow `R[rs1] + R[rs2]`, and `data_write_data` shall equal `R[rs2]`.
+5. Repeat all three sweeps with distinct nonzero fields `rd = 5`, `rs1 = 9`, and `rs2 = 18`.
+6. Include walking-one and walking-zero register values in each sweep.
+7. For every immediate-format test, compare the raw register slices as well as the architectural result. This is required when immediate bits overlap `rs1`, `rs2`, or `rd`.
+8. Sweep the opcode through all 128 values while holding:
+   - `rd = 5`;
+   - `rs1 = 9`;
+   - `rs2 = 18`;
+   - `funct3 = 0`;
+   - `funct7 = 0`.
+9. For each opcode, restore the same register and memory baseline, execute one instruction, and compare all outputs and the resulting state. The only valid opcode classes are `0x03`, `0x13`, `0x17`, `0x23`, `0x33`, `0x37`, `0x63`, `0x67`, and `0x6F`. Every other opcode shall be inert.
+10. For branch, load, store, JALR, OP, and OP-IMM, sweep `funct3` through all eight values while holding every other field fixed. Compare all outputs and state. Invalid values shall produce no write, branch, jump, or memory command.
+11. For OP, sweep `funct7` through all 128 values for every `funct3`. Accept only the canonical rows in the OP table. In particular, require SUB and SRA at `0100000`, and require `0000001` to be inert.
+12. For OP-IMM:
+    - sweep all 128 upper-seven-bit values for `funct3 = 001`; only `0000000` is valid;
+    - sweep all 128 values for `funct3 = 101`; only `0000000` and `0100000` are valid;
+    - sweep all 128 values for each non-shift `funct3`; every value remains valid because those bits are immediate data.
+13. For SLLI, SRLI, and SRAI, sweep `shamt` through `0..31` while holding the required upper seven bits fixed. The operation and immediate format shall remain unchanged.
+14. For SLL, SRL, and SRA, sweep `rs2` through `0..31`, then repeat with upper `rs2` bits set to `0xFFFFFFE0` and `0xA5A5A5E0`. Results shall depend only on `rs2(4 downto 0)`.
+
+### Immediate-boundary evidence
+
+Use one representative instruction for each format:
+
+- I: `ADDI x5, x0, immediate`;
+- S: `SW x18, immediate(x0)`;
+- B: `BEQ x0, x0, immediate`;
+- U: `LUI x5, immediate`;
+- J: `JAL x5, immediate`.
+
+For each vector, vary only the encoded immediate and compare the exact result, address, or next PC.
+
+| Format | Raw immediate values | Required 32-bit immediate values |
+|---|---|---|
+| I | `0x000, 0x001, 0x5A5, 0xA5A, 0x7FF, 0x800, 0xFFF` | `0x00000000, 0x00000001, 0x000005A5, 0xFFFFFA5A, 0x000007FF, 0xFFFFF800, 0xFFFFFFFF` |
+| S | `0x000, 0x001, 0x5A5, 0xA5A, 0x7FF, 0x800, 0xFFF` | `0x00000000, 0x00000001, 0x000005A5, 0xFFFFFA5A, 0x000007FF, 0xFFFFF800, 0xFFFFFFFF` |
+| B | `0x0000, 0x0002, 0x0AAA, 0x0554, 0x0FFE, 0x1000, 0x1554, 0x1FFE` | `0x00000000, 0x00000002, 0x00000AAA, 0x00000554, 0x00000FFE, 0xFFFFF000, 0xFFFFF554, 0xFFFFFFFE` |
+| U | `0x00000, 0x00001, 0xABCDE, 0x7FFFF, 0x80000, 0xFFFFF` | `0x00000000, 0x00001000, 0xABCDE000, 0x7FFFF000, 0x80000000, 0xFFFFF000` |
+| J | `0x000000, 0x000002, 0x0AAAAA, 0x055554, 0x0FFFFE, 0x100000, 0x1AAAAA, 0x1FFFFE` | `0x00000000, 0x00000002, 0x000AAAAA, 0x00055554, 0x000FFFFE, 0xFFF00000, 0xFFFAAAAA, 0xFFFFFFFE` |
+
+For S and B vectors, verify that `data_addr` or the branch target is not masked. For U vectors, verify that `0x80000` produces `0x80000000`, not `0xFFFFF000`. For J vectors, verify that `0x100000` produces `0xFFF00000`.
+
+### ALU and source-routing evidence
+
+Use the following operation-distinguishing vectors:
+
+| Operation | `A` | `B` or shift amount | Expected result |
+|---|---:|---:|---:|
+| ADD | `0x00000010` | `0x00000003` | `0x00000013` |
+| SUB | `0x00000010` | `0x00000003` | `0x0000000D` |
+| SLL | `0x80000001` | `4` | `0x00000010` |
+| SRL | `0x80000001` | `4` | `0x08000000` |
+| SRA | `0x80000001` | `4` | `0xF8000000` |
+| SLT | `0xFFFFFFFF` | `0x00000001` | `0x00000001` |
+| SLTU | `0xFFFFFFFF` | `0x00000001` | `0x00000000` |
+| XOR | `0xF0F0AA55` | `0x0FF055AA` | `0xFF00FFFF` |
+| OR | `0xF0F0AA55` | `0x0FF055AA` | `0xFFF0FFFF` |
+| AND | `0xF0F0AA55` | `0x0FF055AA` | `0x00F00000` |
+| LUI pass-through | `0xDEADBEEF` | `0x12345000` | `0x12345000` |
+
+Run each operation in its register form and, where applicable, its immediate form. For every vector, vary only the operation selector or one operand while holding the other operand fixed.
+
+Verify these source routes with the explicit values above:
+
+- OP: operands are `0x11111111` and `0x22222222`;
+- OP-IMM, load, store, and JALR: operands are `0x11111111` and `0x00000222`;
+- branch and JAL: operands are `0x10000000` and the selected immediate;
+- AUIPC: operands are `0x10000000` and `0x12345000`, producing `0x22345000`;
+- LUI: result is `0x12345000`, even when the raw `rs1` field selects a register containing a different value.
+
+Verify that:
+
+- `data_addr` for OP ADD is `0x33333333`;
+- `data_addr` for ADDI, load, store, and JALR is `0x11111333`;
+- `data_addr` for a branch and JAL is `0x10000222`;
+- `data_addr` for AUIPC is `0x22345000`;
+- `data_addr` for LUI is `0x12345000`;
+- `data_write_data` for a store whose raw `rs2` field selects `x18` is `0x22222222`.
+
+Include these boundary cases:
+
+- `0xFFFFFFFF + 1 = 0x00000000`;
+- `0 - 1 = 0xFFFFFFFF`;
+- shift count `0` returns `A`;
+- shift count `31` is the maximum;
+- `operand_b(31 downto 5)` does not affect shifts;
+- equal operands produce zero for SLT and SLTU;
+- signed and unsigned comparisons disagree for `0x80000000` versus `0x00000000`;
+- comparison results have all upper bits zero.
+
+### Branch and control-transfer evidence
+
+For each branch condition, use a fixed branch offset and both taken and not-taken continuations. The following operand pairs shall be tested with all six valid branch conditions:
+
+| `rs1` | `rs2` | Expected `(BEQ, BNE, BLT, BGE, BLTU, BGEU)` |
+|---:|---:|---|
+| `0x12345678` | `0x12345678` | `1, 0, 0, 1, 0, 1` |
+| `0x00000000` | `0x00000001` | `0, 1, 1, 0, 1, 0` |
+| `0x00000001` | `0x00000000` | `0, 1, 0, 1, 0, 1` |
+| `0x80000000` | `0x7FFFFFFF` | `0, 1, 1, 0, 0, 1` |
+| `0x7FFFFFFF` | `0x80000000` | `0, 1, 0, 1, 1, 0` |
+| `0x80000000` | `0xFFFFFFFF` | `0, 1, 1, 0, 1, 0` |
+| `0xFFFFFFFF` | `0x80000000` | `0, 1, 0, 1, 0, 1` |
+| `0xFFFFFFFF` | `0xFFFFFFFF` | `1, 0, 0, 1, 0, 1` |
+
+For every vector:
+
+- verify the branch target when taken;
+- verify `PC + 4` when not taken;
+- verify that no register is written;
+- verify `data_addr = PC + B` even when the branch is not taken;
+- verify invalid branch `funct3 = 010` and `011` never redirect.
+
+Control-transfer vectors shall include:
+
+- JAL at `PC = 0x00001000` with J immediate `-4`: next PC `0x00000FFC`, link `0x00001004`;
+- JAL at `PC = 0x00001000` with J immediate `0x20`: next PC `0x00001020`, link `0x00001004`;
+- JAL with a positive and negative immediate that causes 32-bit wrap;
+- JALR at `PC = 0x00001000`, `rs1 = 0x00001001`, I immediate `2`: `data_addr = 0x00001003`, next PC `0x00001002`, link `0x00001004`;
+- JALR with `rs1 = 0x1234567B`, I immediate `0`: next PC `0x1234567A`, proving that only bit 0 is cleared;
+- JALR with `rs1 = 0xFFFFFFFE`, I immediate `3`: raw sum `0x00000001`, next PC `0x00000000`;
+- JALR with `rs1 = 0xFFFFFFFF`, I immediate `0`: next PC `0xFFFFFFFE`;
+- `JAL x0, 0` for at least two consecutive rising edges, with unchanged PC and no register or RAM change.
+
+### Load and store evidence
+
+Initialize a RAM word to `0xA4B3C2D1` and execute loads at a known base address.
+
+Required formatted values:
+
+| Instruction | Address offset | Expected result |
+|---|---:|---:|
+| LB | 0 | `0xFFFFFFD1` |
+| LBU | 0 | `0x000000D1` |
+| LB | 1 | `0xFFFFFFC2` |
+| LBU | 1 | `0x000000C2` |
+| LB | 2 | `0xFFFFFFB3` |
+| LBU | 2 | `0x000000B3` |
+| LB | 3 | `0xFFFFFFA4` |
+| LBU | 3 | `0x000000A4` |
+| LH | 0 | `0xFFFFC2D1` |
+| LHU | 0 | `0x0000C2D1` |
+| LH | 2 | `0xFFFFA4B3` |
+| LHU | 2 | `0x0000A4B3` |
+| LW | 0 | `0xA4B3C2D1` |
+
+For every load vector, verify:
+
+- exact `data_addr`;
+- exact `data_width`;
+- `data_write = '0'`;
+- the register result;
+- no unintended RAM write.
+
+Use `rs2 = 0x11223344` for stores:
+
+| Instruction | Required `data_width` | Required external data |
+|---|---:|---|
+| SB | `"00"` | low byte `0x44` |
+| SH | `"01"` | low halfword `0x3344` |
+| SW | `"10"` | `0x11223344` |
+
+For every store vector, verify:
+
+- `data_write = '1'`;
+- `data_addr` is the exact unmasked effective address;
+- `data_width` is exact;
+- `data_write_data` is exactly `0x11223344`, not shifted or masked;
+- the RAM contents change only at the rising edge;
+- the low selected bits are stored at the intended byte address.
+
+Test byte stores at offsets `0`, `1`, `2`, and `3`, halfword stores at offsets `0` and `2`, and a word store at offset `0`. Verify that store data is not shifted into a lane.
+
+Execute a store followed by a load from the same address and verify that the load sees the newly stored value.
+
+### Writeback and x0 evidence
+
+1. For every valid register-writing instruction, execute the same instruction with `rd = 0`, `rd = 5`, and `rd = 31`, changing only `rd`.
+2. Dump all registers after each trial.
+3. Require:
+   - `x0` remains zero for every trial;
+   - only the selected nonzero `rd` changes;
+   - all other registers retain their baseline values;
+   - no branch or store writes a register.
+4. Use mutually distinguishable writeback sources:
+   - an ALU result;
+   - a formatted load result;
+   - a `PC + 4` link value.
+5. Execute separate trials that write each source to the same nonzero `rd`, then dump the register. The resulting values shall be distinct and exact.
+6. For every branch and store, vary raw `instr(11 downto 7)` among `0`, `1`, and `31` where the format permits, or adjust the expected immediate when those bits are immediate data. Require no register write.
+7. Execute `JAL x0, 0` and verify that the link write is ignored.
+8. Execute `ADDI x0, x0, 1`, `LUI x0, ...`, a load to `x0`, and an OP instruction to `x0`; require `x0` to remain zero.
+
+### Invalid-encoding evidence
+
+At minimum, execute and compare:
+
+- `0x00000000`;
+- `0xFFFFFFFF`;
+- every opcode in the 128-value opcode sweep;
+- every branch `funct3`;
+- every load `funct3`;
+- every store `funct3`;
+- every JALR `funct3`;
+- every OP `funct3`/`funct7` combination;
+- every SLLI upper-seven-bit value;
+- every SRLI/SRAI upper-seven-bit value;
+- representative non-shift OP-IMM instructions with all 128 upper-seven-bit patterns;
+- representative FENCE, ECALL, EBREAK, CSR, and RV32M encodings.
+
+For every invalid vector, require:
+
+- `instr_addr` advances by four;
+- no register write;
+- no branch or jump;
+- `data_write = '0'`;
+- `data_width = "00"`;
+- `data_addr = R[raw rs1] + R[raw rs2]`;
+- `data_write_data = R[raw rs2]`;
+- no RAM change;
+- no exception or halt.
+
+### Deterministic regression and official programs
+
+After all directed tests pass, run a deterministic randomized regression using `random.Random(0xC0FFEE01)`. Generate legal RV32I instructions and controlled invalid instructions, execute each trial from a known reset/register/memory baseline, compare every public output on every cycle, and compare the final register dump and RAM contents with the independent scoreboard.
+
+Finally, run every official real RV32I program supplied by the `spec-riscv-test` validator through the same asynchronous ROM/RAM harness. Each program shall:
+
+- produce exact expected bus outputs;
+- complete without timeout;
+- reach its specified halt loop;
+- leave the validator-visible architectural results unchanged from the reference model.
+
+The evidence passes only if every public output is resolved after reset, every directed and randomized comparison is exact, no unsupported instruction changes architectural state, no non-store asserts `data_write`, no reset state permits a store, and every official program reaches its expected halt condition.

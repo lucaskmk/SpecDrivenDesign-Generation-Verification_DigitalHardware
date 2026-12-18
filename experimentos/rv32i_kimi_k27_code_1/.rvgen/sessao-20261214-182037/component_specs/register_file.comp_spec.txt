@@ -1,0 +1,122 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        read_reg1 : in std_logic_vector(4 downto 0);
+        read_reg2 : in std_logic_vector(4 downto 0);
+        write_reg : in std_logic_vector(4 downto 0);
+        write_data : in std_logic_vector(31 downto 0);
+        reg_write : in std_logic;
+        read_data1 : out std_logic_vector(31 downto 0);
+        read_data2 : out std_logic_vector(31 downto 0)
+    );
+end register_file;
+```
+
+## Responsibility
+Provides two asynchronous read ports and one synchronous write port for the 32 RV32I registers. Register x0 always reads as zero and writes to x0 are ignored. During reset all reads return zero.
+
+## Timing
+
+- `read_data1` and `read_data2` are asynchronous outputs. They continuously reflect the value of the register selected by `read_reg1` and `read_reg2`, based on the register-file state that exists after the most recent rising edge of `clk` (or after the most recent assertion/deassertion of `rst`).
+- A write is performed on the rising edge of `clk` only when `reg_write` is `'1'`. The value present on `write_data` at that rising edge is stored into the register selected by `write_reg`, unless `write_reg` selects `x0`, in which case the write is ignored.
+- `reg_write`, `write_reg`, and `write_data` must be stable around the rising edge of `clk`.
+- `rst` is asynchronous and has priority over the clocked write port.
+
+## Reset
+
+- `rst` is active high and asynchronous.
+- While `rst = '1'`, both `read_data1` and `read_data2` are `0x00000000` for any values of `read_reg1` and `read_reg2`.
+- While `rst = '1'`, writes are inhibited: asserting `reg_write = '1'` does not alter any register value that will be observable after `rst` is deasserted.
+- When `rst` is deasserted, the read outputs immediately reflect the stored register values; deasserting `rst` does not itself perform a write.
+
+## Behavior
+
+- The component provides 32 logical registers, indexed `0` through `31`.
+- `read_reg1` and `read_reg2` are 5-bit addresses. The value returned on `read_data1` is the value of the register at index `to_integer(unsigned(read_reg1))`; the value returned on `read_data2` is the value of the register at index `to_integer(unsigned(read_reg2))`.
+- Register `0` (`x0`) always reads as `0x00000000`, regardless of any write attempt.
+- On a rising edge of `clk` with `reg_write = '1'` and `write_reg` selecting a register other than `0`, that register is updated to `write_data`.
+- Any write with `write_reg` selecting `0` is ignored: `x0` remains zero and no other register is affected.
+- Both read ports operate independently and may address the same or different registers.
+- If a read port addresses the same non-zero register that is being written in a given clock cycle, then after the rising edge the read port returns the newly written value.
+- All non-zero registers are semantically homogeneous. Index `31` is not a special boundary and has no behavior distinct from any other non-zero index.
+- Valid addresses are `0` through `31`. For bit patterns on `read_reg1`, `read_reg2`, or `write_reg` that are not valid binary numbers, behavior is undefined; however, when the decoded index is `0`, the read must return `0x00000000` and a write must be ignored.
+
+## Operations
+
+none — there is no operation-code or function selector. All behavior is controlled by the register addresses (`read_reg1`, `read_reg2`, `write_reg`) and the write-enable signal (`reg_write`).
+
+## Edge cases
+
+- Reading `x0` (`read_reg = "00000"`) returns `0x00000000` even if a write to `x0` was attempted.
+- Writing to `x0` (`write_reg = "00000"` with `reg_write = '1'`) does not change any register.
+- A read and a write to the same non-zero register in the same cycle: after the rising edge, both read ports addressing that register return the new `write_data`.
+- Reset asserted simultaneously with a write: reads return zero and the write is discarded.
+- Reset deasserted on the same rising edge as a write with `reg_write = '1'`: reset takes precedence, so the write is inhibited and reads return zero.
+- `reg_write = '0'` on a rising edge: no register changes, regardless of `write_reg` and `write_data`.
+- Both read ports may be driven with arbitrary valid addresses independently; the value on one port must not affect the value on the other.
+- Index `31` behaves exactly like any other non-zero register; it is not a boundary case.
+
+## Test strategy
+
+The following tests are an executable evidence plan. Each test initializes the component, applies stimuli, and checks the exact expected outputs. Use distinct source values so that an incorrect index, port swap, or masked write is detected.
+
+### Test 1 — Reset forces both read ports to zero
+- **Control class:** reset override.
+- **Stimulus:** Assert `rst = '1'`. Set `read_reg1 = "00001"`, `read_reg2 = "00010"`, `reg_write = '0'`. Hold for one clock cycle.
+- **Expected:** `read_data1 = 0x00000000` and `read_data2 = 0x00000000` for the entire interval.
+
+### Test 2 — `x0` read always returns zero
+- **Control class:** special index read.
+- **Stimulus:** Out of reset, write `0x11111111` to register `1`. Set `read_reg1 = "00000"` and `read_reg2 = "00000"`.
+- **Expected:** `read_data1 = 0x00000000` and `read_data2 = 0x00000000`.
+
+### Test 3 — Write to `x0` is ignored
+- **Control class:** special index write.
+- **Stimulus:** Out of reset, write `0x22222222` to register `2`. Then set `write_reg = "00000"`, `write_data = 0xFFFFFFFF`, `reg_write = '1'` and apply one rising clock edge. Read register `2` and `x0`.
+- **Expected:** Register `2` still reads `0x22222222`; `x0` reads `0x00000000`.
+
+### Test 4 — Single register write and read on port 1
+- **Control class:** write-then-read index selection.
+- **Stimulus:** Out of reset, write `0xAABBCCDD` to register `5`. Then set `read_reg1 = "00101"`.
+- **Expected:** `read_data1 = 0xAABBCCDD`.
+
+### Test 5 — Distinct registers read on both ports
+- **Control class:** independent dual-port index selection.
+- **Stimulus:** Write `0x11111111` to register `1`, `0x22222222` to register `2`, and `0x33333333` to register `3`. First set `read_reg1 = "00001"`, `read_reg2 = "00010"`. Then set `read_reg1 = "00011"`, `read_reg2 = "00001"`.
+- **Expected:** First read: `read_data1 = 0x11111111`, `read_data2 = 0x22222222`. Second read: `read_data1 = 0x33333333`, `read_data2 = 0x11111111`.
+
+### Test 6 — Read-after-write to the same register
+- **Control class:** simultaneous write and read index selection.
+- **Stimulus:** Ensure register `7` initially contains `0x77777777`. Set `write_reg = "00111"`, `write_data = 0x12345678`, `reg_write = '1'`, `read_reg1 = "00111"`, `read_reg2 = "00111"`. Apply one rising clock edge.
+- **Expected:** After the edge, `read_data1 = 0x12345678` and `read_data2 = 0x12345678`.
+
+### Test 7 — Write disabled when `reg_write = '0'`
+- **Control class:** write-enable gating.
+- **Stimulus:** Write `0x99999999` to register `9`. Then set `write_reg = "01001"`, `write_data = 0x00000000`, `reg_write = '0'` and apply one rising clock edge. Read register `9`.
+- **Expected:** `read_data1 = 0x99999999`.
+
+### Test 8 — Reset inhibits an active write
+- **Control class:** reset priority over write.
+- **Stimulus:** Out of reset, write `0xBBBBBBBB` to register `10`. Then assert `rst = '1'`, set `write_reg = "01010"`, `write_data = 0xCCCCCCCC`, `reg_write = '1'`, and apply one rising clock edge while `rst` remains `'1'`. Deassert `rst` and read register `10`.
+- **Expected:** While `rst = '1'`, `read_data1` and `read_data2` are zero. After deassertion, register `10` reads `0xBBBBBBBB`.
+
+### Test 9 — Representative non-zero index (index `31` is not a boundary)
+- **Control class:** homogeneous non-zero index.
+- **Stimulus:** Out of reset, write `0xDEADBEEF` to a single representative non-zero register, e.g., register `17`. Then read that register first on `read_reg1` and then on `read_reg2`. Also address `x0` on one port.
+- **Expected:** Register `17` returns `0xDEADBEEF` on both ports; `x0` returns `0x00000000`.
+- **Rationale:** Only `x0` has distinct semantics. Enumerating all `31` non-zero indices is unnecessary; any one non-zero index, including `31`, is sufficient to represent the class. Index `31` is not a semantically distinct boundary.
+
+### Test 10 — Asynchronous read reflects state before and after a write edge
+- **Control class:** asynchronous read timing.
+- **Stimulus:** Write `0x12121212` to register `12`. Set `read_reg1 = "01100"` and observe the output before any clock edge. Then keep `read_reg1 = "01100"`, set `write_reg = "01100"`, `write_data = 0x34343434`, `reg_write = '1'`, and apply one rising clock edge.
+- **Expected:** Before the edge, `read_data1 = 0x12121212`; after the edge, `read_data1 = 0x34343434`.
+
+### Test 11 — Read `x0` while writing another register
+- **Control class:** independent read and write index selection.
+- **Stimulus:** Write `0x44444444` to register `4`. Set `read_reg1 = "00100"`, `read_reg2 = "00000"`, `write_reg = "00101"`, `write_data = 0x55555555`, `reg_write = '1'`, and apply one rising clock edge.
+- **Expected:** After the edge, `read_data1 = 0x44444444` and `read_data2 = 0x00000000`. Register `5` may be updated, but this test checks that the `x0` read is not affected.

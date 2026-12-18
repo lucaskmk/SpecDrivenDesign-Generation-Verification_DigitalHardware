@@ -1,0 +1,96 @@
+# Component semantic contract: iterative_divider
+
+## Public interface
+```vhdl
+entity iterative_divider is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        dividend : in std_logic_vector(31 downto 0);
+        divisor : in std_logic_vector(31 downto 0);
+        ready : out std_logic;
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end iterative_divider;
+```
+
+## Responsibility
+On start while ready, latch both forwarded operands and the DIV/DIVU/REM/REMU funct3. Compute the result using iterative unsigned division with signed magnitude and sign correction, or an explicitly handled special case. Assert busy during computation and present a stable result with done until the consuming edge; then return to ready. Reset asynchronously to idle. Handle division by zero and signed overflow exactly as specified, without 32-bit combinational division or remainder.
+
+## Timing
+
+- All transactions are synchronized to rising edges of `clk`.
+- A request is accepted on a rising edge when `rst = '0'`, `ready = '1'`, `start = '1'`, and `funct3` has a supported encoding. The operands and selector are sampled on that edge; subsequent input changes do not affect that transaction.
+- After acceptance, `ready = '0'`, `busy = '1'`, and `done = '0'` while the result is computed.
+- Completion occurs on a rising edge **1 through 64 rising edges after the acceptance edge**. After that edge, `done = '1'`, `busy = '0'`, `ready = '0'`, and `result` contains the transaction’s result.
+- `done` and `result` remain stable through the next rising edge, which consumes the result. After that edge the component returns to idle: `ready = '1'`, `busy = '0'`, and `done = '0'`.
+- No request is accepted on the consuming edge. `start` is ignored while `ready = '0'`. If `start` remains asserted, a supported request can be accepted on the first subsequent rising edge for which `ready = '1'`.
+- In idle, an unsupported `funct3` does not start a transaction, even if `start = '1'`; the component remains idle.
+
+## Reset
+
+- `rst` is asynchronous and active high. Its assertion takes precedence over requests, computation, and result consumption.
+- While `rst = '1'`, the component is idle: `ready = '1'`, `busy = '0'`, and `done = '0'`. No request is accepted.
+- Reset cancels any pending transaction; that transaction must not produce a later completion.
+- `result` is unspecified while reset is asserted and whenever `done = '0'`.
+- After reset deasserts, a request may be accepted at the next rising edge.
+
+## Behavior
+
+- `dividend` and `divisor` are 32-bit operand bit patterns. Their signed or unsigned interpretation is selected by `funct3`.
+- `result` is a 32-bit bit pattern, valid only when `done = '1'`.
+- At all times outside reset, the component is in exactly one of these externally visible states:
+
+  | State | `ready` | `busy` | `done` |
+  |---|---:|---:|---:|
+  | Idle | 1 | 0 | 0 |
+  | Computing | 0 | 1 | 0 |
+  | Result available | 0 | 0 | 1 |
+
+- Division and remainder are iterative operations. A 32-bit combinational division or remainder operation is prohibited. Special cases may be handled explicitly.
+
+## Operations
+
+| `funct3` | Operation | Result |
+|---|---|---|
+| `100` | DIV | Signed quotient, truncated toward zero |
+| `101` | DIVU | Unsigned quotient |
+| `110` | REM | Signed remainder |
+| `111` | REMU | Unsigned remainder |
+
+For nonzero divisors, the quotient and remainder satisfy the integer identity `dividend = quotient × divisor + remainder` under the selected interpretation, **except for signed overflow**: dividend `0x80000000` and divisor `0xFFFFFFFF`. In that case, the specified signed results below apply instead; the identity holds modulo \(2^{32}\), but not as an equality of the signed integer interpretations.
+
+For every nonzero divisor, the magnitude of the remainder is less than the magnitude of the divisor. A nonzero signed remainder has the sign of the dividend.
+
+Encodings `000` through `011` are unsupported and are ignored as specified under Timing.
+
+## Edge cases
+
+- For a zero divisor, DIV and DIVU return `0xFFFFFFFF`; REM and REMU return the original dividend bit pattern.
+- For signed `0x80000000` divided by signed `0xFFFFFFFF`, DIV returns `0x80000000` and REM returns `0x00000000`.
+- A zero dividend with a nonzero divisor produces zero for all four operations.
+- `start` during computation or result availability does not replace, queue, or alter the current transaction.
+- Inputs need not remain stable after acceptance. Only their sampled values determine the result.
+- Reset may cancel a transaction at any point, including while `done = '1'`.
+
+## Test strategy
+
+Implement the following as automated Cocotb tests. Sample outputs after signal updates have settled. For every accepted request, enforce the 64-edge completion bound and check the state outputs on every observed cycle.
+
+1. **Reset and state transitions.** Assert reset between clock edges in idle, computing, and result-available states. Check the reset outputs without waiting for a rising edge. Deassert reset, verify idle, and verify that a canceled request never completes. For an ordinary request, check idle → computing → result available → idle, including stable `done` and `result` until the consuming edge.
+
+2. **Selector decoding.** With fixed operands `0xFFFFFFF9` and `0x00000002`, issue each supported selector separately. Require DIV = `0xFFFFFFFD`, DIVU = `0x7FFFFFFC`, REM = `0xFFFFFFFF`, and REMU = `0x00000001`. Separately apply each unsupported selector with `start = '1'` in idle and verify that no transaction starts.
+
+3. **Operand sampling and routing.** Accept requests with distinct, nonzero operands whose quotient and remainder differ. Immediately change both operands and `funct3`, then vary them independently during computation and result availability. Compare the completion against the originally sampled request. Repeat with the operands exchanged.
+
+4. **Arithmetic and boundaries.** For each supported selector, compare against a software reference over directed operands and a reproducible seeded random set. Include zero, one, maximum unsigned, signed minimum and maximum, positive and negative operands, exact and inexact divisions, and divisors larger than dividends. Independently vary dividend, divisor, and selector around representative cases. The signed reference must truncate the quotient toward zero and derive the remainder from that quotient, with explicit handling for zero divisors and signed overflow. Check the quotient–remainder integer identity for nonzero divisors except signed overflow; check the overflow case separately or modulo \(2^{32}\).
+
+5. **Special cases.** For each selector, test divisor zero with several distinct dividends, including zero and `0x80000000`. Test signed overflow for both signed selectors. Check the exact bit patterns specified above and the normal completion protocol.
+
+6. **Request exclusion.** Pulse `start` with distinguishable request values during computing and during result availability; verify the original result and that no extra completion follows. Hold `start` high across the consuming edge and verify that no request is accepted on that edge, but that the supported request present at the next idle rising edge is accepted.
+
+7. **Structural compliance.** Check the delivered VHDL and its synthesized representation for prohibited 32-bit combinational division or remainder operations; simulation results alone do not establish this requirement.

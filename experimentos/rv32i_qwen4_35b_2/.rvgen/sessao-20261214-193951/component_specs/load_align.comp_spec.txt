@@ -1,0 +1,183 @@
+# Component semantic contract: load_align
+
+## Public interface
+```vhdl
+entity load_align is
+    port(
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_addr : in std_logic_vector(31 downto 0);
+        load_sel : in std_logic_vector(2 downto 0);
+        load_data : out std_logic_vector(31 downto 0);
+        store_data : in std_logic_vector(31 downto 0);
+        write_data : out std_logic_vector(31 downto 0)
+    );
+end load_align;
+```
+
+## Responsibility
+Load/store data alignment. From the 32-bit little-endian word on data_read_data it selects the requested field using the unmasked data_addr low bits (byte by data_addr(1 downto 0), halfword by data_addr(1)), applies sign extension for LB/LH and zero extension for LBU/LHU, and passes the full word for LW. Store data is forwarded unchanged so the memory uses only the low 8/16/32 bits according to data_width.
+
+## Timing
+
+- The component is purely combinational. It has no clock, no enable, no strobe, and no sampling edge.
+- Latency is zero cycles. `load_data` and `write_data` reflect the *current* input values at every instant; a dependent component may consume them in the same cycle in which they are produced.
+- In simulation, both outputs settle within the delta-cycle sequence that follows any input change. No clock edge is required to observe a result. A testbench must allow input settling (at least one delta) before sampling.
+- While all inputs are stable, both outputs are stable. There is no hold, no previous-cycle dependence, and no memory of any earlier input vector.
+- No glitch filtering, no registered output, and no output qualification is provided or implied.
+- The component is a total function over defined inputs: for every combination of `load_sel` values consisting only of `'0'`/`'1'`, both outputs are driven to a defined `'0'`/`'1'` value. Neither output is ever left undriven, high-impedance, or partially driven.
+
+## Reset
+
+- none.
+
+The entity has no reset port. There is no initialization sequence, no power-up value, and no state to clear. Outputs are never forced to a reset value; their value is determined solely by the current inputs. If an input carries a value other than `'0'`/`'1'` (for example `'U'` before a testbench drives it), the resulting output values lie outside the defined domain and are unspecified.
+
+## Behavior
+
+Assumptions and preconditions (the component does not check them):
+
+- `data_read_data` is the 32-bit little-endian word whose base address is `data_addr(31 downto 2)` concatenated with `2b"00"`. The component performs no memory access and does not verify this relationship.
+- `data_addr` is a byte address and is consumed **unmasked**. The component never masks, aligns, truncates, or otherwise modifies it. It uses only `data_addr(1 downto 0)` for byte selection and only `data_addr(1)` for halfword selection. Bits `data_addr(31 downto 2)` are ignored entirely.
+- There is no load/store qualifier. Both outputs are computed unconditionally from the inputs; a dependent component that performs a store simply ignores `load_data`.
+
+Notation: `W = data_read_data`, `A = data_addr`, `S = load_sel`.
+
+- Byte field: `k = A(1 downto 0)`, `B(k) = W(8*k+7 downto 8*k)`.
+- Halfword field: `h = A(1)`, `H(h) = W(16*h+15 downto 16*h)`. Note that `A(0)` does **not** participate in halfword selection: `A = 0x00` and `A = 0x01` both select `H(0) = W(15:0)`, and `A = 0x02` and `A = 0x03` both select `H(1) = W(31:16)`.
+
+`load_data` is a function of `W`, `A`, and `S` only:
+
+| `S` | `load_data` |
+|---|---|
+| `000` | `load_data(7 downto 0) = B(k)`; `load_data(31 downto 8)` = 24 copies of `B(k)`'s most significant bit, i.e. `W(8*k+7)` |
+| `001` | `load_data(15 downto 0) = H(h)`; `load_data(31 downto 16)` = 16 copies of `H(h)`'s most significant bit, i.e. `W(16*h+15)` |
+| `010` | `load_data = W` (the entire word, unmodified) |
+| `100` | `load_data(7 downto 0) = B(k)`; `load_data(31 downto 8)` = 24'b0 |
+| `101` | `load_data(15 downto 0) = H(h)`; `load_data(31 downto 16)` = 16'b0 |
+| `011`, `110`, `111` | `load_data = 32x"00000000"` |
+
+`write_data` is a function of `store_data` only:
+
+- `write_data = store_data`, bit-exact, all 32 bits. No truncation, no masking, no shifting, no sign extension, no zero filling, and no reordering. The component has no width input; the consumer applies the width.
+
+Independence (observable, normative):
+
+- `load_data` never depends on `store_data`.
+- `write_data` never depends on `data_read_data`, `data_addr`, or `load_sel`.
+
+## Operations
+
+Selector encoding for `load_sel` (3 bits, all eight encodings are defined). This encoding is a property of this component's own `load_sel` input, defined here; it happens to coincide with the RV32I load `funct3` field, but no other entity is required to share or observe this encoding.
+
+| `load_sel` | operation | field selected from `data_read_data` | extension | `load_data` |
+|---|---|---|---|---|
+| `000` | LB | byte `k = A(1 downto 0)` | sign, from `W(8k+7)` | `{24×W(8k+7), W(8k+7 downto 8k)}` |
+| `001` | LH | halfword `h = A(1)` | sign, from `W(16h+15)` | `{16×W(16h+15), W(16h+15 downto 16h)}` |
+| `010` | LW | whole word | none | `W` |
+| `011` | reserved | none | none | `32x"00000000"` |
+| `100` | LBU | byte `k = A(1 downto 0)` | zero | `{24'b0, W(8k+7 downto 8k)}` |
+| `101` | LHU | halfword `h = A(1)` | zero | `{16'b0, W(16h+15 downto 16h)}` |
+| `110` | reserved | none | none | `32x"00000000"` |
+| `111` | reserved | none | none | `32x"00000000"` |
+
+Byte offset mapping (`A(1 downto 0)` → word bits): `00` → `7:0`, `01` → `15:8`, `10` → `23:16`, `11` → `31:24`.
+Halfword mapping (`A(1)` → word bits): `0` → `15:0`, `1` → `31:16`. (`A(0)` is ignored.)
+
+The store side has **no selector**: `write_data` is always `store_data`, for every value of `load_sel`, `data_addr`, and `data_read_data`.
+
+## Edge cases
+
+- `data_addr(31 downto 2)` is irrelevant for every `load_sel`. Changing only those bits must never change `load_data`.
+- `data_addr` is used raw. `data_addr = 32x"00000001"` with LB/LBU selects word bits `15:8`, not `7:0`. The component never rounds the address down to a word boundary.
+- `data_addr = 32xFFFFFFFF` with LB selects word bits `31:24` and sign-extends from `W(31)`.
+- `data_addr = 32x00000002` with LH/LHU selects word bits `31:16`. Because only `A(1)` matters and `A(0)` is ignored: `32x00000000` and `32x00000001` select the **same** halfword (bits `15:0`, both `A(1) = 0`), and `32x00000002` and `32x00000003` select the **same** halfword (bits `31:16`, both `A(1) = 1`). In particular `32x00000001` (`A(1) = 0`) and `32x00000003` (`A(1) = 1`) select **different** halfwords (`15:0` versus `31:16`).
+- For LW, all four values of `A(1 downto 0)` and all values of `A(31 downto 2)` yield the identical result `W`.
+- A selected byte whose most significant bit is `'1'` (for example `0x9A`, `0xF0`, `0x80`) sign-extends to `32xFFFFFFxx` under LB and to `32x000000xx` under LBU. A selected byte whose most significant bit is `'0'` yields the same value under both.
+- A selected halfword whose bit 15 is `'1'` sign-extends to `32xFFFFxxxx` under LH and to `32x0000xxxx` under LHU.
+- Reserved selectors `011`, `110`, `111` produce `32x00000000` regardless of `data_read_data` and `data_addr`, including when `data_read_data = 32xFFFFFFFF`. They must not produce `'U'`/`'X'`, and they must not default to LW or to any byte/halfword field.
+- `store_data = 32xFFFFFFFF`, `32x00000000`, `32x00000080`, `32x00008000`, and `32x80000000` are all forwarded bit-exact. In particular `32x00000080` must not become `32x00000000`, and no value may be shifted or masked to 8 or 16 bits by this component.
+- Words that are all zero and all ones are legal inputs for every selector; no selector may produce a result that differs from the table above.
+- Single-bit words are legal inputs and must be sliced exactly: for `W = 32x00000100`, LBU at offset `01` yields `32x00000001` and LBU at offset `00` yields `32x00000000`.
+- Encodings of `load_sel` containing values other than `'0'`/`'1'` are outside the defined domain; their behavior is unspecified.
+
+## Test strategy
+
+Method (normative). The component is checked as a pure combinational function with no clock. Each test drives a complete input vector, allows settling, and compares **both** outputs against constants using identity comparison on the full 32-bit width (never masked, never truncated). Expected constants are taken from the tables in this contract or from an independent reference model written directly from the byte/halfword extraction and extension rules in `## Behavior`; the reference model must not be derived from the component's own outputs. Every test also asserts that neither output contains `'U'`, `'X'`, or `'Z'` for defined inputs.
+
+Control classes exercised:
+
+- **C1** byte offset selection — `A(1 downto 0)` ∈ {`00`,`01`,`10`,`11`}
+- **C2** halfword selection — `A(1)` ∈ {`0`,`1`} (with `A(0)` shown irrelevant)
+- **C3** extension policy — sign vs zero, for byte and for halfword
+- **C4** word pass-through — `S = 010`
+- **C5** reserved selectors — `S` ∈ {`011`,`110`,`111`}
+- **C6** address high-bit irrelevance — `A(31 downto 2)`
+- **C7** store forwarding — `store_data` values and invariance
+- **C8** output independence and memorylessness
+
+Reference words used below (all bytes/halfwords distinguishable, with mixed sign bits):
+
+- `W1 = 32xF09A3C17` → bytes `0x17, 0x3C, 0x9A, 0xF0`; halfwords `0x3C17` (bits `15:0`, bit15=0) and `0xF09A` (bits `31:16`, bit15=1)
+- `W2 = 32x00008000` → halfwords `0x8000` (bits `15:0`, bit15=1) and `0x0000` (bits `31:16`)
+- `W3 = 32x00000080`, `W4 = 32x80000000`, `W5 = 32xFFFFFFFF`, `W6 = 32x00000000`
+
+**T1 — C1, byte offset selection.** Fixed: `W1`, `S = 100` (LBU, so the result is exactly the selected byte). Vary only `A(1 downto 0)`.
+`A = 0x00000000` → `0x00000017`; `0x00000001` → `0x0000003C`; `0x00000002` → `0x0000009A`; `0x00000003` → `0x000000F0`. All four expected values differ, so a reversed, big-endian, or off-by-one offset mapping cannot pass.
+
+**T2 — C3, byte extension policy.** Fixed: `W`, `A`. Vary only `S` between `000` and `100`.
+`W1, A = 0x00000002`: LB → `0xFFFFFF9A`, LBU → `0x0000009A`.
+`W1, A = 0x00000003`: LB → `0xFFFFFFF0`, LBU → `0x000000F0`.
+`W3, A = 0x00000000`: LB → `0xFFFFFF80`, LBU → `0x00000080`.
+`W1, A = 0x00000000`: LB → `0x00000017`, LBU → `0x00000017` (positive byte, both policies agree).
+The negative-byte cases are the discriminating ones; the positive-byte case alone would pass a component that never sign-extends.
+
+**T3 — C2, halfword selection.** Fixed: `W1`, `S = 101` (LHU). The selected halfword is a function of `A(1)` only; `A(0)` is ignored.
+- `A(1) = 0` → word bits `15:0` = `0x00003C17`: `A = 0x00000000` and `A = 0x00000001` both give `0x00003C17`.
+- `A(1) = 1` → word bits `31:16` = `0x0000F09A`: `A = 0x00000002` and `A = 0x00000003` both give `0x0000F09A`.
+
+Discriminating pair for `A(1)`-versus-`A(0)` selection: `A = 0x00000000` vs `A = 0x00000002` (identical `A(0) = 0`, different `A(1)`). The correct `A(1)`-based selector yields `0x00003C17` vs `0x0000F09A`, whereas an `A(0)`-based selector would yield `0x00003C17` for both. The equal-result pairs `(0x00, 0x01)` and `(0x02, 0x03)` additionally prove that `A(0)` is ignored. (Note: `A = 0x00000001` has `A(1) = 0`, so it selects `0x00003C17`, **not** `0x0000F09A`.)
+
+**T4 — C3, halfword extension policy.** Fixed: `W`, `A`. Vary only `S` between `001` and `101`. Each address is chosen so that the halfword it actually selects under `h = A(1)` is the one under test.
+`W1, A = 0x00000002` (selects bits `31:16` = `0xF09A`, bit15 = 1): LH → `0xFFFFF09A`, LHU → `0x0000F09A`.
+`W2, A = 0x00000000` (selects bits `15:0` = `0x8000`, bit15 = 1): LH → `0xFFFF8000`, LHU → `0x00008000`.
+`W4, A = 0x00000002` (selects bits `31:16` = `0x8000`, bit15 = 1): LH → `0xFFFF8000`, LHU → `0x00008000`.
+`W1, A = 0x00000000` (selects bits `15:0` = `0x3C17`, bit15 = 0): LH → `0x00003C17`, LHU → `0x00003C17` (both agree).
+`W4, A = 0x00000000` (selects bits `15:0` = `0x0000`, bit15 = 0): LH → `0x00000000`, LHU → `0x00000000`.
+The negative halfword cases (`0xF09A`, `0x8000`) are the discriminating ones; a component that never sign-extends fails them, and a component that selects the halfword from the wrong address bit fails the address-sensitive cases.
+
+**T5 — C4, word pass-through and total address irrelevance.** Fixed: `W1`, `S = 010`. Vary only `A`.
+`A ∈ {0x00000000, 0x00000001, 0x00000002, 0x00000003, 0x00000004, 0x1234567C, 0x00000008, 0x12345678, 0xFFFFFFF8, 0xFFFFFFFC, 0xFFFFFFFF}` → `load_data = 0xF09A3C17` in every case. Any implementation that slices by `A(1 downto 0)` for LW fails.
+
+**T6 — C5, reserved selectors.** Fixed: `load_data` must be zero. Vary `S` over {`011`,`110`,`111`} against `W ∈ {W1, W5, W6}` and `A ∈ {0x00000000, 0x00000003}`.
+All 18 combinations → `load_data = 0x00000000`. A default-to-LW or default-to-byte behavior fails, and `W5`/`W6` prevent a "zero because the word is zero" false pass.
+
+**T7 — C6, address high bits irrelevance.** Fixed: `W1` and the low selection bits; vary only `A(31 downto 2)`. Every listed address satisfies the stated low-bit precondition for its sub-test.
+`S = 000`, `A(1 downto 0) = 10`, `A ∈ {0x00000002, 0x00000022, 0x12345672, 0xFFFFFFFE, 0xFFFFFFF2}` → `0xFFFFFF9A`.
+`S = 101`, `A(1) = 1`, `A ∈ {0x00000002, 0x00000003, 0x80000002, 0xFFFFFFFB}` → `0x0000F09A`.
+`S = 100`, `A(1 downto 0) = 01`, `A ∈ {0x00000001, 0x00000005, 0xDEADBEE1, 0xFFFFFFFD}` → `0x0000003C`. Each member of this group has `A(1 downto 0) = 01`; an address whose low bits differ — e.g. `0xFFFFFFFF`, whose low bits are `11` — is **not** a member of this group and would select a different byte, so it must not be listed here.
+
+**T8 — unmasked low address bits.** Fixed: `W1`; vary only `A` with nonzero high bits and nonzero low bits simultaneously.
+`A = 0x80000001`, `S = 100` → `0x0000003C`.
+`A = 0xFFFFFFFE`, `S = 101` → `0x0000F09A` (`A(1) = 1` selects bits `31:16`).
+`A = 0x00000003`, `S = 100` → `0x000000F0`.
+`A = 0x00000001`, `S = 000`, `W = W3` → `0x00000000` (offset `01` of `0x00000080` is the byte `0x00`, sign-extended).
+
+**T9 — C7, store forwarding.** Fixed: all other inputs; vary only `store_data`.
+`store_data ∈ {0x00000000, 0xFFFFFFFF, 0xDEADBEEF, 0x00000080, 0x00008000, 0x80000000, 0x000000FF, 0x0000FF00, 0x12345678}` → `write_data === store_data` for each.
+Then, for each of those values, sweep `S` over all eight encodings, `A` over {`0x00000000`, `0x00000003`, `0xFFFFFFFF`}, and `W` over {`W6`, `W5`}: `write_data` must be unchanged in all 8×3×2 = 48 combinations per value. `0x00000080` and `0x00008000` are the discriminating values: truncation to 8 or 16 bits, or any shift, changes them.
+
+**T10 — C8, output independence.**
+(a) Fix `store_data = 0xDEADBEEF`; sweep `S` over all eight encodings × `A(1 downto 0)` over all four values × `W ∈ {W1, W2, W3, W5, W6}` → `write_data === 0xDEADBEEF` in all 160 combinations.
+(b) Fix `W = W1`, `A = 0x00000002`, `S = 000`; sweep `store_data` over the T9 set → `load_data === 0xFFFFFF9A` in all cases.
+
+**T11 — C8, memorylessness.**
+Apply `V1 = (W1, 0x00000002, 000, 0xDEADBEEF)` → expect `(0xFFFFFF9A, 0xDEADBEEF)`.
+Apply `V2 = (W3, 0x00000000, 101, 0x00000000)` → expect `(0x00000080, 0x00000000)` (`A(1) = 0` selects bits `15:0` of `W3`, which is `0x0080`, zero-extended under LHU).
+Re-apply `V1` → expect `(0xFFFFFF9A, 0xDEADBEEF)` again.
+Repeat with an intervening vector that drives every input to `'U'` for one settling period before restoring `V1`; the result must be identical. Any retained state, latched output, or hold fails this sequence.
+
+**T12 — exhaustive cross product and randomization.**
+Exhaustive: all 8 values of `S` × all 4 values of `A(1 downto 0)` × `W ∈ {W1, W2, W3, W4, W5, W6, 0x00000001, 0x00000100, 0x00010000, 0x01000000}` = 320 vectors, each compared against the reference model on both outputs. The single-bit words are included specifically to prove exact field slicing: `0x00000100` with LBU at offset `01` must give `0x00000001` and at offset `00` must give `0x00000000`.
+Randomized: at least 10 000 vectors with uniformly random `W`, `A`, `S`, and `store_data`, each compared against the reference model on both outputs, with `S` restricted to the five defined encodings in half of the runs and drawn from all eight in the other half.
+
+Each of T1–T12 varies exactly one semantic factor while holding every other input fixed (or, where a factor is deliberately shown irrelevant, holds the selecting bits fixed), so a failure localizes to a single control class. These are component-level unit tests that drive `load_sel` directly; they do not claim to observe any internal selector through the CPU public ports.

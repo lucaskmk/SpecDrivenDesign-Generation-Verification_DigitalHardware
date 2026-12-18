@@ -1,0 +1,360 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        alu_src_a : out std_logic;
+        alu_src_b : out std_logic;
+        alu_op : out std_logic_vector(3 downto 0);
+        imm_sel : out std_logic_vector(2 downto 0);
+        wb_sel : out std_logic_vector(1 downto 0);
+        mem_read : out std_logic;
+        mem_write : out std_logic;
+        branch : out std_logic;
+        jump : out std_logic;
+        jalr : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Pure combinational main decoder. From opcode, funct3 and funct7 it produces reg_write, alu_src_a (rs1 vs pc), alu_src_b (rs2 vs immediate), alu_op, imm_sel (I/S/B/U/J), wb_sel (ALU / load / pc+4), mem_read, mem_write, branch, jump (JAL) and jalr. Illegal or unimplemented encodings decode to all-zero control, i.e. a harmless no-op.
+
+## Timing
+
+`control_unit` is purely combinational.
+
+- There is no clock, no enable, no registered state, and no internal storage.
+- Every output is a function of the current value of `instr` only. After `instr` changes, each output settles to its new value after the propagation delay of the decode network; there is no notion of "next cycle".
+- No output may depend on any previous value of `instr`. Two evaluations with the same `instr` at different times must produce identical outputs.
+- All outputs are always driven (never `'Z'`, never `'U'`, never latched): for every one of the 2^32 possible `instr` values, all twelve outputs have a defined value.
+- There is no setup/hold requirement between `instr` and any consumer; the consumer must simply observe outputs that are stable with respect to the current `instr`.
+
+## Reset
+
+`none`.
+
+`control_unit` has no `rst` input and no reset state. Its outputs are determined solely by `instr`. If a system-level reset forces `instr` to a defined value, the outputs follow that value combinationally; otherwise the outputs are whatever the current `instr` implies. No output is required to take any particular value during or after a system reset.
+
+## Behavior
+
+### Input
+
+`instr : std_logic_vector(31 downto 0)` — one RV32I instruction word, interpreted as the fields:
+
+| Field | Slice | Use |
+|---|---|---|
+| `opcode` | `instr(6 downto 0)` | primary decode selector |
+| `funct3` | `instr(14 downto 12)` | secondary decode selector for OP, OP-IMM, LOAD, STORE, BRANCH |
+| `funct7` | `instr(31 downto 25)` | tertiary selector for OP (ADD/SUB, SRL/SRA) and for OP-IMM shift subtype |
+
+`rs1`, `rs2`, `rd`, and the immediate payload bits are not decoded by this component except where they overlap `funct7`/`funct3`. `control_unit` does not produce register indices or immediate values.
+
+### Outputs
+
+All outputs are single-driver combinational signals.
+
+| Output | Width | Semantics |
+|---|---|---|
+| `reg_write` | 1 | `'1'` iff the decoded instruction writes a destination register (`OP`, `OP-IMM`, `LOAD`, `LUI`, `AUIPC`, `JAL`, `JALR`); `'0'` otherwise |
+| `alu_src_a` | 1 | Selects operand A source: `'0'` = `rs1`, `'1'` = `pc` |
+| `alu_src_b` | 1 | Selects operand B source: `'0'` = `rs2`, `'1'` = sign-/zero-formed immediate selected by `imm_sel` |
+| `alu_op` | 4 | Selects the integer operation applied to operands A and B (table in `## Operations`) |
+| `imm_sel` | 3 | Selects the immediate format supplied to operand B (table in `## Operations`) |
+| `wb_sel` | 2 | Selects the write-back data source (table in `## Operations`) |
+| `mem_read` | 1 | `'1'` iff the decoded instruction is a load (`LOAD`); `'0'` otherwise |
+| `mem_write` | 1 | `'1'` iff the decoded instruction is a store (`STORE`); `'0'` otherwise |
+| `branch` | 1 | `'1'` iff the decoded instruction is a conditional branch (`BRANCH`); `'0'` otherwise |
+| `jump` | 1 | `'1'` iff the decoded instruction is `JAL`; `'0'` otherwise |
+| `jalr` | 1 | `'1'` iff the decoded instruction is `JALR`; `'0'` otherwise |
+
+`branch`, `jump`, and `jalr` are mutually exclusive: at most one of them is `'1'` for any `instr`.
+
+### Default / illegal decode
+
+For any `instr` that does not match a legal, implemented encoding in `## Operations`, every output takes its all-zero value:
+
+```
+reg_write = '0', alu_src_a = '0', alu_src_b = '0', alu_op = "0000",
+imm_sel = "000", wb_sel = "00", mem_read = '0', mem_write = '0',
+branch = '0', jump = '0', jalr = '0'
+```
+
+This all-zero vector is the harmless no-op: no register write, no memory access, no control transfer, no write-back selection.
+
+## Operations
+
+### Selector encodings
+
+**`alu_op` (4 bits):**
+
+| Code | Operation denoted |
+|---|---|
+| `0000` | ADD |
+| `0001` | SUB |
+| `0010` | SLL |
+| `0011` | SLT |
+| `0100` | SLTU |
+| `0101` | XOR |
+| `0110` | SRL |
+| `0111` | SRA |
+| `1000` | OR |
+| `1001` | AND |
+| `1010` | PASS_B (result is operand B unchanged) |
+| `1011`–`1111` | reserved; never produced |
+
+**`imm_sel` (3 bits):**
+
+| Code | Immediate format |
+|---|---|
+| `000` | I |
+| `001` | S |
+| `010` | B |
+| `011` | U |
+| `100` | J |
+| `101`–`111` | reserved; never produced |
+
+**`wb_sel` (2 bits):**
+
+| Code | Write-back source |
+|---|---|
+| `00` | ALU result |
+| `01` | Load data |
+| `10` | `pc + 4` |
+| `11` | reserved; never produced |
+
+### Opcode map
+
+| `opcode` | Class |
+|---|---|
+| `0110011` | OP |
+| `0010011` | OP-IMM |
+| `0000011` | LOAD |
+| `0100011` | STORE |
+| `1100011` | BRANCH |
+| `1101111` | JAL |
+| `1100111` | JALR |
+| `0110111` | LUI |
+| `0010111` | AUIPC |
+| any other | illegal → all-zero |
+
+### Per-class output values
+
+For all rows below, any output not explicitly listed is `'0'` (and `imm_sel`/`wb_sel`/`alu_op` take the listed code).
+
+**OP (`opcode = 0110011`)**
+`reg_write = '1'`, `alu_src_a = '0'`, `alu_src_b = '0'`, `wb_sel = "00"`, `imm_sel = "000"` (don't-care; fixed to I). `alu_op` from `funct3`/`funct7`:
+
+| `funct3` | `funct7` | `alu_op` | Instruction |
+|---|---|---|---|
+| `000` | `0000000` | `0000` | ADD |
+| `000` | `0100000` | `0001` | SUB |
+| `001` | `0000000` | `0010` | SLL |
+| `010` | `0000000` | `0011` | SLT |
+| `011` | `0000000` | `0100` | SLTU |
+| `100` | `0000000` | `0101` | XOR |
+| `101` | `0000000` | `0110` | SRL |
+| `101` | `0100000` | `0111` | SRA |
+| `110` | `0000000` | `1000` | OR |
+| `111` | `0000000` | `1001` | AND |
+| any other combination | | all-zero | illegal |
+
+**OP-IMM (`opcode = 0010011`)**
+`reg_write = '1'`, `alu_src_a = '0'`, `alu_src_b = '1'`, `wb_sel = "00"`, `imm_sel = "000"` (I). `alu_op` from `funct3` and `instr(31 downto 25)`:
+
+| `funct3` | `instr(31 downto 25)` | `alu_op` | Instruction |
+|---|---|---|---|
+| `000` | any | `0000` | ADDI |
+| `001` | `0000000` | `0010` | SLLI |
+| `010` | any | `0011` | SLTI |
+| `011` | any | `0100` | SLTIU |
+| `100` | any | `0101` | XORI |
+| `101` | `0000000` | `0110` | SRLI |
+| `101` | `0100000` | `0111` | SRAI |
+| `110` | any | `1000` | ORI |
+| `111` | any | `1001` | ANDI |
+| `001` or `101` with any other `instr(31 downto 25)` | | all-zero | illegal |
+
+**LOAD (`opcode = 0000011`)**
+`reg_write = '1'`, `alu_src_a = '0'`, `alu_src_b = '1'`, `alu_op = "0000"` (ADD), `imm_sel = "000"` (I), `wb_sel = "01"`, `mem_read = '1'`.
+Legal `funct3`: `000` (LB), `001` (LH), `010` (LW), `100` (LBU), `101` (LHU). `funct3` in {`011`, `110`, `111`} → all-zero. `funct3` does not change any output value (it selects memory width in a downstream unit, not in this decoder).
+
+**STORE (`opcode = 0100011`)**
+`reg_write = '0'`, `alu_src_a = '0'`, `alu_src_b = '1'`, `alu_op = "0000"` (ADD), `imm_sel = "001"` (S), `wb_sel = "00"`, `mem_write = '1'`.
+Legal `funct3`: `000` (SB), `001` (SH), `010` (SW). `funct3` in {`011`, `100`, `101`, `110`, `111`} → all-zero.
+
+**BRANCH (`opcode = 1100011`)**
+`reg_write = '0'`, `alu_src_a = '0'`, `alu_src_b = '0'`, `alu_op = "0001"` (SUB), `imm_sel = "010"` (B), `wb_sel = "00"`, `branch = '1'`.
+Legal `funct3`: `000` (BEQ), `001` (BNE), `100` (BLT), `101` (BGE), `110` (BLTU), `111` (BGEU). `funct3` in {`010`, `011`} → all-zero. `funct3` does not change any output value; the branch condition is selected downstream from `funct3` and operand values.
+
+**JAL (`opcode = 1101111`)**
+`reg_write = '1'`, `alu_src_a = '1'` (pc), `alu_src_b = '1'`, `alu_op = "0000"` (ADD), `imm_sel = "100"` (J), `wb_sel = "10"` (pc+4), `jump = '1'`. `funct3` bits are part of the J immediate and are not interpreted; any `funct3` decodes to JAL.
+
+**JALR (`opcode = 1100111`)**
+`reg_write = '1'`, `alu_src_a = '0'` (rs1), `alu_src_b = '1'`, `alu_op = "0000"` (ADD), `imm_sel = "000"` (I), `wb_sel = "10"` (pc+4), `jalr = '1'`. `funct3` is not interpreted; any `funct3` decodes to JALR.
+
+**LUI (`opcode = 0110111`)**
+`reg_write = '1'`, `alu_src_a = '0'`, `alu_src_b = '1'`, `alu_op = "1010"` (PASS_B), `imm_sel = "011"` (U), `wb_sel = "00"`. `funct3` bits are part of the U immediate and are not interpreted; any `funct3` decodes to LUI.
+
+**AUIPC (`opcode = 0010111`)**
+`reg_write = '1'`, `alu_src_a = '1'` (pc), `alu_src_b = '1'`, `alu_op = "0000"` (ADD), `imm_sel = "011"` (U), `wb_sel = "00"`. `funct3` bits are part of the U immediate and are not interpreted; any `funct3` decodes to AUIPC.
+
+### Determinism summary
+
+| Output | Determined by |
+|---|---|
+| `reg_write` | `opcode` (and legality of `funct3`/`funct7` where applicable) |
+| `alu_src_a` | `opcode` only |
+| `alu_src_b` | `opcode` only |
+| `alu_op` | `opcode`, and for OP/OP-IMM additionally `funct3` and `funct7`/`instr(31:25)` |
+| `imm_sel` | `opcode` only |
+| `wb_sel` | `opcode` only |
+| `mem_read` | `opcode` and `funct3` legality |
+| `mem_write` | `opcode` and `funct3` legality |
+| `branch` | `opcode` and `funct3` legality |
+| `jump` | `opcode` only |
+| `jalr` | `opcode` only |
+
+## Edge cases
+
+1. **All-zero on illegal decode.** Any `opcode` outside the nine listed classes produces the full all-zero vector. Within a legal opcode, an out-of-range `funct3` (LOAD, STORE, BRANCH) or an out-of-range `funct7`/`instr(31:25)` (OP, OP-IMM) also produces the full all-zero vector, not the class's "normal" outputs.
+
+2. **Shift subtype validity.** For `opcode = 0010011`, `funct3 = 001` is legal only when `instr(31 downto 25) = 0000000`; `funct3 = 101` is legal only when `instr(31 downto 25)` is `0000000` (SRLI) or `0100000` (SRAI). Any other value of `instr(31 downto 25)` for these `funct3` values is illegal. For `opcode = 0110011`, `funct3 = 000` is legal only for `funct7` `0000000` (ADD) or `0100000` (SUB); `funct3 = 101` is legal only for `funct7` `0000000` (SRL) or `0100000` (SRA); all other OP `funct3` values are legal only with `funct7 = 0000000`.
+
+3. **`funct3` not interpreted for JAL, JALR, LUI, AUIPC.** For these opcodes the bits `instr(14 downto 12)` lie inside the immediate field (JAL, LUI, AUIPC) or are nominally zero (JALR). The decoder treats them as don't-care: any value yields the opcode's normal outputs.
+
+4. **`funct3` does not affect LOAD/STORE/BRANCH output values beyond legality.** All legal load `funct3` values produce identical control outputs; likewise all legal store `funct3` values and all legal branch `funct3` values. The width/condition distinction is carried by `funct3` to downstream units, not by any output of this component.
+
+5. **Mutual exclusion of `branch`, `jump`, `jalr`.** No legal encoding sets more than one. The all-zero decode sets none.
+
+6. **`mem_read` and `mem_write` never both `'1'`.** No legal encoding sets both.
+
+7. **`wb_sel = "11"` is never produced.** `imm_sel` values `101`–`111` and `alu_op` values `1011`–`1111` are never produced.
+
+8. **`reg_write` with `wb_sel = "00"`.** OP, OP-IMM, LUI, AUIPC produce this pairing; `reg_write` is `'1'` and the write-back source is the ALU result. LUI relies on `alu_op = 1010` to forward operand B (the U immediate).
+
+9. **Register `x0` and register indices are outside this component.** `control_unit` does not inspect or emit `rd`, `rs1`, or `rs2`; suppression of writes to `x0` is a downstream responsibility.
+
+10. **Stability.** For a fixed `instr`, all outputs are constant over time; repeated sampling yields identical values.
+
+## Test strategy
+
+The plan below is executable with GHDL + cocotb. Every test drives `instr` directly and compares all twelve outputs. The general methodology is: for each behavior, choose a set of instructions that isolates the behavior, ensure the "selected" source values are distinguishable (distinct opcode/funct3/funct7 codes, distinct `alu_op`/`imm_sel`/`wb_sel` codes), and vary exactly one semantic factor between adjacent vectors. Reference values are the tables in `## Operations`.
+
+### T1 — Illegal-decode baseline (default vector)
+
+- Drive each of the following and assert the full all-zero output vector:
+  - `opcode = 0000000`, `0000001`, `0000010`, `0000011` (only LOAD is legal), `0000100`, `0000111`, `0011111`, `0100000`, `0110000`, `0110010`, `0110110`, `1000000`, `1010000`, `1100000`, `1100010`, `1101000`, `1101110`, `1110000`, `1111111`.
+  - Non-zero `funct3`/`funct7` that would otherwise "look" legal.
+- Causal relation: the all-zero vector is the required output for every non-matching encoding. A wrong decode that emits any non-zero control bit fails here.
+
+### T2 — `reg_write` classes
+
+Use the same `rd` field throughout so only `opcode` varies.
+
+- `'1'` expected: ADDI (`0x00000093`), ADD (`0x003100B3`), LW (`0x00002083`), LUI (`0x000000B7`), AUIPC (`0x00000097`), JAL (`0x000000EF`), JALR (`0x000100E7`).
+- `'0'` expected: SW (`0x00202023`), BEQ (`0x00208063`).
+- Assert that the `'1'` set and the `'0'` set are both non-empty and that the only field differing between the SW vector and a `'1'` load vector is `opcode`/`funct3`.
+
+### T3 — `alu_src_a`
+
+- `'1'` (pc) expected: AUIPC, JAL.
+- `'0'` (rs1) expected: ADDI, ADD, LW, SW, BEQ, JALR, LUI.
+- Isolate: compare AUIPC (`0x00000097`) vs LUI (`0x000000B7`) — identical except `opcode` — and require `alu_src_a` to differ. Compare JAL (`0x000000EF`) vs JALR (`0x000100E7`) — require `alu_src_a` to differ.
+
+### T4 — `alu_src_b`
+
+- `'1'` (immediate) expected: ADDI, LW, SW, BEQ, JAL, JALR, LUI, AUIPC.
+- `'0'` (rs2) expected: ADD (and every OP instruction).
+- Isolate: compare ADD (`0x003100B3`) vs ADDI (`0x00310093`, same `rd`/`rs1`/immediate-as-funct3) — require `alu_src_b` to differ.
+
+### T5 — `alu_op` for OP (all ten legal R-type operations)
+
+Drive OP with the ten (`funct3`, `funct7`) pairs of the OP table and assert the exact `alu_op` code. Use distinct `rs1`/`rs2`/`rd` values in each vector so that a swap of `rs1`/`rs2` or a mis-decode is detectable downstream; here the decoder check is on the `alu_op` code itself.
+
+- ADD `0x003100B3` → `0000`; SUB `0x403100B3` → `0001`; SLL `0x003110B3` → `0010`; SLT `0x003120B3` → `0011`; SLTU `0x003130B3` → `0100`; XOR `0x003140B3` → `0101`; SRL `0x003150B3` → `0110`; SRA `0x403150B3` → `0111`; OR `0x003160B3` → `1000`; AND `0x003170B3` → `1001`.
+- Every code `0000`–`1001` must appear at least once across T5 and T6 so that no code is unreachable, and every `alu_op` code must be produced by exactly the intended encoding.
+
+### T6 — `alu_op` for OP-IMM
+
+- ADDI `0x00000093` → `0000`; SLLI `0x00001093` → `0010`; SLTI `0x00002093` → `0011`; SLTIU `0x00003093` → `0100`; XORI `0x00004093` → `0101`; SRLI `0x00005093` → `0110`; SRAI `0x40005093` → `0111`; ORI `0x00006093` → `1000`; ANDI `0x00007093` → `1001`.
+- Isolate the SRLI/SRAI distinction: `0x00005093` vs `0x40005093` differ only in `instr(30)`; assert `alu_op` changes from `0110` to `0111`. Likewise `0x003150B3` vs `0x403150B3` (SRL vs SRA).
+- Assert that for `funct3 = 001` and `funct3 = 101`, `alu_op` does not depend on `instr(24 downto 20)` (the shift amount): vary only the shift amount and require `alu_op` to be unchanged.
+
+### T7 — `imm_sel`
+
+Each instruction class has exactly one `imm_sel`, so this is a per-class check; the classes must produce distinct codes so a wrong selection cannot pass.
+
+- I: ADDI (`000`), JALR (`000`), LW (`000`).
+- S: SW (`001`).
+- B: BEQ (`010`).
+- U: LUI (`011`), AUIPC (`011`).
+- J: JAL (`100`).
+- Assert that `imm_sel` values `101`–`111` are never produced by any vector in the whole suite (collect the set of observed `imm_sel` values across T5–T10 and require it to be exactly `{000, 001, 010, 011, 100}`).
+- Isolate: compare JAL (`0x000000EF`, `100`) vs JALR (`0x000100E7`, `000`) vs AUIPC (`0x00000097`, `011`) — three instructions that share `rd` but differ in `opcode`, requiring three distinct `imm_sel` codes.
+
+### T8 — `wb_sel`
+
+- `00` (ALU): ADDI, ADD, LUI, AUIPC.
+- `01` (load): LW (`0x00002083`).
+- `10` (pc+4): JAL (`0x000000EF`), JALR (`0x000100E7`).
+- Isolate: compare LW (`0x00002083`) vs ADDI (`0x00000093`) vs JAL (`0x000000EF`) with identical `rd`; require `wb_sel` to be `01`, `00`, `10` respectively.
+- Assert `wb_sel = "11"` is never produced across the whole suite.
+
+### T9 — `mem_read` / `mem_write`
+
+- `mem_read = '1'`, `mem_write = '0'`: LB, LH, LW, LBU, LHU (one vector each, with distinct `funct3`).
+- `mem_write = '1'`, `mem_read = '0'`: SB, SH, SW (one vector each, with distinct `funct3`).
+- `mem_read = '0'`, `mem_write = '0'`: ADDI, ADD, BEQ, JAL, JALR, LUI, AUIPC.
+- Assert never both `'1'` for any vector in the suite.
+
+### T10 — `branch` / `jump` / `jalr`
+
+- `branch = '1'` only: BEQ, BNE, BLT, BGE, BLTU, BGEU (one vector each, distinct `funct3`). Assert `jump = '0'` and `jalr = '0'` in all six.
+- `jump = '1'` only: JAL. Assert `branch = '0'`, `jalr = '0'`.
+- `jalr = '1'` only: JALR. Assert `branch = '0'`, `jump = '0'`.
+- All three `'0'`: ADDI, LW, SW, LUI, AUIPC.
+- Isolate: compare JAL (`0x000000EF`) vs JALR (`0x000100E7`) vs BEQ (`0x00208063`) with the same `rd`/`rs1`/`rs2` where possible; require exactly one of the three control bits to be set in each.
+
+### T11 — Illegal `funct3` for LOAD, STORE, BRANCH
+
+- LOAD with `funct3 ∈ {011, 110, 111}` → full all-zero.
+- STORE with `funct3 ∈ {011, 100, 101, 110, 111}` → full all-zero.
+- BRANCH with `funct3 ∈ {010, 011}` → full all-zero.
+- Each illegal vector is paired with the legal vector that shares every other field, so that the only difference is the illegal `funct3`; the legal partner must produce the class's normal outputs.
+
+### T12 — Illegal `funct7` / `instr(31 downto 25)` for OP and OP-IMM
+
+- OP with `funct3 = 000` and `funct7` other than `0000000`/`0100000` → all-zero.
+- OP with `funct3 = 101` and `funct7` other than `0000000`/`0100000` → all-zero.
+- OP with `funct3 ∈ {001, 010, 011, 100, 110, 111}` and `funct7 ≠ 0000000` → all-zero.
+- OP-IMM with `funct3 = 001` and `instr(31 downto 25) ≠ 0000000` → all-zero.
+- OP-IMM with `funct3 = 101` and `instr(31 downto 25) ∉ {0000000, 0100000}` → all-zero.
+- In each case, the corresponding legal vector must produce the class's normal outputs.
+
+### T13 — `funct3` ignored for JAL, JALR, LUI, AUIPC
+
+- For each of JAL, JALR, LUI, AUIPC, sweep `funct3` over all eight values with every other field fixed; assert the twelve outputs are identical across the eight vectors and equal to the opcode's normal outputs.
+- This proves that the immediate/`funct3` field bits are not accidentally gating the decode.
+
+### T14 — Selector-code reachability and exclusivity
+
+- Collect the observed `alu_op` set across T5/T6 and require it to be exactly `{0000,…,1001,1010}` (the last from LUI), with `1011`–`1111` never observed.
+- Collect the observed `imm_sel` set and require it to be exactly `{000, 001, 010, 011, 100}`.
+- Collect the observed `wb_sel` set and require it to be exactly `{00, 01, 10}`.
+- Assert that for every vector in the entire suite, at most one of `{branch, jump, jalr}` is `'1'` and at most one of `{mem_read, mem_write}` is `'1'`.
+
+### T15 — One-factor-at-a-time invariance checks
+
+For each instruction class, start from a canonical legal vector and change exactly one field at a time to a value that must not affect the outputs of that class, requiring the outputs to remain unchanged:
+
+- OP: vary `rs1`, `rs2`, `rd`, `instr(31:25)` beyond the required `funct7` bits, and `instr(24:20)`; outputs must be unchanged except where `funct7`/`funct3` are the intended selectors.
+- OP-IMM: vary `rs1`, `rd`, `instr(24:20)` (shift amount), and the non-shift immediate bits for non-shift `funct3`; outputs must be unchanged.
+- LOAD/STORE: vary `rs1`, `rs2` (STORE only), `rd` (LOAD only), and immediate bits; outputs must be unchanged.
+- BRANCH: vary `rs1`, `rs2`; outputs must be unchanged.
+- JAL/JALR/LUI/AUIPC: vary `rd`, `rs1` (JALR only), and immediate bits; outputs must be unchanged.
+
+Each check is a paired comparison: the canonical vector and the one-field-changed vector are both driven, and equality of the twelve outputs is asserted. Any output that changes on a field that is supposed to be a don't-care for that class is a failure.

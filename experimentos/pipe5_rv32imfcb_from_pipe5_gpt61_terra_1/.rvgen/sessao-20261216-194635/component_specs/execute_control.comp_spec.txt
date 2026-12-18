@@ -1,0 +1,85 @@
+# Component semantic contract: execute_control
+
+## Public interface
+```vhdl
+entity execute_control is
+    port(
+        valid : in std_logic;
+        instr, pc, sequential_pc, immediate, operand1, operand2 : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        redirect : out std_logic;
+        redirect_target : out std_logic_vector(31 downto 0)
+    );
+end execute_control;
+```
+
+## Responsibility
+Compute LUI, AUIPC, effective addresses, branch conditions and JAL/JALR targets using forwarded operands. Produce the supplied sequential PC as the link, and clear only JALR target bit zero. Accept canonical FLW and FSW as memory-address operations.
+
+## Timing
+
+`execute_control` is purely combinational. Outputs reflect the current inputs after settling; there is no clock, handshake, or retained state.
+
+The contract applies to binary inputs (`'0'` and `'1'`). Behavior for other `std_logic` values is unspecified.
+
+## Reset
+
+None. The component has no reset input or reset-dependent behavior.
+
+## Behavior
+
+- `valid` qualifies the instruction. When `valid = '0'`, all three outputs are zero regardless of the other inputs.
+- `instr[6:0]` supplies the opcode; `instr[14:12]` supplies `funct3` where specified below. Other instruction bits do not affect the outputs.
+- `pc` is the byte address of the current instruction. `sequential_pc` is its supplied sequential successor: normally `pc + 2` for a compressed instruction and `pc + 4` for a 32-bit instruction, modulo \(2^{32}\). The component uses it unchanged for jump links; it does not recompute or validate it.
+- `immediate` is already formed and extended to 32 bits. The component uses it unchanged and does not extract or validate it.
+- `operand1` and `operand2` are the forwarded 32-bit source values.
+- `result` is the operation result below, or zero if no result is specified.
+- `redirect` is `'1'` only for a valid JAL, valid JALR, or valid taken branch. `redirect_target` is zero whenever `redirect` is `'0'`.
+- Additions wrap modulo \(2^{32}\). Signed comparisons use 32-bit two’s-complement interpretation; unsigned comparisons use values from 0 through \(2^{32}-1\).
+- Compressed instructions arrive expanded into canonical 32-bit instructions. Decompression, forwarding selection, instruction legality, memory access, traps, and pipeline control are outside this component.
+
+## Operations
+
+The table applies when `valid = '1'`. `xxx` accepts all eight `funct3` values.
+
+| Operation | Opcode `[6:0]` | `funct3` | `result` | Redirect and target |
+|---|---|---|---|---|
+| LUI | `0110111` | `xxx` | `immediate` | No redirect |
+| AUIPC | `0010111` | `xxx` | `pc + immediate` | No redirect |
+| JAL | `1101111` | `xxx` | `sequential_pc` | Redirect to `pc + immediate` |
+| JALR | `1100111` | `000` | `sequential_pc` | Redirect to `(operand1 + immediate) & 0xFFFFFFFE` |
+| Integer load address | `0000011` | `xxx` | `operand1 + immediate` | No redirect |
+| Integer store address | `0100011` | `xxx` | `operand1 + immediate` | No redirect |
+| FLW address | `0000111` | `010` | `operand1 + immediate` | No redirect |
+| FSW address | `0100111` | `010` | `operand1 + immediate` | No redirect |
+| BEQ | `1100011` | `000` | Zero | Redirect to `pc + immediate` if `operand1 = operand2` |
+| BNE | `1100011` | `001` | Zero | Redirect to `pc + immediate` if `operand1 ≠ operand2` |
+| BLT | `1100011` | `100` | Zero | Redirect to `pc + immediate` if signed `operand1 < operand2` |
+| BGE | `1100011` | `101` | Zero | Redirect to `pc + immediate` if signed `operand1 ≥ operand2` |
+| BLTU | `1100011` | `110` | Zero | Redirect to `pc + immediate` if unsigned `operand1 < operand2` |
+| BGEU | `1100011` | `111` | Zero | Redirect to `pc + immediate` if unsigned `operand1 ≥ operand2` |
+
+Every other opcode, branch `funct3`, JALR `funct3`, or FP load/store `funct3` produces zero on all outputs. Integer load/store address calculation remains independent of `funct3`; legality and memory width are checked elsewhere.
+
+Canonical expansions of `C.FLW` and `C.FLWSP` use the FLW row; `C.FSW` and `C.FSWSP` use the FSW row. Their base is the forwarded integer `operand1`. FP register indices and store data do not affect this address calculation.
+
+## Edge cases
+
+- JAL and JALR return exactly the supplied `sequential_pc`, even if it differs from either calculated successor. The supplying pipeline must associate the correct instruction-specific successor with the instruction.
+- JALR clears bit zero **after** addition and preserves bit one. JAL and branch targets are not masked. Halfword-aligned targets with bit one set are valid under `IALIGN = 16`.
+- A not-taken branch has both `redirect = '0'` and `redirect_target = 0`. JAL and JALR redirect even if the destination register is `x0`.
+- Effective addresses retain both low bits, including for misaligned accesses. Alignment detection and the resulting load/store traps are outside this component.
+- FLW and FSW address calculation neither depends on the FP register number, including `f0`, nor modifies FP data or flags. FP enable checks, word width, and side-effect suppression on traps are handled elsewhere.
+- No target validation or alignment exception is performed here. The component does not calculate ALU, multiplication, division, FP arithmetic, CSR, or trap results; unsupported selectors produce the default zero outputs.
+
+## Test strategy
+
+Use binary inputs and an independent reference model with 32-bit masking. After combinational settling, compare **all three outputs** for every vector.
+
+1. **Qualification and defaults:** For every recognized operation and unrecognized selector class, compare representative `valid = '1'` vectors with identical `valid = '0'` vectors. The latter must produce three zeros. Test every unlisted opcode, both reserved branch `funct3` values, all seven nonzero JALR `funct3` values, and all non-`010` FP load/store `funct3` values.
+2. **Decoding:** Exercise every table row and every `funct3` for LUI, AUIPC, JAL, and integer load/store. For each row, vary instruction bits outside the relevant opcode and `funct3` fields one at a time; outputs must remain unchanged. Vary branch, JALR, FLW, and FSW `funct3` independently.
+3. **Routing and links:** Choose distinct inputs so `immediate`, `pc + immediate`, `sequential_pc`, and `operand1 + immediate` differ. Vary each input independently and check its causal effects. Test supplied `pc + 2`, `pc + 4`, and an arbitrary distinct `sequential_pc` for both jumps, including expanded `C.JAL` and `C.JALR` and a 32-bit jump at a PC with bit one set.
+4. **Branches:** For each branch condition, test equal, less-than, and greater-than operands, including `0x80000000` versus `0x7FFFFFFF` in both orders. Require taken and not-taken cases. With operands fixed, vary `pc` and `immediate` to verify they change a taken target, not the decision.
+5. **Arithmetic and alignment:** Test positive and negative supplied immediates and wraparound for AUIPC, every address class, and jump/branch targets. Test JALR sums ending in `00`, `01`, `10`, and `11`, including a carry into bit one. Verify only bit zero is cleared after addition. Check unmasked odd and halfword-aligned address results and targets as applicable.
+6. **FP memory addresses:** Test canonical FLW/FSW and expanded compressed forms, including stack-relative forms, with forwarded bases, positive and negative immediates, wraparound, misalignment, and `f0` fields. Verify address results and no redirect; vary irrelevant FP register fields and store-data-related bits.
+7. **Output transitions:** Without a clock, transition among a taken transfer, a not-taken branch, an FP or integer address operation, an unsupported selector, and `valid = '0'`. Check all outputs after each transition, particularly zero target whenever redirect is low.

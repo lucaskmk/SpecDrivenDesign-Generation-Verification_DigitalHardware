@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
+from . import contrato as ct
 from .config import IMAGEM_DOCKER_PADRAO, REPO_ROOT
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
 IMAGEM_PUBLICADA = "gabrielgalazzi/imagens_projeto_descomp:spechdl-latest"
 
 TESTADOR_PADRAO = REPO_ROOT / "spec-riscv-test" / ".venv" / "bin" / "spec-riscv-test"
+ACT_PADRAO = REPO_ROOT / "spec-riscv-test" / ".venv" / "bin" / "spec-riscv-act"
 RISCV_TESTS_PADRAO = REPO_ROOT / "riscv-tests"
 
 
@@ -145,6 +147,45 @@ class Executor:
         """Executa um testbench de componente no ambiente do gerador."""
         raise NotImplementedError
 
+    def comando_act(self, pasta: Path, *, act_elfs: Path, json_saida: Path,
+                    extensoes: list[str] | None = None,
+                    casos: list[str] | None = None,
+                    referencias: Path | None = None,
+                    max_ciclos: int = 100_000,
+                    ondas: bool = False,
+                    traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
+        """Monta o comando do validador externo ACT4 (ultima camada)."""
+        raise NotImplementedError
+
+    def rodar_act(self, pasta: Path, *, act_elfs: Path, json_saida: Path,
+                  workdir: Path, build_root: Path,
+                  extensoes: list[str] | None = None,
+                  casos: list[str] | None = None,
+                  referencias: Path | None = None,
+                  max_ciclos: int = 100_000,
+                  timeout: float = 3600.0,
+                  ondas: bool = False,
+                  traco_completo: bool = False) -> Execucao:
+        cmd, env_extra = self.comando_act(
+            pasta, act_elfs=act_elfs, json_saida=json_saida,
+            extensoes=extensoes, casos=casos, referencias=referencias,
+            max_ciclos=max_ciclos, ondas=ondas, traco_completo=traco_completo)
+        return self._rodar_comando(cmd, json_saida, workdir, build_root, timeout,
+                                   env_extra=env_extra)
+
+    def rodar_quartus(self, pasta: Path, *, saida_dir: Path,
+                      dispositivo: str = "5CEBA4F23C7",
+                      familia: str = "Cyclone V",
+                      periodo_ns: float = 20.0,
+                      jobs: int = 4,
+                      timeout: float = 1800.0) -> dict:
+        """Executa compilacao nativa Quartus Prime Lite (Sintese + Fitter + Timing + Power)."""
+        from . import quartus as qrt
+        return qrt.rodar_quartus(
+            pasta, saida_dir=saida_dir, familia=familia,
+            dispositivo=dispositivo, periodo_ns=periodo_ns,
+            jobs=jobs, timeout=timeout)
+
 
 class ExecutorLocal(Executor):
     """Invoca o ambiente isolado de ``spec-riscv-test`` no host."""
@@ -152,20 +193,26 @@ class ExecutorLocal(Executor):
     nome = "local"
 
     def __init__(self, raiz: Path = REPO_ROOT, *, testador: Path | None = None,
-                 riscv_tests: Path | None = None) -> None:
+                 riscv_tests: Path | None = None,
+                 testador_act: Path | None = None) -> None:
         super().__init__(raiz)
         self.testador = Path(testador or os.environ.get("RVGEN_SPEC_RISCV_TEST") or
                              TESTADOR_PADRAO).resolve()
         self.riscv_tests = Path(riscv_tests or os.environ.get("RVGEN_RISCV_TESTS") or
                                 RISCV_TESTS_PADRAO).resolve()
+        self.testador_act = (Path(testador_act).resolve() if testador_act else
+                             Path(os.environ["RVGEN_SPEC_RISCV_ACT"]).resolve()
+                             if os.environ.get("RVGEN_SPEC_RISCV_ACT") else
+                             (self.testador.parent / "spec-riscv-act").resolve())
 
     def comando(self, pasta: Path, *, json_saida: Path, workdir: Path,
                 build_root: Path, casos: list[str] | None = None,
                 etapa: str = "rv32i", ondas: bool = False,
                 traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
         # A API do wrapper grava invariavelmente ``<out>/report.json``.
+        isa_juiz = ct.isa_do_juiz(etapa) if etapa in ct.ISAS else etapa
         cmd = [str(self.testador), "--cpu", str(pasta), "--riscv-tests",
-               str(self.riscv_tests), "--out", str(json_saida.parent), "--isa", etapa]
+               str(self.riscv_tests), "--out", str(json_saida.parent), "--isa", isa_juiz]
         if casos:
             nomes = []
             for caso in casos:
@@ -197,6 +244,38 @@ class ExecutorLocal(Executor):
             cmd += ["--vcd", str(vcd)]
         return self._rodar_comando(cmd, json_saida, workdir, build_root, timeout)
 
+    def comando_act(self, pasta: Path, *, act_elfs: Path, json_saida: Path,
+                    extensoes: list[str] | None = None,
+                    casos: list[str] | None = None,
+                    referencias: Path | None = None,
+                    max_ciclos: int = 100_000,
+                    ondas: bool = False,
+                    traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
+        env_extra: dict[str, str] = {}
+        if self.testador_act.is_file():
+            cmd = [str(self.testador_act)]
+        else:
+            python_testador = self.testador.parent / "python"
+            if not python_testador.exists():
+                python_testador = Path(sys.executable)
+            cmd = [str(python_testador), "-m", "spec_riscv_test.act"]
+            pkg = str((self.raiz / "spec-riscv-test").resolve())
+            atual = os.environ.get("PYTHONPATH", "")
+            env_extra["PYTHONPATH"] = pkg + (os.pathsep + atual if atual else "")
+        cmd += ["--cpu", str(pasta), "--act-elfs", str(act_elfs),
+                "--out", str(json_saida.parent), "--max-cycles", str(max_ciclos)]
+        if extensoes:
+            cmd += ["--extensions", ",".join(extensoes)]
+        if casos:
+            cmd += ["--tests", ",".join(casos)]
+        if referencias:
+            cmd += ["--reference-dir", str(referencias)]
+        if ondas:
+            cmd.append("--waves")
+        if traco_completo:
+            cmd.append("--full-trace")
+        return cmd, env_extra
+
 
 class ExecutorDocker(Executor):
     """Mantido apenas para testes de componente em imagens legadas."""
@@ -224,6 +303,15 @@ class ExecutorDocker(Executor):
                 etapa: str = "rv32i", ondas: bool = False,
                 traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
         raise ErroExecutor("spec-riscv-test e executado localmente; use --executor local")
+
+    def comando_act(self, pasta: Path, *, act_elfs: Path, json_saida: Path,
+                    extensoes: list[str] | None = None,
+                    casos: list[str] | None = None,
+                    referencias: Path | None = None,
+                    max_ciclos: int = 100_000,
+                    ondas: bool = False,
+                    traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
+        raise ErroExecutor("spec-riscv-act e executado localmente; use --executor local")
 
     def rodar_componente(self, pasta, *, componente, teste, json_saida, workdir,
                           build_root, fontes=None, vcd=None, timeout=3600.0):

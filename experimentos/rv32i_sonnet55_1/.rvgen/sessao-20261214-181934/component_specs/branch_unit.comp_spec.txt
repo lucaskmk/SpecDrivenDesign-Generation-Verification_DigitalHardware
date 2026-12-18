@@ -1,0 +1,173 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_branch : in std_logic;
+        taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Compares rs1 and rs2 and, using funct3, decides whether a branch is taken: BEQ (000), BNE (001), BLT (100), BGE (101), BLTU (110), BGEU (111). The output is gated by is_branch. Signed comparisons use signed(), unsigned ones use unsigned().
+
+## Timing
+
+- `branch_unit` is purely combinational. It has no clock, no stored state and no memory of earlier inputs.
+- `taken` is a function only of the current `rs1_data`, `rs2_data`, `funct3` and `is_branch`.
+- After any input change, `taken` settles to the value defined in Operations. Tests must sample `taken` only after the inputs have settled (a short delay or a delta-cycle wait), never in the same instant as the stimulus change.
+- All inputs are assumed to carry only `'0'` or `'1'`. Behavior for `'U'`, `'X'`, `'Z'`, `'W'`, `'L'`, `'H'` or `'-'` is unspecified and must not be tested.
+- The parent CPU uses `taken` in the same cycle to choose the next PC. The priority is `JAL`/`JALR`, then taken branch, then `pc + 4`. That priority logic and the target computation are outside this component.
+- The component does not depend on `pc`. The only PC precondition in the design is 4-byte alignment, and it belongs to the parent. The PC is a 32-bit unsigned value modulo 2^32, so wraps such as `0xFFFFFFF4` or `0xFFFFFFFC → 0x00000000` are legal and do not affect `taken`.
+
+## Reset
+
+`none`. The component has no reset input and no state, and its output is defined for every legal input combination at all times.
+
+- `branch_unit` takes no part in CPU reset. The CPU contract says the register reads are zero while `rst = '1'`, so the operands seen here are zero during reset and `taken` follows the normal definition for those operands.
+- This contract makes no statement about other CPU outputs during reset, including `data_write`. `branch_unit` has no store logic. Reset behavior of other CPU outputs belongs to the CPU contract and the CPU test plan.
+- `branch_unit` tests do not exercise reset.
+
+## Behavior
+
+Ports:
+
+| Port | Dir | Width | Meaning |
+|---|---|---|---|
+| `rs1_data` | in | 32 | First comparison operand (left operand). |
+| `rs2_data` | in | 32 | Second comparison operand (right operand). |
+| `funct3` | in | 3 | Selects the comparison condition (see Operations). |
+| `is_branch` | in | 1 | Gate. `'1'` means the current instruction is a conditional branch (opcode `1100011`) and the comparison result is exposed. `'0'` forces `taken = '0'`. |
+| `taken` | out | 1 | `'1'` if and only if `is_branch = '1'` and the condition selected by `funct3` is true for (`rs1_data`, `rs2_data`). Otherwise `'0'`. |
+
+Role in the CPU:
+
+- `branch_unit` is where the branch conditions (the comparison of `rs1` with `rs2` for BEQ, BNE, BLT, BGE, BLTU and BGEU) are evaluated. No other comparison is required of this component. Other instructions that compare registers, such as `slt` and `sltu` (OP, R-type), are outside `branch_unit`.
+- `branch_unit` never sees `pc` or the immediate and computes no branch target.
+- `rs1_data` and `rs2_data` are the register-file read values for `instr(19:15)` and `instr(24:20)`.
+- Non-normative context: how the parent computes the branch or jump target (for example, whether it reuses the ALU) is a parent design choice. The approved decomposition does not mandate it, and this contract does not depend on it.
+- **Selector derivation:**
+  - The parent drives `funct3` directly from `instr(14:12)`. This is the RV32I branch `funct3` encoding, so no adaptation is needed.
+  - This encoding is private to `branch_unit`. It need not match the numeric selector encodings of any other entity, and no shared numeric encoding is required between entities.
+  - `branch_unit` has no dependencies.
+- The parent drives `is_branch = '1'` only for opcode `1100011`. For every other opcode, including `JALR` (`1100111`) with any `funct3`, `is_branch = '0'` and `taken = '0'`.
+
+Definitions:
+
+- Unsigned interpretation: the 32-bit vector is an integer in 0 to 2^32-1.
+- Signed interpretation: two's complement, in -2^31 to 2^31-1, with bit 31 as the sign bit. Use `signed(...)` for signed comparisons and `unsigned(...)` for unsigned ones.
+- Comparisons are always `rs1_data` relative to `rs2_data`, in that order.
+- `taken = '0'` whenever `is_branch = '0'`, whatever `funct3` and the operands are.
+- **Group N (non-canonical) rule:** when `is_branch = '1'` and `funct3` is `010` or `011`, `taken = '0'` for all operand values. This is a project-defined choice, not RV32I behavior. It is never counted as RV32I conformance and is always reported separately as Group N.
+- `taken` is never undefined or high-impedance for legal inputs.
+- **Preconditions:** there are none on operands. Any 32-bit pattern is a legal operand.
+
+## Operations
+
+`funct3` encoding, effective when `is_branch = '1'`:
+
+| `funct3` | Name | `taken = '1'` when | Interpretation | Group |
+|---|---|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` | bit-exact equality | RV32I |
+| `001` | BNE | `rs1_data /= rs2_data` | bit-exact inequality | RV32I |
+| `010` | (reserved) | never | `taken = '0'` | Group N |
+| `011` | (reserved) | never | `taken = '0'` | Group N |
+| `100` | BLT | `signed(rs1_data) < signed(rs2_data)` | signed | RV32I |
+| `101` | BGE | `signed(rs1_data) >= signed(rs2_data)` | signed | RV32I |
+| `110` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` | unsigned | RV32I |
+| `111` | BGEU | `unsigned(rs1_data) >= unsigned(rs2_data)` | unsigned | RV32I |
+
+When `is_branch = '0'`, `taken = '0'` for every row.
+
+Reference results for the operand relation classes used in the tests:
+
+| Class | Example (`rs1_data`, `rs2_data`) | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+|---|---|---|---|---|---|---|---|
+| EQ | `0x12345678`, `0x12345678` | 1 | 0 | 0 | 1 | 0 | 1 |
+| LT_both | `0x00000002`, `0x00000005` | 0 | 1 | 1 | 0 | 1 | 0 |
+| GT_both | `0x00000005`, `0x00000002` | 0 | 1 | 0 | 1 | 0 | 1 |
+| SLT_UGT (signed less, unsigned greater) | `0x80000000`, `0x00000001` | 0 | 1 | 1 | 0 | 0 | 1 |
+| SGT_ULT (signed greater, unsigned less) | `0x00000001`, `0x80000000` | 0 | 1 | 0 | 1 | 1 | 0 |
+
+For `funct3 = 010` and `011` the result is `'0'` in every class (Group N).
+
+## Edge cases
+
+- `is_branch = '0'` gives `taken = '0'` for every `funct3` and every operand pair, even when the selected condition would be true. This covers non-branch opcodes such as JALR with any `funct3`.
+- `funct3 = 010` and `011` with `is_branch = '1'` give `taken = '0'` for every operand pair. This is Group N, defined by this contract and not by the RV32I reference.
+- Equal operands (including both `0x00000000` and both `0xFFFFFFFF`): BEQ, BGE and BGEU give `'1'`. BNE, BLT and BLTU give `'0'`.
+- Sign boundary: `0x7FFFFFFF` versus `0x80000000` is signed greater and unsigned less. `0x80000000` versus `0x7FFFFFFF` is signed less and unsigned greater.
+- Extremes: `0x00000000` versus `0xFFFFFFFF` is signed greater and unsigned less. `0xFFFFFFFF` versus `0x00000000` is signed less and unsigned greater.
+- (`0x80000000`, `0x80000000`) is equal.
+- Operands that differ in exactly one bit, at any position 0 to 31, are not equal. BEQ gives `'0'` and BNE gives `'1'`.
+- Operand order matters. Swapping `rs1_data` and `rs2_data` swaps the less/greater relation. Equality is symmetric.
+- All 32 bits of both operands are significant.
+- Same-register branches (the same register on both read ports) are the EQ class, including `x0` against `x0`. Two different registers holding the same value are also EQ. If two different registers are involved, both of them must hold the same value. Presetting only one does not make the operands equal.
+- Register fields of a B-type instruction (parent-level):
+  - `rs1 = instr(19:15)` and `rs2 = instr(24:20)`. There is no `rd`. Bits `instr(11:7)` hold `imm[4:1]` and `imm[11]`.
+  - Register numbers must be computed from the actual encoded bits. Forcing some bits of a field to zero limits the available register numbers. For example, `instr(21:20) = 00` makes `rs2` a multiple of 4.
+  - Example: with all bits of `instr(31:7)` set to one except `instr(21:20)` and `instr(8:7)`, `rs1 = 11111 = x31` and `rs2 = 11100 = x28`. Only `rs1` is `x31`. A taken BGEU on equal operands then requires both `x31` and `x28` to hold the same value. Alternatively, use a layout with `instr(24:20) = 11111`, so that `rs1` and `rs2` are both `x31`.
+- The component does not depend on `pc`. PC wrap-around does not change `taken`. The only fetch-address precondition is 4-byte alignment, and wraps such as `pc=4` with offset `-16` giving `0xFFFFFFF4`, or `0xFFFFFFFC` giving `0x00000000`, are legal.
+
+## Test strategy
+
+General rules:
+
+- Drive the inputs, wait for settling, then compare `taken` with the reference from Operations.
+- Each test changes one semantic factor at a time (`funct3`, `is_branch`, operand relation, operand order, or one operand bit) with all other inputs held fixed.
+- Operand values must be distinct and distinguishable, so a wrong operand, wrong signedness or wrong comparison direction cannot give the same result.
+- These tests drive the component's ports directly. CPU public-port tests cannot observe `funct3`, `is_branch` or `taken`. They observe only the effect of a taken or not-taken branch on the fetched PC sequence on `instr_addr`.
+- Operands are arbitrary 32-bit patterns. The only PC precondition is 4-byte alignment.
+- **Result reporting:** every sweep that includes `funct3 = 010` or `011` with `is_branch = '1'` is split into two parts. The canonical subset (the six assigned encodings, plus `is_branch = '0'` cases) is reported as RV32I conformance. The reserved subset is reported as Group N and never as conformance.
+
+1. **Selector decode (`funct3` routing).**
+   - For each of the 5 relation classes, fix `is_branch = '1'` and the operands, then sweep `funct3` over `000` to `111`.
+   - RV32I: the six assigned encodings must match the table row.
+   - Group N: `010` and `011` must give `'0'`.
+   - SLT_UGT and SGT_ULT show that BLT/BGE are not decoded as BLTU/BGEU and vice versa. EQ, LT_both and GT_both show that BEQ, BNE, BLT and BGE are not mixed up.
+   - Neighboring encodings checked in the same class: `000` vs `001`, `100` vs `101`, `110` vs `111` (RV32I). The pairs `001` vs `011` and `010` vs `110` include a reserved encoding, so their reserved side is Group N.
+
+2. **Gate (`is_branch`).**
+   - RV32I: for every assigned `funct3` and every class where the table gives `'1'`, apply `is_branch = '1'` and expect `'1'`. Then change only `is_branch` to `'0'` and expect `'0'`. Change it back and expect `'1'`. Where the table gives `'0'`, `is_branch = '0'` must also give `'0'`.
+   - Group N: for `funct3 = 010` and `011`, check `'0'` for both gate values.
+
+3. **Signed versus unsigned (RV32I).**
+   - Use the pairs (`0x80000000`, `0x00000001`), (`0x00000001`, `0x80000000`), (`0x7FFFFFFF`, `0x80000000`), (`0x80000000`, `0x7FFFFFFF`), (`0x00000000`, `0xFFFFFFFF`) and (`0xFFFFFFFF`, `0x00000000`).
+   - For each pair, hold the operands and compare BLT with BLTU, and BGE with BGEU. The results must differ where the signed and unsigned relations differ.
+   - Add pairs with the same sign bit (`0xFFFFFFFE` vs `0xFFFFFFFF`, `0x00000003` vs `0x00000007`), where signed and unsigned agree.
+
+4. **Operand source and order (RV32I).**
+   - For BLT, BGE, BLTU and BGEU, apply a pair and then the swapped pair with `funct3` held fixed. The results must flip as the reference requires, except in the EQ class. Use distinct values such as `0x00000002` and `0x00000005`.
+   - For BEQ and BNE, check that changing only `rs2_data` or only `rs1_data` away from equality changes the result.
+   - Include the case where both ports carry the same value: BEQ `'1'`, BNE `'0'`.
+
+5. **Full-width significance (RV32I).**
+   - Start from the base value `0xA5A5A5A5` on both operands (EQ). For each bit `i` in 0 to 31, flip only bit `i` of `rs2_data`. Expect BEQ `'0'` and BNE `'1'`. Repeat flipping only bit `i` of `rs1_data`.
+   - After each flip, check the direction for BLTU and BGEU. A 0-to-1 flip in `rs2_data` makes `rs1_data` unsigned less. A 1-to-0 flip makes it unsigned greater. The directions are reversed for flips in `rs1_data`.
+   - For bit 31, the signed result (BLT/BGE) is the reverse of the unsigned result.
+   - The base has both 0 and 1 bits, so both flip directions are covered.
+
+6. **Boundary and constant values (RV32I).**
+   - Run all six assigned `funct3` values with `is_branch = '1'` on these pairs: (0,0), (0xFFFFFFFF,0xFFFFFFFF), (0x80000000,0x80000000), (0x7FFFFFFF,0x7FFFFFFF), (0,1), (1,0), (0x7FFFFFFF,0x80000000), (0x80000000,0x7FFFFFFF), (0,0xFFFFFFFF), (0xFFFFFFFF,0).
+   - Compare each result with a reference computed independently in the test from the definitions in Behavior.
+
+7. **Combinational response.**
+   - Change inputs in a different order each time (`funct3` first, operands first, `is_branch` first) without any clock. `taken` must always equal the reference for the final input set.
+   - Re-apply an earlier input set after other inputs and expect the same output, which shows there is no state.
+
+8. **Randomized cross-check.**
+   - Apply at least 1000 random (`rs1_data`, `rs2_data`, `funct3`, `is_branch`) vectors. Bias some toward equal operands, operands differing in one bit, and operands with different sign bits.
+   - Compare each result with an independent reference model built from Behavior and Operations. Log the seed so a failure can be reproduced.
+   - Report vectors with `funct3` in `010` or `011` and `is_branch = '1'` as Group N, and all other vectors as RV32I conformance.
+
+9. **Parent-level checks (CPU test plan, not component ports).**
+   - The `branch_unit` testbench cannot observe these checks. At CPU level, branch behavior is visible only through the fetched PC sequence on `instr_addr`, never through `taken`.
+   - A CPU-level taken BEQ (or BGE or BGEU on equal operands) must be set up so that both compared registers hold the same value. Either use the same register number in `instr(19:15)` and `instr(24:20)`, or preset both registers. Register numbers must be computed from the actual encoded field bits, as described in Edge cases.
+   - PC-wrapping tests (targets `0xFFFFFFF4`, `0xFFFFFFFC`, or a sequential wrap to `0`) are legal. The only fetch-address check is 4-byte alignment.
+   - CPU-level checks with reserved branch `funct3` values (`010`, `011`) are reported as Group N, separately from RV32I conformance.
+   - This plan states no requirement on `data_write` during reset. The CPU contract defines that behavior and `branch_unit` does not affect it.

@@ -1,0 +1,343 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rd_we : in std_logic;
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end regfile;
+```
+
+## Responsibility
+Hold the 32 x 32-bit integer registers with x0 hardwired to zero, provide two asynchronous read ports and one synchronous write port, and clear all registers asynchronously on reset.
+
+## Timing
+
+- **Write port is synchronous.** A write is captured only at a rising edge of `clk` (a `'0'` to `'1'` transition), and only if `rst = '0'` at that same edge. If `rst = '1'` at the edge, nothing is captured (see Reset). The stored value is the value present on `rd_addr`, `rd_data`, and `rd_we` at that edge.
+- **Read ports are asynchronous.** `rs1_data` and `rs2_data` reflect the current register contents and the current `rs1_addr` and `rs2_addr` at all times, without a clock edge.
+- A write captured at a rising edge is visible on both read ports after that edge. It is not visible before that edge.
+- A read during the clock cycle in which a write is pending returns the value held before the rising edge. There is no same-cycle bypass from `rd_data` to the read ports.
+- Changes to `rd_addr`, `rd_data`, or `rd_we` between rising edges have no effect on register contents.
+- Falling edges of `clk` have no effect on register contents. The only non-edge state change is the level-sensitive asynchronous clear described in Reset.
+- Read latency is zero. The next read of a register after its capturing edge returns the new value.
+
+**Step kinds (applies to every test in Test strategy).** Every step in a test is exactly one of the following kinds:
+
+- **Drive step.** Changes any inputs the test requires (`rst`, `rd_we`, `rd_addr`, `rd_data`, `rs1_addr`, `rs2_addr`) with `clk = '0'` and no rising edge. A drive step is never sampled. Drive steps set read addresses that a later sample step will not change.
+- **Edge step.** Applies one rising edge (`'0'` to `'1'`) followed by one falling edge (`'1'` to `'0'`), with all other inputs held. The edge is the only change in the step.
+- **Sample step.** Used for every check. Its procedure is:
+  1. With `clk = '0'` and no rising edge, change **at most one** read-address input (`rs1_addr` or `rs2_addr`). No other input changes in a sample step. If no address changes (for example, a check after an edge), the step only waits and samples.
+  2. Wait `Timer(1, unit="ns")`.
+  3. Sample both `rs1_data` and `rs2_data`. Each must equal `expected[rs{p}_addr]` for its current address, where `expected[0] = 0`. Any test-specific expected value named in the test is also checked.
+
+**One-address rule (applies to every sample step in every test, including oracles and setups).** A sample step changes at most one read-address input and changes no other input. A setup that needs two address changes is split into a drive step that sets one address (with no sample) followed by a sample step that changes the other address. Consequently, no sample step ever changes both `rs1_addr` and `rs2_addr`.
+
+**Sampling rules.**
+- Samples are taken with `clk = '0'`. No test samples while `clk = '1'`.
+- A changed read-address input shows its new output value after the delay, with no edge needed.
+- Each sample step checks both outputs against the shadow model at the current addresses. This is in addition to any test-specific check.
+
+## Reset
+
+- `rst` is asynchronous and active high. Reset does not depend on `clk`.
+- While `rst = '1'`, all 32 registers read as zero on both read ports for every address, immediately, without a clock edge. This holds regardless of `rs1_addr`, `rs2_addr`, `rd_addr`, `rd_data`, and `rd_we`.
+- While `rst = '1'`, writes are ignored. A rising edge of `clk` with `rst = '1'` and `rd_we = '1'` changes no register, so the stored state stays zero.
+- Asserting `rst` at any time, including between clock edges, clears all registers at once.
+- After `rst` returns to `'0'`, all registers still read as zero until they are written. The first write takes effect at the first rising edge with `rst = '0'`, `rd_we = '1'`, and a nonzero `rd_addr`.
+- Reset defines the stored state. Immediately after reset is asserted, every register holds zero, so the expected state of `x0` through `x31` is zero.
+- **Register-read requirement from the CPU contract.** The CPU contract states that while `rst = '1'` all registers must read as zero without waiting for a clock edge. This component implements that requirement, and it is verified here by reading `rs1_data` and `rs2_data` directly.
+- **Scope at CPU level.** The CPU's public ports expose register contents only indirectly, through data memory (for example, a store of a register value). No CPU-level test may depend on register contents observed through data memory during `rst = '1'`. Reset-time register values are verified only by this component's own tests (RS1, RS2, RS3 in Test strategy). The CPU's public-port tests do not observe the internal selectors `rs1_addr`, `rs2_addr`, or `rd_addr`, so no CPU-level test may claim to verify them.
+- **Parent obligation (gating, stated for the enclosing `cpu`):** the parent drives `rd_we` as `reg_we AND NOT rst`. This is redundant with the component's own rule. `regfile` ignores writes under `rst = '1'` regardless of the parent's gating, so the component's behavior does not depend on the parent applying this gating.
+
+## Behavior
+
+**Encoding and adaptation.** `regfile` has no dependencies (its fixed decomposition has no generated dependencies) and decodes no ISA field. `rs1_addr`, `rs2_addr`, and `rd_addr` are 5-bit register numbers used directly as the register index, in plain binary. This selector encoding is a private contract of this component. No other entity is required to share it, and this component claims no ISA decoding. No encoding adaptation is defined by this component. The parent connects the selectors directly from the instruction fields: `instr[19:15]` to `rs1_addr`, `instr[24:20]` to `rs2_addr`, and `instr[11:7]` to `rd_addr`. Because the encoding is a plain register index, it matches RV32I register numbering. The selectors are verified only by this component's own tests.
+
+**Parent-side value contract for `rd_data`.** This component stores whatever it receives on `rd_data`. The parent selects the value:
+- ALU-result instructions: the ALU result.
+- Loads: the extended loaded value.
+- `JAL` and `JALR`: `rd = pc + 4`. This is the link value, not the jump target. The jump-target sum is produced by the ALU ADD and is not stored here.
+- `LUI` and `AUIPC`: their defined results.
+
+**Read ports.** For each read port `p` in {1, 2}:
+- When `rst = '0'`, `rs{p}_data` equals the register selected by `rs{p}_addr`.
+- Register `x0` (`rs{p}_addr = "00000"`) always reads as `0x00000000`.
+- Registers `x1` to `x31` read the values they hold.
+- The two read ports are independent. Each depends only on its own address and the register contents. Both ports may select the same register and return the same value.
+- Read ports ignore `rd_addr`, `rd_data`, and `rd_we`.
+- When `rst = '1'`, both ports read zero for every address (see Reset).
+
+**Write port.** A register update occurs at a rising edge of `clk` if and only if all of the following hold at that edge:
+- `rst = '0'`
+- `rd_we = '1'`
+- `rd_addr /= "00000"`
+
+When the update occurs:
+- The register selected by `rd_addr` takes the full 32-bit value of `rd_data`.
+- No other register changes.
+- The value is stored without modification, truncation, or sign or zero extension.
+
+When any condition fails, no register changes at that edge:
+- `rd_we = '0'` leaves all registers unchanged.
+- `rd_addr = "00000"` leaves all registers unchanged, including `x0`.
+- `rst = '1'` leaves all registers unchanged (they are held at zero).
+
+**Register `x0`.** `x0` has no storage behavior. It reads as zero whatever was written to it, including during and after reset.
+
+**Output values.** `rs1_data` and `rs2_data` are always defined 32-bit values when all address and control inputs are `'0'` or `'1'` and `rst` is `'0'` or `'1'`. Inputs containing metavalues (`'U'`, `'X'`, `'Z'`, `'W'`, `'-'`, `'L'`, `'H'`) are outside this contract, and tests must not drive them.
+
+## Operations
+
+No arithmetic or transformation is performed. The only operations are:
+- **Select:** map a 5-bit address to one of 32 stored values, with address `0` forced to zero, on each read port.
+- **Store:** capture a 32-bit value into one register at a qualified rising edge (`rst = '0'`, `rd_we = '1'`, `rd_addr /= 0`).
+- **Clear:** set all 32 stored values to zero while `rst = '1'`, asynchronously.
+
+## Edge cases
+
+- `rd_addr = "00000"` with `rd_we = '1'` and nonzero `rd_data`: no register changes. Reads with address `"00000"` still return zero.
+- `rd_we = '1'` with nonzero `rd_addr` and `rst = '1'`: no write, and all reads are zero. The rising edge leaves `expected[]` unchanged (all zero).
+- Asynchronous reset asserted between rising edges while registers hold nonzero values: all reads become zero immediately.
+- `rst` deasserted with `rd_we = '1'` and nonzero `rd_addr`, but no rising edge yet: no write occurs.
+- `rs1_addr = rs2_addr`: both outputs show the same value, and that value is correct.
+- `rd_addr = rs1_addr` (or `rs2_addr`) with `rd_we = '1'` before a rising edge: the read output shows the old value until that edge, then the new value.
+- Two writes to the same register at consecutive rising edges: the later value is visible afterward.
+- `rd_data` changed after a rising edge while `rd_we` stays `'1'` and no further edge occurs: the stored value remains the one captured at the edge.
+- A falling edge with `rd_we = '1'` and nonzero `rd_addr`: no write occurs (see W7).
+- `rd_data = 0x00000000`, `0xFFFFFFFF`, `0x80000000`, and `0x7FFFFFFF`: each is stored and read back unchanged.
+- Address `"11111"` (`x31`) on either read port and on the write port: selects `x31`, with no wrapping or truncation.
+
+## Test strategy
+
+**Clock convention for the test driver.** The clock starts at `'0'`. A *rising edge* is a `'0'` to `'1'` transition. A *falling edge* is a `'1'` to `'0'` transition, and it occurs only after a rising edge has been applied and only when the test drives it. An edge step applies a rising edge followed by a falling edge, unless the test states otherwise. A test may deviate from this default only by stating its complete clock trace step by step; such a deviation applies to that test only. Changes to data or control inputs made while `clk = '1'` do not create an edge and are not captured.
+
+**Idle-input rule (applies to every oracle run and every sample step).**
+- The idle write inputs are `rd_we = '0'`, `rd_addr = "00000"`, and `rd_data = 0x00000000`.
+- Oracles require idle write inputs. Any drive step that sets `rd_we`, `rd_addr`, or `rd_data` to non-idle values must be followed by a restore drive step to idle values before any oracle is run. The restore changes only the `rd_*` inputs, with `clk = '0'`, and applies no edge.
+- **Permitted non-idle sample steps.** A sample step may run with non-idle `rd_*` values only if the test names that step in its "Permitted non-idle samples" declaration. Such a step must have `clk = '0'` throughout and must contain no rising edge. A sample step that is not named in a declaration must have idle `rd_*` values. Oracles never permit non-idle values.
+
+**Initialization sequence (establishes the starting state of P0).** Starting from any state:
+- **I0 (reset applied):** drive `rst = '1'` with `clk = '0'` and idle inputs (drive step). The reset rule sets `expected[0..31] = 0`. Run the reset oracle. It must pass.
+- **I1 (reset released):** drive `rst = '0'` with `clk = '0'`, idle inputs, and no edge (drive step). Run the state oracle (`rst = '0'`). It must pass with all registers zero.
+
+**Precondition P0 (initialization of V).** P0 requires I0 and I1 to have been run. P0 then writes `V(i) = 0xA5000000 | i` to every register `x1` to `x31`. Each write is an edge step with `rst = '0'`, `rd_we = '1'`, `rd_addr = i`, and `rd_data = V(i)`, set by a drive step before the edge. The shadow model is updated after each write. After the last write, restore the idle values (drive step) and run the state oracle. After P0, `expected[i] = V(i)` for `i` in 1 to 31, `expected[0] = 0`, and the state oracle has passed. The values `V(1)` to `V(31)` are pairwise distinct and nonzero. P0 is therefore a D checkpoint (see Property D).
+
+**P0 establishment (single rule).** Every test that lists P0 as a precondition checks the following at its entry. P0 holds at entry if and only if no register-changing test has run since the last P0 establishment; otherwise the driver re-establishes P0 (I0, I1, then the P0 writes) before the test. A register-changing test is any test that performs a rising edge with `rst = '0'`, `rd_we = '1'`, and nonzero `rd_addr`, or that asserts `rst`. Read-only tests (R1, R2, R3, R4, W5, and W7) do not invalidate P0. R4's rising edge has `rd_addr = 0`, so it is not a register-changing edge and R4 is read-only in its entirety. W5 and W7 perform no effective write. The shadow model is reset by I0 and rebuilt by the P0 writes. RS2 and RS3 start from the states stated in their own preconditions, not from P0.
+
+**Stimulus classes.** The address sets in R1 and R2 are targeted subsets: `00000`, the five one-hot addresses `00001`, `00010`, `00100`, `01000`, `10000`, and `11111`, plus `00101` in R2. They are not claimed on their own to detect every decoder fault.
+
+**Property D and coverage argument.**
+
+- **Property D at a checkpoint:** `expected[1]` to `expected[31]` are pairwise distinct and all nonzero. `expected[0]` is zero by definition.
+- **D checkpoints (the only checkpoints relied on for address-mapping detection):** P0 exit; each state oracle run after a W1 write (six checkpoints); the W2 exit oracle (`x7 = W`, others `V`); the W4 exit oracle (`x10 = B`, others `V`); the W5 exit oracle (P0 state); the W6 exit oracle (`x12 = W'`, others `V`); the W8 exit oracle (`x20 = WB`, others `V`); and the W3 exit oracle (`x9 = 0xAAAAAAAA`, others `V`). The values `0x5A5A5A00 | i`, `0x5A5A5A5A`, `0x3C3C3C3C`, `0x11111111`, `0x22222222`, `0x12345678`, `0x9ABCDEF0`, and `0xAAAAAAAA` are each distinct from every `V(j)` and from each other within the state in which they are written.
+- **Non-D checkpoints:** the zero-state checks at I1, RS1, RS2, and RS3, and the W3 intermediate samples (some pattern values are zero or equal to other patterns). These checkpoints verify the reset clear and the release behavior. They are not relied on to detect address-mapping faults.
+- **Address-mapping faults (static read-mux or decoder faults).** Such a fault is a fixed function of the address, not of write history. For any pair `a ≠ b`, the P0 exit state oracle sees `expected[a] = V(a)`, which differs from `expected[b] = V(b)`, and `V(a) ≠ 0`. So any fault that maps `a` to `b ≠ a`, including a fault that maps `a` to zero, is detected at P0 exit on the affected port. A stuck address bit is also detected there, because it changes the selected register for some address. The per-write D checkpoints provide a second detection on the same argument after each W1 write.
+- **Storage faults (one register stuck or wrongly written).** A per-register storage fault is detected by reading that register at a D checkpoint, where its value differs from every other register's value. The W3 pattern values give bit-level coverage for the register written in W3. Storage faults are not claimed at non-D checkpoints.
+
+**State oracles.** Checking all registers after a write, a reset, or a reset release uses one full sweep at each checkpoint. The sweep is split into two passes, one per read port, so that each step changes one address. There are two oracle variants, distinguished by `rst`. Both are run with `clk = '0'` and the idle-input rule.
+
+- **State oracle (`rst = '0'`).** Preconditions: `clk = '0'`, `rst = '0'`, idle inputs.
+  - Pass A (port 1): for `a` from 0 to 31 in ascending order, perform one sample step that changes `rs1_addr` to `a`. The sample checks `rs1_data = expected[a]` and checks `rs2_data` against the model at its current address.
+  - Pass B (port 2): for `a` from 0 to 31 in ascending order, perform one sample step that changes `rs2_addr` to `a`. The sample checks `rs2_data = expected[a]` and checks `rs1_data` against the model at its current address (`rs1_addr` is 31 after pass A).
+  - The oracle is 64 sample steps, each checking one address on one port and the other port against the model.
+
+- **Reset oracle (`rst = '1'`).** Preconditions: `clk = '0'`, `rst = '1'`, idle inputs. The same two passes are run, with the same one-address-change sample steps. Each sample must equal `expected[a]`, which is zero by the reset rule. This is the reset-time check used in I0 and RS1. Its precondition states `rst = '1'` explicitly, so it does not conflict with the state oracle precondition `rst = '0'`.
+
+The oracle entry addresses are whatever the previous step left. The first step of each pass changes an address, so no oracle depends on prior address values. After an oracle, `rs1_addr = 31` and `rs2_addr = 31`. A test that needs other addresses sets them in drive steps before its first sample step.
+
+**Shadow model.** The driver keeps `expected[0..31]`, defined as follows:
+- Reset rule: whenever `rst` is asserted (`'1'`), the driver sets `expected[0..31]` to zero. The model is therefore zero at every point where reset is active, and remains zero after reset is released until a write changes it.
+- Reset-edge rule: a rising edge with `rst = '1'` leaves `expected[]` unchanged, so it stays all zero.
+- Write rule: at a rising edge with `rst = '0'`, `rd_we = '1'`, and `rd_addr /= 0`, the driver sets `expected[rd_addr]` to `rd_data`. All other entries are unchanged. At any other edge, the model is unchanged.
+- `expected[0]` is always zero.
+- "Prior value" in every test means `expected[i]` immediately before the edge under test.
+- Every checkpoint compares the hardware against this model.
+
+**Causal relation for reads.** For port `p`, the expected output is `0` when `rs{p}_addr = 0`, and `expected[rs{p}_addr]` otherwise. The output depends only on `rs{p}_addr` and the register contents, not on `rd_*` or the other port.
+
+**Test R1: read selection by address (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs.
+- Port 1 pass: drive step setting `rs2_addr = 00000`. Then one sample step per value, changing `rs1_addr` through `00000`, `00001`, `00010`, `00100`, `01000`, `10000`, and `11111`. Each sample checks `rs1_data = expected[rs1_addr]`.
+- Port 2 pass: drive step setting `rs1_addr = 00000`. Then one sample step per value, changing `rs2_addr` through the same sequence. Each sample checks `rs2_data = expected[rs2_addr]`.
+- Permitted non-idle samples: none.
+- Exit: idle inputs, `clk = '0'`, unchanged registers.
+
+**Test R2: port independence (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs.
+1. Drive step: `rs2_addr = 00000`.
+2. Sample step: change `rs1_addr` to `00101`. Check `rs1_data = V(5)`.
+3. Sweep of `rs2_addr` with `rs1_addr` held at `00101` (port 2 varied, port 1 checked). For `rs2_addr` in `00000`, `00001`, `10000`, `11111`, perform one sample step changing `rs2_addr` to that value. After each change, check `rs1_data = V(5)`.
+4. Sweep of `rs1_addr` with `rs2_addr` held at `00101` (port 1 varied, port 2 checked). First, sample step changing `rs2_addr` to `00101`: check `rs2_data = V(5)`. Then for `rs1_addr` in `00000`, `00001`, `10000`, `11111`, perform one sample step changing `rs1_addr` to that value. After each change, check `rs2_data = V(5)`.
+5. Sample step changing `rs1_addr` to `00101`. Both outputs must equal `V(5)`.
+
+Every change is followed by its own sample. No value is checked by the absence of a sample. Permitted non-idle samples: none. All `rd_*` inputs stay idle throughout.
+
+**Test R3: asynchronous read (explicit entry state, one address change per sample step).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs. `expected[12] = V(12)` and `expected[3] = V(3)`.
+- Entry drive step: `rs1_addr = 00000` and `rs2_addr = 00000`. The entry state is therefore explicit.
+- **Setup S1 (sample step, a check):** change `rs1_addr` to `00011`, with no edge. Wait, sample. `rs1_data` must equal `V(3)`. `rs2_data` must equal `0`.
+- **Setup S2 (sample step, a check):** change `rs2_addr` to `00011`, with no edge. Wait, sample. Both outputs must equal `V(3)`. The setup establishes the entry state for R3a.
+- **R3a (rs1 change, rs2 held):** entry state `rs1_addr = 00011`, `rs2_addr = 00011`. Sample step: change only `rs1_addr` to `01100`. Sample `rs1_data`, which must equal `expected[12]`. Sample `rs2_data`, which must still equal `V(3)`.
+- **R3b (rs2 change, rs1 held):** entry state `rs1_addr = 01100`, `rs2_addr = 00011`, carried from R3a. Sample step: change only `rs2_addr` to `01100`. Sample `rs2_data`, which must equal `expected[12]`. Sample `rs1_data`, which must still equal `expected[12]`.
+
+No edge is required or allowed in any step of R3. Permitted non-idle samples: none. Exit: `clk = '0'`, idle inputs, unchanged registers, `rs1_addr = rs2_addr = 01100`.
+
+**Test R4: x0 read.** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs.
+1. Drive step: `rs2_addr = 00000`.
+2. Sample step: change `rs1_addr` to `00000`. Both outputs must be `0x00000000`. All other registers are nonzero, so this confirms that `x0` reads as zero regardless of contents.
+3. Drive step: `rd_addr = 00000`, `rd_data = 0xFFFFFFFF`, `rd_we = '1'`. Edge step. This is a rising edge with `rd_addr = 0`, which is not a register-changing write under the P0 rule, so no register changes and the model is unchanged.
+4. Drive step: restore the idle values (`rd_we = '0'`, `rd_addr = 00000`, `rd_data = 0x00000000`) with `clk = '0'`.
+5. Sample step with no address change: both outputs must still be `0x00000000`.
+
+Permitted non-idle samples: none (step 5 is sampled after the restore). Exit: idle inputs, `clk = '0'`. The model is unchanged, with `expected[0] = 0`.
+
+**Test W1: write selection by address (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs. The addressed registers are `i` in {1, 2, 4, 8, 16, 31}, and each uses its own write value `W_i = 0x5A5A5A00 | i`, so the values are `0x5A5A5A01`, `0x5A5A5A02`, `0x5A5A5A04`, `0x5A5A5A08`, `0x5A5A5A10`, and `0x5A5A5A1F`. Each `W_i` differs from every `V(j)` (top byte `0x5A` against `0xA5`) and from every other `W_k`, so each post-write state is a D checkpoint.
+
+For each `i` in the order listed:
+1. Drive step (`clk = '0'`): `rd_addr = i`, `rd_data = W_i`, `rd_we = '1'`.
+2. Edge step.
+3. Update the model so that only `expected[i] = W_i`. Every other entry keeps its prior model value.
+4. Drive step (`clk = '0'`): restore the idle values.
+5. State oracle. The oracle checks every register against the model after step 3: the addressed register must read `W_i`, and every other register must read its prior model value.
+
+Repeat for the next address with the updated model. Permitted non-idle samples: none, because all sampling occurs after restore.
+
+**Test W2: write enable (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs, `expected[7] = V(7)`. Choose `W = 0x5A5A5A5A`, which differs from every `V(j)`.
+1. Drive step: `rd_addr = 00111`, `rd_data = W`, `rd_we = '0'`.
+2. Drive step: `rs2_addr = 00111`.
+3. Sample step: change `rs1_addr` to `00111`. Both outputs must equal `V(7)`.
+4. Edge step (`rd_we = '0'`, so no write). Sample step with no address change: both outputs must equal `V(7)`.
+5. Edge step (`rd_we = '0'`). Sample step with no address change: both outputs must equal `V(7)`.
+6. Drive step: `rd_we = '1'`, with `rd_addr` and `rd_data` unchanged. No edge occurs. Sample step with no address change: both outputs must equal `V(7)`. This confirms that the enable alone, without an edge, does not write.
+7. Edge step (`rd_we = '1'`). Sample step with no address change: both outputs must equal `W`.
+8. Drive step: restore the idle values (`rd_we = '0'`, `rd_addr = 00000`, `rd_data = 0x00000000`) with `clk = '0'`.
+9. State oracle. This is a D checkpoint: `x7 = W`, and every other register holds `V(j)`.
+
+Permitted non-idle samples: every sample step of W2 (steps 3, 4, 5, 6, and 7). All of them occur while `rd_addr = 00111` and `rd_data = W` are driven, and steps 6 and 7 also have `rd_we = '1'`. No edge occurs in any of the samples except that the sample of step 7 follows the edge of step 7 with no further edge. Exit: idle inputs, `clk = '0'`, `expected[7] = W`.
+
+**Test W3: bit-level storage pattern check (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs. This test varies the stored data value only. The register is always a 32-bit store with no width variation (there is no byte or halfword write on this port), so the test checks bit-level storage faults, not data width.
+1. Drive step: `rs2_addr = 01001`.
+2. Sample step: change `rs1_addr` to `01001` (idle inputs). Both outputs must equal `V(9)`.
+3. Drive step: `rd_addr = 01001`, `rd_we = '1'`. This is non-idle and holds for the rest of the test.
+4. For each value `V_p` in {`0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FFFFFFF`, `0x00000001`, `0x55555555`, `0xAAAAAAAA`}, in order:
+   a. Drive step (`clk = '0'`): `rd_data = V_p`. No edge.
+   b. Edge step. Update the model so that `expected[9] = V_p`.
+   c. Sample step with no address change: both outputs must equal `V_p` exactly.
+5. Drive step: restore the idle values with `clk = '0'`.
+6. State oracle. This is a D checkpoint: `expected[9] = 0xAAAAAAAA`, and every other register holds `V(j)`.
+
+Permitted non-idle samples: the step 4c samples (`rd_addr = 01001`, `rd_we = '1'`, `rd_data = V_p`). Each such sample follows a falling edge and contains no rising edge. The step 2 sample is idle and needs no permission. Exit: idle inputs, `clk = '0'`. After the last write of this test, `expected[9] = 0xAAAAAAAA`. No other value is assigned to `expected[9]` in this test. The intermediate states of step 4 are not D checkpoints (for example, `V_p = 0x00000000` makes `x9` zero), so no address-mapping claim is made for them. Only the step 4c samples and the exit oracle are relied on.
+
+The value set is a reduced check, not a full enumeration of the 64 walking-one and walking-zero values. The storage is bit-sliced, so each bit is an independent storage cell. The set checks the following specific properties:
+- Each bit takes the value 1 in one of the two alternating patterns `0x55555555` and `0xAAAAAAAA` and the value 0 in the other. A bit stuck at 0 or stuck at 1 therefore produces a mismatch in at least one of these two patterns.
+- Adjacent bits differ in both alternating patterns. A short between bits `i` and `i+1` that forces both to the same value therefore produces a mismatch in at least one of the two patterns.
+- `0x00000001` and `0x80000000` each store a single set bit at the LSB and the MSB. `0x7FFFFFFF` stores all bits except the MSB. `0xFFFFFFFF` and `0x00000000` store all bits set and all bits clear. Together these exercise the end bits and the boundary between bit 30 and bit 31.
+
+This set does not prove the absence of every storage fault. Faults outside these classes are covered only by the state oracle checks elsewhere in this plan.
+
+**Test W4: rd_data sampled at the edge (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs. Let `A = 0x12345678` and `B = 0x9ABCDEF0`, both distinct from every `V(j)`.
+1. Drive step: `rd_addr = 01010`, `rd_we = '1'`, `rd_data = A`.
+2. Edge step.
+3. Drive step: change `rd_data` to `B`, with `clk = '0'` and no edge.
+4. Sample step: change `rs1_addr` to `01010`. `rs1_data` must equal `A`. The write captured at the edge in step 2 is not affected by the later change to `rd_data`.
+5. Drive step: keep `rd_data = B` and `rd_addr = 01010`, `rd_we = '1'`. Edge step. Update the model so that `expected[10] = B`.
+6. Sample step with no address change: `rs1_data` must equal `B`.
+7. Drive step: restore the idle values with `clk = '0'`.
+8. State oracle. This is a D checkpoint: `x10 = B`, and every other register holds `V(j)`.
+
+Permitted non-idle samples: step 4 and step 6 (`rd_addr = 01010`, `rd_we = '1'`, `rd_data` equal to `A` or `B`, no edge during the sample). Exit: idle inputs, `clk = '0'`, `expected[10] = B`.
+
+**Test W5: x0 write rejection.** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs.
+1. Drive step: `rd_addr = "00000"`, `rd_we = '1'`, `rd_data = 0xFFFFFFFF`.
+2. Three edge steps, each followed by a falling edge.
+3. Drive step: restore the idle values with `clk = '0'`.
+4. State oracle. `x0` on both ports must be zero, and every register `x1` to `x31` on both ports must equal its prior model value (the P0 state, a D checkpoint).
+
+The purpose of this test is to show that an `x0` write is rejected and changes no register. Permitted non-idle samples: none, since no sample occurs before the restore.
+
+**Test W6: write-before-edge read (two passes, one factor varied in each).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs, `expected[12] = V(12)`. Let `W = 0x5A5A5A5A` and `W' = 0x3C3C3C3C`, both distinct from every `V(j)`.
+
+Port 1 pass:
+1. Drive step: `rd_addr = 12`, `rd_we = '1'`, `rd_data = W`, `rs2_addr = 00000`.
+2. Sample step: change `rs1_addr` to `12`. `rs1_data` must equal `V(12)`, the value before the edge.
+3. Edge step, with no other input change.
+4. Sample step with no address change: `rs1_data` must equal `W`.
+5. Update the model so that `expected[12] = W`.
+
+Port 2 pass. The prior value is the model value left by the port 1 pass, which is `W`:
+6. Drive step: `rd_data = W'`, keeping `rd_addr = 12` and `rd_we = '1'`, and set `rs1_addr = 00000`.
+7. Sample step: change `rs2_addr` to `12`. `rs2_data` must equal `W`, the value before the edge.
+8. Edge step, with no other input change.
+9. Sample step with no address change: `rs2_data` must equal `W'`.
+10. Update the model so that `expected[12] = W'`.
+11. Drive step: restore the idle values with `clk = '0'`.
+12. State oracle. This is a D checkpoint: `x12 = W'`, and every other register holds `V(j)`.
+
+Permitted non-idle samples: steps 2 and 4 (`rd_addr = 12`, `rd_we = '1'`, `rd_data = W`), and steps 7 and 9 (`rd_addr = 12`, `rd_we = '1'`, `rd_data = W'`). Each sample contains no rising edge. Exit: idle inputs, `clk = '0'`. Only the edge varies between the two samples in each pass.
+
+**Test W7: falling edge does not write (explicit non-default clock trace).** Entry: P0 established, `rst = '0'`. Choose `W = 0x5A5A5A5A`. This test deviates from the default clock convention, and its complete trace is the following. Start with `clk = '0'`, `rd_addr = 14`, `rd_data = W`, `rd_we = '0'`, and `rs1_addr = rs2_addr = 01110` (set in a drive step before step 1). The non-idle `rd_addr` and `rd_data` values are permitted for this trace, because no edge is applied while `rd_we = '0'` and no edge is applied with `rd_we = '1'`.
+1. Drive `clk` from `'0'` to `'1'` (rising edge). `rd_we = '0'`, so no register is written. Do **not** drive a falling edge; `clk` remains `'1'`.
+2. With `clk` held at `'1'`, set `rd_we = '1'`. `rd_addr` and `rd_data` keep their values. No edge occurs, so nothing is captured.
+3. Drive `clk` from `'1'` to `'0'` (falling edge). This falling edge must not write, although `rd_we = '1'`.
+4. With `clk = '0'`, sample step with no address change: `rs1_data` and `rs2_data` must both equal `V(14)`. The model is unchanged.
+5. Drive step: restore the idle values (`rd_we = '0'`, `rd_addr = 00000`, `rd_data = 0x00000000`) with `clk = '0'`. No edge.
+
+Permitted non-idle samples: step 4 (`rd_we = '1'`, `rd_addr = 14`, `rd_data = W`, `clk = '0'`, no edge since step 3). Exit: idle inputs, `clk = '0'`. The idle restore in step 5 is part of W7, so W7 ends with idle inputs and W8's entry condition holds. Because no rising edge with `rst = '0'`, `rd_we = '1'`, and nonzero `rd_addr` occurred, W7 does not invalidate P0.
+
+**Test W8: repeated writes (one factor varied).** Entry: P0 established, `clk = '0'`, `rst = '0'`, idle inputs. Let `WA = 0x11111111` and `WB = 0x22222222`, both distinct from every `V(j)`.
+1. Drive step: `rs2_addr = 10100`.
+2. Sample step: change `rs1_addr` to `10100` (idle inputs). Both outputs must equal `V(20)`.
+3. Drive step: `rd_addr = 20`, `rd_data = WA`, `rd_we = '1'`.
+4. Edge step.
+5. Sample step with no address change: both outputs must equal `WA`.
+6. Drive step: `rd_data = WB` with `clk = '0'`, and no edge.
+7. Edge step (same address, `rd_data = WB`).
+8. Sample step with no address change: both outputs must equal `WB`.
+9. Drive step: restore the idle values with `clk = '0'`.
+10. State oracle. This is a D checkpoint: `x20 = WB`, and every other register holds `V(j)`.
+
+Permitted non-idle samples: step 5 and step 8 (`rd_addr = 20`, `rd_we = '1'`, `rd_data` equal to `WA` and `WB` respectively, no edge during the sample). Step 2 is idle and needs no permission. Exit: idle inputs, `clk = '0'`, `expected[20] = WB`.
+
+**Test RS1: reset clears asynchronously.** Entry: P0 established (all registers nonzero, `expected[i] = V(i)`, idle values restored), `clk = '0'`, `rst = '0'`.
+1. Drive step: assert `rst = '1'` with `clk` low, idle write inputs, and no clock activity. The reset rule sets `expected[0..31] = 0`.
+2. Reset oracle on both ports (the reset oracle's preconditions hold: `clk = '0'`, `rst = '1'`, idle inputs). Every output must be `0x00000000`.
+3. Drive step: with `rst` still `'1'`, set `rd_we = '1'`, `rd_addr = 6`, and `rd_data = 0xDEADBEEF` (nonzero). Edge step. This is a rising edge with `rst = '1'`: no register changes, and by the reset-edge rule `expected[]` stays all zero.
+4. Drive step: restore the idle values (`rd_we = '0'`, `rd_addr = 00000`, `rd_data = 0x00000000`) while `rst` is still `'1'`, with `clk = '0'`.
+5. Reset oracle again. All outputs must be zero. This is the final step of RS1.
+
+Exit point: RS1 ends after step 5, with `rst = '1'`, `clk = '0'`, idle write inputs, and `expected[0..31] = 0`. Step 4 is the restore of the idle inputs and is not the final step. Permitted non-idle samples: none. RS1 asserts `rst`, so it is a register-changing test under the P0 rule.
+
+**Test RS2: reset release.** Entry: the exit state of RS1 after step 5 (`rst = '1'`, `clk = '0'`, idle write inputs, `expected[0..31] = 0`). RS1 has already restored the idle inputs, so RS2 does not need a restore step. The driver checks that the inputs are idle before starting.
+1. Drive step: release `rst = '0'` with `clk = '0'`, idle inputs, and no clock edge. The model stays zero.
+2. Sample step: change `rs1_addr` to `00011`. Both outputs must be zero, since no write has occurred.
+3. Sample step: change `rs2_addr` to `00011`. Both outputs must be zero.
+4. State oracle (`rst = '0'`). All registers must read zero on both ports. This is a non-D checkpoint and checks only the reset clear.
+5. Drive step: `rd_addr = 3`, `rd_we = '1'`, `rd_data = W = 0x5A5A5A5A`. Edge step. Update the model so that `expected[3] = W` and all other entries are zero.
+6. Drive step: restore the idle values with `clk = '0'`.
+7. State oracle. Only `x3` must read `W`, and every other register must read zero. This is a non-D checkpoint.
+
+Permitted non-idle samples: none. Exit: idle inputs, `rst = '0'`, `clk = '0'`, `expected[3] = W`, all other entries zero. No address-mapping claim relies on RS2 (see Stimulus classes).
+
+**Test RS3: write during reset release.** Entry: `clk = '0'`. The value of `rst` at the start may be either value. The model is set to zero by the reset rule when `rst` is asserted. Let `W = 0x5A5A5A5A`.
+1. Drive step: assert `rst = '1'` with `clk = '0'`. The model becomes zero.
+2. Drive step: with `rst = '1'`, set `rd_we = '1'`, `rd_addr = 5`, and `rd_data = W`. No edge.
+3. Drive step: release `rst` to `'0'` with no rising edge in between. No write occurs.
+4. Sample step: change `rs1_addr` to `00101`. `rs1_data` must be zero, because no write has occurred.
+5. Edge step with `rd_we` still `'1'`. `x5` must become `W` at that edge, and the model is updated so that `expected[5] = W`. This confirms that the write is taken only after reset is released.
+6. Drive step: restore the idle values with `clk = '0'`.
+7. State oracle. Only `x5` must hold `W`, and every other register must read zero. This is a non-D checkpoint.
+
+Permitted non-idle samples: step 4 (`rd_we = '1'`, `rd_addr = 5`, `rd_data = W`, `rst = '0'`, `clk = '0'`, no edge since step 3). Exit: idle inputs, `rst = '0'`, `clk = '0'`, `expected[5] = W`, all other entries zero.
+
+**Change record (this revision).** The public entity, ports, selector encoding, read and write semantics, and reset semantics are unchanged. The following test-specification clarifications are made:
+- **W1 step 5** now states that the state oracle checks every register against the model after step 3 (the addressed register against `W_i`, every other register against its prior value). It no longer says "other than the addressed one must equal its prior model value" alone.
+- **P0 read-only list** now names R4 as a whole, not "R4 except its step 2." R4's rising edge has `rd_addr = 0` and is not register-changing, so R4 is read-only in its entirety.
+- **R2 step labels** now name the port being swept and the port held. Step 3 sweeps `rs2_addr` with `rs1_addr` held at `00101`. Step 4 sweeps `rs1_addr` with `rs2_addr` held at `00101`.
+
+Carried forward unchanged: the one-address rule, step kinds, idle-input rule for oracles and sample steps, D checkpoints and Property D, shadow model, W6 port 2 prior value, RS3 release sample, `rd_data` supplied by the parent, the `JAL`/`JALR` link value, falling edges having no effect apart from the level-sensitive reset clear, and the parent gating `rd_we = reg_we AND NOT rst`.

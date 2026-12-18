@@ -1,0 +1,87 @@
+# Component semantic contract: rv32i_alu
+
+## Public interface
+```vhdl
+entity rv32i_alu is
+    port(
+        operand_a : in std_logic_vector(31 downto 0);
+        operand_b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        equal : out std_logic;
+        signed_less : out std_logic;
+        unsigned_less : out std_logic
+    );
+end rv32i_alu;
+```
+
+## Responsibility
+Perform RV32I arithmetic, logical, shift, and comparison operations selected by alu_op. Provide equality and signed and unsigned less-than flags for branch decisions.
+
+## Timing
+
+`rv32i_alu` is purely combinational. After any input changes, `result`, `equal`, `signed_less`, and `unsigned_less` must reflect the current inputs once combinational propagation has settled. There is no clock, handshake, or retained state.
+
+## Reset
+
+None. The component has no reset input and no reset behavior.
+
+## Behavior
+
+`operand_a` and `operand_b` are 32-bit operands. `alu_op` selects the operation that produces `result`. All result bits are defined for every binary `alu_op` encoding.
+
+The comparison outputs are independent of `alu_op` and are always computed from the current operands:
+
+- `equal` is `'1'` exactly when `operand_a` and `operand_b` are bit-for-bit equal.
+- `signed_less` is `'1'` exactly when `operand_a` is less than `operand_b` interpreted as signed 32-bit two’s-complement values.
+- `unsigned_less` is `'1'` exactly when `operand_a` is less than `operand_b` interpreted as unsigned 32-bit values.
+
+Each comparison output is `'0'` when its stated condition is false. These outputs are not gated by the selected operation.
+
+## Operations
+
+`alu_op` is a 4-bit selector with the following normative encodings:
+
+| `alu_op` | Operation | `result` |
+|---|---|---|
+| `"0000"` | ADD | `operand_a + operand_b` modulo 2³² |
+| `"0001"` | SUB | `operand_a - operand_b` modulo 2³² |
+| `"0010"` | SLL | `operand_a` shifted left by `operand_b(4 downto 0)` bits |
+| `"0011"` | SLT | 1 if signed `operand_a < operand_b`, otherwise 0 |
+| `"0100"` | SLTU | 1 if unsigned `operand_a < operand_b`, otherwise 0 |
+| `"0101"` | XOR | Bitwise exclusive OR of the operands |
+| `"0110"` | SRL | `operand_a` shifted right logically by `operand_b(4 downto 0)` bits |
+| `"0111"` | SRA | `operand_a` shifted right arithmetically by `operand_b(4 downto 0)` bits |
+| `"1000"` | OR | Bitwise OR of the operands |
+| `"1001"` | AND | Bitwise AND of the operands |
+| `"1010"` through `"1111"` | Reserved | All result bits are zero |
+
+For `SLL` and `SRL`, vacated bit positions are filled with zero. For `SRA`, vacated positions are filled with the sign bit of `operand_a`. `SLT` and `SLTU` produce a zero-extended Boolean result: `result(0)` is the comparison outcome and `result(31 downto 1)` are zero.
+
+## Edge cases
+
+- ADD and SUB wrap modulo 2³²; carry, borrow, and signed overflow do not change the specified result.
+- Shift amounts use only `operand_b(4 downto 0)`. Changes to `operand_b(31 downto 5)` must not affect a shift result.
+- A shift amount of zero leaves `operand_a` unchanged for all three shift operations.
+- A shift amount of 31 is valid. SLL and SRL shift in zeros; SRA replicates `operand_a(31)`.
+- Signed comparisons interpret bit 31 as the sign bit; unsigned comparisons do not. In particular, their outcomes may differ when operands have different sign bits.
+- Equality is exact 32-bit equality and is independent of signed or unsigned interpretation.
+- Reserved selectors produce zero `result` and do not alter the independently defined comparison outputs.
+- The contract defines behavior for binary input values. Behavior for inputs containing `U`, `X`, `Z`, `W`, `L`, `H`, or `-` is unspecified.
+
+## Test strategy
+
+Use a combinational Cocotb test: drive all inputs, allow combinational outputs to settle, and check all four outputs before changing inputs for the next case. For each case, compute expected values from the contract and check the full 32-bit `result` as well as all three flags. Unless a test explicitly varies a listed factor, hold other inputs constant.
+
+- **Selector decoding and result routing:** Exercise each selector `"0000"` through `"1001"` with the same pair of distinct, asymmetric operands, such as `operand_a = 0x96A53CC3` and `operand_b = 0x1357E024`. Check the operation-specific result from the Operations table. These operands make the bitwise-operation sources distinguishable and avoid relying on equal, zero, or repeated-pattern operands. Change only `alu_op` between these cases; verify the flags remain unchanged.
+- **Reserved selectors:** For each selector `"1010"` through `"1111"`, use distinct nonzero operands such as `0x81234567` and `0x01234568`. Require a zero result and check each flag against the operands. Change only the selector between cases.
+- **ADD and SUB arithmetic, truncation, and operand direction:** For ADD, check `0xFFFFFFFF + 0x00000001 = 0x00000000` and `0x7FFFFFFF + 0x00000001 = 0x80000000`. For SUB, check `0x00000000 - 0x00000001 = 0xFFFFFFFF` and `0x80000000 - 0x00000001 = 0x7FFFFFFF`. Also check a non-boundary, unequal-operand case in each direction. Keep the selector fixed within each operation’s cases and change one operand at a time.
+- **SLL selection and amount boundaries:** With `alu_op = "0010"` and `operand_a = 0x81234567`, check shift amounts 0, 1, and 31. For each amount, set `operand_b` to that amount and check the exact shifted value. To verify that only the low five bits select the amount, compare each case with one where only `operand_b(31 downto 5)` changes, for example from zero to `0xABCDE000`; the result must be identical. Keep `operand_a` fixed while varying the amount, then keep the amount fixed while changing only `operand_a`.
+- **SRL selection, zero fill, and amount boundaries:** With `alu_op = "0110"` and `operand_a = 0x81234567`, check amounts 0, 1, and 31, including that vacated high bits are zero. Repeat the high-bits-of-`operand_b` invariance check used for SLL. Keep the selector and `operand_a` fixed while varying the amount.
+- **SRA selection and sign fill:** With `alu_op = "0111"`, test a negative operand (`0x81234567`) and a nonnegative operand (`0x71234567`) at amounts 0, 1, and 31. Check the sign-fill behavior and the exact arithmetic-shift result. For each operand and amount, vary only `operand_b(31 downto 5)` in a paired case and require the same result.
+- **Signed and unsigned comparison results:** For `SLT` (`"0011"`) and `SLTU` (`"0100"`), check both less-than and not-less-than cases, including `0xFFFFFFFF` versus `0x00000001` and `0x7FFFFFFF` versus `0x80000000`. Check that the result is exactly zero-extended. In paired cases, swap the operands while keeping the selector and values otherwise unchanged; this verifies operand order and exposes signed/unsigned differences.
+- **Bitwise transformations:** For XOR (`"0101"`), OR (`"1000"`), and AND (`"1001"`), check the asymmetric pair `0x96A53CC3`, `0x1357E024` and a second pair with complementary patterns. For each selector, change only one operand at a time and check the exact bitwise result; do not use identical or all-zero operands as the sole evidence.
+- **Equality flag:** With a fixed selector, test equal operands with nonzero, asymmetric values and unequal operands that differ in exactly one bit. Check `equal` changes accordingly while the selected result is checked independently. Change only `operand_b` between each equal/unequal pair.
+- **Signed-less flag:** With a fixed selector, test less-than, greater-than, and equal signed operands, including opposite-sign cases and same-sign cases. Check `signed_less` directly against signed ordering; change one operand at a time and verify the other comparison flags against their separate definitions.
+- **Unsigned-less flag:** With a fixed selector, test less-than, greater-than, and equal unsigned operands, including values around `0x7FFFFFFF` and `0x80000000`. Check `unsigned_less` directly against unsigned ordering; change one operand at a time and verify the other comparison flags against their separate definitions.
+- **Flag independence from selector:** Hold both operands fixed at a pair for which the three flags are distinguishable where possible, then exercise every selector, including reserved selectors. Require the flags to remain equal to their operand-defined values for every selector. Change only `alu_op` during this check.

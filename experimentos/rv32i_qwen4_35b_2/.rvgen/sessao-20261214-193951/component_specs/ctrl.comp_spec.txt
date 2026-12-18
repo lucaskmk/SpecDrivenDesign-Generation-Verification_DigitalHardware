@@ -1,0 +1,205 @@
+# Component semantic contract: ctrl
+
+## Public interface
+```vhdl
+entity ctrl is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        cmp_lt_s : in std_logic;
+        cmp_lt_u : in std_logic;
+        alu_sel : out std_logic_vector(3 downto 0);
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        branch_taken : out std_logic;
+        jal : out std_logic;
+        jalr : out std_logic;
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        load_sel : out std_logic_vector(2 downto 0)
+    );
+end ctrl;
+```
+
+## Responsibility
+Main decoder. Decodes opcode/funct3/funct7 of the current instruction and, together with the ALU comparison flags, emits: alu_sel, reg_write, write-back source select (ALU result / PC+4 / load data), branch_taken, jal, jalr, data_write, data_width and the load byte/half/word selection code. Unknown or unused encodings default to no write, no store and pc+4.
+
+## Timing
+
+`ctrl` is a purely combinational decoder. It has no `clk` port and no internal state; its outputs are a pure function of the current `instr`, `cmp_lt_s`, and `cmp_lt_u` values. Outputs settle in the same simulation delta as the inputs change (zero clocked latency). In the single-cycle CPU, once `instr` and the comparison flags are stable for the cycle, every output is stable for that entire cycle. All outputs are fully driven for every input combination (defined defaults are used where a value is semantically don't-care), so no latch or `X`/`Z` is ever inferred.
+
+## Reset
+
+none
+
+The block is stateless by construction; there is no storage to initialize. Reset of the CPU does not propagate into `ctrl`: while `rst = '1'` the register file and PC are forced by their own owners, and `ctrl` simply decodes whatever `instr` the fetch path presents.
+
+## Behavior
+
+`ctrl` decodes the current instruction word and, together with the two comparison-flag inputs, produces the complete set of single-cycle control signals. It performs no arithmetic itself; it only selects operations and routes results.
+
+Input semantics:
+
+- `instr`: the 32-bit current instruction word. Fields are interpreted per the RV32I layouts: `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, `funct7 = instr[31:25]`.
+- `cmp_lt_s`: the signed branch-comparison result for the current instruction. For `BLT`/`BGE` (`funct3 = 100`/`101`) it is `signed(rs1) < signed(rs2)`. For `BEQ`/`BNE` (`funct3 = 000`/`001`) the parent drives register equality `rs1 == rs2` on this input, because equality is the only order relation those branches require and it is not derivable from a strict less-than flag. **This is an explicit parent-side adaptation, not a change to any dependency interface:** the comparison source emits strict less-than flags only; the parent muxes the equality relation onto `cmp_lt_s` when the decoded instruction is `BEQ`/`BNE` and the signed less-than relation otherwise. `ctrl` interprets the same pin differently per `funct3` and never needs to know which source produced it. For all other instructions this input is don't-care and is ignored.
+- `cmp_lt_u`: the unsigned branch-comparison result. For `BLTU`/`BGEU` (`funct3 = 110`/`111`) it is `unsigned(rs1) < unsigned(rs2)`. For all other instructions this input is don't-care and is ignored.
+
+Output semantics (all are single-valued encodings defined in `## Operations`):
+
+- `alu_sel`: identifies the ALU operation the datapath must perform this cycle.
+- `reg_write`: `'1'` when the instruction class writes `rd`; `'0'` otherwise. Writes to `x0` are still asserted here and are ignored by the register file, not by `ctrl`.
+- `wb_sel`: selects the write-back source for `rd` (ALU result / PC+4 / load data).
+- `branch_taken`: `'1'` when a taken branch redirects the PC this cycle; `'0'` otherwise.
+- `jal`, `jalr`: `'1'` only for `JAL` and `JALR` respectively; both `'0'` otherwise.
+- `data_write`: `'1'` only for `SB`/`SH`/`SW`; `'0'` for every other instruction, including all loads.
+- `data_width`: access size on the data bus (`00` byte, `01` halfword, `10` word).
+- `load_sel`: byte/halfword/word selection and sign/zero-extension code for the load data path.
+
+For any instruction whose opcode/`funct3`/`funct7` combination is not a defined RV32I operation, `ctrl` emits the no-effect default: `reg_write = '0'`, `data_write = '0'`, `branch_taken = '0'`, `jal = '0'`, `jalr = '0'`, `wb_sel = "00"`, `alu_sel = "0000"`, `data_width = "00"`, `load_sel = "111"`. This guarantees the next PC is `pc + 4`.
+
+## Operations
+
+### `alu_sel` encoding (4 bits)
+
+| `alu_sel` | Operation | Result |
+|---|---|---|
+| `0000` | ADD | `A + B` (32-bit wraparound) |
+| `0001` | SLL | `A << B[4:0]` |
+| `0010` | SLT | `1` if `signed(A) < signed(B)` else `0` |
+| `0011` | SLTU | `1` if `unsigned(A) < unsigned(B)` else `0` |
+| `0100` | XOR | `A XOR B` |
+| `0101` | SRL | `A >> B[4:0]` (logical) |
+| `0110` | OR | `A OR B` |
+| `0111` | AND | `A AND B` |
+| `1000` | SUB | `A - B` (32-bit wraparound) |
+| `1001` | SRA | `A >> B[4:0]` (arithmetic, sign-preserving) |
+| `1010` | PASS_B | `B` (used for `LUI`, where `B` is the `U` immediate) |
+| `1011`–`1111` | reserved | never emitted; consumers treat as `0000` |
+
+For shifts, the shift amount is always `B[4:0]`: for R-type shifts `B = rs2` so the amount is `rs2[4:0]`; for OP-IMM shifts `B` is the I-immediate whose bits `[4:0]` equal `instr[24:20]`.
+
+### Instruction decode → all outputs
+
+`branch_taken` column gives the boolean condition; for `BEQ`/`BNE` the condition uses `cmp_lt_s` interpreted as equality.
+
+| Instruction | opcode | funct3 | funct7 / bits | alu_sel | reg_write | wb_sel | branch_taken | jal | jalr | data_write | data_width | load_sel |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `0110111` | — | — | `1010` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| AUIPC | `0010111` | — | — | `0000` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| JAL | `1101111` | — | — | `0000` | `1` | `01` | `0` | `1` | `0` | `0` | `00` | `111` |
+| JALR | `1100111` | `000` | — | `0000` | `1` | `01` | `0` | `0` | `1` | `0` | `00` | `111` |
+| BEQ | `1100011` | `000` | — | `0000` | `0` | `00` | `cmp_lt_s` (eq) | `0` | `0` | `0` | `00` | `111` |
+| BNE | `1100011` | `001` | — | `0000` | `0` | `00` | `NOT cmp_lt_s` | `0` | `0` | `0` | `00` | `111` |
+| BLT | `1100011` | `100` | — | `0000` | `0` | `00` | `cmp_lt_s` | `0` | `0` | `0` | `00` | `111` |
+| BGE | `1100011` | `101` | — | `0000` | `0` | `00` | `NOT cmp_lt_s` | `0` | `0` | `0` | `00` | `111` |
+| BLTU | `1100011` | `110` | — | `0000` | `0` | `00` | `cmp_lt_u` | `0` | `0` | `0` | `00` | `111` |
+| BGEU | `1100011` | `111` | — | `0000` | `0` | `00` | `NOT cmp_lt_u` | `0` | `0` | `0` | `00` | `111` |
+| LB | `0000011` | `000` | — | `0000` | `1` | `10` | `0` | `0` | `0` | `0` | `00` | `000` |
+| LH | `0000011` | `001` | — | `0000` | `1` | `10` | `0` | `0` | `0` | `0` | `01` | `010` |
+| LW | `0000011` | `010` | — | `0000` | `1` | `10` | `0` | `0` | `0` | `0` | `10` | `100` |
+| LBU | `0000011` | `100` | — | `0000` | `1` | `10` | `0` | `0` | `0` | `0` | `00` | `001` |
+| LHU | `0000011` | `101` | — | `0000` | `1` | `10` | `0` | `0` | `0` | `0` | `01` | `011` |
+| SB | `0100011` | `000` | — | `0000` | `0` | `00` | `0` | `0` | `0` | `1` | `00` | `111` |
+| SH | `0100011` | `001` | — | `0000` | `0` | `00` | `0` | `0` | `0` | `1` | `01` | `111` |
+| SW | `0100011` | `010` | — | `0000` | `0` | `00` | `0` | `0` | `0` | `1` | `10` | `111` |
+| ADD | `0110011` | `000` | `0000000` | `0000` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SUB | `0110011` | `000` | `0100000` | `1000` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLL | `0110011` | `001` | `0000000` | `0001` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLT | `0110011` | `010` | `0000000` | `0010` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLTU | `0110011` | `011` | `0000000` | `0011` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| XOR | `0110011` | `100` | `0000000` | `0100` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SRL | `0110011` | `101` | `0000000` | `0101` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SRA | `0110011` | `101` | `0100000` | `1001` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| OR | `0110011` | `110` | `0000000` | `0110` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| AND | `0110011` | `111` | `0000000` | `0111` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| ADDI | `0010011` | `000` | — | `0000` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLTI | `0010011` | `010` | — | `0010` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLTIU | `0010011` | `011` | — | `0011` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| XORI | `0010011` | `100` | — | `0100` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| ORI | `0010011` | `110` | — | `0110` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| ANDI | `0010011` | `111` | — | `0111` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SLLI | `0010011` | `001` | `instr[31:25]=0000000` | `0001` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SRLI | `0010011` | `101` | `instr[31:25]=0000000` | `0101` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| SRAI | `0010011` | `101` | `instr[31:25]=0100000` | `1001` | `1` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+| any other | — | — | — | `0000` | `0` | `00` | `0` | `0` | `0` | `0` | `00` | `111` |
+
+### `wb_sel` encoding (2 bits)
+
+| `wb_sel` | Source |
+|---|---|
+| `00` | ALU result |
+| `01` | PC+4 |
+| `10` | Load data (after `load_sel` selection and extension) |
+| `11` | reserved; never emitted |
+
+### `data_width` encoding (2 bits)
+
+| `data_width` | Size |
+|---|---|
+| `00` | byte |
+| `01` | halfword |
+| `10` | word |
+| `11` | reserved; never emitted |
+
+### `load_sel` encoding (3 bits)
+
+| `load_sel` | Load | Extension |
+|---|---|---|
+| `000` | LB | sign |
+| `001` | LBU | zero |
+| `010` | LH | sign |
+| `011` | LHU | zero |
+| `100` | LW | none (full word) |
+| `101`, `110` | reserved | never emitted |
+| `111` | idle / no load | driven for every non-load instruction |
+
+The five defined load `funct3` values on opcode `0000011` are `000` (LB), `001` (LH), `010` (LW), `100` (LBU) and `101` (LHU). `funct3 = 101` is therefore a **defined** load (`LHU`, zero-extended halfword) and is never an idle or reserved code; the idle code `111` is emitted only for non-load instructions.
+
+## Edge cases
+
+- **`LHU` is a valid load, not a reserved encoding.** On opcode `0000011`, `funct3 = 101` is `LHU`: `reg_write = '1'`, `wb_sel = "10"`, `data_width = "01"`, `load_sel = "011"`, `data_write = '0'`. It must **not** produce the no-effect default vector. The reserved load `funct3` values are only those RV32I leaves undefined — `011`, `110` and `111` — and never `101`.
+- **Unknown or unused encodings.** Any `opcode`/`funct3`/`funct7` combination not listed in the decode table (including `FENCE` `0001111`, `SYSTEM` `1110011`, AMO `0101111`, reserved branch `funct3 = 010`/`011`, reserved load `funct3 = 011`/`110`/`111`, reserved store `funct3 = 011`/`100`/`101`/`110`/`111`, `JALR` with `funct3 ≠ 000`, R-type shifts with `funct7 ≠ 0000000`/`0100000` as applicable, and OP-IMM shifts with `instr[31:25] ≠ 0000000`/`0100000`) produces the no-effect default row: no write, no store, no branch, no jump, `pc + 4`.
+- **`x0` as destination.** `reg_write` is asserted for every register-writing instruction class regardless of `rd`, including `rd = x0`. Suppressing the write to `x0` is the register file's responsibility, not `ctrl`'s.
+- **Branch comparison flags.** `cmp_lt_s` is interpreted as equality for `BEQ`/`BNE` and as signed less-than for `BLT`/`BGE`; `cmp_lt_u` is interpreted as unsigned less-than for `BLTU`/`BGEU`. The equality-on-`cmp_lt_s` mapping for `BEQ`/`BNE` is produced by the parent's explicit muxing of the comparison source; `ctrl` does not require the comparison source to change its interface, and no other block observes this reinterpretation. For reserved branch `funct3` (`010`/`011`) the flags are ignored and `branch_taken = '0'`.
+- **Shift amounts.** The shift amount is the low 5 bits of the ALU's second operand (`B[4:0]`), so it is always in `0..31`; no out-of-range shift case exists.
+- **Loads are not stores.** `data_write = '0'` for every load, including `LHU`; only `SB`/`SH`/`SW` assert `data_write`.
+- **Don't-care outputs are deterministic.** Where an output is semantically don't-care (e.g., `alu_sel` for branches and `JAL`, `wb_sel` for branches/stores, `load_sel` for non-loads), `ctrl` drives a defined value (`"0000"`, `"00"`, `"111"` respectively) rather than `X`.
+
+## Test strategy
+
+Harness: for each vector, drive `instr` and the two comparison flags, sample all nine outputs in the same delta, and compare against the expected vector from the decode table. Vectors are specified at the field level `(opcode, funct3, funct7, rs1, rs2, rd)`; the tester assembles `instr` from the RV32I layouts. Each public behavior is exercised by varying exactly one semantic factor while holding the others fixed, and every selection uses distinguishable codes so a wrong selection cannot pass.
+
+Scope note: every vector below is a component-level unit vector for `ctrl`. The CPU's public ports (`instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, `data_read_data`) do not expose `alu_sel`, `wb_sel`, `load_sel`, `reg_write`, `branch_taken`, `jal` or `jalr`, so CPU-level tests can confirm these decodings only indirectly, through architectural register results, PC flow and memory effects; they must never be cited as direct observations of an internal selector.
+
+**`alu_sel`** — control classes: the ten R-type OP ops, the nine OP-IMM ops, `LUI` (PASS_B), and the default. Causal relation: `opcode + funct3 + funct7 → alu_sel`. Vary one factor at a time:
+- Hold `opcode = 0110011`, `funct7 = 0000000`; sweep `funct3 = 000,001,010,011,100,101,110,111` and require `alu_sel = 0000,0001,0010,0011,0100,0101,0110,0111` respectively (each op has a unique code, so a wrong `funct3` selection is detectable).
+- Hold `opcode = 0110011`, `funct3 = 000`; vary `funct7 = 0000000 → 0100000` and require `0000 → 1000` (ADD vs SUB distinguishable).
+- Hold `opcode = 0110011`, `funct3 = 101`; vary `funct7 = 0000000 → 0100000` and require `0101 → 1001` (SRL vs SRA distinguishable).
+- Repeat the OP-IMM sweep with `opcode = 0010011`, including `SLLI/SRLI/SRAI` via `instr[31:25]`.
+- `LUI` (`0110111`) must give `1010`, distinct from `ADD`'s `0000`, so a wrong `LUI` decode cannot pass as ADD.
+- Negative: `(0110011, 001, 0100000)` (reserved SLL) must give `alu_sel = 0000` with `reg_write = 0`.
+
+**`reg_write`** — control classes: register-writing (OP, OP-IMM, LUI, AUIPC, JAL, JALR, loads) vs non-writing (branches, stores, unknown). Causal relation: instruction class → `reg_write`. Require a writing instruction (e.g., ADD) to give `'1'` and a non-writing instruction of a different opcode (e.g., BEQ, SW) to give `'0'`. Vary `rd` alone: `ADD` with `rd = x0` must still give `'1'` (x0 suppression is downstream). Include `LHU` (`0000011, 101`) in the writing class.
+
+**`wb_sel`** — control classes: ALU-result writers, PC+4 writers, load writers, non-writers. Causal relation: instruction class → `wb_sel`. Distinguishable pairs that a wrong selection would otherwise pass: `JAL` (`01`) vs `ADD` (`00`); `LW` (`10`) vs `ADD` (`00`); `JALR` (`01`) vs `JAL` (`01`) share the code but are separated by `jal`/`jalr`. Vary opcode one at a time across these classes.
+
+**`branch_taken`** — control classes: BEQ/BNE (equality via `cmp_lt_s`), BLT/BGE (signed `cmp_lt_s`), BLTU/BGEU (unsigned `cmp_lt_u`), reserved branch, non-branch. Causal relation: `funct3 + relevant cmp flag → branch_taken`. Vary one flag at a time while holding `opcode = 1100011`:
+- BEQ: `cmp_lt_s = 1 → 1`, `cmp_lt_s = 0 → 0`.
+- BNE: `cmp_lt_s = 1 → 0`, `cmp_lt_s = 0 → 1`.
+- BLT: `cmp_lt_s = 1 → 1`, `cmp_lt_s = 0 → 0`.
+- BGE: `cmp_lt_s = 1 → 0`, `cmp_lt_s = 0 → 1`.
+- BLTU: `cmp_lt_u = 1 → 1`, `cmp_lt_u = 0 → 0`.
+- BGEU: `cmp_lt_u = 1 → 0`, `cmp_lt_u = 0 → 1`.
+- Reserved `(1100011, 010)`: both flags `0` and `1` must still give `branch_taken = 0`.
+- Non-branch (ADD): `branch_taken = 0` regardless of flags.
+
+**`jal` / `jalr`** — control classes: JAL, JALR, everything else. Causal relation: `opcode (+ funct3 for JALR) → jal/jalr`. Distinguishable: `JAL` gives `jal=1, jalr=0`; `JALR` (`1100111, 000`) gives `jal=0, jalr=1`; reserved `JALR` (`1100111, 001`) gives both `0`; BEQ gives both `0`. Vary opcode one at a time.
+
+**`data_write`** — control classes: SB/SH/SW vs all others (including loads). Causal relation: store opcode+funct3 → `data_write`. Distinguishable: `SW` (`0100011, 010`) gives `'1'` while `LW` (`0000011, 010`) gives `'0'` — a load/store swap would otherwise pass. Reserved store `(0100011, 011)` gives `'0'`. Vary `funct3` within stores and across load/store opcodes.
+
+**`data_width`** — control classes: byte/halfword/word for both loads and stores, plus default. Causal relation: `funct3 → data_width`. Vary `funct3` one at a time within `opcode = 0100011` (stores) requiring `000→00, 001→01, 010→10`, and within `opcode = 0000011` (loads) requiring `000→00, 001→01, 010→10, 100→00, 101→01`. Non-memory instructions give `00`.
+
+**`load_sel`** — control classes: the five load types plus idle. Causal relation: load `funct3 → load_sel`. Distinguishable: LB (`000`) vs LBU (`100`) differ so a sign/zero swap is detectable; LH (`001`) vs LHU (`101`) differ; LW (`010`) differs from all. Vary `funct3` one at a time within `opcode = 0000011` requiring `000→000, 001→010, 010→100, 100→001, 101→011`. Every non-load (ADD, SW, BEQ, unknown) must give `111`, so a spurious load selection is detectable.
+
+**`LHU` positive vector (regression for the reserved-load conflict)** — drive `(opcode = 0000011, funct3 = 101)` and require the complete `LHU` vector: `alu_sel = 0000`, `reg_write = '1'`, `wb_sel = "10"`, `branch_taken = '0'`, `jal = '0'`, `jalr = '0'`, `data_write = '0'`, `data_width = "01"`, `load_sel = "011"`. Explicitly assert that this vector is **not** the no-effect default (`reg_write = '0'`, `data_width = "00"`, `load_sel = "111"`); a decoder that treats `funct3 = 101` as reserved fails here.
+
+**Boundary/unknown** — drive at least one vector per reserved class listed in `## Edge cases` and require the full no-effect default output vector, confirming `pc + 4` behavior (no branch/jump/store/write asserted). For the load opcode use only the genuinely reserved `funct3` values `011`, `110` and `111`; `funct3 = 101` is excluded from this list because it is `LHU` and is covered by the positive vector above.

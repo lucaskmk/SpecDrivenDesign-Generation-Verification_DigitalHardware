@@ -1,0 +1,86 @@
+# Component semantic contract: hazard_control
+
+## Public interface
+```vhdl
+entity hazard_control is
+    port(
+        load_use_hazard : in std_logic;
+        div_pending : in std_logic;
+        redirect : in std_logic;
+        pc_sequential : in std_logic_vector(31 downto 0);
+        redirect_target : in std_logic_vector(31 downto 0);
+        pc_hold : out std_logic;
+        pc_next : out std_logic_vector(31 downto 0);
+        if_id_hold : out std_logic;
+        if_id_flush : out std_logic;
+        id_ex_hold : out std_logic;
+        id_ex_bubble : out std_logic;
+        ex_mem_bubble : out std_logic
+    );
+end hazard_control;
+```
+
+## Responsibility
+Detect load-use dependencies using ID source-use metadata and the ID/EX load destination; stall for an unfinished valid EX division; and apply the specified priority to divider stall, control redirect, load-use stall, and normal advance. Generate PC hold/redirect and IF/ID, ID/EX, and EX/MEM hold, flush, or bubble controls.
+
+## Timing
+
+`hazard_control` is purely combinational. Each output reflects the current inputs after combinational settling; the component has no clocked state or latency.
+
+When `pc_hold = '1'`, `pc_next` remains defined as specified under **Behavior**. The receiving component must retain its current PC rather than update it.
+
+The control inputs `load_use_hazard`, `div_pending`, and `redirect` must be binary (`'0'` or `'1'`). Behavior for metavalue inputs is unspecified.
+
+## Reset
+
+None. The component has no reset input or retained state.
+
+## Behavior
+
+`hazard_control` acts only on its input signals. It does not inspect instructions, source-use metadata, load destinations, or divider state. The producers of `load_use_hazard` and `div_pending` are responsible for qualification:
+
+- The producer of `load_use_hazard` detects the load-use dependency using source-use metadata and the load destination, and asserts the input only when a load-use stall is required.
+- The producer of `div_pending` identifies a valid unfinished EX division and asserts the input only when that division requires a stall.
+
+This component performs neither detection nor qualification.
+
+The component selects one action in this priority order:
+
+1. `div_pending = '1'`: divider stall.
+2. Otherwise, `redirect = '1'`: control redirect.
+3. Otherwise, `load_use_hazard = '1'`: load-use stall.
+4. Otherwise: normal advance.
+
+The selected action determines all outputs:
+
+| Selected action | `pc_hold` | `pc_next` | `if_id_hold` | `if_id_flush` | `id_ex_hold` | `id_ex_bubble` | `ex_mem_bubble` |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Divider stall | 1 | `pc_sequential` | 1 | 0 | 1 | 0 | 1 |
+| Redirect | 0 | `redirect_target` | 0 | 1 | 0 | 1 | 0 |
+| Load-use stall | 1 | `pc_sequential` | 1 | 0 | 0 | 1 | 0 |
+| Normal advance | 0 | `pc_sequential` | 0 | 0 | 0 | 0 | 0 |
+
+`pc_next` selects `redirect_target` only when redirect is the selected action. Divider stall overrides redirect; redirect overrides load-use stall. Divider stall holds IF/ID and ID/EX while bubbling EX/MEM. Redirect flushes IF/ID and bubbles ID/EX while allowing EX/MEM to advance. Load-use stall holds PC and IF/ID and bubbles ID/EX while allowing EX/MEM to advance. Normal advance asserts no hold, flush, or bubble control.
+
+## Operations
+
+None.
+
+## Edge cases
+
+- If multiple control inputs are asserted, apply the stated priority and produce the complete output row for the highest-priority action.
+- When `pc_hold = '1'`, `pc_next` is still `pc_sequential`; the receiving component must use `pc_hold` to retain its current PC.
+- `pc_sequential` and `redirect_target` may be any 32-bit values. This component imposes no alignment, equality, or range restriction.
+- If `pc_sequential` equals `redirect_target`, the selected control outputs still distinguish redirect from non-redirect actions. Address equality does not change the selected action or its priority.
+- There are no generated dependencies, dependency selector encodings, or internal selector interfaces in this component contract.
+
+## Test strategy
+
+Use Cocotb to drive inputs, wait for combinational settling after each change, and assert every output in the selected-action table. These tests observe the component’s public ports; they do not claim to observe dependency detection or internal selectors.
+
+1. **Normal advance:** Drive all three controls low and assert the normal-advance row. Change only `pc_sequential`; verify `pc_next` follows it and all control outputs remain unchanged.
+2. **Load-use stall:** Assert only `load_use_hazard` and assert the load-use row. Change only `pc_sequential`; verify `pc_next` follows it. Change only `redirect_target`; verify it has no effect.
+3. **Redirect:** Assert only `redirect` and assert the redirect row. Verify `pc_next` equals `redirect_target`, not a distinct `pc_sequential`. Change only `redirect_target`; verify `pc_next` follows it. Change only `pc_sequential`; verify it has no effect.
+4. **Divider stall:** Assert only `div_pending` and assert the divider-stall row. Change only `pc_sequential`; verify `pc_next` follows it. Change only `redirect_target`; verify it has no effect.
+5. **Priority:** With distinct sequential and target addresses, test all eight binary combinations of `div_pending`, `redirect`, and `load_use_hazard`, asserting every output against the table. Include divider stall with each lower-priority input individually and together, redirect with load-use asserted, and each action without a higher-priority input.
+6. **Address boundaries and equality:** For each selected action, repeat with address pairs including `0x00000000`/`0xFFFFFFFF`, `0xFFFFFFFF`/`0x00000000`, and equal addresses. Assert the full 32-bit `pc_next` value and all controls. Use distinct addresses for source-routing assertions; use equal addresses to confirm that action selection is independent of address equality.

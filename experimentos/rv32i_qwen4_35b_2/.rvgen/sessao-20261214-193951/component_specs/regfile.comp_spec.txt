@@ -1,0 +1,179 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_write : in std_logic;
+        rd_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end regfile;
+```
+
+## Responsibility
+32-entry x 32-bit register file. Two asynchronous read ports (rs1, rs2), one synchronous write port clocked on the rising edge of clk when rd_write='1'. x0 is hardwired to zero so any write to it is ignored. While rst='1' the storage is cleared and both read ports are forced to zero combinationally, so registers read as zero without waiting for a clock edge.
+
+## Timing
+
+- **Read ports (`rs1_data`, `rs2_data`) are asynchronous.** Their value is a function of the *current* values of `rs1_addr`, `rs2_addr` and `rst` only. No clock edge is required, permitted, or observed for a read to become valid. A change of `rs1_addr` or `rs2_addr` produces the corresponding new read value without waiting for `clk`.
+- **Write port is synchronous to the rising edge of `clk`.** A write is committed if and only if `rd_write = '1'` at a rising edge of `clk` **and** `rst = '0'` at that edge. Falling edges, and levels of `rd_write` between edges, have no effect.
+- **Read-during-write ordering (read-old-data).** For the rising edge at which a write is committed to register `rd_addr`, any read evaluated *before* that edge returns the value held by `rd_addr` prior to the write; any read evaluated *after* that edge returns the newly written `rd_data`. There is no write-through or forwarding path: the read ports never show a value that has not been committed by an edge.
+- **`rst` is asynchronous and level-sensitive.** Assertion of `rst` forces `rs1_data` and `rs2_data` to zero immediately, without any clock edge, and holds them there for the whole interval `rst = '1'`.
+- **Priority.** `rst = '1'` dominates every other input: while it is high, no read reflects register contents and no rising edge commits a write.
+- **Output drive.** `rs1_data` and `rs2_data` are always driven with a fully defined 32-bit `std_logic_vector`; they are never high-impedance and never partially driven.
+- **State-changing events.** Exactly two: (a) assertion of `rst`, (b) a rising edge of `clk` with `rd_write = '1'` and `rst = '0'`. Nothing else alters a register value.
+
+## Reset
+
+- `rst` is active-high, asynchronous, and level-sensitive. There is no deassertion-synchronization requirement in this contract.
+- While `rst = '1'`:
+  - `rs1_data = X"00000000"` and `rs2_data = X"00000000"` combinationally, for **every** combination of `rs1_addr`, `rs2_addr`, `rd_addr`, `rd_write` and `rd_data`.
+  - Every architectural register `x1` … `x31` reads as `X"00000000"` once `rst` returns to `'0'`, without waiting for a clock edge.
+  - Rising edges of `clk` occurring while `rst = '1'` commit **no** write, even when `rd_write = '1'`.
+- Reset release: after `rst` falls to `'0'`, the register file holds all-zero values until the first committed write. Reads of any address return `X"00000000"` in that interval.
+- Reset does not require `clk` to toggle, and does not require `rst` to be aligned to any edge.
+
+## Behavior
+
+- The component presents 32 architectural registers `x0` … `x31`, each 32 bits wide.
+- **Port 1:** `rs1_data` is the value of register `x[rs1_addr]`.
+- **Port 2:** `rs2_data` is the value of register `x[rs2_addr]`.
+- The two read ports are independent: they may select the same register or two different registers, and each is driven solely by its own address input.
+- **`x0` is hardwired to zero.** Reads with `rs1_addr = "00000"` or `rs2_addr = "00000"` return `X"00000000"` unconditionally. A write with `rd_addr = "00000"` and `rd_write = '1'` is discarded: no register value changes and no error condition is produced.
+- **Write:** on a committed rising edge, register `x[rd_addr]` takes the value `rd_data` exactly, bit for bit, when `rd_addr ≠ "00000"`. The write replaces all 32 bits; there is no byte-enable, no partial write, and no read-modify-write.
+- **Hold:** when `rd_write = '0'`, or when `rst = '1'`, no register value changes at any edge. Register values persist indefinitely across cycles in which no write is committed.
+- Reads never modify state. Writes never modify `rs1_data`/`rs2_data` combinationally before the committing edge.
+- There are no stalls, no exceptions, no forwarding, no side effects, and no other observable outputs.
+
+## Operations
+
+The only encoded selectors are the write-enable `rd_write`, the reset `rst`, and the three 5-bit address fields. All 32 address encodings are legal; there is no reserved or illegal address.
+
+| Selector | Encoding | Effect |
+|---|---|---|
+| `rst` | `'1'` | Read ports forced to `X"00000000"` combinationally; all registers read as zero; rising edges commit no write. |
+| `rst` | `'0'` | Normal operation. |
+| `rd_write` | `'0'` | Rising edge of `clk` commits no write; `rd_data` is not observed. |
+| `rd_write` | `'1'` | Rising edge of `clk` (with `rst = '0'`) commits `rd_data` into `x[rd_addr]`, unless `rd_addr = "00000"`. |
+| `rd_addr` | `"00000"` | Selects `x0`: reads return zero, writes are discarded. |
+| `rd_addr` | `"00001"` … `"11111"` | Selects `x1` … `x31` as the write target. |
+| `rs1_addr` | `"00000"` … `"11111"` | Selects `x0` … `x31` for port 1; `"00000"` yields `X"00000000"`. |
+| `rs2_addr` | `"00000"` … `"11111"` | Selects `x0` … `x31` for port 2; `"00000"` yields `X"00000000"`. |
+
+No opcode field exists; there is no instruction decode inside this component.
+
+## Edge cases
+
+- **Write to `x0`:** `rd_addr = "00000"`, `rd_write = '1'`, `rd_data = X"FFFFFFFF"` at a rising edge with `rst = '0'` → no register changes; a subsequent read of `x0` returns `X"00000000"`, and all other registers are unchanged.
+- **Read of `x0` after a discarded write:** `x0` reads `X"00000000"` regardless of any prior write attempt to it.
+- **Both read ports on the same address:** `rs1_addr = rs2_addr = n` ⇒ `rs1_data = rs2_data = value(x[n])`.
+- **Read address equal to write address:** before the committing edge the read ports return the pre-write value; after the edge they return `rd_data`. This is the discriminating case between "read-old-data" and any write-through behavior.
+- **Two writes to the same address in consecutive cycles:** the value committed by the later edge is the one observed; the earlier value is not retained.
+- **`rd_write = '0'` with a changing `rd_data`:** no effect whatsoever; `rd_data` is unobserved.
+- **Address changes while `rst = '1'`:** outputs remain `X"00000000"`; no address may produce a non-zero read during reset.
+- **`rst` asserted between clock edges:** outputs go to zero immediately; a write that was pending (i.e., `rd_write = '1'` held across the next rising edge while `rst = '1'`) is discarded.
+- **`rst = '1'` at the moment of a rising edge:** reset dominates; no write is committed at that edge.
+- **Data bit-exactness:** `rd_data` is stored verbatim. `X"00000000"`, `X"FFFFFFFF"`, `X"80000000"`, `X"7FFFFFFF"`, `X"AAAAAAAA"`, `X"55555555"` and every single-bit pattern are stored and read back unchanged. No masking, sign handling, saturation, or normalization is applied.
+- **Retention:** a written value survives any number of cycles with `rd_write = '0'`, with arbitrary address activity on all three address ports, and with `rst = '0'`.
+- **Out-of-contract inputs:** `rd_data` carrying an unknown value while `rd_write = '1'` is not part of this contract; tests must drive only defined `std_logic` values on `rd_data` when a write is committed.
+
+## Test strategy
+
+**Harness conventions (normative).** All evidence is taken at the ports of `regfile`; no internal state is observed. `clk` is driven by a cocotb clock with a fixed period. Read results are sampled after a settle delay following any address change, **without** advancing `clk`, to prove the read path is asynchronous. Write results are sampled after advancing to and past a rising edge. The canonical distinguishing fill is `F(n) = X"01010101" × n` for `n = 1 … 31` (31 distinct values, each differing from every other in at least five bit positions), with `x0` expected to be `X"00000000"`. A second fill `G(n) = 2^(n mod 32)` (one-hot) is used for bit-position discrimination. Every assertion compares the full 32-bit vector for exact equality.
+
+**TC-01 — Read decode, port 1.**
+Control class: `rs1_addr` ∈ {`"00000"`, `"00001"` … `"11111"`}, `rst = '0'`, `rd_write = '0'`.
+Causal relation: `rs1_data = value(x[rs1_addr])`.
+Distinguishing values: preload `x[n] = F(n)` for all `n = 1 … 31`; `x0` must read `X"00000000"`.
+Isolation: sweep `rs1_addr` over all 32 encodings while `rs2_addr` is held at a fixed value and `rd_write = '0'`. Any off-by-one or truncated decode yields a value that differs from `F(n)` in bits 31:24.
+
+**TC-02 — Read decode, port 2.**
+Identical to TC-01 with the roles of `rs1_addr` and `rs2_addr` exchanged, and `rs1_addr` held fixed at a value different from every `rs2_addr` under test. This proves the two ports decode independently rather than sharing a selection.
+
+**TC-03 — Port independence.**
+Control class: pair `(rs1_addr, rs2_addr)`.
+Causal relation: `rs1_data = value(x[rs1_addr])` and `rs2_data = value(x[rs2_addr])` simultaneously.
+Distinguishing values: `rs1_addr = 3`, `rs2_addr = 7` with `F(3) ≠ F(7)`.
+Isolation: vary only `rs2_addr` across all 32 encodings and assert `rs1_data` is unchanged at `F(3)`; then vary only `rs1_addr` and assert `rs2_data` is unchanged. A shared or aliased selection would move both outputs together.
+
+**TC-04 — Same address on both ports.**
+`rs1_addr = rs2_addr = n` for `n ∈ {0, 1, 17, 31}` ⇒ both outputs equal `value(x[n])`. Vary `n` only.
+
+**TC-05 — `x0` read is hardwired.**
+Control class: `rs1_addr`/`rs2_addr` = `"00000"` with `rst = '0'`.
+Causal relation: output is `X"00000000"` irrespective of any prior write activity.
+Distinguishing values: first commit writes of `X"FFFFFFFF"` and `F(1)` to `rd_addr = "00000"` across several edges, then read `x0`. A non-zero result proves the hardwire is missing.
+
+**TC-06 — `x0` write suppression.**
+Control class: `rd_addr = "00000"`, `rd_write = '1'`, `rst = '0'`.
+Causal relation: no state change.
+Distinguishing values: preload all `x[n] = F(n)`; commit a write of `X"DEADBEEF"` to `rd_addr = "00000"`; then read back **all 32** addresses. Every read must equal its pre-write expectation. This detects both a spurious `x0` write and collateral damage to other registers.
+
+**TC-07 — Write commit on the rising edge.**
+Control class: `rd_write = '1'` at a rising edge with `rst = '0'`.
+Causal relation: after the edge, `value(x[rd_addr]) = rd_data`.
+Distinguishing values: `rd_addr = 12`, `rd_data = X"A5A5_5A5A"` (a value not present in the `F` fill).
+Isolation: hold `rd_write = '1'` for a full period and confirm the new value appears only after the edge, not before.
+
+**TC-08 — `rd_write = '0'` suppresses the write.**
+Control class: `rd_write = '0'` at a rising edge.
+Causal relation: no state change; `rd_data` unobserved.
+Distinguishing values: `rd_addr = 12`, `rd_data = X"A5A5_5A5A` while `x[12] = F(12)`. Sweep `rd_data` through `X"00000000"`, `X"FFFFFFFF"`, `X"A5A55A5A"` while `rd_write = '0'`; the read of `x[12]` must remain `F(12)` throughout.
+
+**TC-09 — Read-old-data ordering (read vs. write at the same address).**
+Control class: `rd_addr = rs1_addr = n`, `rd_write = '1'`.
+Causal relation: before the committing edge `rs1_data = old value`; after the edge `rs1_data = rd_data`.
+Distinguishing values: `x[n] = F(n)` and `rd_data = X"12345678"` with `F(n) ≠ X"12345678"`.
+Isolation: sample `rs1_data` immediately before the edge and again after it, changing nothing else. A write-through implementation fails the pre-edge sample.
+
+**TC-10 — Asynchronous read timing.**
+Control class: address change with `clk` idle.
+Causal relation: `rs1_data`/`rs2_data` follow `rs1_addr`/`rs2_addr` with no clock edge.
+Distinguishing values: alternate `rs1_addr` between `5` and `6` (`F(5) ≠ F(6)`) many times without advancing `clk`; each settle must show the corresponding value. A clocked read path holds a stale value and fails.
+
+**TC-11 — Reset forces reads to zero combinationally.**
+Control class: `rst = '1'` with non-zero register contents.
+Causal relation: `rs1_data = rs2_data = X"00000000"` for every address.
+Distinguishing values: preload `x[n] = F(n)`, then assert `rst` **between** clock edges and sweep `rs1_addr` and `rs2_addr` over all 32 encodings with `clk` idle. Every read must be zero. This is the strongest discriminator: a design that only clears on an edge would still return `F(n)`.
+
+**TC-12 — Reset blocks a pending write.**
+Control class: `rst = '1'` held across a rising edge with `rd_write = '1'`.
+Causal relation: no commit; after reset release the target register still reads zero.
+Distinguishing values: `rd_addr = 20`, `rd_data = X"CAFEBABE"`, `rst = '1'` across two rising edges; then deassert `rst` and read `x[20]`. Expected `X"00000000"`.
+
+**TC-13 — Reset release leaves all-zero state.**
+Control class: `rst` falling edge, then reads with `rd_write = '0'`.
+Causal relation: every register reads `X"00000000"` until the first committed write.
+Distinguishing values: after TC-11/TC-12, sweep all 32 read addresses with `rst = '0'` and no clock activity; all must be zero. Then commit `F(9)` to `x[9]` and confirm only `x[9]` becomes non-zero.
+
+**TC-14 — Data bit-exactness across the write path.**
+Control class: `rd_data` value class, `rd_write = '1'`.
+Causal relation: `value(x[rd_addr]) = rd_data` bit for bit.
+Distinguishing values: for `rd_addr = 4`, write in turn `X"00000000"`, `X"FFFFFFFF"`, `X"80000000"`, `X"7FFFFFFF"`, `X"AAAAAAAA"`, `X"55555555"`, and each of the 32 one-hot patterns `2^k`, reading back after each. Vary only `rd_data`.
+
+**TC-15 — Bit-position discrimination with one-hot fill.**
+Control class: `rd_addr`/`rs1_addr`/`rs2_addr` index.
+Causal relation: `value(x[n]) = 2^(n mod 32)`.
+Distinguishing values: fill with `G(n)` instead of `F(n)` and repeat TC-01 and TC-02. A swapped or inverted address bit maps `n` to a different one-hot bit and is caught even when the `F` fill would coincidentally agree in the high bits.
+
+**TC-16 — Retention across idle cycles.**
+Control class: `rd_write = '0'` over many cycles with arbitrary address activity.
+Causal relation: written values persist.
+Distinguishing values: commit `F(1)` … `F(31)`; then run 20 cycles with `rd_write = '0'` while sweeping all three address ports through all 32 encodings; finally re-read every address. Each must still equal its `F(n)` value.
+
+**TC-17 — Consecutive writes to the same address.**
+Control class: two committed edges targeting `rd_addr = n`.
+Causal relation: the later edge's value wins.
+Distinguishing values: write `X"11111111"` then `X"22222222"` to `x[n]` on consecutive rising edges; read `X"22222222"`. Vary only the second value.
+
+**TC-18 — Reset assertion mid-cycle with pending read.**
+Control class: `rst` rising between edges while `rd_write = '1'` is already asserted.
+Causal relation: outputs go to zero immediately and the pending write is discarded.
+Distinguishing values: `rd_addr = 25`, `rd_data = X"99999999"`, `rd_write = '1'`; assert `rst` after the settle, confirm both read ports are zero with `clk` idle, then release `rst` and confirm `x[25]` is still `X"00000000"`.

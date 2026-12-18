@@ -1,0 +1,117 @@
+# Component semantic contract: compressed_decompressor
+
+## Public interface
+```vhdl
+entity compressed_decompressor is
+    port(
+        instr_data : in std_logic_vector(31 downto 0);
+        instr_canonical : out std_logic_vector(31 downto 0);
+        instr_raw : out std_logic_vector(31 downto 0);
+        is_compressed : out std_logic;
+        illegal : out std_logic
+    );
+end compressed_decompressor;
+```
+
+## Responsibility
+Select 16- or 32-bit instruction length from instr_data, expand supported compressed instructions to canonical 32-bit instructions, preserve the raw bits for mtval, and identify compressed illegality.
+
+## Timing
+
+- `compressed_decompressor` is purely combinational. It has no clock, handshake, or cycle latency.
+- After an input change, all outputs shall settle to the specified values without a clock edge. No output depends on input history.
+
+## Reset
+
+- None. The component has no reset input and retains no state.
+
+## Behavior
+
+- Instruction length is selected solely by `instr_data(1 downto 0)`:
+  - `"11"` selects a 32-bit instruction: `is_compressed = '0'`, `instr_canonical = instr_data`, `instr_raw = instr_data`, and `illegal = '0'`. This component does not check whether a 32-bit instruction is legal.
+  - `"00"`, `"01"`, or `"10"` selects a compressed instruction: `is_compressed = '1'`. Decode `ci = instr_data(15 downto 0)`; bits `instr_data(31 downto 16)` do not affect compressed decoding. Set `instr_raw` to the zero-extension of `ci`.
+- A supported compressed encoding expands to the exact canonical instruction specified under **Operations**. A specified HINT is legal and expands as specified.
+- An illegal compressed encoding sets `illegal = '1'` and `instr_canonical = 0x00000013` (canonical `ADDI x0,x0,0`). This deterministic output does not make the original encoding legal.
+- Expansion does not change `instr_raw`: it preserves all 32 input bits for a 32-bit instruction, or the original 16-bit compressed encoding zero-extended to 32 bits.
+
+## Operations
+
+In the rules below, `ci` is `instr_data(15 downto 0)`, `ci[15:13]` is `funct3`, and `ci[1:0]` is the quadrant. Immediate fields are assembled as specified, including implicit low zero bits and sign extension.
+
+Canonical instruction formats:
+
+- `ADDI`: opcode `0x13`, `funct3=000`; I-type immediate.
+- `SLLI`: opcode `0x13`, `funct3=001`; `SRLI`: opcode `0x13`, `funct3=101`, `funct7=0000000`; `SRAI`: opcode `0x13`, `funct3=101`, `funct7=0100000`; `ANDI`: opcode `0x13`, `funct3=111`.
+- `LW`: opcode `0x03`, `funct3=010`; `FLW`: opcode `0x07`, `funct3=010`; both use I-type fields.
+- `SW`: opcode `0x23`, `funct3=010`; `FSW`: opcode `0x27`, `funct3=010`; both use S-type fields.
+- `LUI`: opcode `0x37`.
+- `SUB`, `XOR`, `OR`, `AND`: opcode `0x33`, respectively `(funct7,funct3) = (0100000,000), (0000000,100), (0000000,110), (0000000,111)`.
+- `BEQ`, `BNE`: opcode `0x63`, respectively `funct3=000` and `001`.
+- `JAL`: opcode `0x6F`; the signed even offset is encoded as `imm[20] | imm[10:1] | imm[11] | imm[19:12]`.
+- `JALR`: opcode `0x67`, `funct3=000`.
+- `EBREAK`: exactly `0x00100073`.
+
+Register fields denote integer registers `x0..x31`, except for `FLW`, `FSW`, `FLWSP`, and `FSWSP`, which use floating-point registers `f0..f31` in their FP register fields. A prime field `r'` maps to register index `8 + unsigned(r')`, in the appropriate register bank.
+
+**Quadrant `00`:**
+
+- `funct3=000`, `C.ADDI4SPN`: `rd=x(8+ci[4:2])`, `rs1=x2`; assemble unsigned `nzuimm` as `nzuimm[9:6]=ci[10:7]`, `[5:4]=ci[12:11]`, `[3]=ci[5]`, `[2]=ci[6]`, `[1:0]=00`. Expand to `ADDI rd,x2,nzuimm`. `nzuimm=0` is illegal.
+- `funct3=010`, `C.LW`: `rd=x(8+ci[4:2])`, `rs1=x(8+ci[9:7])`; assemble `uimm[6]=ci[5]`, `[5:3]=ci[12:10]`, `[2]=ci[6]`, `[1:0]=00`. Expand to `LW rd,uimm(rs1)`.
+- `funct3=011`, `C.FLW` (Zcf): use the `C.LW` immediate and integer base mapping, with `rd=f(8+ci[4:2])`. Expand to `FLW`.
+- `funct3=110`, `C.SW`: use the `C.LW` immediate and base mapping, with `rs2=x(8+ci[4:2])`. Expand to `SW rs2,uimm(rs1)`.
+- `funct3=111`, `C.FSW` (Zcf): use the `C.LW` immediate and base mapping, with `rs2=f(8+ci[4:2])`. Expand to `FSW`.
+- `funct3=001`, `100`, or `101` is illegal.
+
+**Quadrant `01`:**
+
+- `funct3=000`, `C.ADDI`/`C.NOP`: `rd=rs1=x(ci[11:7])`; signed immediate has `imm[5]=ci[12]`, `imm[4:0]=ci[6:2]`. Expand to `ADDI rd,rd,imm`. All encodings in this class are legal, including `rd=x0` and zero-immediate HINTs.
+- `funct3=001`, `C.JAL`: assemble signed even offset as `imm[11]=ci[12]`, `[10]=ci[8]`, `[9:8]=ci[10:9]`, `[7]=ci[6]`, `[6]=ci[7]`, `[5]=ci[2]`, `[4]=ci[11]`, `[3:1]=ci[5:3]`, `[0]=0`, and sign-extend above bit 11. Expand to `JAL x1,imm`.
+- `funct3=010`, `C.LI`: `rd=x(ci[11:7])`; signed immediate has `imm[5]=ci[12]`, `imm[4:0]=ci[6:2]`. Expand to `ADDI rd,x0,imm`. `rd=x0` is a legal HINT.
+- `funct3=011` with `ci[11:7]="00010"`, `C.ADDI16SP`: `rd=rs1=x2`; signed immediate has `imm[9]=ci[12]`, `[8:7]=ci[4:3]`, `[6]=ci[5]`, `[5]=ci[2]`, `[4]=ci[6]`, `[3:0]=0000`. Expand to `ADDI x2,x2,imm`. A zero immediate is illegal.
+- `funct3=011` with `ci[11:7]` other than `"00010"`, `C.LUI`: `rd=x(ci[11:7])`; assemble the signed value with `imm[17]=ci[12]`, `imm[16:12]=ci[6:2]`, `imm[11:0]=0`, sign-extend to 32 bits, and expand to `LUI rd,imm[31:12]`. `rd=x0` is a legal HINT. For `rd` other than `x0` or `x2`, an all-zero immediate is illegal.
+- `funct3=100`:
+  - `ci[11:10]="00"`: `C.SRLI`; `rd=rs1=x(8+ci[9:7])`, `shamt=ci[6:2]`.
+  - `ci[11:10]="01"`: `C.SRAI`; use the same register and shift fields.
+  - `ci[11:10]="10"`: `C.ANDI`; `rd=rs1=x(8+ci[9:7])`; signed immediate has `imm[5]=ci[12]`, `imm[4:0]=ci[6:2]`.
+  - `ci[11:10]="11"` is valid only when `ci[12]='0'`: `rd=rs1=x(8+ci[9:7])`, `rs2=x(8+ci[4:2])`; `ci[6:5]="00"` selects `SUB`, `"01"` selects `XOR`, `"10"` selects `OR`, and `"11"` selects `AND`. With `ci[12]='1'`, the encoding is illegal.
+  - For `C.SRLI` and `C.SRAI`, `ci[12]='1'` is illegal. A zero shift amount with `ci[12]='0'` is a legal HINT.
+- `funct3=101`, `C.J`: assemble the offset as for `C.JAL` and expand to `JAL x0,imm`.
+- `funct3=110`, `C.BEQZ`, and `funct3=111`, `C.BNEZ`: `rs1=x(8+ci[9:7])`, `rs2=x0`; assemble signed even offset as `imm[8]=ci[12]`, `[7:6]=ci[6:5]`, `[5]=ci[2]`, `[4:3]=ci[11:10]`, `[2:1]=ci[4:3]`, `[0]=0`, and sign-extend above bit 8. Expand to `BEQ rs1,x0,imm` or `BNE rs1,x0,imm`, respectively.
+
+**Quadrant `10`:**
+
+- `funct3=000`, `C.SLLI`: `rd=rs1=x(ci[11:7])`, `shamt=ci[6:2]`. Expand to `SLLI rd,rd,shamt`. `rd=x0` and zero shift amount with `ci[12]='0'` are legal HINTs. `ci[12]='1'` is illegal.
+- `funct3=010`, `C.LWSP`: `rd=x(ci[11:7])`, `rs1=x2`; assemble `uimm[7:6]=ci[3:2]`, `[5]=ci[12]`, `[4:2]=ci[6:4]`, `[1:0]=00`. Expand to `LW rd,uimm(x2)`. `rd=x0` is illegal.
+- `funct3=011`, `C.FLWSP` (Zcf): use the `C.LWSP` immediate and base mapping, with `rd=f(ci[11:7])`. `f0` is permitted.
+- `funct3=100`:
+  - `ci[12]='0'` and `ci[6:2]="00000"`: `C.JR`; `ci[11:7]` must be nonzero. Expand to `JALR x0,0(x(ci[11:7]))`.
+  - `ci[12]='0'` and `ci[6:2]` nonzero: `C.MV`; `rd=x(ci[11:7])`, `rs1=x0`, `rs2=x(ci[6:2])`. Expand to `ADD rd,x0,rs2`. `rd=x0` is a legal HINT.
+  - `ci[12]='1'`, `ci[11:7]="00000"`, and `ci[6:2]="00000"`: `C.EBREAK`; expand to `0x00100073`.
+  - `ci[12]='1'`, `ci[11:7]` nonzero, and `ci[6:2]="00000"`: `C.JALR`; expand to `JALR x1,0(x(ci[11:7]))`.
+  - `ci[12]='1'` and `ci[6:2]` nonzero: `C.ADD`; `rd=rs1=x(ci[11:7])`, `rs2=x(ci[6:2])`. Expand to `ADD rd,rd,rs2`. `rd=x0` is a legal HINT.
+  - Remaining encodings are illegal, including `C.JR` with a zero base register.
+- `funct3=110`, `C.SWSP`: `rs1=x2`, `rs2=x(ci[6:2])`; assemble `uimm[7:6]=ci[8:7]`, `[5:2]=ci[12:9]`, `[1:0]=00`. Expand to `SW rs2,uimm(x2)`.
+- `funct3=111`, `C.FSWSP` (Zcf): use the `C.SWSP` immediate and base mapping, with `rs2=f(ci[6:2])`. `f0` is permitted.
+- `funct3=001` or `101` is illegal.
+
+## Edge cases
+
+- The length selector is exactly `instr_data(1 downto 0)`: only `"11"` selects 32-bit pass-through.
+- For 32-bit pass-through, preserve every input bit in both word outputs, even if the word is not a legal instruction.
+- For compressed instructions, changing only `instr_data(31 downto 16)` must not change any output.
+- Immediate packing must preserve every specified bit, implicit low zero, and sign extension. Do not round, mask, or otherwise alter compressed branch or jump offsets.
+- Reserved encodings and failed nonzero-immediate constraints are illegal. The HINT cases specified above are legal, including those with destination `x0` or zero shift/immediate where permitted.
+- For an illegal compressed encoding, retain the zero-extended original encoding in `instr_raw` and set `instr_canonical` to the specified NOP value.
+
+## Test strategy
+
+All tests are combinational: drive an input vector, allow outputs to settle, and check **exactly four outputs**: `instr_canonical`, `instr_raw`, `is_compressed`, and `illegal`. There is no fifth output, and no clock or reset sequence is used.
+
+- **Length selection and pass-through:** exercise low-bit classes `"00"`, `"01"`, `"10"`, and `"11"`. For `"11"`, vary the remaining bits and require exact pass-through to both word outputs, `is_compressed='0'`, and `illegal='0'`. For each compressed class, vary only bits `31:16` and require unchanged outputs and zero-extended raw bits.
+- **Quadrant and operation decoding:** test every supported operation and reserved class in quadrants `00`, `01`, and `10`. Check exact canonical opcode, function fields, register fields, immediate fields, and legality. Use distinct register indices where possible to expose incorrect field selection.
+- **Prime-register routing:** test prime values `000`, `011`, and `111` for each applicable destination, base, integer store-source, floating destination, and floating store-source role. Where an instruction has two prime-register roles, use distinct values and check both.
+- **Immediate packing and extension:** independently activate each encoded immediate bit, and test negative sign bits with other bits set. Check complete canonical immediates, including implicit zeros and sign extension, for every immediate-bearing format.
+- **Operation discrimination:** vary the compressed fields that select `C.SRLI`/`C.SRAI`, `C.SUB`/`C.XOR`/`C.OR`/`C.AND`, `C.BEQZ`/`C.BNEZ`, and `C.JR`/`C.MV`/`C.EBREAK`/`C.JALR`/`C.ADD`. Check the resulting canonical instruction and legality. These checks observe the component’s outputs; they do not assert or require any internal selector encoding.
+- **Floating-point routing:** test `C.FLW` and `C.FSW` with distinct FP and integer register indices. Test `C.FLWSP` with `ci[11:7]="00000"` and require `fd=f0`; test `C.FSWSP` with `ci[6:2]="00000"` and require `fs2=f0`. Require canonical opcodes `0x07` and `0x27`, not the integer load/store opcodes.
+- **HINT and illegal boundaries:** test every specified HINT and require `illegal='0'` with its exact expansion. Test every reserved class and illegal boundary, including reserved shift bits, zero `C.ADDI4SPN` and `C.ADDI16SP` immediates, zero non-HINT `C.LUI` immediate, zero `C.LWSP` destination, and invalid `C.JR` base. Require `illegal='1'`, canonical NOP, and unchanged zero-extended raw encoding. Change one boundary field at a time to check legal/illegal transitions.
+- **Raw-bit preservation:** for compressed legal and illegal cases, vary the upper input half and require `instr_raw` to contain only the original low half with its upper 16 bits zero. For 32-bit pass-through cases, use distinguishable patterns across all four bytes and require both word outputs to preserve every bit.

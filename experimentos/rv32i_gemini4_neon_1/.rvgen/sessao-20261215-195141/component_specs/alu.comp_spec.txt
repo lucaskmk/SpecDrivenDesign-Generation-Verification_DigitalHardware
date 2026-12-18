@@ -1,0 +1,156 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        op_a : in std_logic_vector(31 downto 0);
+        op_b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Performs 32-bit combinational RV32I integer operations (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, and PASS_B for LUI) for OP, OP-IMM, AUIPC, LUI, and load/store effective address calculation.
+
+## Timing
+
+`alu` is purely combinational and stateless. It has no clock input and zero cycle latency: `result` reflects the selected operation on the current values of `op_a`, `op_b`, and `alu_op` after combinational propagation, with no memory of prior inputs.
+
+## Reset
+
+none
+
+## Behavior
+
+- **Ports and bit ordering**:
+  - `op_a` (`31 downto 0`): 32-bit primary operand (left-hand operand for non-commutative operations `SUB`, `SLL`, `SRL`, `SRA`, `SLT`, `SLTU`). Bit 31 is the most significant bit (sign bit in two's-complement interpretation); bit 0 is the least significant bit.
+  - `op_b` (`31 downto 0`): 32-bit secondary operand (right-hand operand for binary operations, shift-amount source for shifts, and routed value for `PASS_B`).
+  - `alu_op` (`3 downto 0`): 4-bit operation selector encoding the RV32I integer operation to perform.
+  - `result` (`31 downto 0`): 32-bit combinational output of the selected operation.
+- **Arithmetic**: `ADD` and `SUB` perform 32-bit wrap-around (modulo $2^{32}$) arithmetic. Carry-out, borrow, and signed overflow are discarded without saturation or exceptions.
+- **Shifts**: `SLL`, `SRL`, and `SRA` shift `op_a` by the unsigned 5-bit shift amount `shamt = op_b(4 downto 0)` (range `0` to `31`). Bits `op_b(31 downto 5)` are ignored. Bits shifted beyond bit 31 (for `SLL`) or below bit 0 (for `SRL`, `SRA`) are discarded.
+  - `SLL` fills vacated least-significant bits `shamt - 1 downto 0` with `'0'`.
+  - `SRL` fills vacated most-significant bits `31 downto 32 - shamt` with `'0'`.
+  - `SRA` fills vacated most-significant bits `31 downto 32 - shamt` with `op_a(31)`.
+- **Comparisons**: `SLT` compares `op_a` and `op_b` as 32-bit two's-complement signed integers; `SLTU` compares `op_a` and `op_b` as 32-bit unsigned integers. Both output `0x00000001` when `op_a < op_b` and `0x00000000` otherwise; bits `31 downto 1` of `result` are always `'0'`.
+- **Bitwise logic**: `XOR`, `OR`, and `AND` apply the respective Boolean operator independently to each bit position `i` in `31 downto 0` of `op_a` and `op_b`.
+- **Operand-B passthrough**: `PASS_B` drives `result = op_b` unconditionally; `op_a` has no effect on `result`. This supports `LUI`.
+- **Reserved encodings**: Any `alu_op` value not assigned to one of the 11 defined operations drives `result = 0x00000000`.
+
+## Operations
+
+| `alu_op` (binary) | `alu_op` (hex) | Operation | Semantic definition of `result` |
+|---|---|---|---|
+| `0000` | `0x0` | `ADD` | `(op_a + op_b) mod 2^32` (used for `ADD`, `ADDI`, `AUIPC`, load/store address) |
+| `0001` | `0x1` | `SLL` | `op_a` shifted left logically by `unsigned(op_b(4 downto 0))`; `'0'` fill |
+| `0010` | `0x2` | `SLT` | `0x00000001` if `signed(op_a) < signed(op_b)`, else `0x00000000` |
+| `0011` | `0x3` | `SLTU` | `0x00000001` if `unsigned(op_a) < unsigned(op_b)`, else `0x00000000` |
+| `0100` | `0x4` | `XOR` | Bitwise `op_a XOR op_b` |
+| `0101` | `0x5` | `SRL` | `op_a` shifted right logically by `unsigned(op_b(4 downto 0))`; `'0'` fill |
+| `0110` | `0x6` | `OR` | Bitwise `op_a OR op_b` |
+| `0111` | `0x7` | `AND` | Bitwise `op_a AND op_b` |
+| `1000` | `0x8` | `SUB` | `(op_a - op_b) mod 2^32` |
+| `1101` | `0xD` | `SRA` | `op_a` shifted right arithmetically by `unsigned(op_b(4 downto 0))`; `op_a(31)` fill |
+| `1111` | `0xF` | `PASS_B` | `op_b` (independent of `op_a`; used for `LUI`) |
+| `1001`, `1010`, `1011`, `1100`, `1110` | `0x9`, `0xA`, `0xB`, `0xC`, `0xE` | Reserved | `0x00000000` |
+
+## Edge cases
+
+- **Arithmetic wrap-around**:
+  - `ADD`: `0xFFFFFFFF + 0x00000001 = 0x00000000` (unsigned wrap), `0x7FFFFFFF + 0x00000001 = 0x80000000` (signed positive overflow), and `0x80000000 + 0x80000000 = 0x00000000` (signed negative overflow).
+  - `SUB`: `0x00000000 - 0x00000001 = 0xFFFFFFFF` (unsigned borrow wrap), `0x80000000 - 0x00000001 = 0x7FFFFFFF` (signed underflow), `0x7FFFFFFF - 0xFFFFFFFF = 0x80000000` (signed overflow), and `x - x = 0x00000000` for any `x`.
+- **Zero shift (`op_b(4 downto 0) = "00000"`)**: `SLL`, `SRL`, and `SRA` all return `op_a` unchanged, regardless of `op_a(31)` or `op_b(31 downto 5)`.
+- **Maximum shift (`op_b(4 downto 0) = "11111"`, i.e., 31)**:
+  - `SLL`: `result(31) = op_a(0)` and `result(30 downto 0) = 0`.
+  - `SRL`: `result(0) = op_a(31)` and `result(31 downto 1) = 0`.
+  - `SRA`: `result = 0xFFFFFFFF` if `op_a(31) = '1'`, else `0x00000000`.
+- **Non-zero upper bits in `op_b` during shifts**: Non-zero values in `op_b(31 downto 5)` (including `0x00000400`, which occurs when an RV32I `SRAI` I-immediate is supplied on `op_b`, as well as `0x00000020` and `0xFFFFFFE0`) must not alter the shift distance; only `op_b(4 downto 0)` is used.
+- **Signed vs. unsigned comparison boundary**:
+  - Equal operands (including `0x00000000`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`) always produce `0x00000000` for both `SLT` and `SLTU`.
+  - Opposite-sign operands invert the comparison outcome between `SLT` and `SLTU`: e.g., for `(op_a = 0x80000000, op_b = 0x7FFFFFFF)` or `(op_a = 0xFFFFFFFF, op_b = 0x00000000)`, `SLT` produces `0x00000001` while `SLTU` produces `0x00000000`.
+- **`PASS_B` isolation**: With `alu_op = 1111`, `result` equals `op_b` even when `op_a` is all-ones (`0xFFFFFFFF`) and `op_b` is `0x00000000`, or when `op_a` and `op_b` differ in every bit.
+- **Reserved `alu_op` encodings**: With non-zero, distinct `op_a` and `op_b`, every reserved selector (`1001`, `1010`, `1011`, `1100`, `1110`) outputs `0x00000000`.
+
+## Test strategy
+
+### 1. Operation decoding and result selection (`alu_op`)
+
+- **Control classes**: All 16 encodings of `alu_op`: the 11 defined operations (`0000`, `0001`, `0010`, `0011`, `0100`, `0101`, `0110`, `0111`, `1000`, `1101`, `1111`) and the 5 reserved encodings (`1001`, `1010`, `1011`, `1100`, `1110`).
+- **Causal relation**: Varying only `alu_op` with fixed distinguishable operands must select the exact corresponding operation's result, proving no selector alias or misdecoded bit.
+- **Distinguishable stimulus and single-factor sweep**:
+  - Hold `op_a = 0x8000F0A5` and `op_b = 0x00000F05` fixed and step `alu_op` across all 16 values. This pair produces 11 pairwise-distinct outputs for the 11 defined operations, none equal to `op_a`:
+    - `ADD` (`0000`) -> `0x8000FFAA`
+    - `SLL` (`0001`) -> `0x001E14A0`
+    - `SLT` (`0010`) -> `0x00000001`
+    - `SLTU` (`0011`) -> `0x00000000`
+    - `XOR` (`0100`) -> `0x8000FFA0`
+    - `SRL` (`0101`) -> `0x04000785`
+    - `OR` (`0110`) -> `0x8000FFA5`
+    - `AND` (`0111`) -> `0x00000005`
+    - `SUB` (`1000`) -> `0x8000E1A0`
+    - `SRA` (`1101`) -> `0xFC000785`
+    - `PASS_B` (`1111`) -> `0x00000F05`
+    - Reserved (`1001`, `1010`, `1011`, `1100`, `1110`) -> `0x00000000`
+  - Because `SLTU` outputs `0x00000000` on the pair above, repeat `SLTU`, `SLT`, and all 5 reserved encodings with swapped operands `op_a = 0x00000F05`, `op_b = 0x8000F0A5`, verifying `SLTU` produces `0x00000001`, `SLT` produces `0x00000000`, and all 5 reserved encodings remain `0x00000000`.
+
+### 2. Modular 32-bit addition and subtraction (`ADD`, `SUB`)
+
+- **Control classes**: Non-wrapping arithmetic, full-width carry/borrow propagation, unsigned wrap-around, signed positive/negative overflow, zero identity, self-cancellation, and operand-order asymmetry (`SUB`).
+- **Causal relation**: `ADD` produces `(op_a + op_b) mod 2^32`; `SUB` produces `(op_a - op_b) mod 2^32`.
+- **Single-factor tests**:
+  - **Operator distinction**: Hold `op_a = 0x00000010`, `op_b = 0x00000003` and toggle only `alu_op` between `ADD` (`0x00000013`) and `SUB` (`0x0000000D`).
+  - **Operand ordering for `SUB`**: Hold `alu_op = SUB` and swap operands to `op_a = 0x00000003`, `op_b = 0x00000010` (`0xFFFFFFF3`), proving `op_a - op_b` rather than `op_b - op_a`.
+  - **Carry propagation and wrap-around for `ADD`**: Test `(0x0000FFFF, 0x00000001) -> 0x00010000`, `(0x7FFFFFFF, 0x00000001) -> 0x80000000`, `(0xFFFFFFFF, 0x00000001) -> 0x00000000`, and `(0x80000000, 0x80000000) -> 0x00000000`.
+  - **Borrow propagation and wrap-around for `SUB`**: Test `(0x00010000, 0x00000001) -> 0x0000FFFF`, `(0x00000000, 0x00000001) -> 0xFFFFFFFF`, `(0x80000000, 0x00000001) -> 0x7FFFFFFF`, `(0x7FFFFFFF, 0xFFFFFFFF) -> 0x80000000`, and `(0xA5A55A5A, 0xA5A55A5A) -> 0x00000000`.
+
+### 3. Shift-amount slicing, direction, and fill extension (`SLL`, `SRL`, `SRA`)
+
+- **Control classes**:
+  - Direction and fill mode: `SLL` (left, `'0'` fill), `SRL` (right, `'0'` fill), `SRA` (right, `op_a(31)` fill).
+  - Shift amount `op_b(4 downto 0)`: `0`, each single-bit weight (`1`, `2`, `4`, `8`, `16`), a multi-bit distance (`13`), and maximum (`31`).
+  - Ignored upper operand bits `op_b(31 downto 5)`: `0x00000000` vs. non-zero patterns (`0x00000020`, `0x00000400`, `0xFFFFFFE0`).
+  - Sign bit `op_a(31)`: `'1'` vs. `'0'`.
+- **Causal relation**: Only `op_b(4 downto 0)` controls shift distance; vacated bit fill depends strictly on `alu_op` and, for `SRA`, on `op_a(31)`.
+- **Single-factor tests**:
+  - **Shift distance sweep**: Hold `op_a = 0x81234567` (distinct bits in both bit 31 and bit 0, non-repeating nibbles) and each shift `alu_op` (`SLL`, `SRL`, `SRA`) fixed; sweep `op_b` through `0`, `1`, `2`, `4`, `8`, `13`, `16`, and `31`, verifying exact outputs (including `shamt = 0 -> 0x81234567`, `shamt = 1 -> SLL: 0x02468ACE / SRL: 0x4091A2B3 / SRA: 0xC091A2B3`, and `shamt = 31 -> SLL: 0x80000000 / SRL: 0x00000001 / SRA: 0xFFFFFFFF`).
+  - **Upper-bit masking (`op_b(31 downto 5)`)**: For each of `SLL`, `SRL`, and `SRA`, hold `op_a = 0x81234567` and `op_b(4 downto 0) = "00101"` (5) fixed, and vary only `op_b(31 downto 5)` across `op_b = 0x00000005`, `0x00000025`, `0x00000405`, and `0xFFFFFFE5`; assert identical `result` across all four. Repeat with `op_b(4 downto 0) = "00000"` (`0x00000020`, `0x00000400`, `0xFFFFFFE0`) and assert `result = op_a`.
+  - **Sign-bit fill control (`SRL` vs. `SRA` and `op_a(31)`)**:
+    - Hold `op_a = 0x81234567` and `op_b = 1` (and separately `op_b = 31`), toggle only `alu_op` between `SRL` (`0x4091A2B3`, `0x00000001`) and `SRA` (`0xC091A2B3`, `0xFFFFFFFF`).
+    - Hold `alu_op = SRA` and `op_b = 1` (and separately `op_b = 31`), toggle only `op_a(31)` by changing `op_a` from `0x81234567` to `0x71234567`, verifying `result` changes to zero-filled `0x3891A2B3` (and `0x00000000` for shift 31).
+
+### 4. Signed and unsigned comparison (`SLT`, `SLTU`)
+
+- **Control classes**:
+  - Sign quadrants `(op_a(31), op_b(31))`: `(0, 0)`, `(0, 1)`, `(1, 0)`, `(1, 1)`.
+  - Ordering: `<`, `=`, `>`.
+  - Mode: signed (`SLT`) vs. unsigned (`SLTU`).
+- **Causal relation**: `result` is `0x00000001` if and only if `op_a < op_b` under the selected signedness, and `0x00000000` otherwise.
+- **Single-factor tests**:
+  - **Signedness divergence on opposite signs**: Hold `(op_a, op_b)` fixed at `(0x80000000, 0x7FFFFFFF)`, `(0xFFFFFFFF, 0x00000000)`, and `(0xFFFFFFFF, 0x00000001)`, and toggle only `alu_op` between `SLT` (must output `0x00000001`) and `SLTU` (must output `0x00000000`). Repeat with operands swapped, verifying `SLT` outputs `0x00000000` and `SLTU` outputs `0x00000001`.
+  - **Same-sign ordering and operand asymmetry**: Test `(0, 0)` pairs `(0x00000005, 0x00000006)` and `(0x00000006, 0x00000005)`, and `(1, 1)` pairs `(0x80000000, 0x80000001)`, `(0x80000001, 0x80000000)`, `(0xFFFFFFFE, 0xFFFFFFFF)`, and `(0xFFFFFFFF, 0xFFFFFFFE)` under both `SLT` and `SLTU`, verifying strict `<` (`0x00000001` only when the first operand is strictly smaller).
+  - **Equality boundaries**: Test `op_a = op_b` at `0x00000000`, `0x7FFFFFFF`, `0x80000000`, and `0xFFFFFFFF` under both `SLT` and `SLTU`, asserting `result = 0x00000000` in every case.
+
+### 5. Bitwise logic (`XOR`, `OR`, `AND`)
+
+- **Control classes**: All four per-bit input pairs `(op_a(i), op_b(i))` in `{(0,0), (0,1), (1,0), (1,1)}` exercised across both upper and lower bit positions, including bit 31 and bit 0.
+- **Causal relation**: Each output bit `result(i)` depends solely on `op_a(i)`, `op_b(i)`, and the selected Boolean operator, with no carry or cross-bit leakage.
+- **Distinguishable stimulus and single-factor sweep**:
+  - Hold `op_a = 0xAA55F00F` and `op_b = 0xCC33FF00` fixed and step `alu_op` across `AND` (`0x8811F000`), `OR` (`0xEE77FF0F`), and `XOR` (`0x66660F0F`).
+  - Repeat with bit-inverted operands `op_a = 0x55AA0FF0`, `op_b = 0x33CC00FF` across `AND` (`0x118800F0`), `OR` (`0x77EE0FFF`), and `XOR` (`0x66660F0F`) so that all four input bit pairs occur at both bit 31 and bit 0.
+
+### 6. Operand-B routing (`PASS_B`) and reserved selector isolation
+
+- **Control classes**: `PASS_B` (`1111`) with varying `op_a` and `op_b`; each reserved encoding (`1001`, `1010`, `1011`, `1100`, `1110`) with non-zero operands.
+- **Causal relation**: Under `PASS_B`, `result` tracks `op_b` bit-for-bit and is completely invariant to `op_a`; under any reserved encoding, `result` is `0x00000000` regardless of `op_a` and `op_b`.
+- **Single-factor tests**:
+  - Hold `alu_op = 1111` and `op_b` fixed at `0x00000000`, `0x12345000`, `0xFFFFF000`, and `0xFFFFFFFF`; for each `op_b`, vary only `op_a` across `0x00000000`, `0xFFFFFFFF`, and `not op_b`, asserting `result = op_b` in all cases.
+  - For each reserved encoding (`1001`, `1010`, `1011`, `1100`, `1110`), drive `op_a = 0xFFFFFFFF`, `op_b = 0x12345678` (and separately `op_a = 0x12345678`, `op_b = 0xFFFFFFFF`) and assert `result = 0x00000000`.
+
+### 7. Stateless combinational responsiveness
+
+- **Control classes**: Single-input transitions on `op_a` alone, `op_b` alone, and `alu_op` alone.
+- **Causal relation**: Changing any single input updates `result` without any clock event and without dependence on previously applied operands or operations.
+- **Single-factor tests**: Apply a back-to-back sequence where only `op_a` changes (under `ADD`), then only `op_b` changes (under `ADD`), then only `alu_op` changes (e.g., `ADD` -> `SUB` -> `PASS_B` -> `AND`), verifying `result` matches the current inputs immediately after combinational settling.

@@ -1,0 +1,120 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit ALU executing ADD, SUB, AND, OR, XOR, SLL, SRL, SRA, SLT and SLTU selected by a 4-bit op code; its ADD path also computes the rs1+immediate effective addresses for loads and stores and the pc+U / 0+U results for auipc/lui.
+
+## Timing
+
+`alu` is purely combinational and clockless: it has no `clk` port and no internal state.
+
+- `result` is at all times a pure function of the current values of `a`, `b`, and `alu_op`.
+- After any input change, `result` settles to the value defined by the `## Operations` table after propagation only (no edge, no cycle boundary is involved).
+- While `a`, `b`, and `alu_op` are stable, `result` is stable. Applying the same input triple at any two times, regardless of intervening history, must produce the same `result`.
+- Latency is zero cycles by construction; in simulation, `result` is valid once the combinational settle after the last input change completes.
+
+## Reset
+
+None. There is no reset port and no state to reset. `result` is defined whenever the inputs are driven, requires no initialization sequence, and has no dependence on past inputs.
+
+## Behavior
+
+- `a` (32bits): left operand. It is the minuend of SUB, the value shifted by SLL/SRL/SRA, and the left comparand of SLT/SLTU.
+- `b` (32bits): right operand. It is the subtrahend of SUB, the right comparand of SLT/SLTU, and the shift-amount source for SLL/SRL/SRA, where only `b(4 downto 0)` is used and `b(31 downto 5)` is ignored.
+- `alu_op` (4 bits): operation selector, always active (no enable). The encoding in `## Operations` is the ALU's own private selector contract — it is not a numeric convention that other entities are required to share. It mirrors the RV32I `funct3` field in `alu_op(2 downto 0)`, with `alu_op(3)` as the variant bit (ADD/SUB and SRL/SRA). Exactly one operation corresponds to each of the ten defined codes; the six remaining codes form a single "unused" class. In the approved fixed architecture, the `control_unit`'s `alu_op` output already uses these same code values — `"1000"` (SUB) on beq/bne cycles, `"0010"` (SLT) on blt/bge cycles, and `"0011"` (SLTU) on bltu/bgeu cycles — so the parent connects that output to this port directly, with no re-encoding or adaptation layer. This direct wiring is a property of the approved architecture, not a requirement that any other entity adopt this encoding; were the two encodings to differ, the adaptation would belong to the parent, without changing either entity's interface.
+- `result` (32 bits): combinational output, fully defined as `'0'`/`'1'` on every bit whenever all inputs are `'0'`/`'1'`. Behavior with `'U'`/`'X'`/`'Z'` inputs is not part of this contract.
+- All arithmetic is modulo 2^32. There are no status outputs: overflow, carry, and borrow are never flagged, only wrapped.
+- The ADD code is the single shared path the datapath uses for load/store effective addresses (`rs1 + immediate`), AUIPC (`pc + U`), and LUI (`0 + U`). The ALU gives these no special treatment: they are ordinary ADD operations, and ADD must be exact modulo 2^32 so those reuses are correct.
+- **Comparison cycles produce a flag, never a difference.** SLT (`"0010"`) and SLTU (`"0011"`) produce only `0x00000000` or `0x00000001` (bit 0; bits 31:1 are zero). Therefore, on every cycle whose `alu_op` is a comparison code — the blt/bge and bltu/bgeu cycles, for which the control_unit selects `"0010"`/`"0011"` — `result` is the comparison flag, and any parent signal derived from `result` on that cycle (including a data-bus address or value derived from the ALU output) carries `0x00000000` or `0x00000001`, never `rs1 − rs2`. The operand difference `rs1 − rs2` appears on `result` only when `alu_op = "1000"` (SUB, the beq/bne code), where operand equality is observable as `result = 0x00000000`. No per-class rule or test distinguisher may state or imply that a branch cycle as such shows `rs1 − rs2` on the ALU output: that value appears only on beq/bne (SUB) cycles. A consumer that needs the difference during a comparison cycle must select SUB; a consumer that needs the flag must select SLT/SLTU.
+
+## Operations
+
+| `alu_op` | Operation | `result` definition |
+|---|---|---|
+| `"0000"` | ADD | `(a + b) mod 2^32` |
+| `"1000"` | SUB | `(a - b) mod 2^32` |
+| `"0111"` | AND | `a AND b`, bitwise |
+| `"0110"` | OR | `a OR b`, bitwise |
+| `"0100"` | XOR | `a XOR b`, bitwise |
+| `"0001"` | SLL | `a` shifted left by `b(4 downto 0)` positions; zeros enter from the right; bits shifted past bit 31 are discarded |
+| `"0101"` | SRL | `a` shifted right by `b(4 downto 0)` positions; zeros enter from the left |
+| `"1101"` | SRA | `a` shifted right by `b(4 downto 0)` positions; copies of `a(31)` enter from the left |
+| `"0010"` | SLT | `0x00000001` if `signed(a) < signed(b)`, else `0x00000000` |
+| `"0011"` | SLTU | `0x00000001` if `unsigned(a) < unsigned(b)`, else `0x00000000` |
+| `"1001"`, `"1010"`, `"1011"`, `"1100"`, `"1110"`, `"1111"` | unused | `0x00000000`, regardless of `a` and `b` |
+
+The encoding is unchanged and fixed: `alu_op(2 downto 0)` follows the RV32I `funct3` numbering (ADD/SUB `000`, SLL `001`, SLT `010`, SLTU `011`, XOR `100`, SRL/SRA `101`, OR `110`, AND `111`) and `alu_op(3)` is the variant bit, set only for SUB and SRA.
+
+Comparison results occupy bit 0 only; bits 31:1 are always zero. Shift amounts are in `0..31` (the full range of `b(4 downto 0)`); a shift amount of 0 yields `result = a` for all three shift operations. For a shift amount `s` in `1..31`, SRA fills exactly the top `s` bits — bits `31` down to `32 − s` — with copies of `a(31)`; the number of filled bits equals the shift amount `s`, not `32 − s`. The remaining `32 − s` bits are the corresponding high bits of `a` (equivalently, the low `32 − s` bits of the logical right shift of `a` by `s`).
+
+## Edge cases
+
+- **ADD wraparound**: `0xFFFFFFFF + 0x00000001 = 0x00000000`; `0x7FFFFFFF + 0x00000001 = 0x80000000` (signed overflow wraps silently).
+- **SUB wraparound**: `0x00000000 - 0x00000001 = 0xFFFFFFFF`; `0x80000000 - 0x00000001 = 0x7FFFFFFF`; `a = b` yields `0x00000000` for every `a`, including `0x80000000` and `0xFFFFFFFF`.
+- **Shift-amount masking**: only `b(4 downto 0)` matters. `b = 0x00000004` and `b = 0xFFFFFFE4` (same low 5 bits) must produce identical shift results. `b = 0x00000020` shifts by 0 (`result = a`).
+- **Shift extremes**: amount 31: SLL of `0x00000001` gives `0x80000000`; SRL of `0x80000000` gives `0x00000001`; SRA of `0x80000000` gives `0xFFFFFFFF`; SRA of `0x7FFFFFFF` gives `0x00000000`.
+- **SRA fill extent**: for amount `s`, exactly bits `31 .. 32−s` are filled with `a(31)`. Examples: SRA(`0x80000001`, 4) `= 0xF8000000`; SRA(`0x80000001`, 19) `= 0xFFFFF000` (bits 31..13 filled, bit 12 copies `a(31)`); SRA(`0xF0000006`, 196`, 19) `= 0xFFFFFE00` (bits 31..13 filled, bits 12..0 carry `a(31 downto 19) = 0x1E00`). Expectations `0xFFF81000` and `0xFFF81E00`, which would fill only bits 31..19 for a shift of 19, contradict the fill-extent rule (19 bits filled, down to bit 13) and are incorrect.
+- **SRA vs SRL fill**: for negative `a`, SRA fills with ones and SRL with zeros (e.g., `a = 0x80000000`, amount 4: SRA `0xF8000000`, SRL `0x08000000`). For non-negative `a`, SRA and SRL coincide.
+- **SLT vs SLTU divergence at the sign boundary**: `(0x80000000, 0x7FFFFFFF)`: SLT `= 1`, SLTU `= 0`; `(0x7FFFFFFF, 0x80000000)`: SLT `= 0`, SLTU `= 1`; `(0xFFFFFFFF, 0x00000000)`: SLT `= 1`, SLTU `= 0`; `(0x00000000, 0xFFFFFFFF)`: SLT `= 0`, SLTU `= 1`.
+- **Comparison equality**: `a = b` yields `0x00000000` for both SLT and SLTU for all values tested, including `0x00000000`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`.
+- **Flag versus difference**: on comparison codes the output is always `0x00000000` or `0x00000001` even when the wrapped difference is some other nonzero value (e.g., `a = 0x00000005`, `b = 0x00000003`: SLT `= 0x00000000` and SLTU `= 0x00000000`, while SUB on the same pair gives `0x00000002`). The difference appears on `result` only under SUB `"1000"`; blt/bge and bltu/bgeu cycles never show `rs1 − rs2` on the ALU output.
+- **Unused codes**: all six unused `alu_op` values produce `0x00000000` for every operand pair, including pairs where defined operations produce nonzero results.
+
+## Test strategy
+
+All checks are unit-level tests that instantiate `alu` directly and drive only its own ports (`a`, `b`, `alu_op` in; `result` out), asserting `result` after a fixed settle delay (e.g., 1 ns) with no clock, since the DUT is clockless. The CPU-level conformance suite observes only the CPU's public ports and does not directly observe `alu_op` or `result`; selector semantics are therefore established exclusively by these unit tests. Each item below varies exactly one semantic factor at a time.
+
+**T1 — Selector decode (control classes: 10 defined codes + 1 unused class).** Hold operands fixed at the distinguishability pair `P1 = (a = 0xF0000006, b = 0x00000013)`, chosen so all ten defined operations produce pairwise-distinct outputs, and sweep `alu_op` over all 16 codes. Causal relation: each code maps to exactly one output value. Required outputs:
+
+| `alu_op` | Expected `result` |
+|---|---|
+| `"0000"` ADD | `0xF0000019` |
+| `"1000"` SUB | `0xEFFFFFF3` |
+| `"0111"` AND | `0x00000002` |
+| `"0110"` OR | `0xF0000017` |
+| `"0100"` XOR | `0xF0000015` |
+| `"0001"` SLL | `0x00300000` |
+| `"0101"` SRL | `0x00001E00` |
+| `"1101"` SRA | `0xFFFFFE00` |
+| `"0010"` SLT | `0x00000001` |
+| `"0011"` SLTU | `0x00000000` |
+| all six unused codes | `0x00000000` |
+
+The SRA expectation follows the fill-extent rule: with amount 19, bits 31..13 are copies of `a(31)` (`0xFFFFE000`) and bits 12..0 carry `a(31 downto 19)` (`0x1E00`), giving `0xFFFFFE00`.
+
+**T2 — Unused-code isolation.** Repeat the six unused codes with a second pair `P2 = (a = 0x00000001, b = 0x00000002)` and require `0x00000000`. On P2, SLT and SLTU produce `1` and ADD/SUB/OR/XOR/SLL produce nonzero, so a wrong selection of any defined operation for an unused code fails on P1 or P2 (each defined operation is nonzero on at least one of the two pairs); this closes the gap where SLTU also yields 0 on P1.
+
+**T3 — ADD (transform; shared address/AUIPC/LUI path).** Fix `alu_op = "0000"`; vary one operand at a time. Assert: `(0x00000000, 0x00000000) → 0x00000000`; `(0xFFFFFFFF00000, 0x00000001) → 0x0000000100x7FFFFFFF, 0x00000001) → 0x80000000`; `(0x12345678, 0x9ABCDEF0) → 0xACF13568`; address-like `(0x00001000, 0xFFFFFFFC)) → 0x00000FFC`; LUI-like `(0x00000000, 0xDEADB000) → 0xDEADB000`; AUIPC-like `(0x00001000, 0x00001000) → 0x00002000`.
+
+**T4 — SUB (transform).** Fix `alu_op = "1000"`. Assert: `(0x00000000, 0x00000001) → 0xFFFFFFFF`; `(0x80000000, 0x00000001) → 0x7FFFFFFF`; `(0x00000000, 0xFFFFFFFF) → 0x00000001`; and `(x, x) → 0x00000000` for `x` in `{0x00000000, 0x80000000, 0xFFFFFFFF, 0xA5A5A5A5}`.
+
+**T5 — AND/OR/XOR (bitwise transform).** Fix `a = 0xFF00FF00`, `b = 0x0FF00FF0`; vary only `alu_op` among the three codes. Assert AND `→ 0x0F000F00`, OR `→ 0xFFF0FFF0`, XOR `→ 0xF0F0F0F0` (three pairwise-distinct values from identical operands, so no cross-selection can pass). Then, holding `alu_op` fixed per code, vary only `b`: `b = a = 0xA5A5A5A5` gives AND `= a`, OR `= a`, XOR `= 0x00000000`; `b = 0x00000000` gives AND `= 0`, OR `= a`, XOR `= a`; `b = 0xFFFFFFFF` gives AND `= a`, OR `= 0xFFFFFFFF`, XOR `= 0x5A5A5A5A`.
+
+**T6 — Shifts (transform; shift-amount factor).** Fix `a = 0x80000001`; vary only the amount in `b(4 downto 0)`, asserting per code:
+
+| Amount | SLL | SRL | SRA |
+|---|---|---|---|
+| 0 | `0x80000001` | `0x80000001` | `0x80000001` |
+| 1 | `0x00000002` | `0x40000000` | `0xC0000000` |
+| 4 | `0x00000010` | `0x08000000` | `0xF8000000` |
+| 19 | `0x00080000` | `0x00001000` | `0xFFFFF000` |
+| 31 | `0x80000000` | `0x00000001` | `0xFFFFFFFF` |
+
+The SRA expectations follow the fill-extent rule: amount 19 fills bits 31..13 with `a(31)` (`0xFFFFE000`) and copies `a(31)` into bit 12 (`0x1000`), giving `0xFFFFF000`; amount 4 fills bits 31..28 (`0xF0000000`) and copies `a(31)` into bit 27 (`0x08000000`), giving `0xF8000000`. Then vary only `a` at fixed amount 31: SRL of `0x80000000 → 0x00000001`; SRA of `0x80000000 → 0xFFFFFFFF`; SRA of `0x7FFFFFFF → 0x00000000`.
+
+**T7 — Shift-amount masking (indexing/slicing of `b`).** Fix `a = 0x80000001` and each shift code; drive `b = 0x00000004` then `b = 0xFFFFFFE4` (identical `b(4 downto 0)`, different `b(31 downto 5)`) and assert identical results (`0x00000010`, `0x08000000`, `0xF8000000` for SLL, SRL, SRA respectively). Also drive `b = 0x00000020` and assert `result = a` for all three codes.
+
+**T8 — SLT/SLTU (signed vs unsigned classes; flag shape).** Vary only the operand pair per code, asserting both codes on each pair: `(0x80000000, 0x7FFFFFFF)`: SLT `0x00000001`, SLTU `0x00000000`; `(0x7FFFFFFF, 0x80000000)`: SLT `0x00000000`, SLTU `0x00000001`; `(0xFFFFFFFF, 0x00000000)`: SLT `0x00000001`, SLTU `0x00000000`; `(0x00000000, 0xFFFFFFFF)`: SLT `0x00000000`, SLTU `0x00000001`; equality pairs `(x, x)` for `x` in `{0x00000000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF}`: both codes `0x00000000`. Every asserted value must be exactly `0x00000000` or `0x00000001` (bits 31:1 zero). Additionally, on `(0x00000005, 0x00000003)` assert SLT `= 0x00000000` and SLTU `= 0x00000000` while SUB on the same pair yields `0x00000002`, confirming that comparison-cycle results are flags, not operand differences.
+
+**T9 — Combinational timing and statelessness.** With no clock applied: (a) drive `(P1, "0000")`, assert `0xF0000019`; change only `alu_op` to `"0100"`, assert `0xF0000015` after the settle delay; change only `alu_op` back to `"0000"`, assert `0xF0000019` again (history independence). (b) Hold inputs fixed for an extended interval and assert `result` unchanged (stability). (c) Change a single input bit in `a` under ADD and assert `result` changes by exactly the corresponding weight, confirming the output tracks the current inputs with no stored value.

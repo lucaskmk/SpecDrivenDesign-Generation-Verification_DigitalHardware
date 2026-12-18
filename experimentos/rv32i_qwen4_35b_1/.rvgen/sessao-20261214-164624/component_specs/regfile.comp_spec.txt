@@ -1,0 +1,213 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rd_write : in std_logic
+    );
+end regfile;
+```
+
+## Responsibility
+32 x 32-bit architectural register file. Two asynchronous read ports (rs1, rs2) and one synchronous write port. x0 is hardwired to zero: reads of address 00000 always return 0x00000000 and any write whose rd field is 00000 is ignored. rst is asynchronous and active-high: while rst='1' every register reads as zero without waiting for a clock edge.
+
+## Timing
+
+- **Read ports are asynchronous and zero-latency.** `rs1_data` always equals the currently committed value of the register selected by `rs1_addr`; `rs2_data` always equals the currently committed value of the register selected by `rs2_addr`. A read is valid at every simulation time; no clock edge, no enable, and no valid/stall signal is required or exists.
+- **The write port is synchronous and single-phase.** A write is committed only on a **rising edge** of `clk` at which `rst = '0'` **and** `rd_write = '1'`. Falling edges, `clk` held constant, and `clk` held at either level never commit a write.
+- **`rd_write` is a level enable sampled at the rising edge, not a pulse.** If `rd_write` remains `'1'` across *N* consecutive rising edges, *N* writes are committed, each one using the `rd_data` value present at that specific edge.
+- **Read-during-write observes the pre-edge value (explicit sampling semantics).** In the cycle *preceding* a committing edge — i.e. the cycle during which `rd_write='1'` and `rd_data` are presented but the edge has not yet occurred — reads of the written address return the value committed *before* that edge. Once the edge has occurred and the design has settled, reads of that address return the newly stored value. There is no forward path from `rd_data` to either read output, and no bypass that would expose `rd_data` before the edge. Tests must therefore sample read outputs at two defined points around each edge: after inputs settle and before the edge, and after the edge has settled.
+- **Reset is asynchronous and destructive.** It takes effect the instant `rst` rises, with no clock edge involved, and it takes effect the instant `rst` falls: because the storage elements are cleared while `rst='1'` (see `## Reset`), **no pre-reset value can reappear** when `rst` returns to `'0'`. The zero observed on the read ports during reset is the value of the cleared storage, not a transient override that disappears with `rst`.
+- **`rd_data` is sampled only at a committing rising edge.** Its value when `rd_write = '0'` or `rst = '1'` is irrelevant and must not influence any output.
+- **Only settled values are constrained.** Transient values produced while `rs1_addr`/`rs2_addr` change are outside the contract.
+- **Signal-quality rule (clarified in this revision, no behavior change).** *At and after* the first assertion of `rst`, both read outputs are always full 32-bit vectors of `'0'`/`'1'` and are never `'Z'`, `'X'`, or `'U'`. *Before* the first assertion of `rst`, register contents are unspecified and may simulate as `'U'`; no test may compare a read output before the first reset assertion. (The previous unqualified "never `'Z'` or `'X'`" statement was inconsistent with "contents prior to the first assertion of `rst` are unspecified"; the two are now scoped as above.)
+
+## Reset
+
+- `rst` is **asynchronous, active-high, and level-sensitive**. Only the values `'0'` and `'1'` are defined; `'X'`/`'Z'` are outside the contract.
+- **Reset clears the register array — this is the resolution of the contradiction found in the previous revision.** `rst='1'` is realized as an **asynchronous clear of the storage elements of `x1`…`x31`** (`x0` is hardwired to zero and requires no storage). A synchronous-clear implementation is non-conforming, because it would need a clock edge to take effect.
+- **Non-conforming alternative, explicitly rejected.** An implementation that leaves the storage elements untouched and only forces the read outputs to zero while `rst='1'` is **not** conforming: the moment `rst` falls it would expose the stale, uncleared contents. The previous revision stated both "the zeroing is combinational on the read outputs, not a registered clearing operation" and "reset is destructive … after `rst` returns to `'0'`, all 32 registers read `0x00000000`". Those two claims are mutually exclusive. **This revision adopts the destructive reading**, which is the one required by the observable contract and by T9(a)–(c); the output-masking claim is withdrawn.
+- **While `rst = '1'`:** every read of every address — including address `00000` — returns `0x00000000`, immediately and without waiting for a clock edge. The address inputs are irrelevant during reset.
+- **Writes are suppressed while `rst = '1'`.** A rising edge of `clk` occurring while `rst = '1'` commits nothing, regardless of `rd_write`, `rd_addr`, and `rd_data`.
+- **Reset is destructive.** Values committed before `rst` rose are not observable afterwards. After `rst` returns to `'0'`, all 32 registers read `0x00000000` until a new committed write replaces them.
+- **Deasserting `rst` performs no write and restores nothing.** The transition `'1' → '0'` alone leaves every register reading `0x00000000`; it does not re-enable any previously stored value.
+- **Re-assertion is idempotent.** Asserting `rst` again at any later time returns the array to the same all-zero state, irrespective of what was committed in between.
+- Contents prior to the first assertion of `rst` are unspecified. The contract assumes `rst` is asserted at the start of every test sequence and before any read is compared against a non-zero expectation.
+- `rst` must be at a defined, stable level before any rising edge of `clk`. Driving `rst` in the same simulation step as a rising edge is not defined behavior and must not be exercised by any test.
+- **No encoding is affected by this resolution.** The 5-bit address encodings, the `00000`-is-special rule, and the `rd_write` enable polarity are unchanged from the previous revision.
+
+## Behavior
+
+- The component holds 32 architectural registers, `x0` … `x31`, each 32 bits wide, selected by 5-bit addresses.
+- **Two independent read ports.** `rs1_data` and `rs2_data` are driven simultaneously and continuously from `rs1_addr` and `rs2_addr`. There is no port priority, no arbitration, and no shared-access constraint: the two addresses may be equal or different.
+- **One write port.** On a committing rising edge, `rd_data` replaces the entire contents of the register selected by `rd_addr`. There are no byte enables, no partial writes, no read-modify-write, and no write to more than one register per edge.
+- **`x0` is hardwired to zero.** Reads of address `00000` always return `0x00000000`, and any write whose `rd_addr` is `00000` is ignored with no observable effect anywhere. This holds independently of `rst`.
+- **Registers `x1` … `x31`** hold the most recent value committed by a rising edge with `rst = '0'` and `rd_write = '1'` whose `rd_addr` selected them; otherwise they hold `0x00000000`. "Otherwise" explicitly includes the state produced by an asynchronous reset, which clears them. Registers are mutually independent: writing one never alters, aliases, or couples to any other.
+- **No data interpretation.** The component performs no sign extension, zero extension, masking, saturation, alignment, or arithmetic on `rd_data`. The 32-bit input is transferred bit-for-bit to the selected register and bit-for-bit to the read outputs.
+- **Port isolation.** `rd_addr` selects the write target only and never affects a read. `rs1_addr` and `rs2_addr` never affect a write.
+- **No other control exists.** There is no read enable, no write strobe other than `rd_write`, no stall, no flush, no status or busy output, and no second write port.
+
+## Operations
+
+The only encoded selector is the 5-bit address. There is no opcode, no function field, and no size/width selector.
+
+| Address (`4 downto 0`) | Register | Read result (any port, any time) | Effect of a committed write to this address |
+|---|---|---|---|
+| `00000` | `x0` | `0x00000000`, unconditionally, always | **Ignored.** No register changes; no output changes. |
+| `00001` | `x1` | Last committed value, else `0x00000000` | `rd_data` replaces the register. |
+| `00010` … `11110` | `x2` … `x30` | Last committed value, else `0x00000000` | `rd_data` replaces the register. |
+| `11111` | `x31` | Last committed value, else `0x00000000` | `rd_data` replaces the register. |
+
+Additional selector semantics:
+
+- `rd_write` is a **1-bit enable, not an encoded selector**: `'1'` = commit on the rising edge, `'0'` = commit nothing. No other encoding of the write intent exists.
+- All 32 address encodings are valid. There are **no reserved, illegal, or out-of-range encodings**, and no address may be treated as unmapped.
+- `00000` is the **only** special address. No other address has altered read or write semantics.
+
+**Encoding ownership (private contract).** `regfile` has no generated dependencies, and the 5-bit address encodings above belong to `regfile` alone. The parent CPU derives `rs1_addr`, `rs2_addr`, and `rd_addr` from the decoded instruction fields and drives them onto these ports; that mapping is the parent's responsibility and is an explicit adaptation at the parent boundary. No other component is required to reuse this numeric encoding for any selector of its own, and `regfile` imposes no encoding on anything outside its own ports. Consequently, **no test in this contract claims that end-to-end CPU public-port observations resolve individual `regfile` addresses**; `regfile` conformance is established exclusively through the ports declared in `## Public interface`.
+
+**Encoding stability in this revision.** No encoding is introduced, removed, renumbered, or reinterpreted. The address table above, the `00000`-is-special rule, and the `rd_write` enable polarity are unchanged. The reset resolution described in `## Reset` alters only *how* the all-zero state is produced and preserved; it does not touch any selector.
+
+## Edge cases
+
+- **Read of `x0` during a write to `x0`.** With `rd_write = '1'`, `rd_addr = 00000`, `rd_data = 0xFFFF_FFFF`, a committed edge changes nothing; reads of `00000` remain `0x00000000` before and after the edge, and no other register changes.
+- **Read of `x0` with no write ever committed.** Reads of `00000` return `0x00000000` from the moment reset is asserted, with no prior write activity.
+- **Simultaneous read and write to the same address `1`…`31`.** In the cycle before the edge the read returns the pre-edge value; the new value appears only after the edge. There is no bypass.
+- **Both read ports on the same address.** Both outputs carry the identical value; neither port has priority.
+- **Both read ports on different addresses.** Each output reflects its own address independently.
+- **`rd_write = '1'` with `rst = '1'`.** No commit occurs; the edge is discarded entirely.
+- **`rst` rising between clock edges.** All reads go to `0x00000000` immediately; any write committed earlier is no longer observable, and the cleared state is *stored*, not masked.
+- **`rst` falling with `clk` idle.** No write occurs and no previous value reappears; all reads stay `0x00000000`. This is the case that distinguishes a destructive reset from an output mask, and it is the case an output-mask-only implementation fails.
+- **Read of a register written before reset, after reset deasserts.** With `x_n = V(n)` committed, assert `rst`, sweep `rs1_addr` over all 32 encodings, deassert `rst`, and sweep again: every read must be `0x00000000` in both sweeps.
+- **`rd_write = '0'` with `rd_addr` sweeping.** No register changes for any address value and any `rd_data` value.
+- **`rd_data` extremes.** `0x0000_0000`, `0xFFFF_FFFF`, `0x8000_0000`, and `0x7FFF_FFFF` are all ordinary 32-bit values; none is treated as a special case, and no bit is dropped or forced.
+- **Boundary addresses.** `00000`, `00001`, `01111`, `10000`, `11110`, and `11111` are all valid; `00001` and `11111` are ordinary writable registers.
+- **`rd_data` changing between edges.** Only the value present at the committing edge is stored; intermediate values have no effect.
+- **Address inputs changing while `rd_write = '1'`.** The write target is determined solely by `rd_addr` at the committing edge; read-address activity is irrelevant to the write.
+- **Two consecutive writes to the same address.** The last committing edge wins; the earlier value is not recoverable from any port.
+- **Writing a value equal to the register's current contents.** No observable change occurs and this is not an error; such a case must never be used as the sole evidence that a write committed (see T6).
+- **Address or data inputs carrying `'X'`/`'Z'`.** Outside the contract; undefined and untested.
+
+## Test strategy
+
+All tests observe **only the declared ports**. A software reference model `ref[0..31]` is maintained by the test harness:
+
+- `ref[0]` is forced to `0x00000000` at all times.
+- `ref[n]` (`n = 1…31`) is updated only on a rising edge of `clk` with `rst = '0'` and `rd_write = '1'`, setting `ref[rd_addr] = rd_data`.
+- **On any transition of `rst` to `'1'`, at any simulation time and with no clock edge, the harness clears `ref[1..31]` to `0x00000000`.** This mirrors the asynchronous, destructive reset and is required for T9 to be meaningful.
+- Every read is compared against `ref[rs1_addr]` / `ref[rs2_addr]` over the full 32 bits, at the defined observation points (inputs settled, before the edge; and after the edge has settled). Comparisons are never made in the same simulation step as an input transition.
+
+**Value sets used throughout (pairwise distinguishable):**
+
+- `V(n) = 32'h0101_0101 * n` for `n = 1..31`. Because `n ≤ 31 < 256`, no carry occurs between byte lanes, so `V(n)` is the byte pattern `n` replicated four times: 31 distinct non-zero words in which every bit lane varies with `n`, so a wrong selection, a stuck bit, or a truncated field cannot alias onto a correct one.
+- `W(n) = not V(n)`. Byte-wise complementarity guarantees `W(n) ≠ V(m)` for all `n, m ∈ 1..31` (it would require `m = 255 − n ≥ 224`), `W(n) ≠ W(m)` for `n ≠ m`, and `W(n) ≠ 0x0000_0000`. Writes are therefore always observable and old/new content is always separable.
+- Pattern set `P = {0x0000_0000, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 0x0000_0001, 0x8000_0001, 0x5A5A_5A5A, 0xA5A5_A5A5, 0x0000_FF00, 0x00FF_0000, 0x0F0F_0F0F, 0xF0F0_F0F0}`.
+
+**Normative baseline protocols (defined once here, referenced by every test).** The previous revision defined the restoration procedure only inside T5 and left T3 (and any test following T3) ambiguous. Both protocols are now global and named:
+
+- **BRP-0 — zero baseline.** Assert `rst='1'` (at any `clk` level; no edge required), then deassert `rst='0'` with `clk` idle. Result: all 32 registers read `0x0000_0000`. The harness sets `ref[1..31] = 0x0000_0000` at the instant `rst` rises. Use whenever a test requires "no writes at all" or a known zero state.
+- **BRP-31 — canonical baseline.** Apply exactly **31 rising edges** with `rst='0'`, `rd_write='1'`, and (`rd_addr = n`, `rd_data = V(n)`) for `n = 1 … 31` **in increasing order**. Result: `x0 = 0x0000_0000` and `x_n = V(n)` for `n = 1…31`, **from any starting state**, because every writable register is overwritten. The harness must then snapshot all 32 reads and verify them against the canonical expectation `{0x0000_0000, V(1), …, V(31)}`; a snapshot that does not match invalidates the run.
+- **Global rule.** Every test begins with BRP-0, followed by BRP-31 if the test needs populated registers. Every test ends by executing BRP-0 (or BRP-31 when the next test needs populated registers), so no test inherits an unverified state. T3's negative control and T8's first run both deliberately leave a non-canonical state and are therefore followed by the full restoration.
+
+Every test below includes at least one **negative control** — a stimulus that must provably *not* change state — so that a design which always writes, or always reads a fixed register, cannot pass.
+
+**Scope of this revision.** No port, no encoding, and no timing rule is changed. Three substantive corrections are made: (1) the reset contradiction is resolved in favour of a **destructive asynchronous clear of the storage array**, and the mutually exclusive "combinational output masking" claim is withdrawn, with the output-mask-only implementation named as non-conforming; (2) T3's baseline restoration is now specified by explicit reference to BRP-31, including the post-negative-control restoration and its verification; (3) the never-`'X'`/`'Z'` claim in `## Timing` is scoped to "at and after the first assertion of `rst`", removing its conflict with "contents prior to the first assertion are unspecified". T5's protocol is unchanged in substance and is now identified as BRP-31.
+
+**T1 — Read-port address decode (`rs1_addr`, `rs2_addr`).**
+*Control classes:* address value over all 32 encodings; port identity (`rs1` vs `rs2`).
+*Causal relation:* `rs1_data = ref[rs1_addr]`, `rs2_data = ref[rs2_addr]`, continuously.
+*Stimulus:* execute BRP-31 (commit `V(n)` to every register `1..31` with 31 rising edges, `rst='0'`, `rd_write='1'`, `rd_addr=n`, `rd_data=V(n)`). Then sweep `rs1_addr` over all 32 encodings while `rs2_addr` is held at a fixed different address; repeat with the roles swapped. `rd_write='0'` throughout so no state changes during the sweep.
+*Distinguishability:* all 31 committed values are distinct and non-zero, and `x0` reads `0x0000_0000`, so every address maps to a unique observable word.
+*One factor at a time:* only the swept address changes between iterations; the other port, `rd_write`, `rd_addr`, `rd_data`, and `rst` are held constant.
+
+**T2 — `x0` hardwired on read.**
+*Control classes:* read address `00000` vs non-zero; concurrent write activity present vs absent.
+*Causal relation:* reads of `00000` return `0x0000_0000` unconditionally.
+*Stimulus:* (a) after BRP-0 with no writes at all, read all 32 addresses — all must be `0x0000_0000`. (b) execute BRP-31, then apply a rising edge with `rd_addr=00000`, `rd_data=0xFFFF_FFFF`, `rd_write='1'`; reads of `00000` must remain `0x0000_0000` before and after the edge, and all other reads must be bit-identical to their pre-edge values.
+*One factor at a time:* between (a) and (b) only the presence of committed writes varies.
+
+**T3 — Write to `x0` ignored.** *(restoration now explicit)*
+*Control classes:* `rd_addr = 00000` vs `rd_addr ∈ {00001..11111}`; `rd_data` pattern.
+*Causal relation:* a committed edge with `rd_addr = 00000` changes no register and no output.
+*Precondition:* execute BRP-31 and take snapshot `S` of all 32 reads (`S[0] = 0x0000_0000`, `S[n] = V(n)`).
+*Stimulus:* three ignore-repetitions, each a single rising edge with `rd_write='1'`, `rd_addr=00000`, and `rd_data ∈ {0xFFFF_FFFF, 0x0000_0000, 0x8000_0001}`. **Ordering is normative:** all three repetitions are evaluated against the *same* snapshot `S`, in any order, because none of them may change state; after each repetition, re-read all 32 addresses and require exact equality with `S`.
+*Negative control:* performed **last**, on the state that must still equal `S`. Apply one rising edge with `rd_addr = 00001`, `rd_write='1'`, `rd_data = 0xFFFF_FFFF`; `x1` must read `0xFFFF_FFFF` and the other 31 reads must equal `S`. This proves the edge itself was committing and that the ignore is a property of address `00000`, not of the enable or the data.
+*Baseline restoration (normative):* the negative control deliberately changes `x1`, so the state at the end of T3 is **not** the canonical baseline. Before any subsequent test begins, the harness must execute **BRP-31** — 31 rising edges with `rst='0'`, `rd_write='1'`, `rd_addr=n`, `rd_data=V(n)` for `n = 1 … 31` in increasing order — and must **verify** the restored state by re-reading all 32 addresses and comparing against `{0x0000_0000, V(1), …, V(31)}`. A following test that starts without this verified restoration is invalid. (BRP-31 alone suffices, because it overwrites every writable register; BRP-0 is used only by tests that require an empty state.)
+*One factor at a time:* only `rd_data` varies across the three repetitions; only `rd_addr` varies against the negative control.
+
+**T4 — Write-enable gating (`rd_write`).**
+*Control classes:* `rd_write ∈ {'0','1'}`; `rd_addr` and `rd_data` held at a fixed target.
+*Causal relation:* a rising edge commits `rd_data` into `rd_addr` if and only if `rd_write = '1'`.
+*Precondition:* execute BRP-31, so `x7 = V(7)` before the first edge.
+*Stimulus:* with `rd_addr = 00111` and `rd_data = 0xDEAD_BEEF` (a value distinct from every `V(n)` and from every entry of `P`), apply a rising edge with `rd_write='0'`; `x7` must still read `V(7)`. Then apply a rising edge with `rd_write='1'`; `x7` must read `0xDEAD_BEEF`. Additionally, snapshot all 32 reads, then hold `rd_write='0'` for 32 consecutive rising edges while `rd_addr` sweeps all 32 encodings and `rd_data` cycles through `P`; every read must equal the snapshot bit-for-bit.
+*One factor at a time:* only `rd_write` differs between the two single-edge cases.
+
+**T5 — Write-address decode (`rd_addr`).**
+*Control classes:* `rd_addr ∈ {00001 … 11111}` (all 31 writable addresses, including the boundaries `00001` and `11111`); `rd_write ∈ {'0','1'}` for the negative control.
+*Causal relation:* a rising edge with `rst='0'` and `rd_write='1'` replaces the entire contents of **exactly** the register selected by `rd_addr` with `rd_data`; every other register is bit-identical to its value **immediately before that edge**.
+*Baseline protocol:* for each target `t`, execute **BRP-31** (the protocol defined in `## Test strategy`) and snapshot all 32 read values. The test edge is applied only after that verified snapshot, so the expectation below is evaluated against a freshly established, fully known state for every `t`, not merely for the first.
+*Test edge:* exactly one rising edge with `rd_addr = t`, `rd_data = W(t)`, `rd_write = '1'`, `rst = '0'`.
+*Expectation:* after the edge settles, sweeping `rs1_addr` over all 32 encodings (with `rs2_addr` held at `00000` and `rd_write='0'`) must yield `x_t = W(t)`, `x_n = V(n)` for every `n ∈ 1…31, n ≠ t`, and `x_0 = 0x0000_0000`.
+*Negative control:* on the same restored baseline, apply one rising edge with `rd_addr = t`, `rd_data = W(t)`, `rd_write = '0'`; all 32 reads must still equal the baseline snapshot bit-for-bit. Only then apply the enabling edge. This proves the single-register change is caused by `rd_write` and not by an unconditional write path.
+*Distinguishability:* `W(t)` differs from every `V(n)` and from every other `W(t)`, so a mis-routed write cannot be masked by a coincidentally equal value, and a write that landed on two registers could not leave the second one at `V(n)`.
+*One factor at a time:* within an iteration only `rd_write` differs between the negative-control edge and the test edge. Across iterations the baseline restoration is identical for every target, so the only varying stimulus is `rd_addr` together with its matched `rd_data = W(t)`.
+*Withdrawn claim:* the previous statement that "only `rd_addr` and `rd_data` change between iterations" remains **removed**. The mandatory BRP-31 restoration adds 31 re-commit edges before each target, and that is precisely what makes "`x_n = V(n)` for all `n ≠ t`" true after every target rather than only after the first. The alternative repair — restricting the unchanged-register check to targets not yet written — is deliberately **not** used, because it would weaken coverage: later targets would then be validated against fewer untouched registers.
+
+**T6 — Write-data transparency (width, no extension or masking).**
+*Control classes:* `rd_data` pattern from `P`; target register identity.
+*Causal relation:* `rd_data` is transferred bit-for-bit into the selected register and back out on read, with no truncation, extension, masking, or reordering.
+*Stimulus:* after BRP-0 (so prior content is `0x0000_0000`), for each pattern `p ∈ P` write `p` to a distinct register `1..12` and read it back; require exact equality. **Special case for `p = 0x0000_0000`:** because writing zero into an already-zero register is indistinguishable from no write, first commit `0xFFFF_FFFF` to that register, then write `0x0000_0000` and require the readback to be `0x0000_0000`. Then, using two registers **not** used in the first sweep (`13` and `14`) and a pattern distinct from `0x0000_0000` (use `0xA5A5_A5A5`), write the same pattern to both on two consecutive edges and read both simultaneously (`rs1_addr` and `rs2_addr` set to those two registers); both must read `0xA5A5_A5A5`.
+*One factor at a time:* only `rd_data` varies within a sweep; `rd_addr` is fixed per sweep.
+
+**T7 — Synchronous write timing (edge sensitivity).**
+*Control classes:* clock activity (rising edge present vs absent); `rd_write` level; `rd_data` stability.
+*Causal relation:* the committed value changes only at a rising edge with `rst='0'` and `rd_write='1'`.
+*Precondition:* after BRP-0, `x9 = 0x0000_0000`.
+*Stimulus:*
+ (a) Hold `clk` at `'0'` for several simulation steps with `rd_write='1'`, `rd_addr=01001`, `rd_data=0x1234_5678`; `x9` must remain `0x0000_0000` throughout.
+ (b) Apply exactly one rising edge; `x9` must become `0x1234_5678`.
+ (c) Hold `clk` at `'1'` and change `rd_data` to `0x8765_4321`; `x9` must remain `0x1234_5678`.
+ (d) Drive `clk` `'1' → '0'` (falling edge) with `rd_write='1'` and `rd_data` changed again to `0x0BAD_F00D`; `x9` must remain `0x1234_5678`, proving falling edges never commit.
+ (e) Hold `rd_write='1'` across three consecutive rising edges with `rd_data = D1, D2, D3` pairwise distinct; after edge *k* the register must hold `Dk`, proving per-edge commitment and level (not pulse) enable.
+*One factor at a time:* between (a) and (b) only the presence of the rising edge differs; between (c)/(d) and their predecessors only `rd_data` differs.
+
+**T8 — Read-during-write (no bypass).**
+*Control classes:* read address equal to `rd_addr` vs different; write committed in the same cycle vs not committed.
+*Causal relation:* in the cycle before a committing edge, reads of the written address return the pre-edge value; from after the edge onward they return the new value.
+*Stimulus:* establish `x5 = V(5)` by a committed write. In a single cycle set `rs1_addr = 00101`, `rs2_addr = 00101`, `rd_addr = 00101`, `rd_data = 0x1111_1111`, `rd_write='1'`. Observe `rs1_data` and `rs2_data` throughout the cycle, before the edge: both must read `V(5)`. After the rising edge settles both must read `0x1111_1111`.
+*Negative control:* **re-commit `V(5)` to `x5`** (one rising edge) so the pre-edge value is again `V(5)` — the previous run left `x5 = 0x1111_1111`. Then, in one cycle, set `rs1_addr = 00102`, `rs2_addr = 00101`, `rd_addr = 00101`, `rd_data = 0x2222_2222`, `rd_write='1'`. Before the edge, `rs2_data` must read `V(5)` and `rs1_data` must read the pre-edge value of `x6`; after the edge, `rs2_data` must read `0x2222_2222` and `rs1_data` must be unchanged.
+*One factor at a time:* only the equality between the read address and `rd_addr` differs between the two runs.
+
+**T9 — Reset behavior.** *(now the discriminating test for destructive vs masked reset)*
+*Control classes:* `rst ∈ {'0','1'}`; clock edges present vs absent; `rd_write ∈ {'0','1'}`.
+*Causal relation:* while `rst='1'` every read returns `0x0000_0000` immediately with no edge, and no edge commits; after `rst='0'` all registers read `0x0000_0000` until a new committed write.
+*Stimulus:*
+ (a) Execute BRP-31, then assert `rst='1'` with `clk` idle (no edge). All 32 read addresses must return `0x0000_0000` immediately, and the harness must clear `ref[1..31]` at that same instant.
+ (b) While `rst='1'`, apply rising edges with `rd_write='1'`, `rd_addr=01101`, `rd_data=0xFFFF_FFFF`; then deassert `rst` with `clk` still idle. All reads must still be `0x0000_0000`. **This step is what an output-mask-only implementation fails:** it would expose `x13 = 0xFFFF_FFFF` (and any value committed before reset) the instant `rst` falls.
+ (c) With `rst='0'` and `clk` idle, apply one rising edge with `rd_addr=01101`, `rd_data=0xFFFF_FFFF`; `x13` must read `0xFFFF_FFFF` and all other writable registers `0x0000_0000`.
+ (d) Execute BRP-31 and re-run T1 to confirm normal operation resumes.
+*One factor at a time:* between (a) and (b) only the presence of write edges during reset differs; between (b) and (c) only `rst` differs.
+
+**T10 — Read-port independence and simultaneity.**
+*Control classes:* `rs1_addr = rs2_addr` vs `rs1_addr ≠ rs2_addr`; specific address pairs.
+*Causal relation:* each port reflects its own address at the same instant, with no ordering or priority.
+*Stimulus:* after BRP-31 (all writable registers committed to distinct values), drive the pairs `(n, n)` for every `n ∈ {00000..11111}`, plus the distinct pairs `(00000, 11111)`, `(11111, 00000)`, `(00001, 00002)`, `(00101, 01010)`, and `(11111, 00001)`. Require `rs1_data = ref[rs1_addr]` and `rs2_data = ref[rs2_addr]` simultaneously in every case.
+*One factor at a time:* only the address pair varies; `rd_write='0'`, `rst='0'`, and all data inputs are held constant.
+
+**T11 — Address-encoding completeness and boundaries.**
+*Control classes:* address at the extremes `00000`, `00001`, `01111`, `10000`, `11110`, `11111`, on all three address inputs.
+*Causal relation:* all 32 encodings are valid and mapped; `00000` is the only special one.
+*Notation:* `W(00001)` denotes `W(n)` for `n = 1`, i.e. the complement of `V(1)`; address `00001` corresponds to `n = 1`.
+*Stimulus:* after BRP-31, write `W(1)` to `x1` and `W(31)` to `x31` and read both back; write `0xFFFF_FFFF` to `00000` and confirm no effect (T3); commit distinct values to `x15` and `x16` (the mid-boundary pair) and read them through both ports.
+*One factor at a time:* only the address value varies within each sweep; the write data, enable, and reset are held constant.
+
+**Evidence requirement.** Each test must record, per stimulus, the full 32-bit value of both read outputs and the reference-model expectation, and must fail loudly on any mismatch of any bit. A test passes only if its positive cases and its negative control both behave as specified, and only if every BRP-31 snapshot verified against the canonical expectation. A design that always writes, always reads a fixed register, ignores `rd_write`, commits on falling edges, **masks the read outputs instead of clearing the storage on asynchronous reset**, or bypasses `rd_data` to the read ports must fail at least one of T1–T11.

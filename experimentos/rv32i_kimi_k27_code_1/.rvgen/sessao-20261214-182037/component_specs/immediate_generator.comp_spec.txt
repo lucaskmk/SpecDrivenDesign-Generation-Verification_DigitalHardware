@@ -1,0 +1,183 @@
+# Component semantic contract: immediate_generator
+
+## Public interface
+```vhdl
+entity immediate_generator is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm_sel : in std_logic_vector(2 downto 0);
+        imm_out : out std_logic_vector(31 downto 0)
+    );
+end immediate_generator;
+```
+
+## Responsibility
+Extracts and sign-extends the I, S, B, U and J immediates from the instruction word according to imm_sel. Outputs a 32-bit immediate used by the ALU, branch/jump target logic and load/store address logic.
+
+## Timing
+
+The component is purely combinational. `imm_out` reflects the current values of `instr` and `imm_sel` after a propagation delay; there is no clock, no registered state, and no handshake. A change on any input causes `imm_out` to settle to the new value.
+
+## Reset
+
+None. The component has no reset port and no internal state. For every valid `imm_sel`, `imm_out` is always defined by the input instruction word.
+
+## Behavior
+
+`immediate_generator` extracts one of the five RV32I immediate formats from `instr` and presents it as a 32-bit value on `imm_out`. The selection is controlled by `imm_sel`.
+
+For each valid `imm_sel`, the causal input-to-output relation is:
+
+| `imm_sel` | Immediate type | `imm_out` as a function of `instr` |
+|---|---|---|
+| `000` | I-type | sign-extend `instr[31:20]` to 32 bits |
+| `001` | S-type | sign-extend `{instr[31:25], instr[11:7]}` to 32 bits |
+| `010` | B-type | sign-extend `{instr[31], instr[7], instr[30:25], instr[11:8], 1'b0}` to 32 bits |
+| `011` | U-type | `{instr[31:12], 12'b0}` |
+| `100` | J-type | sign-extend `{instr[31], instr[19:12], instr[20], instr[30:21], 1'b0}` to 32 bits |
+| `101`–`111` | reserved | unspecified |
+
+*Changed:* For J-type, **every bit of `instr[31:12]` is part of the immediate**. Only `instr[11:0]` is ignored. The previous contract incorrectly treated `instr[24:20]` as ignored.
+
+The instruction bits that are not part of each selected immediate are therefore:
+
+| `imm_sel` | Ignored bits |
+|---|---|
+| `000` (I) | `instr[19:0]` |
+| `001` (S) | `instr[24:12]` and `instr[6:0]` |
+| `010` (B) | `instr[24:12]` and `instr[6:0]` |
+| `011` (U) | `instr[11:0]` |
+| `100` (J) | `instr[11:0]` |
+
+Sign extension replicates the most significant bit of the assembled immediate field into all higher output bits. Consequently:
+
+* For B-type, `imm_out[0]` is always `0`.
+* For J-type, `imm_out[0]` is always `0`.
+* For U-type, `imm_out[11:0]` is always `000000000000`.
+
+For the instruction word `instr = 0xABCDEF00`, the valid immediates are:
+
+| `imm_sel` | Expected `imm_out` |
+|---|---|
+| `000` (I) | `0xFFFFFABC` |
+| `001` (S) | `0xFFFFFABE` |
+| `010` (B) | `0xFFFFF2BE` |
+| `011` (U) | `0xABCDE000` |
+| `100` (J) | `0xFFFDE2BC` |
+
+## Operations
+
+The `imm_sel` encoding is:
+
+| `imm_sel` | Operation |
+|---|---|
+| `000` | I-immediate |
+| `001` | S-immediate |
+| `010` | B-immediate |
+| `011` | U-immediate |
+| `100` | J-immediate |
+| `101`–`111` | undefined |
+
+## Edge cases
+
+* **All-zero instruction:** For `instr = 0x00000000`, every valid immediate type produces `imm_out = 0x00000000`.
+* **All-one instruction:** For `instr = 0xFFFFFFFF`:
+  * I-type and S-type produce `imm_out = 0xFFFFFFFF`.
+  * B-type and J-type produce `imm_out = 0xFFFFFFFE` (their LSB is forced to `0`).
+  * U-type produces `imm_out = 0xFFFFF000`.
+* **Sign-extension boundary:** I/S/B/J immediates with their assembled MSB `0` produce non-negative outputs; with MSB `1` they produce negative outputs. The largest positive I/S value is `0x000007FF`; the most negative is `0xFFFFF800`. The largest positive B offset is `0x00000FFE`; the most negative is `0xFFFFF000`. The largest positive J offset is `0x000FFFFE`; the most negative is `0xFFF00000`.
+* **B-immediate minimum:** The most negative B offset `0xFFFFF000` requires `instr[31]=1`, `instr[7]=0`, `instr[30:25]=0x00` and `instr[11:8]=0x0`. A value of `0xFFFFF800` is produced when `instr[7]=1` and is therefore not the minimum.
+* **Forced LSB zero:** B-type and J-type outputs are always even, regardless of the values in `instr[11:8]` or `instr[30:21]`.
+* **U-type lower bits:** `imm_out[11:0]` is always zero, regardless of `instr[11:0]`.
+* **J-type ignored bits:** Only `instr[11:0]` may be changed without affecting the J-immediate; any change to `instr[31:12]` changes `imm_out`.
+* **Invalid selector:** `imm_sel` values `101`–`111` produce an unspecified `imm_out`. Validators must not depend on those values.
+
+## Test strategy
+
+The evidence plan below is executable as a cocotb/HDVL testbench. Each test applies stimulus to `instr` and `imm_sel` and checks `imm_out` against the expected value. Tests are grouped by the public behavior they exercise: selection/routing, field extraction, sign extension, forced-zero bits, and ignored bits.
+
+*Changed:* The J-type ignored-bit stimulus is restricted to `instr[11:0]`, because `instr[31:12]` is fully used by the J-immediate.
+
+### 1. Selection / routing
+
+Use one instruction word with distinct field values and verify that each `imm_sel` produces the correct, distinct immediate. A wrong selection must fail because the expected outputs differ.
+
+* `instr = 0xABCDEF00`
+* Expected:
+
+| `imm_sel` | Expected `imm_out` |
+|---|---|
+| `000` | `0xFFFFFABC` |
+| `001` | `0xFFFFFABE` |
+| `010` | `0xFFFFF2BE` |
+| `011` | `0xABCDE000` |
+| `100` | `0xFFFDE2BC` |
+
+### 2. I-immediate (`imm_sel = "000"`)
+
+Vary `instr[31:20]` while keeping other bits constant.
+
+| Test | `instr[31:20]` | Expected `imm_out` |
+|---|---|---|
+| I_zero | `0x000` | `0x00000000` |
+| I_pos_max | `0x7FF` | `0x000007FF` |
+| I_neg_min | `0x800` | `0xFFFFF800` |
+| I_neg_one | `0xFFF` | `0xFFFFFFFF` |
+| I_pattern | `0xABC` | `0xFFFFFABC` |
+| I_ignore_low | `0x000` with `instr[19:0]` all `1` | `0x00000000` |
+
+### 3. S-immediate (`imm_sel = "001"`)
+
+Vary `{instr[31:25], instr[11:7]}`.
+
+| Test | `instr[31:25]` | `instr[11:7]` | Expected `imm_out` |
+|---|---|---|---|
+| S_zero | `0x00` | `0x00` | `0x00000000` |
+| S_pos_max | `0x3F` | `0x1F` | `0x000007FF` |
+| S_neg_min | `0x40` | `0x00` | `0xFFFFF800` |
+| S_neg_one | `0x7F` | `0x1F` | `0xFFFFFFFF` |
+| S_pattern | `0x2A` | `0x0A` | `0x0000054A` |
+| S_ignore_mid | `0x00` | `0x00` with `instr[24:12]` and `instr[6:0]` all `1` | `0x00000000` |
+
+### 4. B-immediate (`imm_sel = "010"`)
+
+Vary the B-type field bits and verify the forced LSB zero.
+
+| Test | `instr[31]` | `instr[7]` | `instr[30:25]` | `instr[11:8]` | Expected `imm_out` |
+|---|---|---|---|---|---|
+| B_zero | `0` | `0` | `0x00` | `0x0` | `0x00000000` |
+| B_pos_small | `0` | `0` | `0x00` | `0x1` | `0x00000002` |
+| B_pos_max | `0` | `0` | `0x3F` | `0xF` | `0x00000FFE` |
+| B_neg_min | `1` | `0` | `0x00` | `0x0` | `0xFFFFF000` |
+| B_neg_one | `1` | `1` | `0x3F` | `0xF` | `0xFFFFFFFE` |
+| B_lsb_zero | `0` | `0` | `0x00` | `0xF` | `0x0000001E` |
+| B_ignore_mid | `0` | `0` | `0x00` | `0x0` with `instr[24:12]` and `instr[6:0]` all `1` | `0x00000000` |
+
+### 5. U-immediate (`imm_sel = "011"`)
+
+Vary `instr[31:12]` and verify the lower 12 bits are zero.
+
+| Test | `instr[31:12]` | Expected `imm_out` |
+|---|---|---|
+| U_zero | `0x00000` | `0x00000000` |
+| U_pattern | `0x12345` | `0x12345000` |
+| U_max | `0xFFFFF` | `0xFFFFF000` |
+| U_ignore_low | `0x12345` with `instr[11:0]` all `1` | `0x12345000` |
+
+### 6. J-immediate (`imm_sel = "100"`)
+
+Vary the J-type field bits and verify the forced LSB zero.
+
+| Test | `instr[31]` | `instr[19:12]` | `instr[20]` | `instr[30:21]` | Expected `imm_out` |
+|---|---|---|---|---|---|
+| J_zero | `0` | `0x00` | `0` | `0x000` | `0x00000000` |
+| J_pos_small | `0` | `0x00` | `0` | `0x001` | `0x00000002` |
+| J_pos_max | `0` | `0xFF` | `1` | `0x3FF` | `0x000FFFFE` |
+| J_neg_min | `1` | `0x00` | `0` | `0x000` | `0xFFF00000` |
+| J_neg_one | `1` | `0xFF` | `1` | `0x3FF` | `0xFFFFFFFE` |
+| J_lsb_zero | `0` | `0x00` | `0` | `0x001` | `0x00000002` |
+| J_ignore_low | `0` | `0x00` | `0` | `0x000` with `instr[11:0]` all `1` | `0x00000000` |
+
+### 7. Invalid selector
+
+Apply `imm_sel = "101"`, `"110"`, and `"111"` with arbitrary `instr`. The testbench shall not assert a specific `imm_out` value; it only verifies that the simulation remains stable and that returning `imm_sel` to a valid value restores the correct immediate.

@@ -1,0 +1,262 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        imm_sel : out std_logic_vector(2 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_a_sel : out std_logic;
+        alu_b_sel : out std_logic;
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        mem_read : out std_logic;
+        mem_write : out std_logic;
+        branch : out std_logic;
+        jump : out std_logic;
+        jalr : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Combinational decoder over opcode, funct3 and funct7. Emits imm_sel (I/S/B/U/J), alu_op, alu_a_sel (0 = rs1, 1 = pc), alu_b_sel (0 = rs2, 1 = immediate), reg_write, wb_sel (00 = alu, 01 = load data, 10 = pc+4, 11 = U immediate), mem_read, mem_write, branch, jump and jalr. Covers LUI/AUIPC/JAL/JALR, the six branches, the five loads, the three stores, OP-IMM (including SLLI/SRLI/SRAI where funct7(5) = instr[30] selects SRAI) and OP (ADD/SUB via funct7(5), SLL, SLT, SLTU, XOR, SRL/SRA, OR, AND). reg_write is '0' for branches and stores; mem_write is '1' only for SB/SH/SW. Every output has a default value at the top of the process.
+
+## Timing
+
+- `control_unit` is purely combinational. It has no clock port, no enable, and no internal state.
+- The component has exactly **eleven outputs**: `imm_sel`, `alu_op`, `alu_a_sel`, `alu_b_sel`, `reg_write`, `wb_sel`, `mem_read`, `mem_write`, `branch`, `jump`, `jalr`. There is no twelfth output and none may be added. Every statement below about "all outputs" / "the full output vector" refers to exactly these eleven ports (3+4+1+1+1+2+1+1+1+1+1 = 16 bits).
+- Every output is a total function of the present values of `opcode`, `funct3` and `funct7` only. After any change on any input, all eleven outputs settle to the values specified in `## Operations` within simulation delta cycles (zero simulated time).
+- Outputs are stable for as long as the inputs are stable. Re-applying an input vector that was applied earlier must reproduce exactly the same output vector, regardless of the vectors applied in between (no history dependence, no latching, no sequencing).
+- All eleven outputs are continuously driven for every one of the 2^17 = 131072 fully-defined input combinations. No output may ever be left undriven, hold a previous value, or resolve to `'Z'`, `'X'`, `'U'`, `'W'`, `'L'`, `'H'` or `'-'` when the inputs are fully defined.
+- There is no latency, no pipeline stage and no handshake: the output vector for an input vector is available in the same simulation instant that the input vector is applied.
+
+## Reset
+
+`none`. The component has no reset port and no state to initialize. The default output vector defined below is a *decode* result for unsupported encodings, not a reset state; it is produced identically whether or not the surrounding system is in reset.
+
+## Behavior
+
+The component decodes the three instruction fields into a fixed control vector. Field meaning: `opcode` = `instr[6:0]`, `funct3` = `instr[14:12]`, `funct7` = `instr[31:25]`. Consequently `funct7(5)` is `instr[30]`, `funct7(6)` is `instr[31]`, `funct7(0)` is `instr[25]`.
+
+Output semantics:
+
+| Output | Width | Meaning |
+|---|---|---|
+| `imm_sel` | 3 | Selects which immediate format the rest of the system must extract from the instruction word. Encoding in `## Operations`. |
+| `alu_op` | 4 | Selects the arithmetic/logic/comparison operation class. Encoding in `## Operations`. |
+| `alu_a_sel` | 1 | `'0'` = first ALU operand is `rs1`; `'1'` = first ALU operand is the current PC. |
+| `alu_b_sel` | 1 | `'0'` = second ALU operand is `rs2`; `'1'` = second ALU operand is the selected immediate. |
+| `reg_write` | 1 | `'1'` = the instruction writes the architectural register `rd` (writing `x0` is still architecturally ignored elsewhere; this output does not depend on `rd`). |
+| `wb_sel` | 2 | Selects the value routed to `rd`: `"00"` = ALU result, `"01"` = load data (already selected/extended), `"10"` = PC+4, `"11"` = U immediate. |
+| `mem_read` | 1 | `'1'` = the instruction performs a data-memory read. |
+| `mem_write` | 1 | `'1'` = the instruction performs a data-memory write. |
+| `branch` | 1 | `'1'` = the instruction is a conditional branch; the PC-relative target uses the B immediate. Condition evaluation itself is not performed here. |
+| `jump` | 1 | `'1'` = the instruction is an unconditional control transfer (JAL or JALR). |
+| `jalr` | 1 | `'1'` = the unconditional transfer is register-indirect (JALR): target base is `rs1 + I` with bit 0 cleared. `'0'` for JAL. |
+
+**Selector locality.** `imm_sel`, `alu_op` and `wb_sel` are *this component's own* numeric encodings, defined only by the tables in `## Operations`. `control_unit` has no generated dependencies, so no other entity's encoding is constrained by them. Any consumer of these ports (immediate extractor, ALU, write-back mux, parent CPU) must either adopt these codes verbatim or provide its own explicit mapping from them; nothing in this contract requires a different entity to use the same numeric values, and no dependency interface may be changed to make them match.
+
+Global rules, valid for every input vector:
+
+1. **Default vector.** `imm_sel="000"`, `alu_op="0000"`, `alu_a_sel='0'`, `alu_b_sel='0'`, `reg_write='0'`, `wb_sel="00"`, `mem_read='0'`, `mem_write='0'`, `branch='0'`, `jump='0'`, `jalr='0'`. This exact vector is emitted for every encoding not explicitly listed as supported in `## Operations`.
+2. **Supported opcodes** are exactly: `0110111` (LUI), `0010111` (AUIPC), `1101111` (JAL), `1100111` (JALR), `1100011` (branches), `0000011` (loads), `0100011` (stores), `0010011` (OP-IMM), `0110011` (OP). All other 119 opcodes emit the default vector for all `funct3`/`funct7` values.
+3. **Mutual exclusion.** `mem_read` and `mem_write` are never `'1'` simultaneously. `branch` and `jump` are never `'1'` simultaneously. `mem_write='1'` implies `reg_write='0'`. `branch='1'` implies `reg_write='0'`. `jalr='1'` implies `jump='1'`.
+4. **Don't-care outputs are pinned.** Outputs that are architecturally irrelevant for a class still take the exact value tabulated below (e.g. `imm_sel="000"` for OP, `alu_a_sel='0'` for LUI, `wb_sel="00"` for stores and branches). Tests compare **all eleven outputs** bit-exactly; no output is exempt.
+5. **Field independence.** Where a field is stated as ignored, changing it (over its whole range) must not change any output bit.
+6. **Operand-select partition (corrected; the Operations tables are authoritative).**
+   - `alu_a_sel='1'` occurs **exactly** for AUIPC and JAL; it is `'0'` for every other supported row and for the default vector.
+   - `alu_b_sel='0'` occurs **exactly** for (a) the supported OP rows, (b) the supported branch rows (`opcode=1100011`, `funct3` ∈ {`000`,`001`,`100`,`101`,`110`,`111`}), and (c) the default vector. Branches compare `rs1` against `rs2`, so they must keep `alu_b_sel='0'` while still selecting the B immediate via `imm_sel="010"`.
+   - `alu_b_sel='1'` for every other supported row: LUI, AUIPC, JAL, JALR, all supported loads, all supported stores, all supported OP-IMM rows.
+7. The component emits no memory width, no load sign-extension flag and no branch-condition code; those are not part of this interface. `funct3` for loads/stores is used only to distinguish supported from unsupported encodings, and for branches only to select the comparison class in `alu_op`.
+
+## Operations
+
+### `imm_sel` encoding (3 bits)
+
+| Code | Format |
+|---|---|
+| `"000"` | I |
+| `"001"` | S |
+| `"010"` | B |
+| `"011"` | U |
+| `"100"` | J |
+| `"101"`, `"110"`, `"111"` | reserved; never emitted |
+
+All five codes are pairwise distinct and each is produced by at least one supported encoding.
+
+### `alu_op` encoding (4 bits)
+
+| Code | Operation class |
+|---|---|
+| `"0000"` | ADD |
+| `"0001"` | SUB (also the equality-comparison class for BEQ/BNE) |
+| `"0010"` | SLL |
+| `"0011"` | SLT (signed less-than) |
+| `"0100"` | SLTU (unsigned less-than) |
+| `"0101"` | XOR |
+| `"0110"` | SRL |
+| `"0111"` | SRA |
+| `"1000"` | OR |
+| `"1001"` | AND |
+| `"1010"` | PASS_B (pass second operand through; used by LUI) |
+| `"1011"`…`"1111"` | reserved; never emitted |
+
+All eleven emitted codes are pairwise distinct.
+
+### LUI / AUIPC / JAL / JALR — `funct3` and `funct7` fully ignored
+
+| Instruction | `opcode` | `imm_sel` | `alu_op` | `alu_a_sel` | `alu_b_sel` | `reg_write` | `wb_sel` | `mem_read` | `mem_write` | `branch` | `jump` | `jalr` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `0110111` | `011` (U) | `1010` | 0 | 1 | 1 | `11` | 0 | 0 | 0 | 0 | 0 |
+| AUIPC | `0010111` | `011` (U) | `0000` | 1 | 1 | 1 | `00` | 0 | 0 | 0 | 0 | 0 |
+| JAL | `1101111` | `100` (J) | `0000` | 1 | 1 | 1 | `10` | 0 | 0 | 0 | 1 | 0 |
+| JALR | `1100111` | `000` (I) | `0000` | 0 | 1 | 1 | `10` | 0 | 0 | 0 | 1 | 1 |
+
+JALR is decoded from its opcode alone: any `funct3` (including values other than `000`) and any `funct7` produce the JALR row.
+
+### Branches — `opcode = 1100011`, `funct7` fully ignored
+
+Common to all supported branches: `imm_sel="010"` (B), `alu_a_sel='0'`, **`alu_b_sel='0'`** (operands are `rs1` and `rs2`; the B immediate is used only by the PC-target adder elsewhere), `reg_write='0'`, `wb_sel="00"`, `mem_read='0'`, `mem_write='0'`, `branch='1'`, `jump='0'`, `jalr='0'`.
+
+| Instruction | `funct3` | `alu_op` |
+|---|---|---|
+| BEQ | `000` | `0001` (SUB) |
+| BNE | `001` | `0001` (SUB) |
+| BLT | `100` | `0011` (SLT) |
+| BGE | `101` | `0011` (SLT) |
+| BLTU | `110` | `0100` (SLTU) |
+| BGEU | `111` | `0100` (SLTU) |
+
+`funct3` = `010`, `011` are unsupported: full default vector (in particular `branch='0'`).
+
+### Loads — `opcode = 0000011`, `funct7` fully ignored
+
+Common: `imm_sel="000"` (I), `alu_op="0000"` (ADD), `alu_a_sel='0'`, `alu_b_sel='1'`, `reg_write='1'`, `wb_sel="01"`, `mem_read='1'`, `mem_write='0'`, `branch='0'`, `jump='0'`, `jalr='0'`.
+
+Supported `funct3`: `000` LB, `001` LH, `010` LW, `100` LBU, `101` LHU — all five produce the identical control vector above.
+`funct3` = `011`, `110`, `111`: full default vector.
+
+### Stores — `opcode = 0100011`, `funct7` fully ignored
+
+Common: `imm_sel="001"` (S), `alu_op="0000"` (ADD), `alu_a_sel='0'`, `alu_b_sel='1'`, `reg_write='0'`, `wb_sel="00"`, `mem_read='0'`, `mem_write='1'`, `branch='0'`, `jump='0'`, `jalr='0'`.
+
+Supported `funct3`: `000` SB, `001` SH, `010` SW — identical control vector.
+`funct3` = `011`, `100`, `101`, `110`, `111`: full default vector.
+
+### OP-IMM — `opcode = 0010011`
+
+Common: `imm_sel="000"` (I), `alu_a_sel='0'`, `alu_b_sel='1'`, `reg_write='1'`, `wb_sel="00"`, `mem_read='0'`, `mem_write='0'`, `branch='0'`, `jump='0'`, `jalr='0'`.
+
+| Instruction | `funct3` | `funct7(5)` | `alu_op` |
+|---|---|---|---|
+| ADDI | `000` | ignored (all 128 `funct7`) | `0000` |
+| SLLI | `001` | `0` | `0010` |
+| SLTI | `010` | ignored | `0011` |
+| SLTIU | `011` | ignored | `0100` |
+| XORI | `100` | ignored | `0101` |
+| SRLI | `101` | `0` | `0110` |
+| SRAI | `101` | `1` | `0111` |
+| ORI | `110` | ignored | `1000` |
+| ANDI | `111` | ignored | `1001` |
+
+`funct3="001"` with `funct7(5)='1'` is unsupported: full default vector.
+For `funct3` = `001` and `101`, only `funct7(5)` is examined; `funct7(6)` and `funct7(4 downto 0)` are ignored.
+
+### OP — `opcode = 0110011`
+
+Common: `imm_sel="000"` (I, unused), `alu_a_sel='0'`, `alu_b_sel='0'`, `reg_write='1'`, `wb_sel="00"`, `mem_read='0'`, `mem_write='0'`, `branch='0'`, `jump='0'`, `jalr='0'`.
+
+| Instruction | `funct3` | `funct7(5)` | `alu_op` |
+|---|---|---|---|
+| ADD | `000` | `0` | `0000` |
+| SUB | `000` | `1` | `0001` |
+| SLL | `001` | `0` | `0010` |
+| SLT | `010` | `0` | `0011` |
+| SLTU | `011` | `0` | `0100` |
+| XOR | `100` | `0` | `0101` |
+| SRL | `101` | `0` | `0110` |
+| SRA | `101` | `1` | `0111` |
+| OR | `110` | `0` | `1000` |
+| AND | `111` | `0` | `1001` |
+
+For `funct3` ∈ {`001`,`010`,`011`,`100`,`110`,`111`}, `funct7(5)='1'` is unsupported: full default vector. For `funct3` = `000` and `101`, `funct7(5)` selects between the two rows. In all OP cases `funct7(6)` and `funct7(4 downto 0)` are ignored.
+
+## Edge cases
+
+- **Unsupported opcodes.** All 119 opcodes outside the supported nine — including `0001111` (FENCE), `1110011` (SYSTEM), `0101111` (AMO), `0000111`, `0100111`, `1000011`…`1001111`, `1010011`, and every value with `opcode(1 downto 0) /= "11"` — emit the default vector for all 1024 `funct3`/`funct7` combinations. In particular none of them may assert `reg_write`, `mem_read`, `mem_write`, `branch`, `jump` or `jalr`.
+- **Supported opcode, unsupported `funct3`.** Branch `010`/`011`, load `011`/`110`/`111`, store `011`/`100`/`101`/`110`/`111` emit the default vector, not a partially-asserted class vector (e.g. a store with `funct3="100"` must have `mem_write='0'` **and** `imm_sel="000"`).
+- **Supported opcode/`funct3`, illegal `funct7(5)`.** OP-IMM `funct3="001"` with `funct7(5)='1'`, and OP `funct3` ∈ {`001`,`010`,`011`,`100`,`110`,`111`} with `funct7(5)='1'`, emit the default vector (`reg_write='0'`).
+- **Branch operand-select boundary.** A supported branch must have `imm_sel="010"` **and** `alu_b_sel='0'` simultaneously. Deriving `alu_b_sel` from `imm_sel /= "000"` (or from "not OP") is non-conforming: BEQ vs SB (`funct3="000"`, `funct7="0000000"`) must differ in `alu_b_sel` (`0` vs `1`) as well as in `imm_sel`, `alu_op`, `mem_write` and `branch`.
+- **Ignored-field extremes.** `funct7="1111111"` with ADDI, `funct3="111"`/`funct7="1111111"` with LUI/AUIPC/JAL/JALR, and `funct7="1111111"` with any supported load/store/branch must give exactly the same vector as the all-zeros case for those fields.
+- **`funct7` bit-index boundary.** Only bit index 5 of the 7-bit `funct7` port carries the ADD/SUB and SRL/SRA distinction. Toggling any of indices 6, 4, 3, 2, 1, 0 must never change `alu_op` for OP/OP-IMM.
+- **Format-alias boundary.** BEQ and SB share `funct3="000"` but must yield different `imm_sel` (`010` vs `001`); JAL and LUI must yield different `imm_sel` (`100` vs `011`); JALR and ADDI share `imm_sel="000"` but differ in `jump`, `jalr` and `wb_sel`.
+- **Reserved codes.** `imm_sel` ∈ {`101`,`110`,`111`} and `alu_op` ∈ {`1011`…`1111`} must never appear on any of the 131072 input vectors.
+- **Non-logical input values.** Inputs are contractually fully defined (`'0'`/`'1'`). If any input bit carries a meta-value, no functional output value is guaranteed, but every output must remain actively driven (no latch, no `'Z'`); the default vector is the recommended result.
+- **No arithmetic boundaries exist** in this component: it performs no addition, shifting, indexing or extension, so there is no overflow, wrap, alignment or out-of-range case.
+
+## Test strategy
+
+All tests are **component-level** cocotb coroutines that drive `dut.opcode`, `dut.funct3`, `dut.funct7` directly and sample the eleven output ports of `control_unit` itself. They do not claim that CPU public-port tests observe these internal selector codes; CPU-level conformance can only observe their architectural consequences.
+
+**Sampling and comparison API (cocotb 2, mandatory form).**
+
+- Settling uses `from cocotb.triggers import Timer` and `await Timer(1, unit="ns")` — the keyword is `unit`, never `units`. No clock exists or is driven anywhere in the suite.
+- Input application assigns integers to the vector ports (`dut.opcode.value = op`, `dut.funct3.value = f3`, `dut.funct7.value = f7`).
+- A single Python reference function `expected(op, f3, f7) -> dict[str, str]` is transcribed literally from the tables in `## Operations` (default vector first, then the supported-opcode overrides). It returns exactly eleven keys — `imm_sel`, `alu_op`, `alu_a_sel`, `alu_b_sel`, `reg_write`, `wb_sel`, `mem_read`, `mem_write`, `branch`, `jump`, `jalr` — whose values are binary **strings** of the port's width (`format(v, "03b")`, `"04b"`, `"02b"`, `"01b"`).
+- Sampling converts handles explicitly: `obs = {name: str(getattr(dut, name).value) for name in expected_keys}`. In cocotb 2 the handle value is a `LogicArray`/`Logic`, so a raw `== "010"` test on the handle value is not used; `str()` (or an explicit integer conversion) is required.
+- Drive audit: for every sampled string, assert `len(s) == width` and `set(s) <= {"0", "1"}` — this rejects `'X'/'Z'/'U'/'W'/'L'/'H'/'-'` per bit.
+- Functional check: compare `obs[name] == exp[name]` for **all eleven outputs**, bit-exactly, with no exempt port.
+
+**T0 — Reference self-check (must run first, fails the suite if it fails).**
+Assert that the reference table itself is discriminating: the five `imm_sel` codes are pairwise distinct; the eleven emitted `alu_op` codes are pairwise distinct; the four `wb_sel` codes are pairwise distinct; the full **eleven-field** vectors of LUI, AUIPC, JAL, JALR, ADDI, ADD, LW, SW, BEQ are pairwise distinct. Also assert that the reference's key set equals the eleven declared output names (no twelfth field). This guarantees a stuck or aliased output cannot pass the later tests.
+
+**T1 — Exhaustive decode sweep (primary evidence).**
+Iterate `opcode` 0…127 × `funct3` 0…7 × `funct7` 0…127 (131072 vectors) in ascending order; apply, settle, compare all eleven outputs to `expected`. Record coverage sets of observed `imm_sel`, `alu_op`, `wb_sel` codes and of the `(reg_write, mem_read, mem_write, branch, jump, jalr)` tuples. Pass requires: zero mismatches; observed `imm_sel` set == {`000`,`001`,`010`,`011`,`100`}; observed `alu_op` set == {`0000`…`1010`}; observed `wb_sel` set == {`00`,`01`,`10`,`11`}; the tuples `(1,0,0,0,0,0)`, `(1,1,0,0,0,0)`, `(0,0,1,0,0,0)`, `(0,0,0,1,0,0)`, `(1,0,0,0,1,0)`, `(1,0,0,0,1,1)`, `(0,0,0,0,0,0)` all observed. This covers every decode class, every illegal encoding and every reserved-code prohibition.
+
+**T2 — One semantic factor at a time (paired vectors).**
+For each pair below, hold every other input bit fixed and assert the *observed output difference set* equals exactly the listed fields — i.e. all unlisted outputs are bit-identical between the two vectors. "Full vector" means the two rows named differ in the fields where their tabulated values differ, and every other output is bit-identical. This proves the causal input→output relation and forbids cross-talk. The table has **20 rows expanding to 23 pairs** (row 15 contributes 2 pairs, row 16 contributes 3 pairs, all other rows 1 pair each).
+
+| # | Fixed context | Varied factor | Two values | Outputs that must differ (and their expected values) |
+|---|---|---|---|---|
+| 1 | OP, `funct3=000` | `funct7(5)` | 0 / 1 | `alu_op` `0000`/`0001` only |
+| 2 | OP, `funct3=101` | `funct7(5)` | 0 / 1 | `alu_op` `0110`/`0111` only |
+| 3 | OP-IMM, `funct3=101` | `funct7(5)` | 0 / 1 | `alu_op` `0110`/`0111` only |
+| 4 | OP-IMM, `funct3=001` | `funct7(5)` | 0 / 1 | full vector: SLLI row / default row |
+| 5 | OP, `funct3=010` | `funct7(5)` | 0 / 1 | full vector: SLT row / default row |
+| 6 | `funct3=000`, `funct7=0000000` | `opcode` | `0110011` / `0010011` | `alu_b_sel` 0/1 only |
+| 7 | `funct3=000`, `funct7=0` | `opcode` | `0010011` / `0010111` | `imm_sel` `000`/`011`, `alu_a_sel` 0/1 |
+| 8 | `funct3=000`, `funct7=0` | `opcode` | `0010111` / `0110111` | `alu_op` `0000`/`1010`, `alu_a_sel` 1/0, `wb_sel` `00`/`11` |
+| 9 | `funct3=000`, `funct7=0` | `opcode` | `1101111` / `1100111` | `imm_sel` `100`/`000`, `alu_a_sel` 1/0, `jalr` 0/1 |
+| 10 | `funct3=000`, `funct7=0` | `opcode` | `1100011` / `0100011` | `imm_sel` `010`/`001`, `alu_op` `0001`/`0000`, `alu_b_sel` 0/1, `mem_write` 0/1, `branch` 1/0 |
+| 11 | `funct3=000`, `funct7=0` | `opcode` | `0000011` / `0100011` | `imm_sel` `000`/`001`, `reg_write` 1/0, `wb_sel` `01`/`00`, `mem_read` 1/0, `mem_write` 0/1 |
+| 12 | `funct3=000`, `funct7=0` | `opcode` | `0010011` / `0000011` | `wb_sel` `00`/`01`, `mem_read` 0/1 |
+| 13 | `funct3=000`, `funct7=0` | `opcode` | `0010011` / `1101111` | `imm_sel` `000`/`100`, `alu_a_sel` 0/1, `wb_sel` `00`/`10`, `jump` 0/1 |
+| 14 | `funct3=000`, `funct7=0` | `opcode` | `1100011` / `1101111` | `imm_sel` `010`/`100`, `alu_op` `0001`/`0000`, `alu_a_sel` 0/1, `alu_b_sel` 0/1, `reg_write` 0/1, `wb_sel` `00`/`10`, `branch` 1/0, `jump` 0/1 |
+| 15 | BRANCH, `funct7=0` | `funct3` | `000`/`100` and `100`/`110` (2 pairs) | `alu_op` **only**: `0001`/`0011` for the first pair, `0011`/`0100` for the second |
+| 16 | BRANCH, `funct7=0` | `funct3` | `000`/`001`, `100`/`101`, `110`/`111` (3 pairs) | **no** output differs in any of the three pairs (BEQ≡BNE, BLT≡BGE, BLTU≡BGEU) |
+| 17 | BRANCH, `funct7=0` | `funct3` | `000`/`010` | full vector: BEQ row / default row |
+| 18 | LOAD, `funct7=0` | `funct3` | `000`/`011` | full vector: load row / default row |
+| 19 | STORE, `funct7=0` | `funct3` | `010`/`100` | full vector: store row / default row |
+| 20 | `funct3=000`, `funct7=0` | `opcode` | `0010011`/`0001111` | full vector: ADDI row / default row |
+
+**T3 — Ignored-field invariance sweeps (one factor varied over its full range).**
+For each context, capture the output vector at the all-zeros value of the ignored field, then sweep that field over its entire range and assert bit-identity of all eleven outputs with the captured vector on every step:
+- LUI, AUIPC, JAL, JALR: all 8 `funct3` × all 128 `funct7` (1024 vectors each) — proves opcode-only decoding, including JALR with `funct3≠000`.
+- Loads (`funct3` ∈ {000,001,010,100,101}), stores ({000,001,010}), branches ({000,001,100,101,110,111}): all 128 `funct7` each.
+- OP-IMM `funct3` ∈ {000,010,011,100,110,111}: all 128 `funct7` each (ADDI/SLTI/… ignore `funct7` entirely).
+- OP and OP-IMM, every `funct3`, both values of `funct7(5)`: all 64 combinations of `funct7(6)` and `funct7(4 downto 0)` — proves only index 5 is causal.
+
+**T4 — Class-identity sweeps (routing/selection cannot alias).**
+Assert bit-identity of the full eleven-output vector across each group: the five legal load `funct3` values; the three legal store `funct3` values; {BEQ,BNE}; {BLT,BGE}; {BLTU,BGEU}. Then assert the groups are pairwise distinguishable where the table says so (loads vs stores vs branches vs OP-IMM), so a decoder that merged two classes fails. Additionally assert that every supported branch vector has `imm_sel="010"` together with `alu_b_sel='0'`, and that every supported OP vector has `alu_b_sel='0'`, while LUI/AUIPC/JAL/JALR/loads/stores/OP-IMM all have `alu_b_sel='1'`.
+
+**T5 — Combinational / stateless evidence.**
+Build a list of 512 randomly chosen vectors (seeded, reproducible) plus the **23 T2 pairs** (46 vectors, from the 20 T2 rows). Apply them in order A, then in the reversed order, then in a shuffled order, comparing each result to `expected` every time; additionally interleave the sequence `V1, V2, V1, V3, V1` for 32 random `V1` and assert the three `V1` samples are bit-identical. No clock is driven at any point in the whole suite (the component has none); all sampling uses `Timer(1, unit="ns")` only. Pass requires zero mismatches and zero dependence on application order.
+
+**T6 — Drive and reserved-code audit.**
+During T1, accumulate a flag if any sampled output string contains a character outside `{'0','1'}` (or has the wrong length), or if `int(imm_sel_str, 2)` ∈ {5,6,7} or `int(alu_op_str, 2)` ≥ 11 is ever observed. Both flags must be false at the end.
+
+**Overall pass criterion:** T0 assertions hold; T1 reports 0 mismatches over 131072 vectors with the required coverage sets; T2 reports the exact difference sets listed for all 23 pairs; T3/T4 report 0 deviations; T5 reports 0 order/history dependence; T6 flags false. Any single mismatch fails the component.

@@ -1,0 +1,101 @@
+# Component semantic contract: fp_reg_file
+
+## Public interface
+```vhdl
+entity fp_reg_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        fs1_addr : in std_logic_vector(4 downto 0);
+        fs2_addr : in std_logic_vector(4 downto 0);
+        fs3_addr : in std_logic_vector(4 downto 0);
+        fd_addr : in std_logic_vector(4 downto 0);
+        fd_data : in std_logic_vector(31 downto 0);
+        fp_reg_write : in std_logic;
+        fs1_data : out std_logic_vector(31 downto 0);
+        fs2_data : out std_logic_vector(31 downto 0);
+        fs3_data : out std_logic_vector(31 downto 0)
+    );
+end fp_reg_file;
+```
+
+## Responsibility
+32x32-bit IEEE-754 floating-point register file (f0..f31, where f0 is a normal writable register) providing three concurrent combinational read ports for FMA and synchronous writeback with asynchronous reset.
+
+## Timing
+
+- **Combinational reads (`fs1_data`, `fs2_data`, `fs3_data`):** Purely combinational with respect to `rst`, `fs1_addr`, `fs2_addr`, `fs3_addr`, `fd_addr`, `fd_data`, `fp_reg_write`, and the stored values of `f0` through `f31`. Any change on these inputs updates the affected read output(s) within the same clock cycle without waiting for a clock edge.
+- **Synchronous write (`fd_addr`, `fd_data`, `fp_reg_write`):** Triggered on `rising_edge(clk)` when `rst = '0'` and `fp_reg_write = '1'`. The 32-bit value present on `fd_data` at the rising clock edge is captured into the register selected by `fd_addr`.
+- **Combinational write-to-read bypass:** When `rst = '0'` and `fp_reg_write = '1'`, `fd_data` is forwarded combinationally to any read port whose address equals `fd_addr` before the rising edge of `clk`.
+- **Asynchronous reset (`rst`):** Active-high (`rst = '1'`), taking effect immediately regardless of `clk`.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`rst = '1'`).
+- While `rst = '1'`:
+  - All 32 floating-point registers `f0` through `f31` are cleared to `0x00000000` immediately, without waiting for a rising edge of `clk`.
+  - All three read outputs `fs1_data`, `fs2_data`, and `fs3_data` must be `0x00000000`, regardless of `fs1_addr`, `fs2_addr`, `fs3_addr`, `fd_addr`, `fd_data`, or `fp_reg_write` (reset takes priority over write-to-read bypass).
+  - Rising edges of `clk` while `rst = '1'` must not write `fd_data` into any register, even if `fp_reg_write = '1'`.
+- After `rst` transitions to `'0'`, all 32 registers retain `0x00000000` until written on a subsequent rising edge of `clk` with `fp_reg_write = '1'`.
+
+## Behavior
+
+- **Architectural state:** The component holds thirty-two 32-bit registers `f0` through `f31`. Unlike integer `x0`, register `f0` is a normal writable register and is not hardwired to zero.
+- **Raw 32-bit preservation:** All 32 bits of `fd_data` are stored and read back verbatim, without NaN canonicalization, flush-to-zero, sign modification, or floating-point flag side effects.
+- **Three concurrent read ports:** When `rst = '0'`:
+  - `fs1_data` reflects the register selected by `fs1_addr`.
+  - `fs2_data` reflects the register selected by `fs2_addr`.
+  - `fs3_data` reflects the register selected by `fs3_addr`.
+  - The three read ports operate concurrently and independently; any subset of `fs1_addr`, `fs2_addr`, and `fs3_addr` may select the same or different registers.
+- **Writeback:** When `rst = '0'` and `fp_reg_write = '1'` on `rising_edge(clk)`, only the single register selected by `fd_addr` is updated with `fd_data`; the remaining 31 registers retain their stored values. When `fp_reg_write = '0'`, rising edges of `clk` leave all 32 registers unchanged.
+- **Write-to-read bypass (WB-to-ID forwarding):** When `rst = '0'`:
+  - For each read port `k` in `{1, 2, 3}`:
+    - If `fp_reg_write = '1'` and `fs{k}_addr = fd_addr`, then `fs{k}_data` outputs `fd_data`.
+    - Otherwise (`fp_reg_write = '0'` or `fs{k}_addr /= fd_addr`), `fs{k}_data` outputs the currently stored value of the register selected by `fs{k}_addr`.
+
+## Operations
+
+- **Write-enable control (`fp_reg_write`):**
+  - `'0'`: Write disabled. No register is modified on `rising_edge(clk)`, and combinational write-to-read bypass is disabled on all three read ports.
+  - `'1'`: Write enabled (when `rst = '0'`). Updates the register selected by `fd_addr` with `fd_data` on `rising_edge(clk)` and enables combinational bypass of `fd_data` to any read port whose address matches `fd_addr`.
+- **Register index selectors (`fs1_addr`, `fs2_addr`, `fs3_addr`, `fd_addr`):**
+  - 5-bit unsigned binary encoding selecting one of the 32 registers `f0` through `f31`:
+    - `"00000"` (`0`): `f0` (normal writable register)
+    - `"00001"` (`1`): `f1`
+    - ...
+    - `"11111"` (`31`): `f31`
+  - All 32 encodings (`"00000"` through `"11111"`) are valid for every read port and for the write port.
+
+## Edge cases
+
+- **Register `f0` writability and bypass:** Writing a non-zero value to `fd_addr = "00000"` with `fp_reg_write = '1'` and `rst = '0'` must immediately bypass to any read port addressing `"00000"` and must persist in `f0` after `rising_edge(clk)`. Reading `f0` must never be forced to zero when `rst = '0'`.
+- **Reset priority over bypass and write:** If `rst = '1'`, `fp_reg_write = '1'`, `fd_data /= 0x00000000`, and `fs{k}_addr = fd_addr`, `fs{k}_data` must remain `0x00000000` combinationally, and a rising clock edge while `rst = '1'` must not store `fd_data`.
+- **Write disabled with matching address:** When `rst = '0'`, `fp_reg_write = '0'`, and `fs{k}_addr = fd_addr`, `fs{k}_data` must output the stored value of `f[fs{k}_addr]` (not `fd_data`), and `rising_edge(clk)` must not overwrite `f[fd_addr]`.
+- **Multi-port address aliasing:** Any combination of equal read addresses (`fs1_addr = fs2_addr`, `fs1_addr = fs3_addr`, `fs2_addr = fs3_addr`, or `fs1_addr = fs2_addr = fs3_addr`) must return identical 32-bit values on the matching ports, both for stored reads and during write-to-read bypass.
+- **Selective bypass across ports:** When `rst = '0'` and `fp_reg_write = '1'` with `fd_addr` matching only a proper subset of `{fs1_addr, fs2_addr, fs3_addr}`, only the matching port(s) reflect `fd_data`, while non-matching port(s) return their respective stored register values.
+- **Mid-cycle combinational updates:** Changing `fs{k}_addr` while `clk` is steady updates `fs{k}_data` immediately without a clock edge. Changing `fd_data` or `fd_addr` while `fp_reg_write = '1'` and `rst = '0'` updates matching `fs{k}_data` immediately, and only the `fd_data` present at `rising_edge(clk)` is committed.
+- **IEEE-754 special encodings:** `-0.0` (`0x80000000`), subnormals (e.g., `0x00000001`), infinities (`0x7F800000`, `0xFF800000`), signaling NaNs (`0x7F800001`), and non-canonical quiet NaNs (`0x7FC00001`, `0xFFFFFFFF`) are stored and read bit-for-bit without alteration.
+
+## Test strategy
+
+Every test case below varies one semantic factor at a time and uses pairwise-distinct 32-bit source values so that any misrouted port, wrong index decoding, missing bypass, or unintended zeroing of `f0` is directly observable.
+
+1. **Asynchronous reset and reset priority (`rst`):**
+   - *Control classes:* `rst = '1'` with `fp_reg_write = '0'`; `rst = '1'` with `fp_reg_write = '1'` and `fd_data /= 0x00000000` (with `fs{k}_addr = fd_addr`); transition `rst: '1' -> '0'`.
+   - *Causal relation:* Pre-load all 32 registers (`f0..f31`) with distinct non-zero values. Assert `rst = '1'` asynchronously (between clock edges) and verify `fs1_data`, `fs2_data`, and `fs3_data` immediately become `0x00000000` across all 32 addresses. While `rst = '1'`, drive `fp_reg_write = '1'`, `fd_addr = "00000"`, `fd_data = 0xDEADBEEF`, and `fs1_addr = "00000"`; verify `fs1_data` remains `0x00000000` before and across `rising_edge(clk)`. Deassert `rst = '0'` (with `fp_reg_write = '0'`) and verify all 32 registers read `0x00000000`.
+
+2. **Full-range synchronous write indexing and `fp_reg_write` gating (`fd_addr`, `fp_reg_write`):**
+   - *Control classes:* `fp_reg_write = '1'` across all 32 encodings `fd_addr = 0..31` (explicitly covering `f0 = "00000"` and `f31 = "11111"`); `fp_reg_write = '0'` with `fd_addr` and `fd_data` targeting an already-populated register (including `f0`).
+   - *Causal relation:* Write 32 pairwise-distinct non-zero patterns `V[i]` (`0 <= i <= 31`, e.g., unique tag per register index) sequentially with `fp_reg_write = '1'` on `rising_edge(clk)`. After each write, verify the target register holds `V[i]` and previously written registers still hold their distinct values. Next, hold `fd_addr` at a populated register (tested for `f0` and a non-zero index), drive `fd_data` to a new distinct pattern `V_unused`, set `fp_reg_write = '0'`, pulse `clk`, and verify the stored register value remains unchanged.
+
+3. **Independent combinational read indexing and port isolation (`fs1_addr`, `fs2_addr`, `fs3_addr`):**
+   - *Control classes:* Single-port sweep of each read address across `0..31` while the other two ports are held constant on distinct populated registers; pairwise aliasing (`fs1=fs2 /= fs3`, `fs1=fs3 /= fs2`, `fs2=fs3 /= fs1`); triple aliasing (`fs1=fs2=fs3`).
+   - *Causal relation:* With all 32 registers holding pairwise-distinct non-zero values and `fp_reg_write = '0'`, sweep `fs1_addr` through `0..31` between clock edges while holding `fs2_addr = 1` and `fs3_addr = 30`. Verify `fs1_data = V[fs1_addr]` immediately after each address change while `fs2_data = V[1]` and `fs3_data = V[30]` remain constant. Repeat symmetrically sweeping `fs2_addr` alone and `fs3_addr` alone, then verify pairwise and triple address aliasing return identical values on matching ports.
+
+4. **Combinational write-to-read bypass routing (`fp_reg_write`, `fd_addr`, `fd_data` vs. `fs1_addr`, `fs2_addr`, `fs3_addr`):**
+   - *Control classes:* All 8 port-match combinations (`{none}`, `{fs1}`, `{fs2}`, `{fs3}`, `{fs1,fs2}`, `{fs1,fs3}`, `{fs2,fs3}`, `{fs1,fs2,fs3}`) with `fp_reg_write = '1'` (including `fd_addr = "00000"`/`f0` and a non-zero `fd_addr`); toggling only `fp_reg_write` between `'1'` and `'0'` while holding addresses and `fd_data` fixed; varying only `fd_data` before `rising_edge(clk)` while `fp_reg_write = '1'`.
+   - *Causal relation:* Ensure registers `f[a]`, `f[b]`, `f[c]` hold pairwise-distinct values and `fd_data` (`D1`, `D2`) differs from all stored register values. Before `rising_edge(clk)`, set `fp_reg_write = '1'` and verify that every read port with `fs{k}_addr = fd_addr` outputs `D1` while every non-matching port outputs its stored `V[fs{j}_addr]`. Change only `fd_data` to `D2` and verify matching port(s) update combinationally to `D2`. Toggle only `fp_reg_write` to `'0'` and verify matching port(s) revert combinationally to `V[fd_addr]`. Re-assert `fp_reg_write = '1'` with `D2`, advance `rising_edge(clk)`, set `fp_reg_write = '0'`, and verify `f[fd_addr]` now stores `D2`.
+
+5. **Bit-exact 32-bit IEEE-754 boundary pattern integrity:**
+   - *Control classes:* Boundary bit patterns `{0x00000000, 0x80000000, 0x00000001, 0x7F800000, 0xFF800000, 0x7F800001, 0x7FC00001, 0xFFFFFFFF}` written into `f0` and `f15`.
+   - *Causal relation:* For each pattern, verify bit-for-bit equality on `fs1_data`, `fs2_data`, and `fs3_data` both combinationally during `fp_reg_write = '1'` bypass and synchronously after `rising_edge(clk)` with `fp_reg_write = '0'`.

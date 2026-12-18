@@ -1,0 +1,99 @@
+# Component semantic contract: fp_div_sqrt_unit
+
+## Public interface
+```vhdl
+entity fp_div_sqrt_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        sqrt_mode : in std_logic;
+        rm : in std_logic_vector(2 downto 0);
+        operand_a : in std_logic_vector(31 downto 0);
+        operand_b : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_div_sqrt_unit;
+```
+
+## Responsibility
+Complete FP divide and square root without combinational full-width division in EX, holding a request until completion.
+
+## Timing
+
+- All request inputs are sampled on a rising edge of `clk` when `start = '1'` and the unit is idle (`busy = '0'`). That edge accepts the request.
+- The accepted values of `sqrt_mode`, `rm`, `operand_a`, and `operand_b` determine the operation. Changes to those inputs after acceptance do not affect the in-flight request.
+- A request completes after a finite number of clock edges, no earlier than the first rising edge after acceptance and no later than 40 rising edges after acceptance.
+- While a request is in progress, `busy = '1'`. On the completion edge, `busy` becomes `'0'`, `done` becomes `'1'`, and `result` and `flags` become the completed request’s outputs. `done` is asserted for one clock cycle.
+- `result` and `flags` retain their most recently completed values until the next completion or reset. They do not change while a request is in progress.
+- A `start` asserted while `busy = '1'` is ignored; requests are not queued. The caller must deassert `start` after acceptance. A new request may be accepted on a later rising edge when the unit is idle.
+- `done` is low except for the one-cycle completion indication. `busy` and `done` are never asserted together.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- When `rst = '1'`, the unit immediately aborts any in-flight request and sets `busy = '0'`, `done = '0'`, `result = 0x00000000`, and `flags = "00000"`.
+- No request is accepted while reset is asserted. After reset is deasserted, the unit is idle and may accept a request on a rising edge with `start = '1'`.
+
+## Behavior
+
+- The unit performs one binary32 floating-point division or square root per accepted request.
+- `sqrt_mode = '0'` selects division: `result` is the rounded binary32 value of `operand_a / operand_b`.
+- `sqrt_mode = '1'` selects square root: `result` is the rounded binary32 value of `sqrt(operand_a)`. `operand_b` is ignored for square root.
+- `flags(4 downto 0)` encode IEEE accrued exception flags in this order: `NV`, `DZ`, `OF`, `UF`, `NX`. Each completion reports only the flags raised by that operation; accumulation into architectural `fflags` is the caller’s responsibility.
+- Results use IEEE 754 binary32, including signed zeros, infinities, subnormals, and NaNs. Every NaN result is the canonical quiet NaN `0x7FC00000`.
+- Rounding is performed according to the accepted `rm`. Underflow is signaled only when the result is tiny after rounding and inexact. Exact subnormal results do not raise `UF`.
+- This unit does not report illegal-instruction traps. Requests must use a valid rounding mode; the caller must reject invalid effective rounding modes before issuing a request.
+
+## Operations
+
+- `sqrt_mode` is the operation selector:
+  - `"0"`: divide `operand_a` by `operand_b`.
+  - `"1"`: square root of `operand_a`; `operand_b` has no effect.
+- `rm` selects the rounding mode:
+  - `"000"`: RNE, round to nearest, ties to even.
+  - `"001"`: RTZ, round toward zero.
+  - `"010"`: RDN, round toward negative infinity.
+  - `"011"`: RUP, round toward positive infinity.
+  - `"100"`: RMM, round to nearest, ties to maximum magnitude.
+  - `"101"`, `"110"`, and `"111"` are invalid effective rounding modes and are outside the legal request domain.
+
+## Edge cases
+
+- Division:
+  - A finite, nonzero numerator divided by either signed zero produces a signed infinity and raises `DZ`; the result sign is the XOR of operand signs.
+  - Zero divided by zero and infinity divided by infinity produce canonical NaN and raise `NV`.
+  - Infinity divided by zero produces signed infinity without `DZ`.
+  - A finite value divided by infinity produces signed zero. Zero divided by a finite nonzero value produces signed zero.
+  - Division by a finite nonzero value otherwise follows binary32 rounding and flag rules.
+- Square root:
+  - `sqrt(+0)` is `+0`; `sqrt(-0)` is `-0`.
+  - The square root of a negative finite nonzero value or negative infinity is canonical NaN and raises `NV`.
+  - The square root of positive infinity is positive infinity.
+  - Nonnegative finite values follow binary32 rounding and flag rules.
+- NaNs:
+  - Any NaN input produces canonical NaN.
+  - A signaling NaN raises `NV`; a quiet NaN does not raise `NV` by itself.
+- Overflow raises `OF` and `NX`. The rounded result is infinity or the largest finite value of the appropriate sign as required by the selected rounding mode.
+- Inexact results raise `NX`. An inexact tiny result after rounding raises both `UF` and `NX`.
+- Exact results raise no flags. Flags not specified as raised for a case remain clear.
+
+## Test strategy
+
+- **Request acceptance and completion:** For each `sqrt_mode` value, present a request with `start = '1'` across one rising edge while idle, then deassert it. Check that `busy` asserts, `done` remains low until completion, completion occurs within the specified bound, and `done` is high for exactly one cycle. Check `busy` and `done` are never simultaneously high. Vary only `sqrt_mode` between paired tests.
+- **Input capture and ignored inputs:** Accept a division request, then change all request inputs while it is busy; require its result and flags to match the values present at acceptance. Repeat for square root while changing only `operand_b`; require identical result and flags. Use distinguishable operand values so that use of a later value or of `operand_b` in square-root mode cannot pass.
+- **Busy-request handling:** Start one request, assert `start` again while `busy = '1'`, and verify that only the accepted request completes. After completion, issue a distinct request while idle and verify that its result and flags correspond to the second request. Use requests with different results and flags to detect accidental queuing or replacement.
+- **Output retention:** Complete a request, then leave the unit idle and vary all inputs with `start = '0'`. Require `result` and `flags` to remain unchanged and `done` to return low. Repeat with a second request whose result and flags differ.
+- **Asynchronous reset:** Assert reset between rising edges during an active request and require immediate `busy = '0'`, `done = '0'`, zero `result`, and zero `flags`. Deassert reset and verify a new request completes normally. Also check these reset values from idle.
+- **Operation selection and operand routing:** With `sqrt_mode = '0'`, test distinct numerator and denominator pairs and compare against a binary32 reference oracle. With `sqrt_mode = '1'`, test distinct `operand_a` values while holding `operand_b` fixed, then repeat with the same `operand_a` and a different `operand_b`; require the latter pair to match exactly. Change only the selected operand between paired tests.
+- **Rounding-mode decoding:** For each valid `rm`, divide `1.0` by `3.0` and compare result bits and `NX` against the exact binary32 reference: RNE `0x3EAAAAAB`, RTZ `0x3EAAAAAA`, RDN `0x3EAAAAAA`, RUP `0x3EAAAAAB`, RMM `0x3EAAAAAB`. Repeat with `-1.0 / 3.0`: RNE `0xBEAAAAAB`, RTZ `0xBEAAAAAA`, RDN `0xBEAAAAAB`, RUP `0xBEAAAAAA`, RMM `0xBEAAAAAB`. Change only `rm` within each set.
+- **Square-root rounding:** For each valid `rm`, compute `sqrt(2.0)` and compare to an exact binary32 reference: RNE `0x3FB504F3`, RTZ `0x3FB504F2`, RDN `0x3FB504F2`, RUP `0x3FB504F3`, RMM `0x3FB504F3`; require `NX = 1` and all other flags clear. Change only `rm` between cases.
+- **Division boundary classes:** Independently test finite nonzero divided by `+0` and `-0`, `+0 / +0`, `-0 / +0`, `+∞ / +∞`, `+∞ / +0`, finite divided by infinity, and zero divided by a finite nonzero value. Check exact result bits, sign, and flags from the edge-case rules. Keep the unvaried operand and rounding mode fixed within each comparison.
+- **Square-root boundary classes:** Independently test `+0`, `-0`, positive infinity, negative infinity, a negative finite nonzero value, and a positive finite nonzero value. Check exact result bits and flags. For the negative finite case, vary only the sign relative to the corresponding positive finite input.
+- **NaN handling:** Test quiet and signaling NaNs separately as each applicable input, using distinct payloads and both signs. Require canonical `0x7FC00000` output; require `NV` only when at least one signaling NaN is present. Change only NaN quiet/signaling class or operand position between paired tests.
+- **Overflow and directed rounding:** Use reference-oracle cases immediately below and above division overflow for both result signs. Exercise all five valid rounding modes and verify infinity versus maximum-finite selection, sign, `OF`, and `NX`. Change only the rounding mode within each fixed operand pair.
+- **Subnormal, underflow, and inexact behavior:** Use exact subnormal results, inexact subnormal results, and results that round to zero. Check result bits and distinguish `UF` from `NX`: exact subnormal results must not raise either flag; tiny inexact results must raise both. Include cases on both sides of a rounding boundary and vary only the operand or rounding mode responsible for crossing that boundary.
+- **Reference oracle:** For every arithmetic case, compare the completed `result` bits and all five `flags` against an independent IEEE 754 binary32 reference that implements the selected rounding mode and the stated NaN, signed-zero, overflow, and tininess rules. Do not use the DUT’s output to derive expected values.

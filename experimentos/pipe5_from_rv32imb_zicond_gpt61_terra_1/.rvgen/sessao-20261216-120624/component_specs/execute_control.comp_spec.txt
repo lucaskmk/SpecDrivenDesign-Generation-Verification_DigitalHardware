@@ -1,0 +1,89 @@
+# Component semantic contract: execute_control
+
+## Public interface
+```vhdl
+entity execute_control is
+    port(
+        valid : in std_logic;
+        instr : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        immediate : in std_logic_vector(31 downto 0);
+        operand1 : in std_logic_vector(31 downto 0);
+        operand2 : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        redirect : out std_logic;
+        redirect_target : out std_logic_vector(31 downto 0)
+    );
+end execute_control;
+```
+
+## Responsibility
+Using the ID/EX instruction, its PC and immediate, and forwarded operands, compute LUI, AUIPC, jump link and load/store effective address results. Evaluate all six branches and JAL/JALR in EX, produce a redirect only for a valid taken control transfer, and clear JALR target bit zero.
+
+## Timing
+
+`execute_control` is combinational. Outputs reflect the current inputs after combinational settling; there is no clock, handshake, or retained state.
+
+The contract applies when all inputs contain binary values (`'0'` or `'1'`). Behavior for other `std_logic` values is unspecified.
+
+## Reset
+
+None. There is no reset input or reset-dependent behavior.
+
+## Behavior
+
+- `valid` qualifies the instruction. When `valid = '0'`, `result`, `redirect`, and `redirect_target` are all zero, regardless of other inputs.
+- `instr` supplies the opcode in bits `[6:0]` and, where specified below, `funct3` in bits `[14:12]`. Other instruction bits do not affect the outputs.
+- `pc` is the byte address of the instruction.
+- `immediate` is the already-formed 32-bit immediate. This component uses it as supplied; it does not extract, extend, or validate it.
+- `operand1` and `operand2` are the forwarded 32-bit source values.
+- `result` is the operation result specified below; otherwise it is zero.
+- `redirect` is `'1'` only for a valid JAL, a valid JALR, or a valid branch whose condition is true.
+- `redirect_target` is the specified target when `redirect = '1'`; otherwise it is zero.
+- All additions are modulo \(2^{32}\). Signed comparisons interpret operands as 32-bit two’s-complement values; unsigned comparisons interpret them as values from 0 through \(2^{32}-1\).
+
+## Operations
+
+The following table applies when `valid = '1'`. An `x` in `funct3` means that all eight values are accepted.
+
+| Operation | Opcode `[6:0]` | `funct3` | `result` | Redirect and target |
+|---|---|---|---|---|
+| LUI | `0110111` | `xxx` | `immediate` | No redirect |
+| AUIPC | `0010111` | `xxx` | `pc + immediate` | No redirect |
+| JAL | `1101111` | `xxx` | `pc + 4` | Redirect to `pc + immediate` |
+| JALR | `1100111` | `000` | `pc + 4` | Redirect to `(operand1 + immediate) & 0xFFFFFFFE` |
+| Load address | `0000011` | `xxx` | `operand1 + immediate` | No redirect |
+| Store address | `0100011` | `xxx` | `operand1 + immediate` | No redirect |
+| BEQ | `1100011` | `000` | Zero | Redirect to `pc + immediate` if `operand1 = operand2` |
+| BNE | `1100011` | `001` | Zero | Redirect to `pc + immediate` if `operand1 ≠ operand2` |
+| BLT | `1100011` | `100` | Zero | Redirect to `pc + immediate` if signed `operand1 < operand2` |
+| BGE | `1100011` | `101` | Zero | Redirect to `pc + immediate` if signed `operand1 ≥ operand2` |
+| BLTU | `1100011` | `110` | Zero | Redirect to `pc + immediate` if unsigned `operand1 < operand2` |
+| BGEU | `1100011` | `111` | Zero | Redirect to `pc + immediate` if unsigned `operand1 ≥ operand2` |
+
+Every other opcode, branch `funct3`, or JALR `funct3` produces zero on all outputs. Load and store address calculation is independent of `funct3`; memory-operation legality and width are outside this component’s contract.
+
+## Edge cases
+
+- Arithmetic wraps at 32 bits, including `pc + 4`, effective addresses, and targets.
+- JALR clears bit zero **after** the addition. It does not clear bit one.
+- A branch that is not taken has both `redirect = '0'` and `redirect_target = 0`.
+- JAL and JALR redirect even when their link result would not be used. Destination-register fields do not affect this component.
+- No alignment exception or target validation is performed.
+- The component does not calculate ALU, multiplication, or division results. Their opcodes receive the default zero outputs here.
+
+## Test strategy
+
+The following is a required executable evidence plan. For every vector, settle the combinational outputs and compare **all three** outputs against an independent reference calculation with 32-bit masking. Use binary inputs throughout.
+
+1. **Qualification and defaults.** For each recognized operation and each unrecognized selector class, drive representative nonzero, distinct `pc`, `immediate`, `operand1`, and `operand2`. Compare `valid = '1'` with the otherwise identical `valid = '0'` vector; the latter must yield three zero outputs. With `valid = '1'`, test every opcode not listed above, both reserved branch `funct3` values, and all seven nonzero JALR `funct3` values for default zero outputs.
+
+2. **Instruction decoding.** Exercise every table row and every `funct3` value for LUI, AUIPC, JAL, load, and store. For each row, vary instruction bits outside `[6:0]` and, where relevant, `[14:12]`, one bit at a time; outputs must remain unchanged. For branches and JALR, vary `funct3` independently and check the table’s selected behavior.
+
+3. **Result and target routing.** For LUI, AUIPC, JAL, JALR, load, and store, use distinct source values chosen so that `immediate`, `pc + immediate`, `pc + 4`, and `operand1 + immediate` are distinguishable. Check the exact table result and redirect behavior. Vary `pc`, `immediate`, `operand1`, and `operand2` separately: each output must change only where the table gives that input a causal role.
+
+4. **Branch comparisons.** For each of the six branch `funct3` values, test equality, less-than, and greater-than operand pairs. Include `0x80000000` versus `0x7FFFFFFF`, in both orders, to distinguish signed from unsigned comparison. For each condition, require both taken and not-taken cases; taken targets must equal `pc + immediate`, while not-taken targets must be zero. Vary `pc` and `immediate` separately with operands fixed to show that they affect the taken target, not the branch decision.
+
+5. **Arithmetic boundaries and JALR masking.** Exercise wraparound separately for AUIPC, load, store, JAL link, JAL target, branch target, and JALR target. Include negative two’s-complement immediates supplied directly as 32-bit values. For JALR, test sums with each combination of low bits `00`, `01`, `10`, and `11`, including an addition that carries into bit one. Verify that only bit zero of the completed sum is cleared.
+
+6. **Output transitions.** Without a clock, change inputs through taken control transfer, not-taken branch, ordinary address calculation, and `valid = '0'`. After each change, verify the current outputs, including zero `redirect_target` whenever redirect is low.

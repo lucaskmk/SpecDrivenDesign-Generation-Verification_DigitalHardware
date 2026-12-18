@@ -1,0 +1,220 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end entity cpu;
+```
+
+## Responsibility
+Instantiate exactly one register_file, integer_alu, compressed_decoder and csr_unit. Expose the current byte PC directly to the external instruction interface and use the returned four consecutive bytes. Decode and execute the expanded instruction, retaining original instruction bits and length for exceptions and control flow. Use pc+2 or pc+4 for sequential execution and link writeback; clear only bit 0 of JALR targets. Preserve the existing load/store lane selection and unmasked effective addresses, and detect misaligned halfword and word accesses. Validate all instruction encodings, including ALU encodings, SYSTEM forms and CSR accesses; accept required RV32I/RV32C HINTs and FENCE funct3=000 as no-ops. Implement all six CSR operations using pre-edge register and CSR values, including write suppression for zero rs1/zimm in set/clear forms. Arbitrate synchronous traps, MRET, jumps, taken branches and sequential PC in that priority order. On a trap, suppress register, memory and ordinary CSR writes, record the cause and auxiliary value, and redirect to mtvec base. Assert retire only for instructions completing without trap. Maintain asynchronous reset and one-instruction-per-rising-edge execution.
+
+## Timing
+
+- Outside reset, one current instruction is resolved on every rising edge, without stalls, handshakes, or extra latency. A trapping instruction enters its trap on that edge rather than retiring.
+- `instr_addr` continuously exposes the current byte PC. `instr_data` asynchronously supplies the four consecutive little-endian bytes starting at that address. Allow combinational settling after input or PC changes.
+- Loads consume asynchronous `data_read_data` and write back at the rising edge. A nontrapping store presents its address, width, unshifted source data, and asserted `data_write` during its instruction cycle; external memory commits it at the rising edge.
+- A falling edge does not execute an instruction or change architectural state. Inputs must be stable around the committing rising edge. After the edge and settling, `instr_addr` exposes the next PC.
+
+## Reset
+
+- `rst` is asynchronous and active high. While asserted, PC and all general-purpose registers read zero and `data_write = '0'`, without waiting for a clock edge.
+- Reset takes priority over instruction completion, CSR updates, and register and memory writes, including at a coincident rising edge.
+- Reset `mstatus` to `0x00001800`; reset `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle`, and `minstret` to zero. Fixed `misa` and `mhartid` retain their specified values.
+- Deasserting reset does not execute an instruction or update state. Execution begins at PC zero on the next rising edge. Before the first reset, PC and state other than fixed architectural values are unspecified.
+
+## Behavior
+
+- `cpu` **shall instantiate exactly one each** of `register_file`, `integer_alu`, `compressed_decoder`, and `csr_unit`, and shall not reimplement their behavior. Use their own interface contracts and selector interpretations.
+- Supply the original instruction word to `compressed_decoder`. Decode and execute its expanded instruction, but retain the original bits, compressed-illegal indication, and original length for exceptions and control flow. A decoder illegal indication causes a trap even though its expansion is a NOP placeholder.
+- Connect expanded instruction register fields to the register file and supply its pre-edge read values and expanded instruction to `integer_alu`. For legal OP and OP-IMM instructions, select the ALU result for writeback. The ALU forms applicable I-immediates internally. Its zero result for an unsupported encoding is **not** a legality indication.
+- There are 32 32-bit registers, x0–x31. x0 always reads zero and ignores writes. All operands, including CSR read-modify-write operands and jump sources, use pre-edge values, even when a destination aliases a source.
+- Expanded instruction fields are `opcode=instr[6:0]`, `rd=instr[11:7]`, `funct3=instr[14:12]`, `rs1=instr[19:15]`, `rs2=instr[24:20]`, and `funct7=instr[31:25]`. Register fields are unsigned indices. Arithmetic and addresses wrap modulo 2³²; signed interpretation is two’s complement, and Boolean results are exactly zero or one.
+- Form the expanded instruction immediates as:
+  - `I = sext32(instr[31:20])`
+  - `S = sext32(instr[31:25] || instr[11:7])`
+  - `B = sext32(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`
+  - `U = instr[31:12] || 12'b0`
+  - `J = sext32(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`
+- With `IALIGN=16`, PC bit 0 is zero and bit 1 may be either value. If `instr_data[1:0] != 11`, length is two bytes; otherwise it is four. Sequential PC and jump link are `pc + length`. JALR clears only bit 0 of its computed target.
+- Next-PC priority is **synchronous trap > MRET > jump > taken branch > sequential PC**. Synchronous traps target `mtvec & 0xFFFFFFFC`; MRET targets `mepc`.
+- For loads use `data_addr = rs1 + I`; for stores use `data_addr = rs1 + S`. The byte address is unmasked. `data_width` is `00` for byte, `01` for halfword, and `10` for word. `data_read_data` is the aligned little-endian word at `data_addr & 0xFFFFFFFC`.
+- For a legal, aligned store outside reset, assert `data_write` and present the complete unshifted `rs2` value in `data_write_data`. External memory uses its low 8, 16, or 32 bits. Deassert `data_write` for non-stores, reset, and every trapping cycle. Bus values have no required meaning when their respective uses do not apply.
+- Validate all encodings before committing effects, including compressed legality, OP/OP-IMM selectors, load/store and control-flow selectors, SYSTEM forms, and CSR existence and write permission. Unsupported or reserved encodings trap as illegal instructions, except required architectural HINTs and FENCE forms specified below.
+- On a trap, suppress general-register, memory, and ordinary CSR writes; direct `csr_unit` to record the current PC, cause, and auxiliary value. Deassert `retire`. For every instruction completing without a trap, including HINTs, FENCE, and MRET, assert `retire`.
+- The contract applies to binary-valued inputs. Non-binary input behavior is unspecified. No asynchronous interrupts, S/U modes, PMP, or floating-point instructions are required.
+
+## Operations
+
+The fixed profile is RV32IMC, Zba, Zbb, Zbs, Zicond, Zicsr, and minimal M-mode. Hexadecimal selectors below are instruction fields; `a` and `b` are pre-edge `rs1` and `rs2` values. `n` is a five-bit shift or bit index.
+
+### Control flow, upper immediates, and memory
+
+| Opcode | `funct3` | Operation and effect |
+|---|---|---|
+| `0x37` | any | LUI: `rd = U` |
+| `0x17` | any | AUIPC: `rd = pc + U` |
+| `0x6F` | any | JAL: `rd = pc + length`, target `pc + J` |
+| `0x67` | `0` | JALR: `rd = pc + length`, target `(a + I) & 0xFFFFFFFE` |
+| `0x63` | `0`, `1` | BEQ, BNE: branch on equality, inequality |
+| `0x63` | `4`, `5` | BLT, BGE: branch on signed less-than, greater-or-equal |
+| `0x63` | `6`, `7` | BLTU, BGEU: branch on unsigned less-than, greater-or-equal |
+| `0x03` | `0`, `1`, `2` | LB, LH, LW: sign-extend selected byte or halfword, or load the full word |
+| `0x03` | `4`, `5` | LBU, LHU: zero-extend selected byte or halfword |
+| `0x23` | `0`, `1`, `2` | SB, SH, SW: store the low byte, halfword, or full word of `b` |
+| `0x0F` | `0` | FENCE: NOP, including FENCE.TSO and forms with nonzero `fm`, `rs1`, or `rd` |
+
+Taken branches target `pc + B`; untaken branches use the sequential PC. Branches and stores do not write a register. Other selectors in these opcode classes are illegal, except legal architectural RV32I HINTs.
+
+Byte offsets 0–3 select input bits `7:0`, `15:8`, `23:16`, and `31:24`; aligned halfword offsets 0 and 2 select bits `15:0` and `31:16`. Halfwords require address bit 0 clear; words require bits `1:0` clear. Misaligned loads and stores trap, including compressed word accesses.
+
+### OP: opcode `0x33`
+
+The following are the legal selectors. `rs2` is unrestricted except for ZEXT.H.
+
+| `funct7` | `funct3` | Operation and result |
+|---|---|---|
+| `0x00` | `0,1,2,3,4,5,6,7` | ADD, SLL, SLT, SLTU, XOR, SRL, OR, AND |
+| `0x20` | `0,4,5,6,7` | SUB, XNOR, SRA, ORN, ANDN |
+| `0x01` | `0,1,2,3` | MUL low half; MULH signed×signed high half; MULHSU signed×unsigned high half; MULHU unsigned×unsigned high half |
+| `0x01` | `4,5,6,7` | DIV, DIVU, REM, REMU |
+| `0x10` | `2,4,6` | SH1ADD, SH2ADD, SH3ADD: `(a << 1/2/3) + b` |
+| `0x05` | `4,5,6,7` | MIN, MINU, MAX, MAXU |
+| `0x04` | `4` | ZEXT.H: zero-extend `a[15:0]`; requires `rs2=0` |
+| `0x30` | `1,5` | ROL, ROR |
+| `0x24` | `1,5` | BCLR, BEXT |
+| `0x34` | `1` | BINV |
+| `0x14` | `1` | BSET |
+| `0x07` | `5,7` | CZERO.EQZ, CZERO.NEZ |
+
+ADD/SUB are modular; SLT is signed and SLTU unsigned. SLL/SRL are logical shifts, SRA is arithmetic; shifts, rotates, and bit operations use `b[4:0]`. XNOR is `NOT(a XOR b)`, ORN is `a OR NOT b`, and ANDN is `a AND NOT b`. MIN/MAX are signed and MINU/MAXU unsigned. BCLR/BINV/BSET clear/invert/set the indexed bit; BEXT returns it in bit 0 with all other bits zero. CZERO.EQZ returns zero if all of `b` is zero, otherwise `a`; CZERO.NEZ returns zero if `b` is nonzero, otherwise `a`.
+
+### OP-IMM: opcode `0x13`
+
+For the first six operations, all 12 immediate bits form `I`. Else `n=instr[24:20]`.
+
+| `funct3` | `funct7` | `instr[24:20]` | Operation and result |
+|---|---|---|---|
+| `0,2,3,4,6,7` | any | any | ADDI, SLTI, SLTIU, XORI, ORI, ANDI; use `I`, with SLTI signed and SLTIU unsigned |
+| `1` | `0x00` | `n` | SLLI |
+| `5` | `0x00`, `0x20` | `n` | SRLI, SRAI |
+| `1` | `0x30` | `0,1,2,4,5` | CLZ, CTZ, CPOP, SEXT.B, SEXT.H |
+| `5` | `0x30` | `n` | RORI |
+| `5` | `0x14` | `7` | ORC.B: independently replace each nonzero byte with `0xFF` |
+| `5` | `0x34` | `0x18` | REV8: reverse the four bytes |
+| `1` | `0x24`, `0x34`, `0x14` | `n` | BCLRI, BINVI, BSETI |
+| `5` | `0x24` | `n` | BEXTI |
+
+CLZ/CTZ count leading/trailing zeros; CPOP counts ones. SEXT.B/H sign-extend the low byte/halfword. Other OP and OP-IMM selector combinations are illegal, even when the ALU returns zero.
+
+### Compressed instructions
+
+For `ci=instr_data[15:0]`, `ci[1:0]` selects the quadrant and `ci[15:13]` its primary operation. Primed three-bit register fields select x8–x15 by prefixing `01`; unprimed fields are five-bit register indices. Execute the decoder’s canonical expansion with the original two-byte length.
+
+| Quadrant | `ci[15:13]` | Required operation and key legality conditions |
+|---|---|---|
+| `00` | `000` | C.ADDI4SPN; nonzero unsigned immediate |
+| `00` | `010`, `110` | C.LW, C.SW |
+| `01` | `000` | C.NOP/C.ADDI |
+| `01` | `001`, `101` | C.JAL, C.J |
+| `01` | `010` | C.LI |
+| `01` | `011` | C.ADDI16SP for `rd=x2`, otherwise C.LUI; immediate must be nonzero |
+| `01` | `100` | C.SRLI, C.SRAI, C.ANDI, or C.SUB/XOR/OR/AND selected by `ci[11:10]` and `ci[6:5]` |
+| `01` | `110`, `111` | C.BEQZ, C.BNEZ |
+| `10` | `000` | C.SLLI |
+| `10` | `010` | C.LWSP; `rd=x0` is illegal |
+| `10` | `100` | C.JR, C.MV, C.EBREAK, C.JALR, or C.ADD, selected by `ci[12]`, `rd`, and `rs2` |
+| `10` | `110` | C.SWSP |
+
+All other compressed primary encodings are illegal. For quadrant `01`, primary `100`, `ci[11:10]=00/01` selects SRLI/SRAI and requires `ci[12]=0`; `10` selects ANDI; `11` selects SUB/XOR/OR/AND by `ci[6:5]=00/01/10/11` and requires `ci[12]=0`. C.SLLI also requires `ci[12]=0`.
+
+For quadrant `10`, primary `100`: with `rs2=0`, `ci[12]=0` selects C.JR for nonzero `rd` and is illegal for zero `rd`; `ci[12]=1` selects C.JALR for nonzero `rd` and C.EBREAK (`0x9002`) for zero `rd`. With nonzero `rs2`, `ci[12]=0/1` selects C.MV/C.ADD; `rd=x0` is a HINT.
+
+The decoder forms the compressed immediates as follows; omitted low bits are zero and signed values are sign-extended:
+
+| Immediate | Bit mapping from `ci` |
+|---|---|
+| CI | signed `{ci[12], ci[6:2]}` |
+| ADDI4SPN | `[9:6]=ci[10:7]`, `[5:4]=ci[12:11]`, `[3]=ci[5]`, `[2]=ci[6]` |
+| LW/SW | `[6]=ci[5]`, `[5:3]=ci[12:10]`, `[2]=ci[6]` |
+| ADDI16SP | `[9]=ci[12]`, `[8:7]=ci[4:3]`, `[6]=ci[5]`, `[5]=ci[2]`, `[4]=ci[6]` |
+| LUI | signed CI immediate shifted left 12 |
+| J/JAL | `[11]=ci[12]`, `[10]=ci[8]`, `[9:8]=ci[10:9]`, `[7]=ci[6]`, `[6]=ci[7]`, `[5]=ci[2]`, `[4]=ci[11]`, `[3:1]=ci[5:3]` |
+| BEQZ/BNEZ | `[8]=ci[12]`, `[7:6]=ci[6:5]`, `[5]=ci[2]`, `[4:3]=ci[11:10]`, `[2:1]=ci[4:3]` |
+| LWSP | `[7:6]=ci[3:2]`, `[5]=ci[12]`, `[4:2]=ci[6:4]` |
+| SWSP | `[7:6]=ci[8:7]`, `[5:2]=ci[12:9]` |
+
+C.ADDI with `rd=x0` or zero immediate, C.LI with `rd=x0`, C.LUI with `rd=x0` and nonzero immediate, C.SLLI with `rd=x0` or zero shift, and C.SRLI/C.SRAI with zero shift are legal HINTs. C.MV/C.ADD with `rd=x0` and nonzero `rs2` are also HINTs. HINTs execute as NOPs and retire. Zero-immediate C.ADDI4SPN, C.ADDI16SP, and C.LUI remain illegal, including C.LUI with `rd=x0`.
+
+### SYSTEM, CSRs, and synchronous exceptions
+
+SYSTEM has opcode `0x73`. CSR address is `instr[31:20]`; immediate forms use zero-extended `instr[19:15]` as `zimm`.
+
+| `funct3` | Operation | CSR write using pre-edge values |
+|---|---|---|
+| `1`, `5` | CSRRW, CSRRWI | Replace with `rs1` value or `zimm`; write is always attempted. Omit CSR read for `rd=x0`. |
+| `2`, `6` | CSRRS, CSRRSI | Old CSR OR `rs1` value or `zimm`; suppress write when the encoded `rs1=x0` or `zimm=0`. |
+| `3`, `7` | CSRRC, CSRRCI | Old CSR AND NOT `rs1` value or `zimm`; suppress write under the same zero-operand condition. |
+
+When read, `rd` receives the old CSR value. Suppression depends on the encoded register index, not whether a nonzero-index register happens to contain zero. A nonexistent CSR or an effective write to an address with `csr[11:10]=11` causes illegal-instruction trap. A suppressed set/clear write permits reading an implemented read-only CSR. Other SYSTEM forms are illegal except the exact words:
+
+| Instruction | Encoding | Effect |
+|---|---|---|
+| ECALL | `0x00000073` | Trap, cause 11, `mtval=0` |
+| EBREAK | `0x00100073` | Trap, cause 3, `mtval=pc` or zero |
+| MRET | `0x30200073` | Return to `mepc`; restore MIE from MPIE and set MPIE |
+
+C.EBREAK has the same trap effect as EBREAK. The implemented CSR map is:
+
+| Address | CSR | Required behavior |
+|---|---|---|
+| `0x300` | `mstatus` | MIE bit 3, MPIE bit 7, MPP bits 12:11 fixed `11`; other bits read zero |
+| `0x301` | `misa` | Fixed `0x40001106`; writes permitted but ignored |
+| `0x305` | `mtvec` | Full stored value; synchronous trap target clears bits 1:0 |
+| `0x340` | `mscratch` | Read/write |
+| `0x341` | `mepc` | Read/write; bit 0 forced zero, bit 1 preserved |
+| `0x342` | `mcause` | Read/write; bit 31 forced zero |
+| `0x343` | `mtval` | Read/write |
+| `0xB00`, `0xB80` | `mcycle`, `mcycleh` | Writable low/high halves of 64-bit cycle counter |
+| `0xB02`, `0xB82` | `minstret`, `minstreth` | Writable low/high halves of 64-bit retirement counter |
+| `0xC00`, `0xC80` | `cycle`, `cycleh` | Read-only cycle aliases |
+| `0xC02`, `0xC82` | `instret`, `instreth` | Read-only retirement aliases |
+| `0xF14` | `mhartid` | Read-only zero |
+
+On trap entry, `mepc` receives the current PC, `mcause` the synchronous cause, and `mtval` the auxiliary value; MPIE receives pre-edge MIE, MIE clears, and MPP remains `11`. Illegal instructions have cause 2 and report the original instruction bits as auxiliary information; for compressed instructions retain the original 16 bits rather than the expansion. Misaligned loads have cause 4 and stores cause 6, with the unmasked effective address in `mtval`.
+
+`mcycle` increments on every rising edge outside reset, including trap edges. `minstret` increments only on retirement. A permitted write to either half of a counter suppresses that entire counter’s increment for the edge and preserves its other pre-edge half; it does not suppress the other counter’s increment. Counters wrap modulo 2⁶⁴.
+
+## Edge cases
+
+- `JAL x0, 0` (`0x0000006F`) and `C.J 0` (`0xA001`) hold PC across successive edges. C.JAL and C.JALR link with `pc+2`; 32-bit JAL/JALR link with `pc+4`. A 32-bit instruction at PC 2 advances to PC 6. JALR and compressed register jumps retain target bit 1.
+- Loads to x0 still perform address, width, alignment, and exception checks; x0 remains zero. Store operands are pre-edge values. Effective-address arithmetic wraps without masking low bus bits.
+- DIV/DIVU by zero return `0xFFFFFFFF`; REM/REMU by zero return `a`. Signed `0x80000000 / 0xFFFFFFFF` returns `0x80000000`, with remainder zero. Signed division truncates toward zero and its nonzero remainder has the dividend’s sign.
+- Shift or rotation by zero returns the operand; shifted-out bits are discarded and arithmetic right shift fills with the sign bit. CLZ and CTZ return 32 for zero; CPOP returns 0–32. Signed and unsigned comparisons differ where their interpretations differ.
+- Trap suppresses all instruction side effects except trap-state updates and independent cycle counting. MRET uses pre-edge MPIE; trap entry uses pre-edge MIE. A trap never retires.
+- `mepc[1]` survives both CSR writes and trap entry. `mtvec` retains its low bits on readback even though trap routing clears them. With C active, a halfword-aligned target is valid.
+
+## Test strategy
+
+Use binary inputs, allow combinational settling, and sample buses before committing edges. Supply ROM as four bytes starting at `instr_addr` and RAM as the aligned word selected by `data_addr`. Apply stores at rising edges using the specified width and low source bits. Compare each step against an independent ISA, CSR, and memory oracle; observe register results through stores. Public-port tests check architectural effects and buses, not private selectors. Record deterministic random seeds. Use representative cases rather than Cartesian products of registers, operands, and immediates.
+
+1. **Reset and timing:** Populate registers and writable CSRs, then assert reset between edges and check immediate PC and store suppression. Hold reset across an edge and check no store commits; deassert between edges and verify execution waits for the next rising edge. Read back representative registers and CSRs. Change instruction and read data without an edge, and check that falling edges do not execute.
+2. **Register and writeback routing:** Use x0 and representative x1, x15, and x31 with distinct values. Exercise source/destination collisions, preservation, and attempted x0 writes. Distinguish ALU, load, LUI, AUIPC, jump-link, and CSR writeback.
+3. **Decode and arithmetic:** Exercise every legal OP and OP-IMM operation and representative I/S/B/U/J immediate boundaries against the oracle. Include carry, borrow, signed/unsigned contrasts, all eight M operations, mixed-sign products, division by zero and overflow. Cover bit-operation indices 0, an interior position, and 31; CLZ/CTZ zero, CPOP extremes, byte independence, sign extension, and both CZERO outcomes.
+4. **Legality and HINTs:** Pair legal and illegal selectors for OP, OP-IMM, loads, stores, branches, JALR, SYSTEM, and CSR addresses; include ZEXT.H and unary-selector restrictions. Verify illegal instructions trap rather than write an ALU placeholder. Check required RV32I/RV32C HINTs and FENCE variants retire as NOPs, while nearby reserved encodings trap.
+5. **Compressed execution:** Exercise every listed compressed operation, primed register routing, each scattered immediate bit, signed boundaries, and zero/reserved/HINT distinctions. Include C.EBREAK, C.JR with zero source, shift encodings with `ci[12]=1`, and illegal zero immediates. Vary the upper fetched halfword for compressed instructions and require identical behavior.
+6. **Control flow:** Test each branch taken and untaken, forward and backward, with distinct signatures on both paths. Mix 16- and 32-bit instructions, including a 32-bit instruction at PC 2. Check compressed and standard links, JALR source/destination collision, target bit 0 clearing and bit 1 preservation, and both halt loops over several edges.
+7. **Memory and alignment:** Check all byte lanes, both aligned halfword lanes, signed and unsigned extension, LW, and load to x0. For every store width, inspect unmasked address, width, full unshifted data, and surrounding memory. Test positive, negative, and wrapping addresses. Exercise misaligned LH/LHU/LW/SH/SW and compressed word accesses; check cause, `mtval`, and absence of register or memory writes.
+8. **CSR and trap integration:** Exercise all six CSR forms, pre-edge `rd=rs1` collisions, zero-index versus nonzero-index-with-zero-value suppression, legal read-only reads, illegal read-only writes, and nonexistent CSRs. Check CSR WARL fields, `misa`, aliases, counter carry and explicit half-writes. Trigger ECALL, EBREAK, C.EBREAK, illegal instructions, and alignment traps at both PC bit-1 values; verify original instruction reporting, `mepc`, cause, trap target, status transitions, suppression, and retirement counts. Return with MRET and verify restored status and PC. Check trap priority over competing effects.
+9. **Whole programs:** Run applicable official `spec-riscv-test` and ACT4 programs through the same ROM/RAM interface, including compressed and M-mode programs. Compare signatures and recognize both specified halt loops.

@@ -1,0 +1,85 @@
+# Component semantic contract: instruction_decompressor
+
+## Public interface
+```vhdl
+entity instruction_decompressor is
+    port(
+        instr_data : in std_logic_vector(31 downto 0);
+        instr : out std_logic_vector(31 downto 0);
+        is_compressed : out std_logic;
+        illegal : out std_logic
+    );
+end instruction_decompressor;
+```
+
+## Responsibility
+Detect instruction length from instr_data[1:0]. For compressed instructions, expand all required RV32C/Zca operations, including their scattered immediates and x8–x15 register mappings. Preserve compressed length for sequencing and link generation. Treat architectural HINT encodings as NOPs; flag reserved or otherwise illegal compressed encodings without turning them into valid operations. Pass through 32-bit instructions unchanged.
+
+## Timing
+
+The component is purely combinational. For every input change, `instr`, `is_compressed`, and `illegal` shall reflect the corresponding input semantics after combinational propagation; no clock, handshake, or history is involved.
+
+## Reset
+
+None. The component has no reset input or reset state.
+
+## Behavior
+
+`instr_data[1:0]` alone selects instruction length:
+
+- If `instr_data[1:0] = "11"`, the instruction is 32 bits: `is_compressed = '0'`, `illegal = '0'`, and `instr = instr_data` exactly. Legality of a 32-bit instruction is outside this component’s responsibility.
+- Otherwise, the instruction is 16 bits: `is_compressed = '1'`, and `instr_data[15:0]` is decoded as a compressed instruction. `instr_data[31:16]` has no effect on the result.
+- A legal compressed instruction expands to its equivalent 32-bit RV32 instruction encoding. A legal architectural HINT expands to the canonical RV32 NOP `0x00000013` and has `illegal = '0'`.
+- A reserved or otherwise illegal compressed encoding has `illegal = '1'`. Its `instr` value shall be `0x00000013`; consumers must use `illegal` to suppress execution. Illegal compressed encodings are not made valid by their output value.
+- `is_compressed` reports the input instruction length independently of whether a compressed encoding is legal.
+
+## Operations
+
+For the following table, `ci` is `instr_data[15:0]`, `ci[1:0]` is the quadrant, and `ci[15:13]` is `funct3`. An expansion named below uses the standard RV32I encoding for the stated instruction and operands. Signed immediates are sign-extended to 32 bits; unsigned offsets are zero-extended. Register-prime fields map as `x8 + ci[field]`, so `000` maps to `x8` and `111` maps to `x15`.
+
+| Encoding and operation | Expansion, selector constraints, and immediate |
+|---|---|
+| `ci[1:0]="00"`, `funct3="000"`: `C.ADDI4SPN` | `ADDI rd', x2, nzuimm`; `rd'=x8+ci[4:2]`. `nzuimm[5:4]=ci[12:11]`, `[9:6]=ci[10:7]`, `[2]=ci[6]`, `[3]=ci[5]`, `[1:0]="00"`. `nzuimm=0` is illegal. |
+| `ci[1:0]="00"`, `funct3="010"`: `C.LW` | `LW rd', uimm(rs1')`; `rd'=x8+ci[4:2]`, `rs1'=x8+ci[9:7]`. `uimm[5:3]=ci[12:10]`, `[2]=ci[6]`, `[6]=ci[5]`, `[1:0]="00"`. |
+| `ci[1:0]="00"`, `funct3="110"`: `C.SW` | `SW rs2', uimm(rs1')`; `rs2'=x8+ci[4:2]`, `rs1'=x8+ci[9:7]`. The offset uses the `C.LW` mapping above. |
+| `ci[1:0]="01"`, `funct3="000"`: `C.ADDI` / `C.NOP` | `ADDI rd, rd, imm`; `rd=ci[11:7]`; `imm=sext({ci[12],ci[6:2]})`. `rd=x0` or `imm=0` is a HINT and expands to NOP. |
+| `ci[1:0]="01"`, `funct3="001"`: `C.JAL` | `JAL x1, offset`; offset is signed, with `offset[11]=ci[12]`, `[4]=ci[11]`, `[9:8]=ci[10:9]`, `[10]=ci[8]`, `[6]=ci[7]`, `[7]=ci[6]`, `[3:1]=ci[5:3]`, `[5]=ci[2]`, `[0]=0`. |
+| `ci[1:0]="01"`, `funct3="010"`: `C.LI` | `ADDI rd, x0, imm`; `rd=ci[11:7]`; `imm=sext({ci[12],ci[6:2]})`. `rd=x0` is a HINT and expands to NOP. |
+| `ci[1:0]="01"`, `funct3="011"`, `rd=x2`: `C.ADDI16SP` | `ADDI x2, x2, imm`; `imm[9]=ci[12]`, `[4]=ci[6]`, `[6]=ci[5]`, `[8:7]=ci[4:3]`, `[5]=ci[2]`, `[3:0]="0000"`, sign-extended. A zero immediate is illegal. |
+| `ci[1:0]="01"`, `funct3="011"`, `rd` neither `x0` nor `x2`: `C.LUI` | `LUI rd, imm`; signed six-bit value `{ci[12],ci[6:2]}` is sign-extended and shifted left 12 bits. A zero immediate is illegal. `rd=x0` is a HINT and expands to NOP. |
+| `ci[1:0]="01"`, `funct3="100"`, `ci[11:10]="00"`: `C.SRLI` | `SRLI rd', rd', ci[6:2]`; `rd'=x8+ci[9:7]`. `ci[12]=1` is illegal in RV32. A zero shift amount with `ci[12]=0` is a HINT and expands to NOP. |
+| `ci[1:0]="01"`, `funct3="100"`, `ci[11:10]="01"`: `C.SRAI` | `SRAI rd', rd', ci[6:2]`; `rd'=x8+ci[9:7]`. `ci[12]=1` is illegal in RV32. A zero shift amount with `ci[12]=0` is a HINT and expands to NOP. |
+| `ci[1:0]="01"`, `funct3="100"`, `ci[11:10]="10"`: `C.ANDI` | `ANDI rd', rd', imm`; `rd'=x8+ci[9:7]`; `imm=sext({ci[12],ci[6:2]})`. |
+| `ci[1:0]="01"`, `funct3="100"`, `ci[12:10]="011"`: `C.SUB`, `C.XOR`, `C.OR`, or `C.AND` | `ci[6:5]="00"` selects `SUB`; `"01"` selects `XOR`; `"10"` selects `OR`; `"11"` selects `AND`. Destination and first source are `rd'=x8+ci[9:7]`; second source is `rs2'=x8+ci[4:2]`. |
+| `ci[1:0]="01"`, `funct3="101"`: `C.J` | `JAL x0, offset`; use the same signed offset mapping as `C.JAL`. |
+| `ci[1:0]="01"`, `funct3="110"`: `C.BEQZ` | `BEQ rs1', x0, offset`; `rs1'=x8+ci[9:7]`. Signed offset: `[8]=ci[12]`, `[4:3]=ci[11:10]`, `[7:6]=ci[6:5]`, `[2:1]=ci[4:3]`, `[5]=ci[2]`, `[0]=0`. |
+| `ci[1:0]="01"`, `funct3="111"`: `C.BNEZ` | `BNE rs1', x0, offset`; `rs1'` and signed offset use the `C.BEQZ` mapping above. |
+| `ci[1:0]="10"`, `funct3="000"`: `C.SLLI` | `SLLI rd, rd, ci[6:2]`; `rd=ci[11:7]`. `ci[12]=1` is illegal in RV32. `rd=x0` or a zero shift amount with `ci[12]=0` is a HINT and expands to NOP. |
+| `ci[1:0]="10"`, `funct3="010"`: `C.LWSP` | `LW rd, uimm(x2)`; `rd=ci[11:7]`; `uimm[5]=ci[12]`, `[4:2]=ci[6:4]`, `[7:6]=ci[3:2]`, `[1:0]="00"`. `rd=x0` is illegal. |
+| `ci[1:0]="10"`, `funct3="100"`, `ci[12]=0`, `ci[6:2]="00000"`: `C.JR` | `JALR x0, 0(rs1)`; `rs1=ci[11:7]`. `rs1=x0` is illegal. |
+| `ci[1:0]="10"`, `funct3="100"`, `ci[12]=0`, `ci[6:2]/="00000"`: `C.MV` | `ADD rd, x0, rs2`; `rd=ci[11:7]`, `rs2=ci[6:2]`. `rd=x0` is a HINT and expands to NOP. |
+| `ci[1:0]="10"`, `funct3="100"`, `ci[12]=1`, `ci[11:7]="00000"`, `ci[6:2]="00000"`: `C.EBREAK` | Expands to the 32-bit `EBREAK` instruction `0x00100073`. |
+| `ci[1:0]="10"`, `funct3="100"`, `ci[12]=1`, `ci[6:2]="00000"`, `ci[11:7]/="00000"`: `C.JALR` | `JALR x1, 0(rs1)`; `rs1=ci[11:7]`. |
+| `ci[1:0]="10"`, `funct3="100"`, `ci[12]=1`, `ci[6:2]/="00000"`: `C.ADD` | `ADD rd, rd, rs2`; `rd=ci[11:7]`, `rs2=ci[6:2]`. `rd=x0` is a HINT and expands to NOP. |
+| `ci[1:0]="10"`, `funct3="110"`: `C.SWSP` | `SW rs2, uimm(x2)`; `rs2=ci[6:2]`; `uimm[5:2]=ci[12:9]`, `[7:6]=ci[8:7]`, `[1:0]="00"`. |
+
+The compressed jump and jump-register expansions preserve the `is_compressed` indication. Dependent components use that indication to select the required `pc+2` link or sequential increment; this component does not compute a PC or link value.
+
+## Edge cases
+
+- Quadrant 0 encodings with `funct3` other than `000`, `010`, or `110` are illegal; this includes unsupported floating-point encodings. `C.ADDI4SPN` with zero offset is illegal.
+- Quadrant 1 `funct3="011"` with `rd=x2` is `C.ADDI16SP`; with `rd=x0` it is a HINT; with other nonzero `rd` it is `C.LUI`. A zero immediate is illegal for `C.ADDI16SP` and `C.LUI`.
+- In quadrant 1, `funct3="100"` encodings not covered by the selectors in the table are illegal. RV32 encodings with `ci[12]=1` for `C.SRLI` or `C.SRAI`, or `ci[12:10]` selecting the RV64 word operations, are illegal.
+- Quadrant 2 encodings with `funct3` other than `000`, `010`, `100`, or `110` are illegal. `C.LWSP rd=x0` is illegal. `C.JR x0` is illegal. The `C.EBREAK`, `C.JALR`, and `C.ADD` cases are distinguished by the exact `ci[12]`, `ci[11:7]`, and `ci[6:2]` conditions in the table.
+- HINT encodings listed in the table are legal and do not set `illegal`; they produce `0x00000013`.
+- For every compressed instruction, changing only `instr_data[31:16]` must not change `instr`, `is_compressed`, or `illegal`. For every 32-bit instruction, all 32 input bits must be preserved exactly in `instr`.
+
+## Test strategy
+
+1. **Exhaustive compressed decode:** Run a Cocotb test over all 65,536 possible values of `instr_data[15:0]`. For each value, independently classify its quadrant, selectors, operand fields, immediate fields, HINT status, and reserved status using the tables above. Compare all three outputs against the reference result: expanded RV32 encoding, `is_compressed='1'`, and the expected `illegal` value. The reference must not use the DUT output to derive expected values.
+2. **Length selection and pass-through:** Test 32-bit values with each possible low-two-bit class `"00"`, `"01"`, and `"10"` only as compressed inputs, and `"11"` as the 32-bit class. For `"11"`, use distinct values across all 32 bits and require `instr=instr_data`, `is_compressed='0'`, and `illegal='0'`. For compressed inputs, hold the low 16 bits fixed while changing the upper 16 bits through distinct patterns and require identical outputs.
+3. **Register mapping:** For each operation using `rd'`, `rs1'`, or `rs2'`, exercise all eight prime-field values. Use fields with different values in the same instruction where available, and compare each expanded register field to its independently expected `x8`–`x15` number. For full-register fields, vary the field independently across its permitted range; include `x0`, `x2`, and nonzero destinations for the special cases.
+4. **Immediate packing, slicing, and extension:** For each immediate-bearing operation, vary one source bit at a time while holding all other instruction bits fixed, then check the exact expanded immediate. Also test combined patterns whose contributing source bits have distinct values, so swapped or omitted immediate bits cannot pass. Cover zero, positive, maximum positive, and negative signed immediates; for unsigned offsets cover zero and the highest representable offset. Check the exact scattered mappings for `C.ADDI4SPN`, `C.LW`/`C.SW`, `C.ADDI16SP`, `C.LUI`, `C.J`/`C.JAL`, `C.BEQZ`/`C.BNEZ`, `C.LWSP`, and `C.SWSP`.
+5. **Operation and selector decoding:** For each table row, test its selector and operand fields against the exact expected RV32 opcode, `funct3`, register fields, and immediate. For shared selector groups, vary only the selector bits between cases: the four `C.SUB`/`C.XOR`/`C.OR`/`C.AND` choices; the `C.ADDI16SP`/`C.LUI` destination distinction; and every `C.JR`/`C.MV`/`C.EBREAK`/`C.JALR`/`C.ADD` distinction. Use nonidentical source register indices and nonzero immediate patterns wherever the encoding permits.
+6. **HINT versus illegal boundary tests:** Test every HINT class with its boundary fields varied independently, requiring `illegal='0'` and `instr=0x00000013`. Test every reserved condition adjacent to those HINTs—such as zero `C.ADDI4SPN`, zero `C.ADDI16SP` immediate, zero `C.LUI` immediate where applicable, RV32-invalid shift-high-bit encodings, `C.LWSP rd=x0`, and `C.JR x0`—requiring `illegal='1'` and the specified NOP output. Also test each unsupported quadrant/funct3 class.
+7. **Compressed status for control flow:** For `C.J`, `C.JAL`, `C.JR`, and `C.JALR`, require the exact expanded jump instruction and `is_compressed='1'`; test both minimum and maximum offsets for immediate jumps, and targets/register fields at both zero and nonzero boundaries where legal. For ordinary compressed instructions and compressed illegal encodings, require the same compressed indication. For 32-bit pass-through control-flow encodings, require `is_compressed='0'`.

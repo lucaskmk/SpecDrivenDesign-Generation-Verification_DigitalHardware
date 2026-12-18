@@ -1,0 +1,214 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        addr_low : in std_logic_vector(1 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_store : in std_logic;
+        read_word : in std_logic_vector(31 downto 0);
+        store_src : in std_logic_vector(31 downto 0);
+        load_value : out std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        write_data : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Handle the data-memory interface: select the byte or halfword from the aligned read word using addr[1:0] and addr[1], apply sign or zero extension for LB, LH, LBU and LHU, pass LW through unchanged, and produce data_width for the access size. For stores it forwards rs2 as the write data.
+
+## Timing
+
+- The unit is purely combinational. It has no clock input and no sequential state.
+- Every output is a function only of the current values of `addr_low`, `funct3`, `is_store`, `read_word`, and `store_src`.
+- After any input change, the outputs equal the values defined in `## Operations` once simulation has settled. No clock edge is required or observed.
+- Output updates are not delayed by any number of clock cycles.
+
+## Reset
+
+`none`. The unit has no reset input, no internal state, and no reset-dependent output. Its outputs are defined whenever its inputs are defined.
+
+## Behavior
+
+1. **Selector inputs.** `funct3` is the RV32I `funct3` field of the instruction, passed without re-encoding. `is_store` is a qualifier that does not change any output (rule 8). `addr_low` selects the byte or half within `read_word`.
+2. **Valid input domain.** The contract covers only these `(is_store, funct3)` pairs:
+   - Loads, `is_store = '0'`: `funct3` ∈ {`000`, `001`, `010`, `100`, `101`}.
+   - Stores, `is_store = '1'`: `funct3` ∈ {`000`, `001`, `010`}.
+
+   Every other `(is_store, funct3)` pair is outside the contract and is never tested (see `## Edge cases`). `is_store = '1'` with `funct3` `100` or `101` is therefore not a valid input, and no vector applies it.
+3. **Address validity.** `addr_low` is valid for all four values with `LB`, `LBU`, and `SB`. It is valid only with `addr_low(0) = '0'` for `LH`, `LHU`, and `SH`, and only with `addr_low = "00"` for `LW` and `SW`. The unit does not check alignment.
+4. **Word alignment precondition.** `read_word` is the 32-bit word whose base address is the effective address with bits `1:0` cleared. The unit does not compute or check addresses.
+5. **Byte selection.** For byte accesses, the selected byte is `read_word` bits `8*k+7 downto 8*k`, where `k` is the unsigned value of `addr_low` (`00` → byte 0 = bits 7:0, `01` → byte 1 = bits 15:8, `10` → byte 2 = bits 23:16, `11` → byte 3 = bits 31:24).
+6. **Halfword selection.** For halfword accesses, `addr_low(1) = '0'` selects bits 15:0 and `addr_low(1) = '1'` selects bits 31:16. `addr_low(0)` is not used.
+7. **Extension.**
+   - Signed (`LB`, `LH`): the selected field's most significant bit is replicated into bits 31 down to the field width.
+   - Unsigned (`LBU`, `LHU`): bits above the field width are zero.
+   - `LW`: `load_value` equals `read_word` unchanged.
+8. **`is_store` has no effect on outputs.** For identical `funct3`, `addr_low`, `read_word`, and `store_src`:
+   - `data_width` and `write_data` are identical for `is_store = '0'` and `is_store = '1'`, for every `addr_low`.
+   - `load_value` is identical for `is_store = '0'` and `is_store = '1'` only where `load_value` is specified (aligned accesses, per rules 3 and 7). For misaligned inputs, `load_value` is unspecified for both values and is not compared.
+
+   This applies to the `funct3` values valid for both qualifiers (`000`, `001`, `010`). The caller uses `is_store` to decide whether the write strobe is asserted.
+9. **`write_data`.** For every input in the valid domain, `write_data` equals `store_src` in all 32 bits, unmodified. This holds for every `addr_low` value, including misaligned ones, and for load encodings too. It does not depend on `read_word`, `addr_low`, `funct3`, or `is_store`. The consumer uses only the low 8 or 16 bits for `SB` or `SH`.
+10. **`load_value`.** `load_value` does not depend on `store_src`.
+11. **`data_width`.** `data_width` depends only on `funct3(1:0)`, with values in `## Operations`. It is defined for all four `addr_low` values and does not depend on `read_word`, `store_src`, or `is_store`.
+12. **Result for undefined inputs.** See `## Edge cases`.
+
+**Change record (this revision):**
+- Rule 1 now cites rule 8 (was rule 6, halfword selection).
+- Rule 8 now states that the `load_value` equality applies only where `load_value` is specified. The store-encoding statement in `## Operations` is qualified the same way.
+- Signedness statements in T1 and T2 now say "changes at most" the upper bits. The change is visible only when the selected sign bit is set.
+- Added vector sets T10 (all-zero and all-one words) and T11 (same-value different-lane word W3) so that every declared edge-case result is covered by a normative vector.
+
+## Operations
+
+Selector encoding: `funct3` (3 bits, RV32I encoding) and `is_store` (1 bit). `funct3(2)` distinguishes signed from unsigned loads. `funct3(1:0)` gives the access size. These are this unit's own ports; no direct dependency encodes them differently.
+
+### Load operations (`is_store = '0'`; `is_store` ignored)
+
+| `funct3` | Mnemonic | `load_value` | `data_width` |
+|---|---|---|---|
+| `000` | LB | sign-extended byte at `addr_low` | `00` |
+| `001` | LH | sign-extended halfword selected by `addr_low(1)` | `01` |
+| `010` | LW | `read_word` unchanged | `10` |
+| `100` | LBU | zero-extended byte at `addr_low` | `00` |
+| `101` | LHU | zero-extended halfword selected by `addr_low(1)` | `01` |
+
+### Store operations (`is_store = '1'`)
+
+| `funct3` | Mnemonic | `data_width` | `write_data` |
+|---|---|---|---|
+| `000` | SB | `00` | `store_src` (low 8 bits are the stored byte) |
+| `001` | SH | `01` | `store_src` (low 16 bits are the stored halfword) |
+| `010` | SW | `10` | `store_src` (all 32 bits) |
+
+For aligned store encodings (`SB` with any `addr_low`; `SH` with `addr_low(0) = '0'`; `SW` with `addr_low = "00"`), `load_value` equals the load-table entry for the same `funct3` and `addr_low`, by rule 8. For misaligned store encodings, `load_value` is unspecified. Callers must not use `load_value` when `is_store = '1'`.
+
+`write_data` is `store_src` for every valid input, including load encodings.
+
+## Edge cases
+
+Each declared edge case is mapped to the normative vectors in `## Test strategy`.
+
+- **Undefined `funct3` values for loads.** `funct3` values `011`, `110`, and `111` with `is_store = '0'` are outside the contract. Outputs are unspecified. Callers must not present them. They are excluded from testing.
+- **Undefined store `funct3` values.** With `is_store = '1'`, `funct3` values `011`, `100`, `101`, `110`, and `111` are outside the contract. Outputs are unspecified. Callers must not present them. They are excluded from testing.
+- **Misaligned addresses.** `addr_low(0) = '1'` with `LH`, `LHU`, or `SH`, and `addr_low /= "00"` with `LW` or `SW`, are outside the contract for `load_value` only. `load_value` is unspecified for these inputs. `data_width` and `write_data` remain defined as in rules 9 and 11, and they are tested in T4 and T5. The unit does not signal errors.
+- **Load of byte `0x80`.** `LB` yields `0xFFFFFF80`; `LBU` yields `0x00000080`. The sign bit must not be ignored. Covered by T1 (W1, `addr_low = 11`) and T1 (W2, `addr_low = 01`).
+- **Halfword with bit 15 clear.** `LH` yields a value with zero upper bits, for example `0x000025C3`. Sign extension must not be applied when the field's sign bit is `0`. Covered by T2 (W1, `addr_low = 00`) and T2 (W2 with bit 15 set, `addr_low = 10`, confirms the opposite case).
+- **All-zero and all-one words.** `read_word = 0x00000000` gives zero for every load. `read_word = 0xFFFFFFFF` gives `0xFFFFFFFF` for `LB`, `LH`, and `LW`, and `0x000000FF` / `0x0000FFFF` for `LBU` / `LHU`. Covered by T10 for every valid load class and every valid `addr_low` of that class.
+- **`store_src = 0x00000000`.** `write_data` must still equal `0x00000000`. It is not gated by `is_store`. Covered by T5 (S2).
+- **Same-value different-lane.** Lanes that contain equal byte or halfword values must yield equal results. Lanes that contain different values must yield different results. Covered by T11 (W3 has equal bytes in lanes 0 and 2, equal bytes in lanes 1 and 3, and equal halves) and by T1/T2 (W1 and W2 have different values in every lane).
+
+## Test strategy
+
+All vectors below are normative. Each test applies inputs, allows the unit to settle with no clock edge, then compares outputs exactly. Each vector changes only the factor named in its test unless stated otherwise. Every vector lies in the valid domain of `## Behavior` rule 2, and every `addr_low` is valid for the access it is paired with, except where a test explicitly says otherwise.
+
+**Fixed data words.**
+- `W1 = 0x80F725C3`: bytes `[0]=C3, [1]=25, [2]=F7, [3]=80`; halves `lo=25C3`, `hi=80F7`.
+- `W2 = 0xFE01807F`: bytes `[0]=7F, [1]=80, [2]=01, [3]=FE`; halves `lo=807F`, `hi=FE01`.
+- `W3 = 0x9B3C9B3C`: bytes `[0]=3C, [1]=9B, [2]=3C, [3]=9B`; halves `lo=9B3C`, `hi=9B3C`.
+- `S1 = 0xA1B2C3D4` as `store_src`; `S2 = 0x00000000`; `S3 = 0xFFFFFFFF`.
+
+**T1. Byte lane selection and extension (`LB`, `LBU`).**
+- `is_store = '0'`. Control classes: lane (4 values) × signedness (2 values) × word (2 values) = 16 vectors, all with `addr_low` valid for byte accesses.
+- Relation: `load_value` equals the extension of byte `addr_low` of `read_word`.
+- Expected results:
+
+| `read_word` | `addr_low` | `LB` | `LBU` |
+|---|---|---|---|
+| W1 | `00` | `FFFFFFC3` | `000000C3` |
+| W1 | `01` | `00000025` | `00000025` |
+| W1 | `10` | `FFFFFFF7` | `000000F7` |
+| W1 | `11` | `FFFFFF80` | `00000080` |
+| W2 | `00` | `0000007F` | `0000007F` |
+| W2 | `01` | `FFFFFF80` | `00000080` |
+| W2 | `10` | `00000001` | `00000001` |
+| W2 | `11` | `FFFFFFFE` | `000000FE` |
+
+- Varying one factor: for a fixed lane, switching `LB` to `LBU` leaves the lower 8 bits unchanged and changes at most the upper 24 bits. The upper bits change only when the selected byte's bit 7 is set; when it is clear, both results are identical (for example, W2 `addr_low = 00` and W1 `addr_low = 01`). For a fixed opcode, moving the lane changes the result to the expected row above.
+- Distinguishability: every lane has a different byte value in W1 and W2, so a wrong lane fails. Sign-bit-set and sign-bit-clear bytes both appear in each word, so a missing or extra sign extension fails.
+
+**T2. Halfword selection and extension (`LH`, `LHU`).**
+- `is_store = '0'`. Control classes: `addr_low(1)` (2 values) × signedness (2 values) × word (2 values) = 8 vectors, with `addr_low(0) = '0'`.
+- Relation: `load_value` equals the extension of the half chosen by `addr_low(1)`.
+- Expected results:
+
+| `read_word` | `addr_low` | `LH` | `LHU` |
+|---|---|---|---|
+| W1 | `00` | `000025C3` | `000025C3` |
+| W1 | `10` | `FFFF80F7` | `000080F7` |
+| W2 | `00` | `FFFF807F` | `0000807F` |
+| W2 | `10` | `FFFFFE01` | `0000FE01` |
+
+- Varying one factor: changing `addr_low(1)` alone switches between the low and high half. Changing signedness alone leaves the lower 16 bits unchanged and changes at most the upper 16 bits. The upper bits change only when the selected bit 15 is set; W1 `addr_low = 00` (bit 15 clear) gives identical `LH` and `LHU` results.
+- Distinguishability: the low and high halves differ in sign bit, so selecting the wrong half or skipping extension fails.
+
+**T3. Word pass-through (`LW`).**
+- `is_store = '0'`. Control classes: `read_word` ∈ {W1, W2, `0x00000000`, `0xFFFFFFFF`} × `addr_low` = `00` = 4 vectors.
+- Relation: `load_value = read_word`.
+- Expected: `80F725C3`, `FE01807F`, `00000000`, `FFFFFFFF`.
+- Varying one factor: only `read_word` varies. A transformed result fails.
+
+**T4. `data_width` mapping over the full valid domain.**
+- Exact vector set, 32 vectors, with no pruning:
+  - Loads, `is_store = '0'`: `funct3` ∈ {`000`, `001`, `010`, `100`, `101`} × `addr_low` ∈ {`00`, `01`, `10`, `11`} = 20 vectors.
+  - Stores, `is_store = '1'`: `funct3` ∈ {`000`, `001`, `010`} × `addr_low` ∈ {`00`, `01`, `10`, `11`} = 12 vectors.
+- Relation: `data_width` depends only on `funct3(1:0)`: `000`/`100` → `00`, `001`/`101` → `01`, `010` → `10`. The value is the same for every `addr_low` (rule 11), including misaligned values, which this test covers.
+- Varying one factor: fix `funct3` and vary only `addr_low` or `is_store`. The width must not change. Fix `addr_low` and vary `funct3`. The width must change exactly as listed.
+
+**T5. Store forwarding (`write_data`).**
+- Control classes: `funct3` ∈ {`000`, `001`, `010`} × `is_store` ∈ {0, 1} × `addr_low` ∈ {`00`, `01`, `10`, `11`} × `store_src` ∈ {S1, S2, S3} = 3 × 2 × 4 × 3 = 72 vectors.
+- All 72 vectors lie in the valid domain. `addr_low` values that are misaligned for `SH` or `SW` are included, because `write_data` is defined for all `addr_low` (rule 9).
+- Relation: `write_data = store_src` for all 72 combinations.
+- Varying one factor: change `read_word` from W1 to W2 with everything else fixed. `write_data` must not change. Change `store_src` with everything else fixed. `write_data` must change accordingly.
+- Distinguishability: S1 has distinct bytes, so a truncated or shifted forward fails. S2 and S3 detect stuck or zero-gated outputs.
+
+**T6. `is_store` has no output effect.**
+- Applies to `funct3` ∈ {`000`, `001`, `010`}, the values valid for both `is_store` values.
+- Tuples: `funct3` (3 values) × `addr_low` (all 4 values) × `read_word` ∈ {W1, W2} = 24 tuples. Each tuple is applied with `is_store = '0'` and with `is_store = '1'`, giving 48 vector applications.
+- Relation (rule 8): for each tuple, `data_width` and `write_data` are identical for both `is_store` values. `load_value` is also identical for both values, but only for the 14 tuples with valid load alignment (`000` with all 4 `addr_low` values; `001` with `addr_low` `00` and `10`; `010` with `addr_low` `00`, each with W1 and W2). The 10 misaligned tuples (`001` with `addr_low` `01` and `11`; `010` with `addr_low` `01`, `10`, and `11`; each with W1 and W2) do not compare `load_value`.
+- Procedure: apply each tuple twice, changing only `is_store`, then compare the outputs named above.
+- Note: `funct3` `100` and `101` are valid only with `is_store = '0'`, so they have no twin and are not in T6.
+
+**T7. `load_value` independence from `store_src`.**
+- `is_store = '0'`. Control classes: each load `funct3` × valid `addr_low` × `read_word` ∈ {W1, W2}.
+  - `000`: 4 `addr_low` values. `001`: `00`, `10`. `010`: `00`. `100`: 4 values. `101`: `00`, `10`. That is 13 `(funct3, addr_low)` pairs.
+  - 13 × 2 words = 26 tuples, each applied with `store_src` ∈ {S1, S2, S3} = 78 vector applications.
+- Procedure: fix all inputs except `store_src`, and vary `store_src` across S1, S2, S3. `load_value` must be identical for all three values.
+
+**T8. Combinational timing.**
+- Procedure: drive a sequence of at least 8 vectors from T1 and T2, changing one input per step. After each step, allow only delta-cycle settling with no clock edge and sample all outputs. Each sample must match the expected value for the current inputs, with no value from the previous vector.
+- The unit has no clock port, so no clock is driven in this test.
+
+**T9. Reset.**
+- No test. The unit has no reset behavior to evaluate.
+
+**T10. All-zero and all-one words (edge-case vectors).**
+- `is_store = '0'`. `read_word` ∈ {`0x00000000`, `0xFFFFFFFF`}. Load classes and valid `addr_low` values: `LB` and `LBU` with all 4 `addr_low` values; `LH` and `LHU` with `addr_low` `00` and `10`; `LW` with `addr_low = 00`. That is 13 `(funct3, addr_low)` pairs × 2 words = 26 vectors.
+- Expected:
+  - `read_word = 0x00000000`: `load_value = 00000000` for every vector.
+  - `read_word = 0xFFFFFFFF`: `LB` and `LH` → `FFFFFFFF`; `LBU` → `000000FF`; `LHU` → `0000FFFF`; `LW` → `FFFFFFFF`.
+- `data_width` is checked on each vector against rule 11.
+
+**T11. Same-value different-lane (edge-case vectors).**
+- `is_store = '0'`, `read_word = W3`. Vectors: `LB` and `LBU` × `addr_low` ∈ {`00`, `01`, `10`, `11`} = 8 vectors; `LH` and `LHU` × `addr_low` ∈ {`00`, `10`} = 4 vectors. Total 12 vectors.
+- Expected:
+
+| Opcode | `addr_low` | `load_value` |
+|---|---|---|
+| `LB` | `00` | `0000003C` |
+| `LB` | `01` | `FFFFFF9B` |
+| `LB` | `10` | `0000003C` |
+| `LB` | `11` | `FFFFFF9B` |
+| `LBU` | `00` | `0000003C` |
+| `LBU` | `01` | `0000009B` |
+| `LBU` | `10` | `0000003C` |
+| `LBU` | `11` | `0000009B` |
+| `LH` | `00` | `FFFF9B3C` |
+| `LH` | `10` | `FFFF9B3C` |
+| `LHU` | `00` | `00009B3C` |
+| `LHU` | `10` | `00009B3C` |
+
+- Relation: lanes 0 and 2 hold equal bytes, so they yield equal results. Lanes 1 and 3 hold equal bytes, so they yield equal results. Both halves hold equal values, so they yield equal results. Equal inputs must yield equal outputs. Different inputs are checked by T1 and T2.

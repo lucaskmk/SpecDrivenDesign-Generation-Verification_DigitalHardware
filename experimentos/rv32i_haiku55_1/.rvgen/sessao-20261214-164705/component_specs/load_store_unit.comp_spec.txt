@@ -1,0 +1,217 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        addr            : in  std_logic_vector(1 downto 0);
+        funct3          : in  std_logic_vector(2 downto 0);
+        store_data_in   : in  std_logic_vector(31 downto 0);
+        mem_read_word   : in  std_logic_vector(31 downto 0);
+        load_data       : out std_logic_vector(31 downto 0);
+        data_width      : out std_logic_vector(1 downto 0);
+        store_data_out  : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Align store data and write strobes to the word bus, and select and extend the byte or halfword from the word returned by memory for LB, LH, LW, LBU and LHU, using addr(1 downto 0) and funct3.
+
+## Timing
+
+- `load_store_unit` is purely combinational. It has no clock input, no internal state, and no registered outputs.
+- Every output is a function only of the current values of `addr`, `funct3`, `store_data_in`, and `mem_read_word`. The same input values always produce the same outputs.
+- An input change appears on the outputs after combinational propagation, with no clock edge, latency, or sampling delay.
+- The unit holds no value between input changes.
+- In the CPU, `load_data` is combinationally dependent on `data_read_data`, which is itself an asynchronous read at `data_addr`. The load result is therefore available within the same instruction cycle, before the rising edge that commits `rd`.
+
+## Reset
+
+- The unit has no reset input and no state. It produces no reset value of its own.
+- Its outputs follow its inputs while the system-level `rst` is asserted. Reset does not force any LSU output.
+- Reset outcomes are implemented by the parent (top level), through these explicit gating obligations:
+  - Top-level `data_write` = `mem_write AND NOT rst`, where `mem_write` is `'1'` only for store opcodes.
+  - Register-file write enable for `rd` = `reg_we AND NOT rst`.
+  - While `rst = '1'`, `data_write` is `'0'` and no register is written. Therefore no store and no register update made by this unit is observable through data memory during reset.
+- Architectural reset outcomes (PC = `0x00000000`, registers read as zero) are the parent's responsibility, not this unit's.
+- CPU-level reset tests observe registers only after `rst` is released, for example through stores issued after release. They must not use a register dump that relies on `data_write` while `rst = '1'`.
+- This unit is not tested under reset. Its reset behavior is defined only by the absence of state and the parent gating above.
+
+## Behavior
+
+The unit computes three output functions: `data_width`, `load_data`, and `store_data_out`. Each is determined by `funct3`, `addr`, and the data inputs as specified below. The unit does not know whether the access is a load or a store. It computes all three outputs, and the parent decides which ones are used.
+
+The unit performs no lane alignment of store data and produces no write strobe. The memory side places bytes using the unmasked `data_addr` from the CPU.
+
+### Width output (`data_width`)
+
+- `data_width` equals `funct3(1 downto 0)` for every `funct3` value.
+- The output does not depend on `addr`, `store_data_in`, or `mem_read_word`.
+- `"00"` means byte, `"01"` means halfword, and `"10"` means word.
+- `"11"` is produced by `funct3 = 011` and `funct3 = 111`. It is not a supported access width. The unit still produces it. The parent must not issue a memory access for these encodings.
+
+### Load output (`load_data`)
+
+- The unit reads `mem_read_word` as a little-endian 32-bit word. Bits `7:0` are byte offset `00`, bits `15:8` are offset `01`, bits `23:16` are offset `10`, and bits `31:24` are offset `11`.
+- For byte loads (`LB`, `LBU`), the selected byte is `mem_read_word(8*k+7 downto 8*k)`, where `k = unsigned(addr)`.
+- For halfword loads (`LH`, `LHU`), the selected halfword depends only on `addr(1)`:
+  - `addr(1) = '0'` selects `mem_read_word(15 downto 0)`.
+  - `addr(1) = '1'` selects `mem_read_word(31 downto 16)`.
+  - `addr(0)` has no effect.
+- For word loads (`LW`), `load_data` equals `mem_read_word`. `addr` has no effect.
+- `LB` and `LH` sign-extend the selected field from its most significant bit to 32 bits.
+- `LBU` and `LHU` zero-extend the selected field to 32 bits.
+- For unsupported load `funct3` values (`011`, `110`, `111`), `load_data` is all zeros.
+
+### Store output (`store_data_out`)
+
+- For byte stores (`funct3 = 000`), `store_data_out` is `store_data_in(7:0)` zero-extended to 32 bits. Bits `31:8` are `'0'`.
+- For halfword stores (`funct3 = 001`), `store_data_out` is `store_data_in(15:0)` zero-extended to 32 bits. Bits `31:16` are `'0'`.
+- For word stores (`funct3 = 010`), `store_data_out` equals `store_data_in`.
+- For every other `funct3` value (`011`, `100`, `101`, `110`, `111`), `store_data_out` equals `store_data_in`, unshifted and unmasked.
+- For all `funct3` values, `store_data_out` does not depend on `addr`.
+
+### Store path (contract revision)
+
+The previous contract allowed `store_data_out` to be read as the store bus value. That conflicts with the CPU rule that `data_write_data` carries `rs2` unshifted for every store. The corrected rules are:
+
+- `store_data_out` is the informational store value in its least significant lanes, as defined above. It is not a bus driver.
+- `store_data_out` is **not** the value presented on the top-level `data_write_data` bus.
+- The parent drives `data_write_data` directly from `rs2`, unshifted, for every instruction. It does not route `data_write_data` through `store_data_out`.
+- The parent leaves `store_data_out` unconnected to any top-level port.
+- Example: for `SB` with `rs2 = 0xDEADBEEF`, the top-level bus carries `0xDEADBEEF`. Only this unit's internal `store_data_out` reads `0x000000EF`. The RAM uses only the low 8 bits, as selected by `data_width`.
+
+### Parent connection (explicit adaptation)
+
+`load_store_unit` has no generated dependencies. Its selector `funct3` is the RV32I `funct3` field itself, so no encoding translation exists between the parent and this unit.
+
+| Unit port | Connected to | Adaptation |
+|---|---|---|
+| `addr(1 downto 0)` | `data_addr(1 downto 0)` (`rs1 + I` or `rs1 + S`) | None |
+| `funct3` | `instr(14 downto 12)` | None |
+| `store_data_in` | `rs2` value | None |
+| `mem_read_word` | `data_read_data` (word at `data_addr & "00"`) | None |
+| `load_data` | Write-back data for load opcodes only | Parent selects it only for load opcodes. Other opcodes write `rd` from their own result path. |
+| `data_width` | Top-level `data_width` | For load and store opcodes, the unit output. For all other opcodes, the parent drives `"10"`. This is a parent rule; the unit is not affected by it. |
+| `store_data_out` | Not connected to a top-level port | Informational only. The bus does not use it. |
+
+Top-level signals driven by the parent directly, not through this unit:
+
+- `data_write_data` = `rs2`, unshifted, for every instruction.
+- `data_write` = `mem_write AND NOT rst`. `mem_write` is `'1'` only for store opcodes with a supported store `funct3` (`000`, `001`, `010`). It is `'0'` for every other instruction.
+
+### Changed rules in this revision
+
+1. `store_data_out` is informational and is not connected to `data_write_data`. The bus carries `rs2` unshifted.
+2. `data_width` for non-memory opcodes is a parent rule (`"10"`). The unit's `data_width` output is defined only for load and store opcodes.
+3. `data_write` and register write enables are gated by `NOT rst` in the parent. This unit has no reset input.
+4. Out-of-contract `funct3` encodings are not issued as memory accesses. See Edge cases.
+
+## Operations
+
+The selector is `funct3` (3 bits). `addr` is a secondary selector used only by byte and halfword loads. The same `funct3` value is interpreted by the parent according to the opcode: `000` is `LB` on a load opcode and `SB` on a store opcode. The unit's outputs are the same for both interpretations, and the parent chooses which output to use.
+
+**Load selectors (`funct3`, `load_data`)**
+
+| `funct3` | Name | `data_width` | `load_data` |
+|---|---|---|---|
+| `000` | LB | `00` | byte at `addr`, sign-extended |
+| `001` | LH | `01` | halfword at `addr(1)`, sign-extended |
+| `010` | LW | `10` | full word |
+| `100` | LBU | `00` | byte at `addr`, zero-extended |
+| `101` | LHU | `01` | halfword at `addr(1)`, zero-extended |
+| `011` | unsupported | `11` | all zeros |
+| `110` | unsupported | `10` | all zeros |
+| `111` | unsupported | `11` | all zeros |
+
+**Store selectors (`funct3`, `store_data_out`)**
+
+| `funct3` | Name | `data_width` | `store_data_out` (internal, not the bus) |
+|---|---|---|---|
+| `000` | SB | `00` | `store_data_in(7:0)` zero-extended to 32 bits; `addr` ignored |
+| `001` | SH | `01` | `store_data_in(15:0)` zero-extended to 32 bits; `addr` ignored |
+| `010` | SW | `10` | `store_data_in`; `addr` ignored |
+| `011` | unsupported | `11` | `store_data_in`, unshifted |
+| `100` | unsupported | `00` | `store_data_in`, unshifted |
+| `101` | unsupported | `01` | `store_data_in`, unshifted |
+| `110` | unsupported | `10` | `store_data_in`, unshifted |
+| `111` | unsupported | `11` | `store_data_in`, unshifted |
+
+**Width encoding (`data_width`)**
+
+- `"00"`: byte.
+- `"01"`: halfword.
+- `"10"`: word.
+- `"11"`: produced by `funct3 = 011` and `111`. It is not a supported access width.
+
+**Selector ownership.** The unit's `funct3` encoding is the RV32I encoding. No other dependency's selector is required to match it. If a parent or sibling uses a different internal encoding, the parent performs the adaptation explicitly, and this unit's interface is unchanged.
+
+## Edge cases
+
+- **Sign boundary, byte:** `LB` with `addr = "00"` and selected byte `0x7F` gives `0x0000007F`. Selected byte `0x80` gives `0xFFFFFF80`.
+- **Sign boundary, halfword:** `LH` with `addr(1) = '0'` and selected halfword `0x7FFF` gives `0x00007FFF`. Selected halfword `0x8000` gives `0xFFFF8000`.
+- **Zero extension of high-valued fields:** `LBU` and `LHU` on `0x80` and `0x8000` give `0x00000080` and `0x00008000`.
+- **Bits outside the selected field:** for `LB`, `LBU`, `LH`, and `LHU`, bits of `mem_read_word` outside the selected field do not affect `load_data`, except through sign extension of the selected field's most significant bit.
+- **Byte lanes at each offset:** for `LB` with `addr` values `00`, `01`, `10`, and `11`, the selected byte is bits `7:0`, `15:8`, `23:16`, and `31:24`.
+- **Halfword `addr(0)` independence:** for `LH` and `LHU`, `addr = "00"` and `"01"` select the same halfword, and `addr = "10"` and `"11"` select the same halfword.
+- **Store zero-fill (internal):** for `SB`, `store_data_out(31:8)` is always `'0'`. For `SH`, `store_data_out(31:16)` is always `'0'`. Neither depends on `addr`. These bits are not on `data_write_data`.
+- **Store bus value (CPU):** for `SB`, `SH`, and `SW`, the top-level `data_write_data` equals `rs2` unshifted. For example, `rs2 = 0xDEADBEEF` gives `data_write_data = 0xDEADBEEF` for all three stores. The RAM uses only the low 8 or 16 bits according to `data_width`.
+- **Store input upper bits (internal):** for `SB` and `SH`, bits of `store_data_in` above the stored width do not appear in `store_data_out`.
+- **Store address independence:** for every `funct3` value, `store_data_out` does not depend on `addr`. The memory side uses `data_addr` for placement.
+- **Misaligned encodings (unit level only):** `addr(0) = '1'` for `LH`, `LHU`, or `SH`, and `addr /= "00"` for `LW` or `SW`, produce the outputs defined above at unit level. They are outside the CPU contract and are not evidence of CPU behavior. The CPU and program-level tests must never issue these accesses. Byte accesses (`LB`, `LBU`, `SB`) are aligned at any offset.
+- **Unsupported `funct3` (unit level):** `011`, `110`, and `111` produce the defined outputs above, with no error or undefined value. `100` and `101` are unsupported for stores and are `LBU` and `LHU` for loads. `data_width` for `011` and `111` is `"11"`.
+- **Unsupported encodings at CPU level:** the parent must not assert `data_write` and must not treat `load_data` as a valid result for any `funct3` outside the RV32I encodings for that opcode. These cases are out of contract for conformance and are not tested through the CPU ports.
+
+## Test strategy
+
+The unit is combinational. Each unit-level test applies inputs, waits for propagation (no clock is used), samples outputs, and asserts every output that the rules define for that input.
+
+**Source values**
+
+- `mem_read_word` uses four distinct bytes, for example `0x80 0x7F 0xA5 0x3C` in bytes 0 to 3. At least two bytes have the MSB set and at least two do not.
+- `store_data_in` uses `0xDEADBEEF`, which has distinct bytes and nonzero upper 16 bits.
+- Each class also uses `mem_read_word` values `0x00000000` and `0xFFFFFFFF` as controls.
+
+**Control classes (unit level)**
+
+- Load byte: `funct3` in {`000`, `100`}, `addr` in {`00`, `01`, `10`, `11`}.
+- Load halfword: `funct3` in {`001`, `101`}, `addr` in {`00`, `01`, `10`, `11`}. Values with `addr(0) = '1'` are unit-level checks of out-of-contract encodings.
+- Load word: `funct3 = 010`, `addr` in {`00`, `11`}. `addr = 11` is a pass-through check of an unreachable encoding.
+- Store byte: `funct3 = 000`, `addr` in {`00`, `01`, `10`, `11`}.
+- Store halfword: `funct3 = 001`, `addr` in {`00`, `01`, `10`, `11`}. Values with `addr(0) = '1'` are unit-level checks of out-of-contract encodings.
+- Store word: `funct3 = 010`, `addr` in {`00`, `11`}. `addr = 11` is a pass-through check of an unreachable encoding.
+- Unsupported: `funct3` in {`011`, `100`, `101`, `110`, `111`}. For `100` and `101`, check the store pass-through rule and the `data_width` rule.
+
+**Unit-level causal tests**
+
+1. **Load byte selection.** Hold `funct3 = 100` (`LBU`) and `mem_read_word` fixed. Vary `addr` through `00`, `01`, `10`, `11`. Expected `load_data` equals the zero-extended byte at `addr`. Each step must change the expected value.
+2. **Load byte sign.** Hold `funct3 = 000` (`LB`) and `addr` fixed. Vary the selected byte between `0x7F` and `0x80`. Expected upper 24 bits change from `0x000000` to `0xFFFFFF`. Repeat for each of the four lanes.
+3. **Load byte signed/unsigned pair.** For each `addr`, compare `LB` and `LBU` on the same word. Outputs must be identical when the selected byte's MSB is `0`, and must differ only in bits `31:8` when the MSB is `1`.
+4. **Load halfword selection.** Hold `funct3 = 101` (`LHU`). Vary `addr(1)` with `addr(0) = 0`, then repeat with `addr(0) = 1`. Expected output depends only on `addr(1)`.
+5. **Load halfword sign.** Hold `funct3 = 001` (`LH`) and `addr(1)` fixed. Vary the selected halfword between `0x7FFF` and `0x8000`. Expected upper 16 bits change between `0x0000` and `0xFFFF`. Repeat for both halfword positions.
+6. **Load halfword signed/unsigned pair.** Compare `LH` and `LHU` on the same word and `addr`. Outputs must be identical when the selected halfword's MSB is `0`.
+7. **Load word passthrough.** Hold `funct3 = 010` and vary `addr` between `00` and `11`. Expected `load_data` equals `mem_read_word` in both cases.
+8. **Store byte zero-fill (internal).** Hold `funct3 = 000` and `store_data_in = 0xDEADBEEF`. Vary `addr` through `00` to `11`. Expected `store_data_out = 0x000000EF` for every `addr`.
+9. **Store byte input bits (internal).** Hold `funct3 = 000` and `addr` fixed. Vary the upper 24 bits of `store_data_in` while keeping the low byte fixed. Expected `store_data_out` is unchanged.
+10. **Store halfword zero-fill (internal).** Hold `funct3 = 001` and `store_data_in = 0xDEADBEEF`. Vary `addr` through `00` to `11`. Expected `store_data_out = 0x0000BEEF` for every `addr`.
+11. **Store word passthrough (internal).** Hold `funct3 = 010` and vary `addr` between `00` and `11`. Expected `store_data_out` equals `store_data_in` in both cases.
+12. **Width output.** For each `funct3` value in {`000` to `111`}, assert `data_width = funct3(1 downto 0)`. Vary `addr`, `store_data_in`, and `mem_read_word` while holding `funct3` fixed. `data_width` must not change.
+13. **Unsupported encodings.** For `funct3` in {`011`, `110`, `111`}, assert `load_data = 0x00000000`, `store_data_out = store_data_in` with `addr` varied, and `data_width = funct3(1 downto 0)`. For `funct3` in {`100`, `101`}, assert `store_data_out = store_data_in` with `addr` varied, and `data_width = funct3(1 downto 0)`.
+14. **Independence of unused inputs.** For `funct3 = 010` (`LW`), vary `store_data_in` while holding `mem_read_word` fixed. `load_data` must not change. For `funct3 = 010` (`SW`), vary `mem_read_word` while holding `store_data_in` fixed. `store_data_out` must not change.
+15. **Combinational settling.** Change one input at a time between consecutive evaluations without a clock. Each output must reflect the new inputs before the next sample, with no stale value.
+
+**Observation boundaries**
+
+- Unit-level tests check only the unit's own outputs: `load_data`, `data_width`, and `store_data_out`. They are evidence only for `load_store_unit`.
+- CPU-level tests observe only the top-level ports: `instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, and `data_read_data`.
+- CPU-level tests do not observe `addr`, `funct3`, `load_data`, `store_data_out`, or any internal selector. CPU conformance is established only through top-level port behavior.
+
+**CPU-level checks that depend on this contract**
+
+- **Store bus value:** for `SB`, `SH`, and `SW` with `rs2 = 0xDEADBEEF`, observe top-level `data_write_data = 0xDEADBEEF` and `data_write = '1'`. Observe `data_width` = `00`, `01`, and `10` respectively. The test passes only if the bus carries `rs2` unshifted.
+- **Load path:** loads are checked only at aligned addresses, and results are observed through a later store after `rst` is released (or through the program's final state). Byte loads (`LB`, `LBU`) may use any byte offset. Halfword loads (`LH`, `LHU`) use only even addresses. Word loads (`LW`) use only addresses that are multiples of 4. Misaligned halfword and word loads are not issued at CPU level. The former T-LD3 misaligned halfword runs are removed from CPU-level testing and remain only as unit-level encoding checks above.
+- **Reset observation:** no LSU-derived value is observed while `rst = '1'`, because `data_write` is gated low during reset. Reset tests observe registers only after release.
+- **Non-memory `data_width`:** for non-memory instructions, the parent drives `data_width = "10"`. Check this only if the CPU-level suite observes that port in those cycles, and treat it as the parent rule above, not as a property of this unit.
+
+Unit-level results are evidence only for `load_store_unit`. They do not establish CPU conformance. CPU conformance is established only through the top-level port tests above.

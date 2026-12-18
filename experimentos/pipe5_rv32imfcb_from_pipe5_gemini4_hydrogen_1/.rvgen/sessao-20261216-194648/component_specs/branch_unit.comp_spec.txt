@@ -1,0 +1,124 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        branch_op : in std_logic_vector(2 downto 0);
+        is_branch : in std_logic;
+        branch_taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Combinational branch comparator evaluating BEQ, BNE, BLT, BGE, BLTU, and BGEU conditions on rs1 and rs2.
+
+## Timing
+
+Purely combinational. The component has no clock input and maintains no internal state. Output `branch_taken` is a direct combinational function of the current values of `rs1_data`, `rs2_data`, `branch_op`, and `is_branch`, and must settle within the single-cycle combinational evaluation window before the rising clock edge of the enclosing CPU.
+
+## Reset
+
+none
+
+## Behavior
+
+`branch_unit` evaluates the six RISC-V RV32I conditional branch predicates on two 32-bit register operands (`rs1_data` and `rs2_data`) qualified by `is_branch`:
+
+- **`rs1_data` (`31 downto 0`)**: First 32-bit operand (`rs1`). Treated as a 32-bit bit-vector for equality comparisons, a 32-bit two's-complement signed integer (`[-2^31, 2^31 - 1]`) for signed comparisons, and a 32-bit unsigned integer (`[0, 2^32 - 1]`) for unsigned comparisons.
+- **`rs2_data` (`31 downto 0`)**: Second 32-bit operand (`rs2`), interpreted identically to `rs1_data` for the active operation.
+- **`branch_op` (`2 downto 0`)**: 3-bit branch predicate selector corresponding to RV32I B-type `funct3` (`instr[14:12]`).
+- **`is_branch`**: 1-bit branch instruction qualifier.
+  - When `is_branch = '0'`, `branch_taken` must be `'0'` unconditionally, regardless of `rs1_data`, `rs2_data`, and `branch_op`.
+  - When `is_branch = '1'`, `branch_taken` must be `'1'` if and only if the predicate selected by `branch_op` evaluates to true for `(rs1_data, rs2_data)`, and `'0'` otherwise.
+- **`branch_taken`**: 1-bit branch decision output (`'1'` = branch taken, `'0'` = branch not taken). For all valid logic inputs (`'0'`/`'1'`), `branch_taken` must be deterministically `'0'` or `'1'`.
+
+## Operations
+
+When `is_branch = '1'`, `branch_op` selects the comparison predicate as follows (using RV32I `funct3` encodings):
+
+| `branch_op` | Instruction | Comparison | `branch_taken = '1'` condition |
+|---|---|---|---|
+| `"000"` | `BEQ` | Equality | `rs1_data = rs2_data` (bitwise identical across all 32 bits) |
+| `"001"` | `BNE` | Inequality | `rs1_data /= rs2_data` (at least one bit differs) |
+| `"010"` | Reserved | None | Never (`branch_taken` must be `'0'`) |
+| `"011"` | Reserved | None | Never (`branch_taken` must be `'0'`) |
+| `"100"` | `BLT` | Signed less-than | `signed(rs1_data) < signed(rs2_data)` |
+| `"101"` | `BGE` | Signed greater-or-equal | `signed(rs1_data) >= signed(rs2_data)` |
+| `"110"` | `BLTU` | Unsigned less-than | `unsigned(rs1_data) < unsigned(rs2_data)` |
+| `"111"` | `BGEU` | Unsigned greater-or-equal | `unsigned(rs1_data) >= unsigned(rs2_data)` |
+
+When `is_branch = '0'`, `branch_taken` is `'0'` for every `branch_op` value (`"000"` through `"111"`).
+
+## Edge cases
+
+- **Gating override (`is_branch = '0'`)**: Even when `(rs1_data, rs2_data)` satisfies the predicate selected by `branch_op` (for example, `rs1_data = rs2_data = 0x00000000` with `branch_op = "000"`), `is_branch = '0'` must force `branch_taken = '0'`.
+- **Signed vs. unsigned divergence across MSB boundary**:
+  - `rs1_data = 0xFFFFFFFF` (`-1` signed, `4294967295` unsigned) vs. `rs2_data = 0x00000001` (`+1` signed, `1` unsigned):
+    - `BLT` (`"100"`) -> `'1'`, `BGE` (`"101"`) -> `'0'`
+    - `BLTU` (`"110"`) -> `'0'`, `BGEU` (`"111"`) -> `'1'`
+- **Signed extremes**:
+  - `rs1_data = 0x80000000` (`-2^31`, minimum signed) vs. `rs2_data = 0x7FFFFFFF` (`2^31 - 1`, maximum signed):
+    - `BLT` -> `'1'`, `BGE` -> `'0'`, `BLTU` -> `'0'`, `BGEU` -> `'1'`.
+  - `rs1_data = 0x80000000` vs. `rs2_data = 0xFFFFFFFF` (`-1` signed):
+    - `BLT` -> `'1'`, `BGE` -> `'0'`, `BLTU` -> `'1'`, `BGEU` -> `'0'`.
+- **Unsigned extremes**:
+  - `rs1_data = 0x00000000` vs. `rs2_data = 0xFFFFFFFF`:
+    - `BLTU` -> `'1'`, `BGEU` -> `'0'`, `BLT` -> `'0'`, `BGE` -> `'1'`.
+- **Equal boundary values (`rs1_data = rs2_data`)**:
+  - For any equal pair (including `0x00000000`, `0x80000000`, `0x7FFFFFFF`, `0xFFFFFFFF`):
+    - `BEQ` -> `'1'`, `BNE` -> `'0'`, `BLT` -> `'0'`, `BGE` -> `'1'`, `BLTU` -> `'0'`, `BGEU` -> `'1'`.
+- **Single-bit differences**:
+  - Differing only at bit 31 (e.g., `0x80000000` vs. `0x00000000`) or only at bit 0 (e.g., `0x00000001` vs. `0x00000000`, or `0xFFFFFFFE` vs. `0xFFFFFFFF`) must still be detected by `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, and `BGEU`.
+- **Reserved `branch_op` values (`"010"`, `"011"`)**:
+  - Must produce `branch_taken = '0'` regardless of whether `rs1_data` and `rs2_data` are equal, signed-less, or unsigned-less, and regardless of `is_branch`.
+
+## Test strategy
+
+The Cocotb test plan verifies each control class independently while varying one semantic factor at a time (`is_branch`, `branch_op`, operand equality, operand magnitude, or operand sign) and using distinguishable `(rs1_data, rs2_data)` pairs so that misrouted selectors, inverted polarities, truncated widths, or signed/unsigned confusion cannot pass.
+
+1. **Qualification gating (`is_branch` control class)**
+   - **Causal relation**: `is_branch = '0'` suppresses `branch_taken` to `'0'`; `is_branch = '1'` enables the selected predicate.
+   - **Test cases (varying `is_branch` only)**:
+     - Hold `(rs1_data, rs2_data, branch_op)` at a true condition for each valid operation:
+       - `BEQ` (`"000"`): `(0x12345678, 0x12345678)`
+       - `BNE` (`"001"`): `(0x12345678, 0x12345679)`
+       - `BLT` (`"100"`): `(0xFFFFFFFF, 0x00000001)`
+       - `BGE` (`"101"`): `(0x00000001, 0xFFFFFFFF)`
+       - `BLTU` (`"110"`): `(0x00000001, 0xFFFFFFFF)`
+       - `BGEU` (`"111"`): `(0xFFFFFFFF, 0x00000001)`
+     - Assert `is_branch = '0'` -> expect `branch_taken = '0'`.
+     - Toggle only `is_branch` to `'1'` -> expect `branch_taken = '1'`.
+
+2. **Selector decoding across all 8 `branch_op` encodings**
+   - **Causal relation**: Each `branch_op` (`"000"`..`"111"`) maps exclusively to its specified predicate (or `'0'` for `"010"` and `"011"`).
+   - **Test cases (varying `branch_op` only across all 8 codes for each fixed operand pair)**:
+     - Equal pair `(0xA5A55A5A, 0xA5A55A5A)` with `is_branch = '1'`: expect `branch_taken = '1'` for `"000"`, `"101"`, `"111"`, and `'0'` for `"001"`, `"010"`, `"011"`, `"100"`, `"110"`.
+     - Opposite-sign pair `(0xFFFFFFFE, 0x00000002)` (`-2` vs. `+2` signed; `4294967294` vs. `2` unsigned) with `is_branch = '1'`: expect `branch_taken = '1'` for `"001"`, `"100"`, `"111"`, and `'0'` for `"000"`, `"010"`, `"011"`, `"101"`, `"110"`. This single pair distinguishes `BEQ` vs. `BNE`, `BLT` vs. `BGE`, `BLTU` vs. `BGEU`, and signed (`BLT`/`BGE`) vs. unsigned (`BLTU`/`BGEU`), as well as confirming reserved codes `"010"` and `"011"` output `'0'`.
+     - Same-sign ordered pair `(0x00000010, 0x00000020)` and its swap `(0x00000020, 0x00000010)` with `is_branch = '1'`: confirms non-commutativity of `BLT`/`BGE`/`BLTU`/`BGEU` and operand routing (`rs1_data` vs. `rs2_data` not swapped).
+
+3. **Equality and bit-width sensitivity (`BEQ` `"000"`, `BNE` `"001"`)**
+   - **Causal relation**: `BEQ` evaluates full 32-bit equality; `BNE` is its logical complement.
+   - **Test cases (varying single bit position at a time)**:
+     - Reference baseline `rs1_data = 0x55AA33CC`, `rs2_data = 0x55AA33CC`: `BEQ` -> `'1'`, `BNE` -> `'0'`.
+     - For every bit `i` in `0..31`, set `rs2_data = rs1_data XOR (1 << i)` while holding `rs1_data` fixed: `BEQ` -> `'0'`, `BNE` -> `'1'`. Ensures no upper or lower bits are ignored or masked.
+
+4. **Signed relational boundary and sign-bit transition (`BLT` `"100"`, `BGE` `"101"`)**
+   - **Causal relation**: Signed two's-complement ordering where `0x80000000 < 0xFFFFFFFF < 0x00000000 < 0x7FFFFFFF`, and `BGE` is the exact complement of `BLT`.
+   - **Test cases (varying operand ordering and sign boundaries with `is_branch = '1'`)**:
+     - Equal values at boundaries: `(0x00000000, 0x00000000)`, `(0x80000000, 0x80000000)`, `(0x7FFFFFFF, 0x7FFFFFFF)`, `(0xFFFFFFFF, 0xFFFFFFFF)` -> `BLT = '0'`, `BGE = '1'`.
+     - Both negative: `(0x80000000, 0x80000001)` (`BLT = '1'`, `BGE = '0'`) and `(0xFFFFFFFF, 0xFFFFFFFE)` (`BLT = '0'`, `BGE = '1'`).
+     - Both positive: `(0x7FFFFFFE, 0x7FFFFFFF)` (`BLT = '1'`, `BGE = '0'`) and `(0x00000002, 0x00000001)` (`BLT = '0'`, `BGE = '1'`).
+     - Cross-zero and extreme span: `(0xFFFFFFFF, 0x00000000)` (`BLT = '1'`, `BGE = '0'`), `(0x80000000, 0x7FFFFFFF)` (`BLT = '1'`, `BGE = '0'`), `(0x7FFFFFFF, 0x80000000)` (`BLT = '0'`, `BGE = '1'`).
+
+5. **Unsigned relational boundary and MSB transition (`BLTU` `"110"`, `BGEU` `"111"`)**
+   - **Causal relation**: Unsigned 32-bit ordering where `0x00000000 < 0x7FFFFFFF < 0x80000000 < 0xFFFFFFFF`, and `BGEU` is the exact complement of `BLTU`.
+   - **Test cases (varying operand ordering across bit-31 boundary with `is_branch = '1'`)**:
+     - Equal values at boundaries: `(0x00000000, 0x00000000)`, `(0x80000000, 0x80000000)`, `(0xFFFFFFFF, 0xFFFFFFFF)` -> `BLTU = '0'`, `BGEU = '1'`.
+     - Across MSB boundary (`0x7FFFFFFF` vs. `0x80000000`): `(0x7FFFFFFF, 0x80000000)` -> `BLTU = '1'`, `BGEU = '0'`; swapped `(0x80000000, 0x7FFFFFFF)` -> `BLTU = '0'`, `BGEU = '1'`.
+     - Zero vs. max unsigned: `(0x00000000, 0xFFFFFFFF)` -> `BLTU = '1'`, `BGEU = '0'`; swapped `(0xFFFFFFFF, 0x00000000)` -> `BLTU = '0'`, `BGEU = '1'`.
+     - High-MSB adjacency: `(0xFFFFFFFE, 0xFFFFFFFF)` -> `BLTU = '1'`, `BGEU = '0'`; swapped -> `BLTU = '0'`, `BGEU = '1'`.
+     - Differing only in MSB vs. differing only in LSB: `(0x00000001, 0x80000001)` -> `BLTU = '1'`, `BGEU = '0'`; `(0x80000000, 0x80000001)` -> `BLTU = '1'`, `BGEU = '0'`.

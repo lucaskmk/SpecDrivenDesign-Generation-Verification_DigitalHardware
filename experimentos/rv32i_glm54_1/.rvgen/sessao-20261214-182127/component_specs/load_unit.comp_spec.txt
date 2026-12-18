@@ -1,0 +1,102 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        data_read_data : in std_logic_vector(31 downto 0);
+        addr_low : in std_logic_vector(1 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Combinational load-data unit: selects the byte or halfword indicated by data_addr(1:0) from the little-endian word on data_read_data and applies sign extension for lb/lh or zero extension for lbu/lhu according to funct3; lw passes the whole word through.
+
+## Timing
+
+- `load_unit` is purely combinational: `load_data` is a function of the current values of `data_read_data`, `addr_low`, and `funct3` only.
+- There is no clock port; no input edge is required for the output to update. Whenever any input changes, `load_data` reflects the new result after propagation delay only.
+- When all inputs are stable and fully defined (`'0'`/`'1'`) and `funct3` is a legal load selector (see Operations), `load_data` is stable and fully defined (`'0'`/`'1'`), with no dependence on prior input values (the unit is stateless and order-independent).
+- For illegal `funct3` values (see Edge cases), `load_data` is unspecified; the unit remains a stateless combinational function of its inputs in every case.
+- The unit must be verifiable with no clock signal applied at all.
+
+## Reset
+
+None. The unit has no state, no reset port, and no reset behavior. `load_data` is defined whenever the inputs are defined and `funct3` is a legal load selector, including immediately at time zero.
+
+## Behavior
+
+| Port | Direction | Semantics |
+|---|---|---|
+| `data_read_data` | in, 32 bits | The little-endian memory word containing the loaded data. Bits `7:0` are the byte at word offset `00`, bits `15:8` offset `01`, bits `23:16` offset `10`, bits `31:24` offset `11`. Bits `15:0` are the halfword at halfword offset `0` (selected by `addr_low(1)='0'`); bits `31:16` are the halfword at halfword offset `1` (`addr_low(1)='1'`). |
+| `addr_low` | in, 2 bits | The low two bits of the byte address of the load: the CPU's `data_addr(1:0)` during the load instruction, where `data_addr` is the unmasked effective address `rs1 + I`. For byte loads, all four values select a distinct byte lane. For halfword loads, only `addr_low(1)` selects the halfword lane; `addr_low(0)` has no effect. For word loads, `addr_low` has no effect. On non-load cycles the parent may present any value; see Edge cases. |
+| `funct3` | in, 3 bits | The load-operation selector. It is not a private numeric encoding shared with any other entity: it is the architectural RV32I `funct3` field, `instr(14:12)`, of the load instruction itself, and the parent derives it directly from the instruction fields. `load_unit` has no generated dependencies and consumes no other component's selector (in particular, not a control unit's ALU-operation code); no adaptation between encodings is required, and no other entity is required to produce or share this encoding. It selects the access size and the extension rule (see Operations). |
+| `load_data` | out, 32 bits | The 32-bit value to be written to the destination register: the selected byte or halfword, extended to 32 bits per the selector, or the full word for `lw`. The parent consumes `load_data` only on load instructions. |
+
+The unit performs exactly three semantic steps, in this causal order: (1) slice the field selected by `funct3` (size) and `addr_low` (lane) out of `data_read_data`; (2) extend the sliced field to 32 bits per `funct3` (sign or zero); (3) drive the result on `load_data`. For `lw`, step (1) takes the whole word and step (2) is the identity.
+
+## Operations
+
+`funct3` is the encoded selector. Its encoding is fixed by this contract to the architectural RV32I load encodings, taken verbatim from the instruction's `funct3` field: `lb = "000"`, `lh = "001"`, `lw = "010"`, `lbu = "100"`, `lhu = "101"`. The parent applies `instr(14:12)` of the current load instruction to this port; it does not obtain this selector from any other component's output.
+
+| `funct3` | Operation | Field selected | Extension rule |
+|---|---|---|---|
+| `"000"` | `lb` | 8 bits: lane per `addr_low` (see below) | sign-extend from bit 7 of the selected byte |
+| `"001"` | `lh` | 16 bits: `addr_low(1)='0'` → bits `15:0`; `addr_low(1)='1'` → bits `31:16` | sign-extend from bit 15 of the selected halfword |
+| `"010"` | `lw` | all 32 bits of `data_read_data` | none (identity pass-through) |
+| `"100"` | `lbu` | 8 bits: lane per `addr_low` | zero-extend (upper 24 bits are `'0'`) |
+| `"101"` | `lhu` | 16 bits: `addr_low(1)='0'` → bits `15:0`; `addr_low(1)='1'` → bits `31:16` | zero-extend (upper 16 bits are `'0'`) |
+
+Byte-lane selection for `funct3 = "000"` and `"100"`:
+
+| `addr_low` | Bits of `data_read_data` |
+|---|---|
+| `"00"` | `7:0` |
+| `"01"` | `15:8` |
+| `"10"` | `23:16` |
+| `"11"` | `31:24` |
+
+Sign extension means: bits 31:8 (`lb`) or 31:16 (`lh`) of `load_data` are copies of the selected field's most significant bit. Zero extension means those bits are `'0'`.
+
+## Edge cases
+
+- **Illegal selectors:** `funct3` values `"011"`, `"110"`, `"111"` are not produced by any load instruction and are outside the defined behavior. The parent is nonetheless permitted to drive them — for example, by wiring `instr(14:12)` directly, in which case a non-load instruction such as `sltiu`/`sltu` (`"011"`), `ori`/`or` (`"110"`), or `andi`/`and` (`"111"`) presents them. `load_data` is unspecified for these values: no test may assert a value for them, and the parent must ignore `load_data` on any cycle that presents them.
+- **Non-load cycles:** `load_data` is meaningful only on load instructions. On every other cycle the parent must ignore it, even when `funct3` happens to equal a legal load selector (for example, `beq` carries `funct3 = "000"` and `blt` carries `funct3 = "100"`). On such cycles `addr_low` and `data_read_data` carry whatever the current instruction's datapath produces, and this is permitted: the unit remains a pure function of its inputs and its output is simply not consumed. The per-class branch-cycle rule is explicit and matches the fixed `control_unit`/`alu` contracts — `data_addr` is always the unmasked 32-bit ALU result of the current cycle, and on a branch cycle the ALU computes that branch's comparison:
+
+  | Branch class | ALU operation | `data_addr` on the branch cycle | `addr_low` |
+  |---|---|---|---|
+  | `beq`/`bne` | SUB | `rs1 − rs2` | low two bits of `rs1 − rs2` |
+  | `blt`/`bge` | SLT | `0x00000000` or `0x00000001` | `"00"` or `"01"` |
+  | `bltu`/`bgeu` | SLTU | `0x00000000` or `0x00000001` | `"00"` or `"01"` |
+
+  `rs1 − rs2` therefore appears only on `beq`/`bne` cycles, not on every branch cycle. This table only characterizes values the parent's datapath may present on ignored cycles; it does not make `load_unit` share, observe, or be tested against the `control_unit`'s `alu_op` encoding, and no CPU public-port test observes these internal values.
+- **Halfword with `addr_low(0) = '1'`** (`"01"`, `"11"`): the validator environment presents only aligned accesses to the CPU, so a program-level `lh`/`lhu` never produces these combinations, and no program-level or CPU-level test may construct an unaligned `lh`/`lhu` to reach them. The component contract nonetheless defines the behavior for all four `addr_low` values: `lh`/`lhu` ignore `addr_low(0)` and select purely by `addr_low(1)`, so `"01"` behaves as `"00"` and `"11"` as `"10"`. Component-level tests drive these combinations directly on the ports and must assert this rule; such vectors are legitimate at the component level and do not contradict the environment's aligned-access guarantee, which constrains only the addresses real programs present to the CPU, not the values a component testbench may apply.
+- **`lw` with any `addr_low`:** output equals `data_read_data` exactly, for all four `addr_low` values.
+- **All-zero word (`0x00000000`):** every legal `funct3`/`addr_low` combination yields `0x00000000`.
+- **All-one word (`0xFFFFFFFF`):** `lb`/`lh`/`lw` yield `0xFFFFFFFF`; `lbu` yields `0x000000FF`; `lhu` yields `0x0000FFFF` — for every `addr_low`.
+- **Sign-bit boundary:** a selected byte of `0x7F` extends to `0x0000007F` under `lb`; `0x80` extends to `0xFFFFFF80`. A selected halfword of `0x7FFF` extends to `0x00007FFF` under `lh`; `0x8000` extends to `0xFFFF8000`.
+- **Metavalues** (`'U'`, `'X'`, `'Z'`, `'-'`) on any input: out of scope; behavior is unspecified.
+
+## Test strategy
+
+Component-level Cocotb testbench with no clock. It instantiates `load_unit` directly and drives its three input ports; it is not a CPU public-port test and observes no other component's internal selectors (`addr_low` and `funct3` are applied directly as port values, not read from a CPU bus). A helper `apply_check(funct3, addr_low, word, expected)` drives the three inputs, awaits `Timer(1, "ns")` (combinational settle), and asserts `load_data == expected`. All source words below are chosen so that a wrong lane, wrong size, or wrong extension rule cannot accidentally pass: all four bytes are pairwise distinct, both halfwords are distinct, and both sign polarities appear at each field size. No vector drives an illegal `funct3` (`"011"`, `"110"`, `"111"`).
+
+1. **Full selector matrix (20 directed vectors).** With `data_read_data = 0xE79C3C5A` (bytes `5A`, `3C`, `9C`, `E7`; halfwords `3C5A` (positive) and `E79C` (negative)), sweep all five legal `funct3` values against all four `addr_low` values and assert:
+
+   | `funct3` | 00 | 01 | 10 | 11 |
+   |---|---|---|---|---|
+   | `000` (`lb`) | `0x0000005A` | `0x0000003C` | `0xFFFFFF9C` | `0xFFFFFFE7` |
+   | `001` (`lh`) | `0x00003C5A` | `0x00003C5A` | `0xFFFFE79C` | `0xFFFFE79C` |
+   | `010` (`lw`) | `0xE79C3C5A` | `0xE79C3C5A` | `0xE79C3C5A` | `0xE79C3C5A` |
+   | `100` (`lbu`) | `0x0000005A` | `0x0000003C` | `0x0000009C` | `0x000000E7` |
+   | `101` (`lhu`) | `0x00003C5A` | `0x00003C5A` | `0x0000E79C` | `0x0000E79C` |
+
+   Each cell is distinguishable from every other cell of the same row (lane errors) and from the corresponding cell of the sign/zero partner row (extension errors). The `lh`/`lhu` columns `01` and `11` are the required unaligned-halfword vectors of the edge-case rule: they are legal only as directly driven component-level vectors; the CPU environment never presents such addresses to a real program, and no program-level test may generate them.
+2. **One-factor extension pairs.** Vary only `funct3`, holding `addr_low` and the word fixed, to isolate the extension rule: word `0x00000080`, `addr_low="00"`: `lb` → `0xFFFFFF80`, `lbu` → `0x00000080`. Word `0x00008000`, `addr_low="00"`: `lh` → `0xFFFF8000`, `lhu` → `0x00008000`. Positive controls: `0x0000007F` under `lb` → `0x0000007F`; `0x00007FFF` under `lh` → `0x00007FFF`.
+3. **Lane isolation (one input bit-field at a time).** Hold `funct3="100"` (`lbu`), `addr_low="00"`, word `0xE79C3C5A`; change only bits `7:0` (`5A`→`11`) and assert `load_data` becomes `0x00000011`; restore, change only bits `31:24` and assert `load_data` is unchanged (`0x0000005A`). Repeat symmetrically for `addr_low` `01`, `10`, `11`. For `lhu` with `addr_low="10"`, change only bits `31:16` (output changes) then only bits `15:0` (output unchanged). This proves each output depends causally on exactly its selected field.
+4. **Word pass-through.** For each of the four `addr_low` values and each word in {`0x00000000`, `0xFFFFFFFF`, `0xE79C3C5A`}, assert `funct3="010"` yields `load_data = word` exactly.
+5. **Boundary words.** For every legal `funct3` and every `addr_low`: word `0x00000000` → `0x00000000`; word `0xFFFFFFFF` → `0xFFFFFFFF` for `lb`/`lh`/`lw`, `0x000000FF` for `lbu`, `0x0000FFFF` for `lhu`.
+6. **Statelessness and combinational timing.** Re-run the matrix of test 1 in reverse order and interleave an A→B→A input sequence; assert results are identical to the forward run. After each single-input change, assert the new output is already correct at the next `Timer(1, "ns")` sample with no clock edge applied, demonstrating the timing contract.

@@ -1,0 +1,151 @@
+# Component semantic contract: decode_unit
+
+## Public interface
+```vhdl
+entity decode_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        valid : in std_logic;
+        rs1_addr : out std_logic_vector(4 downto 0);
+        rs2_addr : out std_logic_vector(4 downto 0);
+        rs3_addr : out std_logic_vector(4 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        imm_i : out std_logic_vector(31 downto 0);
+        imm_s : out std_logic_vector(31 downto 0);
+        uses_x_rs1 : out std_logic;
+        uses_x_rs2 : out std_logic;
+        uses_f_rs1 : out std_logic;
+        uses_f_rs2 : out std_logic;
+        uses_f_rs3 : out std_logic;
+        writes_fp : out std_logic;
+        is_load : out std_logic;
+        is_fp_load : out std_logic;
+        is_csr : out std_logic;
+        is_fp : out std_logic;
+        recognized : out std_logic
+    );
+end decode_unit;
+```
+
+## Responsibility
+Combinationally decode canonical instruction fields, immediates, register-bank/source-use information, destination bank, instruction class, load classification, and legality.
+
+## Timing
+
+`decode_unit` is purely combinational and has no generated dependencies. After `instr`, `valid`, or any other input changes, every output shall reflect this contract after combinational settling. No clock, handshake, or prior input value affects the result.
+
+## Reset
+
+None. The component has no reset input or state.
+
+## Behavior
+
+When `valid = '1'`:
+
+- `rs1_addr`, `rs2_addr`, and `rd_addr` are always the raw fields `instr(19 downto 15)`, `instr(24 downto 20)`, and `instr(11 downto 7)`, respectively. `rs3_addr` is always the raw field `instr(31 downto 27)`. These addresses are exposed regardless of instruction recognition or source use.
+- `imm_i` is the sign extension to 32 bits of `instr(31 downto 20)`. `imm_s` is the sign extension to 32 bits of `instr(31 downto 25) || instr(11 downto 7)`. These are structural fields for every valid instruction; this component does not select an immediate format or produce B-, U-, or J-type immediates.
+- `uses_x_rs1`, `uses_x_rs2`, `uses_f_rs1`, `uses_f_rs2`, and `uses_f_rs3` indicate whether the recognized instruction reads that register-bank source. They do not indicate whether the source address is nonzero.
+- `writes_fp` is asserted when a recognized instruction writes an FP register, including `f0`. It does not indicate writes to an integer register or CSR.
+- `is_load` is asserted for recognized integer loads only. `is_fp_load` is asserted for recognized `FLW` instructions only. Consumers that need to detect any load shall combine these outputs.
+- `is_fp` is asserted for recognized RV32F operations and FP memory instructions, including canonical `Zcf` load/store expansions. It is not asserted for CSR accesses to `fflags`, `frm`, or `fcsr`.
+- `is_csr` is asserted for recognized CSR-register access instructions (`CSRR*`), not for `ECALL`, `EBREAK`, or `MRET`.
+- `recognized` is asserted for a supported, legal encoding, including architectural NOP/HINT encodings and the supported `FENCE` encodings. It is low for unsupported or reserved encodings so the pipeline can raise an illegal-instruction exception.
+
+When `valid` is not exactly `'1'`, every output is zero: all addresses and immediates are all-zero vectors, and all flag outputs, including `recognized`, are `'0'`. Thus invalid or unknown `valid` values do not expose instruction fields.
+
+For a valid instruction, addresses and structural immediates are still decoded when the instruction is unrecognized. All classification, source-use, and destination-bank flags are low for an unrecognized encoding. No additional meaning is assigned to unknown bits within `instr`; valid instruction inputs are expected to be binary.
+
+`decode_unit` receives canonical 32-bit instructions. Compressed instructions must already have been expanded by the decompressor. Compressed reserved-encoding checks belong to that decompressor; canonical expansions are decoded according to the instruction they represent.
+
+## Operations
+
+In the tables below, opcode, `funct3`, and `funct7` values are hexadecimal. `funct7` means `instr(31 downto 25)`. A selector or required subfield not listed for a recognized encoding makes that encoding unrecognized. All rows assume `valid = '1'`.
+
+For compactness, source-use tuples are ordered `(uses_x_rs1, uses_x_rs2, uses_f_rs1, uses_f_rs2, uses_f_rs3)`. Unlisted outputs are low. `writes_fp`, `is_load`, `is_fp_load`, `is_csr`, and `is_fp` are stated separately.
+
+### Integer instructions
+
+| Instruction class | Encoding | Source-use tuple | Classification |
+|---|---|---|---|
+| LUI, AUIPC, JAL | opcode `0x37`, `0x17`, `0x6F` | `(0,0,0,0,0)` | Recognized |
+| JALR | opcode `0x67`, `funct3=0` | `(1,0,0,0,0)` | Recognized |
+| Branches: BEQ, BNE, BLT, BGE, BLTU, BGEU | opcode `0x63`, `funct3=0,1,4,5,6,7` | `(1,1,0,0,0)` | Recognized |
+| Integer loads: LB, LH, LW, LBU, LHU | opcode `0x03`, `funct3=0,1,2,4,5` | `(1,0,0,0,0)` | `is_load=1` |
+| Integer stores: SB, SH, SW | opcode `0x23`, `funct3=0,1,2` | `(1,1,0,0,0)` | Recognized |
+| OP-IMM arithmetic/logical: ADDI, SLTI, SLTIU, XORI, ORI, ANDI | opcode `0x13`, `funct3=0,2,3,4,6,7` | `(1,0,0,0,0)` | Recognized |
+| OP-IMM shifts: SLLI, SRLI, SRAI | opcode `0x13`; `funct3=1, funct7=0`, or `funct3=5, funct7=0`/`0x20` | `(1,0,0,0,0)` | Recognized |
+| OP-IMM Zbb unary: CLZ, CTZ, CPOP, SEXT.B, SEXT.H | opcode `0x13`, `funct3=1`, `funct7=0x30`, `instr(24 downto 20)=0,1,2,4,5`, respectively | `(1,0,0,0,0)` | Recognized |
+| RORI | opcode `0x13`, `funct3=5`, `funct7=0x30`, any shamt | `(1,0,0,0,0)` | Recognized |
+| ORC.B | opcode `0x13`, `funct3=5`, `funct7=0x14`, `instr(24 downto 20)=7` | `(1,0,0,0,0)` | Recognized |
+| REV8 | opcode `0x13`, `funct3=5`, `funct7=0x34`, `instr(24 downto 20)=0x18` | `(1,0,0,0,0)` | Recognized |
+| OP-IMM Zbs: BCLRI, BEXTI, BINVI, BSETI | opcode `0x13`; respectively `(funct3,funct7)=(1,0x24),(5,0x24),(1,0x34),(1,0x14)` | `(1,0,0,0,0)` | Recognized |
+| OP base arithmetic/logical: ADD, SLL, SLT, SLTU, XOR, SRL, OR, AND | opcode `0x33`, `funct7=0`, `funct3=0..7` | `(1,1,0,0,0)` | Recognized |
+| SUB, SRA | opcode `0x33`; `(funct3,funct7)=(0,0x20),(5,0x20)` | `(1,1,0,0,0)` | Recognized |
+| OP M extension: MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU | opcode `0x33`, `funct7=1`, any `funct3` | `(1,1,0,0,0)` | Recognized |
+| OP Zba: SH1ADD, SH2ADD, SH3ADD | opcode `0x33`, `funct7=0x10`, `funct3=2,4,6` | `(1,1,0,0,0)` | Recognized |
+| OP Zbb logical-with-invert: XNOR, ORN, ANDN | opcode `0x33`, `funct7=0x20`, `funct3=4,6,7` | `(1,1,0,0,0)` | Recognized |
+| OP Zbb min/max: MIN, MINU, MAX, MAXU | opcode `0x33`, `funct7=5`, `funct3=4,5,6,7` | `(1,1,0,0,0)` | Recognized |
+| ZEXT.H | opcode `0x33`, `funct7=4`, `funct3=4`, `instr(24 downto 20)=0` | `(1,0,0,0,0)` | Recognized |
+| OP Zbb rotate: ROL, ROR | opcode `0x33`, `funct7=0x30`, `funct3=1,5` | `(1,1,0,0,0)` | Recognized |
+| OP Zbs: BCLR, BEXT, BINV, BSET | opcode `0x33`; respectively `(funct3,funct7)=(1,0x24),(5,0x24),(1,0x34),(1,0x14)` | `(1,1,0,0,0)` | Recognized |
+| Zicond: CZERO.EQZ, CZERO.NEZ | opcode `0x33`, `funct7=7`, `funct3=5,7` | `(1,1,0,0,0)` | Recognized |
+| FENCE, including FENCE.TSO and FENCE HINT encodings | opcode `0x0F`, `funct3=0`, any other fields | `(0,0,0,0,0)` | Recognized NOP |
+
+### RV32F and Zcf instructions
+
+For rounding-mode fields, `rm=0,1,2,3,4` and `rm=7` are syntactically supported. `rm=5` or `6` is unrecognized. When `rm=7` (DYN), whether the effective `frm` value is legal is a runtime check outside this component.
+
+| Instruction class | Encoding | Source-use tuple | Classification |
+|---|---|---|---|
+| FLW | opcode `0x07`, `funct3=2` | `(1,0,0,0,0)` | `is_fp=1`, `is_fp_load=1`, `writes_fp=1` |
+| FSW | opcode `0x27`, `funct3=2` | `(1,0,0,1,0)` | `is_fp=1` |
+| FMADD.S, FMSUB.S, FNMSUB.S, FNMADD.S | opcode `0x43`, `0x47`, `0x4B`, `0x4F`; `instr(26 downto 25)=0`; valid `rm` | `(0,0,1,1,1)` | `is_fp=1`, `writes_fp=1` |
+| FADD.S, FSUB.S, FMUL.S, FDIV.S | opcode `0x53`; `funct7=0x00,0x04,0x08,0x0C`, respectively; valid `rm` | `(0,0,1,1,0)` | `is_fp=1`, `writes_fp=1` |
+| FSQRT.S | opcode `0x53`, `funct7=0x2C`, `rs2=0`, valid `rm` | `(0,0,1,0,0)` | `is_fp=1`, `writes_fp=1` |
+| FSGNJ.S, FSGNJN.S, FSGNJX.S | opcode `0x53`, `funct7=0x10`, `funct3=0,1,2` | `(0,0,1,1,0)` | `is_fp=1`, `writes_fp=1` |
+| FMIN.S, FMAX.S | opcode `0x53`, `funct7=0x14`, `funct3=0,1` | `(0,0,1,1,0)` | `is_fp=1`, `writes_fp=1` |
+| FEQ.S, FLT.S, FLE.S | opcode `0x53`, `funct7=0x50`, `funct3=2,1,0` | `(0,0,1,1,0)` | `is_fp=1`; do not assert `writes_fp` |
+| FCVT.W.S, FCVT.WU.S | opcode `0x53`, `funct7=0x60`, `rs2=0,1`, respectively; valid `rm` | `(0,0,1,0,0)` | `is_fp=1`; do not assert `writes_fp` |
+| FCVT.S.W, FCVT.S.WU | opcode `0x53`, `funct7=0x68`, `rs2=0,1`, respectively; valid `rm` | `(1,0,0,0,0)` | `is_fp=1`, `writes_fp=1` |
+| FMV.X.W, FCLASS.S | opcode `0x53`, `funct7=0x70`, `rs2=0`, and `funct3=0,1`, respectively | `(0,0,1,0,0)` | `is_fp=1`; do not assert `writes_fp` |
+| FMV.W.X | opcode `0x53`, `funct7=0x78`, `rs2=0`, `funct3=0` | `(1,0,0,0,0)` | `is_fp=1`, `writes_fp=1` |
+
+`C.FLW`, `C.FLWSP` expand to canonical `FLW`; `C.FSW`, `C.FSWSP` expand to canonical `FSW`. They therefore have the same outputs and legality as those canonical instructions. Likewise, supported integer compressed instructions are decoded as their canonical RV32I instructions.
+
+### CSR and system instructions
+
+| Instruction class | Encoding | Source-use tuple | Classification |
+|---|---|---|---|
+| CSRRW, CSRRS, CSRRC | opcode `0x73`, `funct3=1,2,3` | `(1,0,0,0,0)` | `is_csr=1` |
+| CSRRWI, CSRRSI, CSRRCI | opcode `0x73`, `funct3=5,6,7` | `(0,0,0,0,0)` | `is_csr=1`; `instr(19 downto 15)` is zimm, not an integer source |
+| ECALL | exact instruction `0x00000073` | `(0,0,0,0,0)` | Recognized |
+| EBREAK | exact instruction `0x00100073` | `(0,0,0,0,0)` | Recognized |
+| MRET | exact instruction `0x30200073` | `(0,0,0,0,0)` | Recognized |
+
+For CSR instructions, `recognized` requires a CSR address in the supported map: `0x001–0x003`, `0x300`, `0x301`, `0x305`, `0x340–0x343`, `0xB00`, `0xB02`, `0xB80`, `0xB82`, `0xC00`, `0xC02`, `0xC80`, `0xC82`, or `0xF14`. An effective write to a read-only CSR is unrecognized: `CSRRW`/`CSRRWI` always request a write; `CSRRS`/`CSRRC` and immediate variants request a write only when their source field/zimm is nonzero. Runtime checks depending on architectural state, including `mstatus.FS` and the effective dynamic rounding mode, are outside this combinational decoder.
+
+## Edge cases
+
+- Register zero is not special to this component. A source field of zero still has its source-use flag asserted when the instruction reads that source. `rd_addr` and `rs3_addr` may also be zero.
+- Address outputs remain raw instruction fields for every valid input, including instructions that do not use those fields and instructions that are unrecognized. Consumers must use the source-use flags to determine dependencies.
+- `rd_addr` is always `instr(11 downto 7)` for a valid input. It does not by itself imply a destination write. `writes_fp` describes only writes to the FP register bank; it must remain asserted for an FP destination of `f0`.
+- The FP register bank is distinct from the integer bank: `FSW` uses integer `rs1` for its address and FP `rs2` for its store data; FP arithmetic uses FP sources; conversions and moves use the bank indicated in Operations.
+- `rs3_addr` always exposes `instr(31 downto 27)` when valid, even for instructions that do not use `rs3`. Only the four listed fused operations assert `uses_f_rs3`.
+- `is_load` and `is_fp_load` are separate classifications: integer loads assert only `is_load`; `FLW` asserts only `is_fp_load`.
+- Compressed HINT encodings that expand to canonical integer instructions are recognized as those instructions. In particular, `C.NOP` and the specified `C.ADDI`, `C.LI`, `C.LUI`, `C.SLLI`, `C.MV`, and `C.ADD` HINT cases do not become illegal merely because they have `rd=x0`, zero immediate, or zero shift amount.
+- `FENCE` with `funct3=0` is recognized as a NOP regardless of nonzero `fm`, `rs1`, or `rd` fields. Other `FENCE`-opcode selectors are unsupported.
+- For immediate extensions, the low 12 bits of `imm_i` are `instr(31 downto 20)` and the low 12 bits of `imm_s` are `instr(31 downto 25) || instr(11 downto 7)`. Both use `instr(31)` for sign extension, regardless of instruction format.
+
+## Test strategy
+
+Use executable combinational tests: drive inputs, allow combinational settling, and compare every output with independently computed expectations. Include recognized, unrecognized, and invalid cases.
+
+1. **Validity gating:** Drive a recognized instruction with distinct nonzero fields and check every output. Hold `instr` fixed while setting `valid` to `'0'` and to each other non-`'1'` logic value used by the testbench; require every output to be zero.
+2. **Raw fields and immediates:** Check all four raw address slices, including `rs3_addr`, on recognized and unrecognized valid instructions. Exercise zero in each field. Independently test I- and S-immediates with packed values `0x000`, `0x7FF`, `0x800`, and `0xFFF`; check low bits and sign-extension bits.
+3. **Legacy integer decode:** Test every listed RV32I, M, Zba, Zbb, Zbs, and Zicond selector. For selector-dependent families, test every supported selector and at least one unsupported selector. Check `recognized`, both integer source-use flags, and that FP/CSR/load classifications remain low unless specified.
+4. **Exact legality checks:** For each selector-constrained encoding, vary the selector or required subfield while holding other fields fixed. Cover invalid shift `funct7` values, invalid unary immediates, invalid `REV8`/`ORC.B` immediates, unsupported load/store/branch selectors, invalid JALR `funct3`, and unsupported OP/OP-IMM combinations. Require `recognized=0` and all classification/source-use flags low.
+5. **Loads and stores:** Test each integer load selector (`funct3=0,1,2,4,5`) and unsupported selectors; verify `is_load` only for supported loads. Test integer stores with each supported width. Test `FLW`/`FSW` and confirm the integer base source and FP data source are assigned to the correct banks, with `is_fp_load` asserted only for `FLW`.
+6. **Compressed canonical instructions:** Feed representative canonical expansions for each supported compressed instruction family, including `C.JAL`/`C.JALR` link destinations, stack-relative forms, branches, and `Zcf` loads/stores. Check that outputs match the canonical instruction’s expected decode. Include canonical HINT expansions and verify they are recognized.
+7. **RV32F decode:** Test every listed FP operation, including all four fused opcodes, all fixed `funct3` variants, and both conversion directions. Check all five source-use flags, `is_fp`, and `writes_fp`; specifically check FP destination `rd=0`. Test invalid formats, reserved `rs2` values, unsupported `funct3` values, and `rm=5,6`; require `recognized=0` and all classification/source-use flags low. Confirm `rm=7` is syntactically recognized.
+8. **CSR/system decode:** Test all six CSR `funct3` values, known and unknown CSR addresses, exact ECALL/EBREAK/MRET words, and nearby invalid SYSTEM encodings. For read-only CSRs, test suppressed writes for zero-source CSRRS/CSRRC variants and effective writes for CSRRW/CSRRWI and nonzero set/clear sources. Verify CSR immediate forms do not assert integer source use.
+9. **FENCE and HINTs:** Test `FENCE` with `funct3=0` and varied nonzero `fm`/`rs1`/`rd` fields; require it to be recognized with no source use or load/FP/CSR classification. Test a nonzero `funct3` as unrecognized. Verify HINT encodings remain recognized without creating false FP, CSR, or load classifications.

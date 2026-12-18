@@ -1,0 +1,351 @@
+# Component semantic contract: execute_unit
+
+## Public interface
+```vhdl
+entity execute_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        is_compressed : in std_logic;
+        compressed_illegal : in std_logic;
+        raw_instr : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        csr_read_data : in std_logic_vector(31 downto 0);
+        csr_illegal : in std_logic;
+        rd_addr : out std_logic_vector(4 downto 0);
+        rd_data : out std_logic_vector(31 downto 0);
+        rd_write : out std_logic;
+        next_pc : out std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        csr_req : out std_logic;
+        csr_addr : out std_logic_vector(11 downto 0);
+        csr_funct3 : out std_logic_vector(2 downto 0);
+        csr_rs1_data : out std_logic_vector(31 downto 0);
+        csr_zimm : out std_logic_vector(4 downto 0);
+        exception : out std_logic;
+        exception_cause : out std_logic_vector(31 downto 0);
+        exception_tval : out std_logic_vector(31 downto 0);
+        mret : out std_logic
+    );
+end execute_unit;
+```
+
+## Responsibility
+Execute RV32I, M, Zba, Zbb, Zbs, Zicond and the canonical RV32C/Zca instruction forms. Compute register results, branch/jump targets, effective memory addresses, load extraction/extension, store controls and sequential PC using +2 for compressed instructions and +4 otherwise. Use the correct length for JAL/JALR link values. Recognize FENCE variants as NOPs. Decode ECALL, EBREAK and MRET; identify illegal 32-bit encodings and load/store misalignment with the specified cause and tval. Generate CSR access requests and suppress register/store effects when the instruction itself raises an exception.
+
+## Timing
+
+`execute_unit` is purely combinational. Every output reflects the current inputs after combinational propagation; the component has no clock, transaction history, or stored state. Downstream components may sample its outputs at their own clock edge.
+
+## Reset
+
+None. The component has no reset input and no reset behavior.
+
+## Behavior
+
+Inputs:
+
+- `instr` is the instruction to execute. For a 32-bit instruction it is the fetched instruction; for a compressed instruction it is the canonical decompressed RV32 instruction. Its fields are `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`.
+- `is_compressed` indicates that the current instruction is 16 bits. It selects a two-byte sequential increment and link value instead of four bytes.
+- `compressed_illegal` indicates that the compressed encoding could not be legally decompressed.
+- `raw_instr` is the original fetched instruction data. Use it as the illegal-instruction `tval`; for compressed instructions, its low 16 bits contain the original compressed encoding.
+- `pc` is the current instruction address.
+- `rs1_data` and `rs2_data` are the current source-register values. The register-file dependency supplies zero for `x0`; this component does not alter these inputs.
+- `data_read_data` is the 32-bit little-endian memory word based at `data_addr` rounded down to a four-byte boundary.
+- `csr_read_data` is the current CSR value selected by a valid CSR request.
+- `csr_illegal` indicates that the CSR unit has determined the requested CSR operation is illegal, including an unknown CSR or an effective write to a read-only CSR.
+
+Outputs:
+
+- `rd_addr` is always `instr[11:7]`, including for instructions that do not write a register or that raise an exception.
+- `rd_data` is the result for a register-writing instruction; otherwise it is zero.
+- `rd_write` is asserted for a successful register-writing instruction. It is zero for instructions that do not write a register, architectural NOP/HINT encodings, and any instruction that raises an exception. A write to `x0` may be represented as a write request; the register-file dependency ignores it.
+- `next_pc` is the normal next-PC candidate: `pc + 2` when `is_compressed = '1'`, otherwise `pc + 4`, unless a recognized jump or taken branch selects a target. Synchronous trap handling overrides this candidate outside this component. For exact `MRET`, assert `mret`; the external PC-selection logic uses `mepc`.
+- `data_addr` is the byte effective address for a load or store, retaining its low bits; it is zero for non-memory instructions.
+- `data_width` is `"00"` for byte, `"01"` for halfword, and `"10"` for word accesses. For non-memory instructions it is `"10"`.
+- `data_write` is asserted only for a successful store. It must be zero for every non-store and for any instruction that raises an exception.
+- `data_write_data` is the unshifted `rs2_data` for a successful store and zero otherwise.
+- `csr_req` is asserted for a recognized `CSRR*` instruction. `csr_addr` is `instr[31:20]`, `csr_funct3` is `instr[14:12]`, `csr_rs1_data` is `rs1_data`, and `csr_zimm` is `instr[19:15]`. The CSR unit uses these request fields to perform the operation. A CSR instruction that raises an exception must not write `rd`; the external CSR unit suppresses its CSR update when `csr_illegal` is asserted.
+- `exception` is asserted for a synchronous exception detected by this component. `exception_cause` and `exception_tval` report its cause and auxiliary value. When an instruction raises an exception, suppress its register-write and store effects.
+- `mret` is asserted only for the exact `MRET` encoding.
+
+For a 16-bit instruction, use `pc + 2` for sequential execution and for link values. For a 32-bit instruction, use `pc + 4`. Arithmetic, effective addresses, and targets wrap modulo 2³². With `C` enabled, instruction alignment is two bytes: `JALR` clears target bit 0 only; control-flow targets may retain bit 1.
+
+The compressed instruction input is already decompressed. Its canonical fields drive normal execution; the original encoding in `raw_instr[15:0]` is used to recognize compressed HINTs and report illegal compressed encodings. Compressed register-prime fields must have been mapped to `x8`–`x15` by the decompressor.
+
+Loads use `rs1_data + I`; stores use `rs1_data + S`. Byte-load offsets select `data_read_data[7:0]`, `[15:8]`, `[23:16]`, or `[31:24]` according to `data_addr[1:0]`. Halfword loads select `[15:0]` when `data_addr[1] = 0` and `[31:16]` when it is `1`. `LB`/`LH` sign-extend; `LBU`/`LHU` zero-extend. Word loads use all of `data_read_data`.
+
+Raise a load-address-misaligned exception for `LH`/`LHU` when address bit 0 is set, or `LW` when address bits `[1:0]` are nonzero. Raise a store/AMO-address-misaligned exception for `SH` when address bit 0 is set, or `SW` when address bits `[1:0]` are nonzero. Byte accesses are always aligned. For these exceptions, `exception_tval` is the effective address; suppress `rd_write`, `data_write`, and `data_write_data`.
+
+Exception causes and `tval` values:
+
+| Cause | Condition | `exception_tval` |
+|---:|---|---|
+| 2 | Illegal 32-bit or compressed instruction; illegal CSR request | `raw_instr` |
+| 3 | `EBREAK` or `C.EBREAK` | `pc` |
+| 4 | Misaligned load | Effective load address |
+| 6 | Misaligned store | Effective store address |
+| 11 | `ECALL` | Zero |
+
+The component does not generate interrupts or privilege-mode exceptions. Because `C` is enabled, valid sequential, branch, and direct-jump targets are two-byte aligned; `JALR` clears bit 0.
+
+Default outputs for a non-writing, non-memory instruction are `rd_data = 0`, `rd_write = 0`, `data_addr = 0`, `data_write = 0`, `data_write_data = 0`, and `data_width = "10"`. Unrecognized or unsupported 32-bit encodings raise an illegal-instruction exception rather than silently using the old unsupported-instruction behavior. Architectural HINTs and `FENCE` variants are exceptions to this rule and execute as NOPs.
+
+## Operations
+
+All hexadecimal field values below are exact selectors. A 32-bit encoding is legal only when it matches a defined instruction form, including all reserved-field constraints. Compressed forms use their canonical decompressed instruction for execution.
+
+**RV32I register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Result |
+|---|---:|---:|---|
+| `ADD` | `0x0` | `0x00` | `rs1_data + rs2_data` |
+| `SUB` | `0x0` | `0x20` | `rs1_data - rs2_data` |
+| `SLL` | `0x1` | `0x00` | Logical left shift by `rs2_data[4:0]` |
+| `SLT` | `0x2` | `0x00` | 1 if signed `rs1_data < rs2_data`, else 0 |
+| `SLTU` | `0x3` | `0x00` | 1 if unsigned `rs1_data < rs2_data`, else 0 |
+| `XOR` | `0x4` | `0x00` | Bitwise XOR |
+| `SRL` | `0x5` | `0x00` | Logical right shift by `rs2_data[4:0]` |
+| `SRA` | `0x5` | `0x20` | Arithmetic right shift by `rs2_data[4:0]` |
+| `OR` | `0x6` | `0x00` | Bitwise OR |
+| `AND` | `0x7` | `0x00` | Bitwise AND |
+
+**RV32M register-register instructions — opcode `0x33`, `funct7 = 0x01`:**
+
+| Instruction | `funct3` | Result |
+|---|---:|---|
+| `MUL` | `0x0` | Low 32 bits of the product |
+| `MULH` | `0x1` | High 32 bits of signed × signed product |
+| `MULHSU` | `0x2` | High 32 bits of signed `rs1_data` × unsigned `rs2_data` product |
+| `MULHU` | `0x3` | High 32 bits of unsigned × unsigned product |
+| `DIV` | `0x4` | Signed quotient, rounded toward zero |
+| `DIVU` | `0x5` | Unsigned quotient |
+| `REM` | `0x6` | Signed remainder; nonzero remainder has the dividend’s sign |
+| `REMU` | `0x7` | Unsigned remainder |
+
+**Other RV32 register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Additional condition | Result |
+|---|---:|---:|---|---|
+| `SH1ADD` | `0x2` | `0x10` | — | `(rs1_data << 1) + rs2_data` |
+| `SH2ADD` | `0x4` | `0x10` | — | `(rs1_data << 2) + rs2_data` |
+| `SH3ADD` | `0x6` | `0x10` | — | `(rs1_data << 3) + rs2_data` |
+| `ANDN` | `0x7` | `0x20` | — | `rs1_data AND NOT rs2_data` |
+| `ORN` | `0x6` | `0x20` | — | `rs1_data OR NOT rs2_data` |
+| `XNOR` | `0x4` | `0x20` | — | `NOT (rs1_data XOR rs2_data)` |
+| `MIN` | `0x4` | `0x05` | — | Signed minimum |
+| `MINU` | `0x5` | `0x05` | — | Unsigned minimum |
+| `MAX` | `0x6` | `0x05` | — | Signed maximum |
+| `MAXU` | `0x7` | `0x05` | — | Unsigned maximum |
+| `ZEXT.H` | `0x4` | `0x04` | `rs2 = 0x00` | Zero-extend `rs1_data[15:0]` |
+| `ROL` | `0x1` | `0x30` | — | Rotate left by `rs2_data[4:0]` |
+| `ROR` | `0x5` | `0x30` | — | Rotate right by `rs2_data[4:0]` |
+| `CZERO.EQZ` | `0x5` | `0x07` | — | Zero if `rs2_data = 0`, else `rs1_data` |
+| `CZERO.NEZ` | `0x7` | `0x07` | — | Zero if `rs2_data ≠ 0`, else `rs1_data` |
+
+**RV32I immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector | Result |
+|---|---:|---|---|
+| `ADDI` | `0x0` | — | `rs1_data + I` |
+| `SLTI` | `0x2` | — | 1 if signed `rs1_data < I`, else 0 |
+| `SLTIU` | `0x3` | — | 1 if unsigned `rs1_data < I`, else 0 |
+| `XORI` | `0x4` | — | `rs1_data XOR I` |
+| `ORI` | `0x6` | — | `rs1_data OR I` |
+| `ANDI` | `0x7` | — | `rs1_data AND I` |
+| `SLLI` | `0x1` | `instr[31:25] = 0x00` | Logical left shift by `instr[24:20]` |
+| `SRLI` | `0x5` | `instr[31:25] = 0x00` | Logical right shift by `instr[24:20]` |
+| `SRAI` | `0x5` | `instr[31:25] = 0x20` | Arithmetic right shift by `instr[24:20]` |
+
+**Zbb immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector |
+|---|---:|---|
+| `CLZ` | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x00` |
+| `CTZ` | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x01` |
+| `CPOP` | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x02` |
+| `SEXT.B` | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x04` |
+| `SEXT.H` | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x05` |
+| `RORI` | `0x5` | `instr[31:25] = 0x30`; amount is `instr[24:20]` |
+| `ORC.B` | `0x5` | `instr[31:25] = 0x14`, `instr[24:20] = 0x07` |
+| `REV8` | `0x5` | `instr[31:25] = 0x34`, `instr[24:20] = 0x18` |
+
+These produce, respectively, leading-zero count, trailing-zero count, population count, sign-extension of the low byte, sign-extension of the low halfword, rotate right by the encoded amount, per-byte `0xFF` for nonzero bytes and `0x00` for zero bytes, and reversal of the four bytes.
+
+**Zbs bit instructions:**
+
+| Instruction | Opcode | `funct3` | `instr[31:25]` | Bit index |
+|---|---:|---:|---:|---|
+| `BCLR` | `0x33` | `0x1` | `0x24` | `rs2_data[4:0]` |
+| `BEXT` | `0x33` | `0x5` | `0x24` | `rs2_data[4:0]` |
+| `BINV` | `0x33` | `0x1` | `0x34` | `rs2_data[4:0]` |
+| `BSET` | `0x33` | `0x1` | `0x14` | `rs2_data[4:0]` |
+| `BCLRI` | `0x13` | `0x1` | `0x24` | `instr[24:20]` |
+| `BEXTI` | `0x13` | `0x5` | `0x24` | `instr[24:20]` |
+| `BINVI` | `0x13` | `0x1` | `0x34` | `instr[24:20]` |
+| `BSETI` | `0x13` | `0x1` | `0x14` | `instr[24:20]` |
+
+`BCLR`/`BCLRI` clear the indexed bit; `BEXT`/`BEXTI` return that bit as zero or one; `BINV`/`BINVI` invert the indexed bit; `BSET`/`BSETI` set it.
+
+**Control transfer instructions:**
+
+| Instruction | Opcode and selector | Behavior |
+|---|---|---|
+| `JAL` | `0x6F` | Write `pc + 2` if compressed, otherwise `pc + 4`; set `next_pc = pc + J` |
+| `JALR` | `0x67`, `funct3 = 0x0` | Write `pc + 2` if compressed, otherwise `pc + 4`; set `next_pc = (rs1_data + I)` with bit 0 cleared |
+| `BEQ` | `0x63`, `funct3 = 0x0` | Branch to `pc + B` if operands equal |
+| `BNE` | `0x63`, `funct3 = 0x1` | Branch to `pc + B` if operands differ |
+| `BLT` | `0x63`, `funct3 = 0x4` | Branch to `pc + B` if signed `rs1_data < rs2_data` |
+| `BGE` | `0x63`, `funct3 = 0x5` | Branch to `pc + B` if signed `rs1_data ≥ rs2_data` |
+| `BLTU` | `0x63`, `funct3 = 0x6` | Branch to `pc + B` if unsigned `rs1_data < rs2_data` |
+| `BGEU` | `0x63`, `funct3 = 0x7` | Branch to `pc + B` if unsigned `rs1_data ≥ rs2_data` |
+
+Branches do not write a register. A non-taken branch uses the length-dependent sequential PC.
+
+**Upper-immediate instructions:**
+
+| Instruction | Opcode | Result |
+|---|---|---|
+| `LUI` | `0x37` | Write U |
+| `AUIPC` | `0x17` | Write `pc + U` |
+
+**Loads — opcode `0x03`:**
+
+| Instruction | `funct3` | Width | Result |
+|---|---:|---|---|
+| `LB` | `0x0` | `"00"` | Sign-extend selected byte |
+| `LH` | `0x1` | `"01"` | Sign-extend selected halfword |
+| `LW` | `0x2` | `"10"` | Full `data_read_data` |
+| `LBU` | `0x4` | `"00"` | Zero-extend selected byte |
+| `LHU` | `0x5` | `"01"` | Zero-extend selected halfword |
+
+Loads use `data_addr = rs1_data + I`. They write `rd` only when no misalignment exception occurs.
+
+**Stores — opcode `0x23`:**
+
+| Instruction | `funct3` | Width |
+|---|---:|---|
+| `SB` | `0x0` | `"00"` |
+| `SH` | `0x1` | `"01"` |
+| `SW` | `0x2` | `"10"` |
+
+Stores use `data_addr = rs1_data + S` and `data_write_data = rs2_data`. They assert `data_write` only when no misalignment exception occurs. The compressed `C.SW` and `C.SWSP` forms execute as canonical `SW` instructions.
+
+**Compressed RV32C/Zca forms:**
+
+The decompressor supplies canonical RV32 instructions for these forms; they otherwise use the operation rules above. Compressed forms use `is_compressed = '1'`, so their sequential PC and link value are `pc + 2`.
+
+| Compressed form | Canonical operation |
+|---|---|
+| `C.ADDI4SPN` | `ADDI rd', x2, nzuimm` |
+| `C.LW`, `C.LWSP` | `LW rd', uimm(rs1')`, or `LW rd, uimm(x2)` |
+| `C.SW`, `C.SWSP` | `SW rs2', uimm(rs1')`, or `SW rs2, uimm(x2)` |
+| `C.NOP`, `C.ADDI` | `ADDI rd, rd, nzimm` |
+| `C.JAL` | `JAL x1, offset` |
+| `C.LI` | `ADDI rd, x0, imm` |
+| `C.ADDI16SP` | `ADDI x2, x2, imm` |
+| `C.LUI` | `LUI rd, imm`; the decompressed U immediate has the sign specified by `ci[12]` |
+| `C.SRLI`, `C.SRAI`, `C.ANDI` | Corresponding immediate operation |
+| `C.SUB`, `C.XOR`, `C.OR`, `C.AND` | Corresponding register-register operation |
+| `C.J` | `JAL x0, offset` |
+| `C.BEQZ`, `C.BNEZ` | `BEQ` or `BNE` with `rs2 = x0` |
+| `C.SLLI` | `SLLI rd, rd, shamt` |
+| `C.JR` | `JALR x0, 0(rs1)` |
+| `C.MV` | `ADD rd, x0, rs2` |
+| `C.EBREAK` | `EBREAK` |
+| `C.JALR` | `JALR x1, 0(rs1)` |
+| `C.ADD` | `ADD rd, rd, rs2` |
+
+`C.JAL` and `C.JALR` link to `pc + 2`. `C.J`, `C.JAL`, `C.BEQZ`, and `C.BNEZ` use their specified compressed immediates, sign-extended with the low bit zero. `C.JR` and `C.JALR` clear only target bit 0. Illegal compressed encodings indicated by `compressed_illegal` raise cause 2.
+
+**System and CSR instructions — opcode `0x73`:**
+
+- `ECALL` is exactly `0x00000073`; it raises cause 11 with `tval = 0`.
+- `EBREAK` is exactly `0x00100073`; it raises cause 3 with `tval = pc`.
+- `MRET` is exactly `0x30200073`; assert `mret`. Its PC target and status updates are handled externally.
+- CSR addresses are `instr[31:20]`; `zimm` is the unsigned five-bit `instr[19:15]`.
+- `CSRRW` (`funct3 = 0x1`) requests replacement from `rs1_data`.
+- `CSRRS` (`funct3 = 0x2`) requests setting bits from `rs1_data`.
+- `CSRRC` (`funct3 = 0x3`) requests clearing bits from `rs1_data`.
+- `CSRRWI` (`funct3 = 0x5`) requests replacement from `zimm`.
+- `CSRRSI` (`funct3 = 0x6`) requests setting bits from `zimm`.
+- `CSRRCI` (`funct3 = 0x7`) requests clearing bits from `zimm`.
+
+For a legal CSR instruction, `rd_data = csr_read_data`. `rd_write` is asserted when `rd != x0`, except when an exception is raised. CSR read-modify-write suppression is determined by the CSR unit: `CSRRS`/`CSRRC` with `rs1 = x0` and `CSRRSI`/`CSRRCI` with `zimm = 0` do not request an effective write. `CSRRW`/`CSRRWI` request a write even when their source is zero. If `csr_illegal` is asserted, raise cause 2 with `tval = raw_instr` and suppress `rd_write`. Other SYSTEM encodings, including malformed system instructions and unsupported `funct3` values, raise cause 2.
+
+**NOPs and HINTs:**
+
+- Every `FENCE` encoding with opcode `0x0F` and `funct3 = 0x0` is a NOP, including `FENCE.TSO` and encodings with nonzero `fm`, `rs1`, or `rd`. It advances by four bytes and raises no exception.
+- Architecturally designated RV32I and RV32C HINT encodings are NOPs and raise no exception.
+- Compressed HINT cases include `C.NOP` with nonzero immediate; `C.ADDI` with zero immediate; `C.ADDI`, `C.LI`, `C.LUI`, `C.SLLI`, `C.MV`, or `C.ADD` with `rd = x0`; and `C.SRLI`, `C.SRAI`, or `C.SLLI` with zero shift amount and `ci[12] = 0`. They have no register or memory side effects and use `pc + 2`.
+
+## Edge cases
+
+- All integer arithmetic, effective addresses, and control-flow target additions wrap modulo 2³².
+- `JALR` clears only target bit 0. With `C` enabled, bit 1 is preserved.
+- Sequential PC and link values use instruction length: `pc + 2` for compressed instructions and `pc + 4` otherwise.
+- `JAL x0, 0` and compressed `C.J 0` keep `next_pc = pc`.
+- Shift and rotate amounts use only five bits; an amount of zero returns the unshifted value.
+- `SH1ADD`, `SH2ADD`, and `SH3ADD` discard shifted-out high bits before adding.
+- `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, and `CPOP(0xFFFFFFFF) = 32`.
+- `SEXT.B` and `SEXT.H` use only the low byte or halfword and sign-extend it. `ZEXT.H` uses only the low halfword and zero-extends it.
+- Signed and unsigned comparisons, minimum, maximum, division, and remainder use the signedness specified for each operation.
+- `MUL` returns the low 32 product bits regardless of signedness. High-product instructions use their specified signedness.
+- Division or remainder by zero returns `0xFFFFFFFF` for `DIV`/`DIVU` and `rs1_data` for `REM`/`REMU`.
+- Signed overflow returns `0x80000000` for `DIV(0x80000000, 0xFFFFFFFF)` and zero for the corresponding `REM`.
+- `CZERO.EQZ` and `CZERO.NEZ` test all 32 bits of `rs2_data`; `0x80000000` is nonzero.
+- `BEXT` and `BEXTI` return only zero or one. `ORC.B` operates independently on each byte. `REV8(0x12345678) = 0x78563412`.
+- Loads retain the effective address’s low bits for lane selection. Misaligned halfword and word loads raise cause 4; misaligned halfword and word stores raise cause 6. The `tval` is the unmasked effective byte address. Byte accesses do not misalign.
+- A misaligned memory access, illegal instruction, illegal CSR request, `ECALL`, or `EBREAK` suppresses register and store effects. In particular, a faulting store must not assert `data_write`.
+- `csr_illegal` applies to the current CSR request. CSR read-modify-write operations with a zero source do not constitute an effective write; they must not be treated as illegal solely because the CSR is read-only.
+- Compressed-immediate decoding, including the shuffled jump and branch offsets, is the decompressor’s responsibility. The canonical instruction and `is_compressed` together determine execution and instruction length.
+- Invalid 32-bit opcode, `funct3`, `funct7`, reserved selector, or reserved SYSTEM encodings raise cause 2 with `tval = raw_instr`; compressed invalid encodings raise the same cause when `compressed_illegal` is asserted. Do not partially execute an illegal instruction.
+- Unsupported floating-point, RV64-only, atomic, interrupt, and non-M privilege instructions are not implemented and must not be treated as valid operations.
+
+## Test strategy
+
+For every vector, allow combinational propagation and assert all relevant outputs, including defaults and exception suppression. Use distinct operands and instruction fields so accidental selection of another operation or source cannot match the expected result.
+
+1. **Defaults, decode, and illegal instructions**
+   - Test every RV32I, M, Zba, Zbb, Zbs, and Zicond selector in Operations, plus unsupported opcodes and reserved selector combinations. Assert illegal encodings raise cause 2 with `exception_tval = raw_instr`, while valid instructions have `exception = 0`.
+   - For each recognized R-type and immediate selector, vary only `funct3`, `funct7`, or the relevant immediate selector bits; verify that only the documented operation remains recognized.
+   - Test illegal SYSTEM encodings, invalid compressed encodings (`compressed_illegal = 1`), and legal HINTs separately. Check that illegal cases suppress `rd_write`, `data_write`, and `data_write_data`.
+   - Test each output’s non-memory and non-writing defaults, including `rd_addr = instr[11:7]` for instructions that do not write.
+
+2. **RV32I, M, and bit-manipulation operations**
+   - Exercise arithmetic, immediate decoding, signed/unsigned comparisons, shifts, logical operations, all M operations, and every Zba/Zbb/Zbs/Zicond operation.
+   - Include wraparound arithmetic; positive and negative immediates; signed-versus-unsigned comparisons; shift/rotate amounts 0, 1, and 31; zero and all-ones inputs for bit counts; signed and mixed-signed high products; division by zero and signed division overflow.
+   - Check `ZEXT.H` with `rs2 = 0` and with a nonzero `rs2`; the latter must be illegal. Check both bit-index forms of Zbs operations, and verify `BEXT` results are exactly zero or one.
+   - For `CZERO.EQZ` and `CZERO.NEZ`, test `rs2_data` equal to zero, one, and `0x80000000`, and test `rs1_data = 0`.
+
+3. **Branches, jumps, and instruction length**
+   - Test every branch condition with taken and not-taken operands, positive and negative B offsets, and signed/unsigned orderings that differ. Verify branches do not write a register.
+   - Test positive and negative `JAL` offsets, `JALR` with target bit 0 set and bit 1 set, and `JAL x0, 0`. Verify bit 0 alone is cleared for `JALR`.
+   - Test sequential execution and link values for both instruction lengths. For compressed `JAL`/`JALR` forms, assert link equals `pc + 2`; for 32-bit `JAL`/`JALR`, assert link equals `pc + 4`.
+   - Test `C.J 0`, compressed branches, `C.JR`, `C.JALR`, and mixed-width execution where a 32-bit instruction follows a compressed instruction at a halfword-aligned address.
+
+4. **Compressed canonical forms and HINTs**
+   - Cover every listed RV32C/Zca form, including stack-relative and prime-register loads/stores, arithmetic forms, branches, jumps, and `C.EBREAK`. Verify the decompressed canonical operands/results, effective addresses, widths, store data, and instruction-length behavior.
+   - Test `C.LUI` sign extension and distinguish it from `C.ADDI16SP`. Exercise compressed jump/branch offsets with individual shuffled immediate bits.
+   - Test every specified compressed HINT class, including zero shift amounts and `C.ADDI` with zero immediate. Assert no exception or architectural side effect and a two-byte sequential PC.
+   - Test `FENCE` and `FENCE.TSO`, including nonzero `fm`, `rs1`, and `rd`; assert NOP behavior, four-byte sequential PC, and no exception.
+
+5. **Loads, stores, and alignment exceptions**
+   - For each load selector, use a fixed memory word and vary the effective address through all byte lanes and both halfword lanes. Check sign versus zero extension, widths, `rd_write`, and the unmasked effective address.
+   - For each store width, check effective address, width, raw `rs2_data`, and store controls. Vary the address to test alignment and verify faulting `SH`/`SW` suppress `data_write` and `data_write_data`, report cause 6, and set `tval` to the effective address.
+   - Test misaligned `LH`/`LHU` and `LW` similarly; assert cause 4, effective-address `tval`, and suppressed register write. Verify byte accesses never raise alignment exceptions.
+
+6. **CSR and system operations**
+   - Test all six CSR instruction forms with distinct CSR read values and source operands. Verify `csr_req`, address, `funct3`, register source, and `zimm`, plus CSR readback to `rd` and suppression of writes to `x0`.
+   - Test `CSRRS`/`CSRRC` with `rs1 = x0` and `CSRRSI`/`CSRRCI` with `zimm = 0` against read-only CSRs; verify they do not become illegal solely due to an omitted write. Test effective writes to read-only or nonexistent CSRs by asserting `csr_illegal`; verify cause 2, raw-instruction `tval`, and suppressed `rd_write`.
+   - Test exact `ECALL`, `EBREAK`, `MRET`, and `C.EBREAK` encodings. Check causes and `tval`, `mret`, and suppression of effects for exceptions. Confirm malformed system encodings are illegal.
+
+7. **Combinational behavior and boundaries**
+   - Change one relevant input at a time: `pc`, source operands, memory data, CSR read data, instruction fields, or compressed status. Verify only dependent outputs change and that repeating an input vector after unrelated vectors gives identical outputs.
+   - Use values near `0xFFFFFFFF` for PC, arithmetic, targets, and effective addresses to verify modulo-2³² behavior. Test sequential PC and link boundaries for both instruction lengths.
+   - For every exception class, assert exception cause and `tval`, and verify that register writes and stores are suppressed.

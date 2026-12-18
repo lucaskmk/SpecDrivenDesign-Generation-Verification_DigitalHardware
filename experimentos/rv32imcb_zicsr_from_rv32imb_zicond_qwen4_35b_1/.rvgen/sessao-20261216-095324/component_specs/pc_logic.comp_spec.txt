@@ -1,0 +1,204 @@
+# Component semantic contract: pc_logic
+
+## Public interface
+```vhdl
+entity pc_logic is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        imm_i : in std_logic_vector(31 downto 0);
+        imm_b : in std_logic_vector(31 downto 0);
+        imm_j : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        pc_src : in std_logic_vector(1 downto 0);
+        is_compr : in std_logic;
+        trap : in std_logic;
+        trap_vec : in std_logic_vector(31 downto 0);
+        mepc : in std_logic_vector(31 downto 0);
+        mret : in std_logic;
+        pc_seq : out std_logic_vector(31 downto 0);
+        next_pc : out std_logic_vector(31 downto 0)
+    );
+end pc_logic;
+```
+
+## Responsibility
+Combinational next-PC selector. Computes pc_seq = pc + 2 when is_compr = '1' else pc + 4 (modulo 2^32), the JAL target pc + imm_j, the JALR target (rs1_data + imm_i) AND 0xFFFFFFFE, the taken-branch target pc + imm_b, the trap vector trap_vec(31:2) & "00" and the return address mepc, and muxes next_pc with the priority trap > MRET > JAL > JALR > taken branch > pc_seq. All additions are modulo 2^32 with no saturation; the immediates arrive already sign-extended and are not re-encoded here. With trap = '0', mret = '0' and pc_src = "00", next_pc equals pc_seq exactly and no immediate or rs1_data value may influence it.
+
+## Timing
+
+Combinational. `pc_logic` has no clock, no enable, and no storage element. Every output is a pure function of the inputs present at the current evaluation instant: when any input changes, the outputs settle to their new values within the same combinational evaluation (no clock edge, no pipeline stage, no latency beyond combinational propagation). There is no notion of "current cycle" versus "next cycle" inside this component; it simply reflects the selector and operands handed to it. `pc_seq` and `next_pc` are valid at all times after inputs are driven, including while `pc_src`, `trap`, `mret`, or `is_compr` are transitioning.
+
+The component is evaluated once per instruction in the single-cycle CPU: the value it presents on `next_pc` is the value latched into the architectural PC at the next rising clock edge, and the value it presents on `pc_seq` is the link value written to `rd` by `JAL`/`JALR` in that same cycle. `pc_logic` performs no latching itself.
+
+Because the component is purely combinational, the combinational process must assign **both** outputs on every evaluation and must be sensitive to every input (`pc`, `imm_i`, `imm_b`, `imm_j`, `rs1_data`, `pc_src`, `is_compr`, `trap`, `trap_vec`, `mepc`, `mret`) so that no latch is inferred and no stale value is ever observed.
+
+## Reset
+
+`none`. The component holds no state and exposes no reset port. There is no registered value to clear, so reset has no defined effect and is not required. Outputs are driven solely by the present inputs.
+
+Note the interaction with the top-level reset contract: while `rst = '1'` the CPU forces `pc = 0x00000000` and the CSR block forces `mtvec = 0`, `mepc = 0`. `pc_logic` does not need to know about `rst`; with `pc = 0`, `is_compr = '0'`, `trap = '0'`, `mret = '0'` and `pc_src = "00"` it naturally produces `pc_seq = 0x00000004` and `next_pc = 0x00000004`, and the reset override is applied by the PC register outside this component.
+
+## Behavior
+
+Two outputs are produced simultaneously on every evaluation:
+
+1. **`pc_seq` — the sequential successor address.** It is computed as
+
+   - `pc + 2` (modulo 2^32) when `is_compr = '1'` (the current instruction is the 16-bit compressed form, `IALIGN = 16`),
+   - `pc + 4` (modulo 2^32) when `is_compr = '0'` (the current instruction is the standard 32-bit form).
+
+   This output is **always** computed and depends on **`pc` and `is_compr` only**. It is independent of `pc_src`, of `imm_i`, `imm_b`, `imm_j`, of `rs1_data`, and of `trap`, `trap_vec`, `mepc`, `mret`. It is exported precisely so that it can double as the **link value**: `C.JAL` and `C.JALR` store `pc + 2` in `x1`, while the 32-bit `JAL` and `JALR` store `pc + 4` in `rd`. `pc_logic` exports the value; writing the register register file is done elsewhere.
+
+   This is a change from the previous contract, where the always-on output was named `pc_plus4` and depended on `pc` alone. The name is now `pc_seq` and `is_compr` is a second, mandatory input.
+
+2. **`next_pc` — the architectural next PC.** It is selected from six candidate targets by the priority
+
+   **synchronous trap (`trap_vec(31:2) & "00"`) > `MRET` (`mepc`) > `JAL` (`pc + imm_j`) > `JALR` ((`rs1_data + imm_i`) AND `0xFFFFFFFE`) > taken branch (`pc + imm_b`) > `pc_seq`.**
+
+   The two highest-priority targets are level-sensitive overrides driven by `trap` and `mret`; they take precedence over **any** `pc_src` code. The remaining four candidates are routed by the 2-bit encoded selector `pc_src`, whose encoding is now taken **directly** from `ctrl` (`"00"` sequential, `"01"` taken branch, `"10"` `JAL`, `"11"` `JALR`). This removes the old bit-swapping adaptation that the previous contract required between `ctrl` and `pc_logic`: codes `"10"` and `"11"` are **swapped** relative to the previous contract (previously `"10"` = `JALR` and `"11"` = `JAL`).
+
+   Because `pc_src` is a single encoded value, exactly one of the four `pc_src` candidates is active at a time; `ctrl` guarantees that it never asserts a lower-priority code while a higher-priority transfer is pending. `pc_logic` nevertheless evaluates the selection in the literal priority order above, which is equivalent to the mux for legal inputs and makes the required ordering explicit and testable.
+
+All additions performed here (`pc + 2`, `pc + 4`, `pc + imm_j`, `pc + imm_b`, `rs1_data + imm_i`) are modulo 2^32 (wrap-around, no carry-out, no saturation). The immediate inputs `imm_i`, `imm_b`, and `imm_j` are already 32-bit sign-extended values supplied by the decoder; `pc_logic` performs **no** sign extension, truncation, or re-encoding of them. The only bit-level manipulations are:
+
+- forcing bits `[1:0]` of the trap vector to `"00"` on the trap path (`trap_vec(31:2) & "00"`), and
+- forcing bit 0 of the `JALR` target to `0` (mask with `0xFFFFFFFE`).
+
+`mepc` is passed through **unmodified** on the `MRET` path: no masking of bit 0 or bit 1 is applied here, because the CSR unit already guarantees `mepc(0) = '0'` and preserves `mepc(1)` for `IALIGN = 16`.
+
+## Operations
+
+### `pc_seq` (always-on)
+
+| `is_compr` | `pc_seq` |
+|---|---|
+| `'0'` | `(pc + 4) mod 2^32` |
+| `'1'` | `(pc + 2) mod 2^32` |
+
+`pc_seq` is the value the CPU uses if no control transfer is taken, and the value written as the return address by `JAL`/`JALR`/`C.JAL`/`C.JALR`.
+
+### `next_pc` selection (priority order)
+
+Evaluated in this exact order; the first satisfied condition wins:
+
+| Priority | Condition | Selected target (`next_pc`) | Instruction class |
+|---|---|---|---|
+| 1 (highest) | `trap = '1'` | `trap_vec(31 downto 2) & "00"` | synchronous trap (`ECALL`, `EBREAK`, illegal instruction, misaligned load/store) |
+| 2 | `trap = '0'` and `mret = '1'` | `mepc` (passed through unmasked) | `MRET` |
+| 3 | `trap = '0'`, `mret = '0'`, `pc_src = "10"` | `(pc + imm_j) mod 2^32` | `JAL` / `C.J` / `C.JAL` |
+| 4 | `trap = '0'`, `mret = '0'`, `pc_src = "11"` | `(rs1_data + imm_i) mod 2^32`, then bit 0 cleared (`AND 0xFFFFFFFE`) | `JALR` / `C.JR` / `C.JALR` |
+| 5 | `trap = '0'`, `mret = '0'`, `pc_src = "01"` | `(pc + imm_b) mod 2^32` | taken branch (`BEQ`/`BNE`/`BLT`/`BGE`/`BLTU`/`BGEU`, `C.BEQZ`, `C.BNEZ`) |
+| 6 (lowest) | `trap = '0'`, `mret = '0'`, `pc_src = "00"` | `pc_seq` | sequential / not-taken |
+
+Rules attached to the encoding:
+
+- `pc_src = "00"` routes `next_pc` to **exactly** the same value as `pc_seq` and **ignores** `imm_i`, `imm_b`, `imm_j`, and `rs1_data`. With `trap = '0'`, `mret = '0'` and `pc_src = "00"`, `next_pc` equals `pc_seq` bit-for-bit.
+- `pc_src = "01"` adds the branch immediate to `pc`; no condition is evaluated here (the branch-taken decision is made upstream; this component only routes the target when selected).
+- `pc_src = "10"` adds the jump immediate to `pc`. For the halt idioms `JAL x0, 0` (`0x0000006F`) and `C.J 0` (`0xA001`), the decoder supplies `imm_j = 0x00000000`, so `next_pc = pc + 0 = pc`.
+- `pc_src = "11"` forms the sum `rs1_data + imm_i` (mod 2^32) and then forces **only bit 0** to `0` by masking with `0xFFFFFFFE`. Bits `[31:1]` are the unmodified sum bits; **bit 1 is never cleared**, so 2-byte-aligned targets remain reachable (`IALIGN = 16`).
+- `trap = '1'` forces bits `[1:0]` of the trap target to `"00"`; the trap target is otherwise the full `trap_vec(31:2)` field. `pc_src`, `is_compr`, `imm_*`, `rs1_data` and `mepc` are all ignored on this path.
+- `mret = '1'` (with `trap = '0'`) selects `mepc` verbatim; `pc_src`, `is_compr`, `imm_*` and `rs1_data` are ignored on this path.
+
+No other `pc_src` value is defined; the four codes above cover the entire 2-bit space.
+
+## Edge cases
+
+- **Compressed sequential step.** `is_compr = '1'` with `pc = 0x00001000` → `pc_seq = 0x00001002`. `is_compr = '0'` with the same `pc` → `pc_seq = 0x00001004`. The two must be distinguishable; a decoder that always adds 4 breaks every 16-bit instruction stream.
+- **Mixed 16/32-bit streams.** A 32-bit instruction at `pc = 0x00000002` (immediately after a compressed instruction at `0x00000000`) must yield `pc_seq = 0x00000006`. `pc_logic` derives this purely from `is_compr`; it does not inspect `instr_data`.
+- **`pc_seq` wrap.** `pc = 0xFFFFFFFC`, `is_compr = '0'` → `pc_seq = 0x00000000`. `pc = 0xFFFFFFFE`, `is_compr = '1'` → `pc_seq = 0x00000000`. `pc = 0xFFFFFFFF`, `is_compr = '1'` → `pc_seq = 0x00000001`. `pc = 0xFFFFFFFF`, `is_compr = '0'` → `pc_seq = 0x00000003`. No saturation, no carry-out.
+- **Halt loop, 32-bit form.** `pc_src = "10"`, `imm_j = 0x00000000`, `trap = '0'`, `mret = '0'` → `next_pc = pc` exactly, for every `pc` including `pc = 0x00000000`. Applied on consecutive evaluations with a constant `pc`, this reproduces the same PC, which is the stop condition the validator detects.
+- **Halt loop, 16-bit form.** The same, with `is_compr = '1'` and `imm_j = 0x00000000` (`C.J 0`, encoding `0xA001`) → `next_pc = pc`. Note that `is_compr` must **not** alter the `JAL` target: the jump immediate is added to `pc`, not to `pc + 2` or `pc + 4`.
+- **Trap vector masking.** `trap_vec = 0x00000107` → `next_pc = 0x00000104`. `trap_vec = 0xFFFFFFFF` → `next_pc = 0xFFFFFFFC`. `trap_vec = 0x00000003` → `next_pc = 0x00000000`. Bits `[1:0]` are always forced to `"00"`; bits `[31:2]` are copied unchanged.
+- **Trap overrides everything.** With `trap = '1'`, `next_pc` must equal the masked `trap_vec` even when `pc_src = "11"`, `mret = '1'`, and all immediates and `rs1_data` hold hostile values. `trap = '1'` together with `mret = '1'` resolves to the trap target.
+- **`pc_seq` unaffected by trap.** With `trap = '1'`, `pc_seq` must still equal `pc + 2`/`pc + 4` according to `is_compr`; the trap must not corrupt the always-on output.
+- **`MRET` passthrough.** `mepc = 0x00002002` → `next_pc = 0x00002002` (bit 1 preserved, `IALIGN = 16`). `mepc = 0x00000000` → `next_pc = 0x00000000`. `pc_logic` applies **no** mask on this path; masking `mepc` here would be a defect.
+- **`JALR` clears bit 0 only, never bit 1.** `rs1_data = 0x00002002`, `imm_i = 0x00000000` → `next_pc = 0x00002002` (bit 1 = 1 survives). `rs1_data = 0x00002003`, `imm_i = 0x00000000` → `next_pc = 0x00002002`. Clearing bit 1 as well would make 2-byte-aligned `C.JR`/`C.JALR` targets unreachable and is a defect.
+- **`JALR` odd target.** `rs1_data = 0x00002001`, `imm_i = 0x00000000` → `next_pc = 0x00002000`. The clearing is unconditional on this path, regardless of the parity of the sum.
+- **`JALR` wrap before mask.** `rs1_data = 0xFFFFFFFF`, `imm_i = 0x00000001` → sum wraps to `0x00000000`, masked result `0x00000000`.
+- **Negative (sign-extended) immediates.** A taken target whose immediate is negative wraps modulo 2^32. Example: `imm_j = 0xFFFFFFF8` (-8) with `pc = 0x00001000` → `0x00000FF8`. Same for `imm_b` on the branch path.
+- **Selector isolation.** On `pc_src = "00"` with `trap = '0'` and `mret = '0'`, no immediate or `rs1_data` value may influence `next_pc`; it must remain exactly `pc_seq`. This prevents a leaked branch/jump target from being observed on the sequential path.
+- **`pc_seq` invariance.** `pc_seq` must not change for any `pc_src` code, for any immediate/operand value, or for any value of `trap`, `trap_vec`, `mepc`, `mret`; it depends only on `pc` and `is_compr`.
+- **`pc` parity is not enforced here.** `pc_logic` does not mask `pc`; it assumes the upstream PC register holds a legal (even) address. Adding 2 or 4 preserves the parity of `pc`.
+
+## Test strategy
+
+Drive `pc`, `imm_i`, `imm_b`, `imm_j`, `rs1_data`, `pc_src`, `is_compr`, `trap`, `trap_vec`, `mepc`, and `mret` as stimulus and observe `pc_seq` and `next_pc`.
+
+Use a **distinguishing input set S** in which all six candidate targets are pairwise different, so any wrong selector, wrong priority, or wrong mask yields a value that matches no correct target:
+
+`S = { pc = 0x00001000, imm_j = 0x00000010, imm_b = 0x00000020, rs1_data = 0x00002000, imm_i = 0x00000030, trap_vec = 0x00003000, mepc = 0x00004000, is_compr = '0', trap = '0', mret = '0' }`
+
+giving targets: `pc_seq = 0x00001004`, `JAL = 0x00001010`, `branch = 0x00001020`, `JALR = 0x00002030` (sum already even, mask is a no-op), `trap = 0x00003000`, `mret = 0x00004000`. All six are mutually distinct.
+
+A second set `S2` is identical to `S` except `is_compr = '1'`, giving `pc_seq = 0x00001002`, which is distinct from all other targets and from `0x00001004`.
+
+**Class A — `pc_seq` transformation (always-on).** Causal relation: `pc_seq = (pc + 4) mod 2^32` if `is_compr = '0'`, else `(pc + 2) mod 2^32`, independent of everything else.
+- A1: `pc = 0x00001000`, `is_compr = '0'` → `pc_seq = 0x00001004`.
+- A2: `pc = 0x00001000`, `is_compr = '1'` → `pc_seq = 0x00001002`.
+- A3: `pc = 0xFFFFFFFC`, `is_compr = '0'` → `pc_seq = 0x00000000` (wrap).
+- A4: `pc = 0xFFFFFFFE`, `is_compr = '1'` → `pc_seq = 0x00000000` (wrap).
+- A5: `pc = 0xFFFFFFFF`, `is_compr = '1'` → `pc_seq = 0x00000001`; and `is_compr = '0'` → `0x00000003`.
+- A6: `pc = 0x00000002`, `is_compr = '0'` → `pc_seq = 0x00000006` (mixed 16/32 stream).
+- A7 (invariance): hold `pc = 0x00001000` and `is_compr = '0'`; sweep `pc_src` over `"00"`,`"01"`,`"10"`,`"11"`, set `imm_b = 0xDEADBEEF`, `imm_j = 0x12345678`, `imm_i = 0x00000001`, `rs1_data = 0xA5A5A5A5`, `trap_vec = 0xFFFFFFFF`, `mepc = 0xA5A5A5A5`, and toggle `trap`/`mret` through `"00"`, `"01"`, `"10"`, `"11"`. `pc_seq` must remain `0x00001004` in every combination. Repeat with `is_compr = '1'`: `pc_seq` must remain `0x00001002`.
+
+**Class B — `next_pc` routing by `pc_src` (selector decode, new encoding).** Hold inputs at `S` with `trap = '0'`, `mret = '0'`; vary only `pc_src`. Each code must produce its own distinct target; a mis-decode produces one of the other values and is detectable. This class specifically pins the **swapped** `"10"`/`"11"` encoding.
+- B1: `pc_src = "00"` → `next_pc = 0x00001004` (= `pc_seq`).
+- B2: `pc_src = "01"` → `next_pc = 0x00001020` (taken branch).
+- B3: `pc_src = "10"` → `next_pc = 0x00001010` (`JAL`).
+- B4: `pc_src = "11"` → `next_pc = 0x00002030` (`JALR`).
+- B5 (encoding swap detector): with `S`, assert that `pc_src = "10"` does **not** produce `0x00002030` and `pc_src = "11"` does **not** produce `0x00001010`.
+
+**Class C — `JALR` bit-0 clearing and bit-1 preservation.** Fix `pc_src = "11"`, `trap = '0'`, `mret = '0'`; vary only the parity and low bits of the sum `rs1_data + imm_i`.
+- C1: `rs1_data = 0x00002001`, `imm_i = 0x00000000` → `next_pc = 0x00002000` (odd sum, LSB cleared).
+- C2: `rs1_data = 0x00002000`, `imm_i = 0x00000001` → `next_pc = 0x00002000` (odd sum from the other operand).
+- C3: `rs1_data = 0x00002003`, `imm_i = 0x00000001` → sum `0x00002004` (even) → `next_pc = 0x00002004` (mask unchanged; confirms even sums pass through).
+- C4: `rs1_data = 0xFFFFFFFF`, `imm_i = 0x00000001` → sum wraps to `0x00000000` → `next_pc = 0x00000000`.
+- C5 (bit 1 preserved): `rs1_data = 0x00002002`, `imm_i = 0x00000000` → `next_pc = 0x00002002`. A mask of `0xFFFFFFFC` would give `0x00002000` and must fail.
+- C6: `rs1_data = 0x00002003`, `imm_i = 0xFFFFFFFF` → sum `0x00002002` → `next_pc = 0x00002002` (bit 1 preserved after a negative immediate).
+
+**Class D — halt loops on both instruction widths (boundary).**
+- D1 (32-bit `JAL x0, 0`): `pc_src = "10"`, `imm_j = 0x00000000`, `is_compr = '0'`, `trap = '0'`, `mret = '0'`, `pc = 0x00001000` → `next_pc = 0x00001000` (equals `pc`).
+- D2 (16-bit `C.J 0`): same but `is_compr = '1'` → `next_pc = 0x00001000`. Confirms `is_compr` does not shift the `JAL` target.
+- D3: `pc = 0x00000000`, `pc_src = "10"`, `imm_j = 0x00000000` → `next_pc = 0x00000000` (halt condition at the reset vector).
+- D4: `pc_src = "10"`, `imm_j = 0xFFFFFFF8`, `pc = 0x00001000` → `next_pc = 0x00000FF8` (negative jump wraps).
+- D5: repeat D1/D2 with `pc = 0xFFFFFFFE` and `imm_j = 0x00000004` → `next_pc = 0x00000002` (wrap on the jump path).
+
+**Class E — sequential-path operand isolation.** Fix `pc = 0x00001000`, `pc_src = "00"`, `trap = '0'`, `mret = '0'`, and load hostile non-default operands `imm_b = 0xDEADBEEF`, `imm_j = 0x12345678`, `imm_i = 0x00000001`, `rs1_data = 0xA5A5A5A5`. `next_pc` must equal `pc_seq` exactly.
+- E1: `is_compr = '0'` → `next_pc = pc_seq = 0x00001004`.
+- E2: `is_compr = '1'` → `next_pc = pc_seq = 0x00001002`.
+This distinguishes correct `"00"` routing from a path that leaks a branch or jump target, and confirms the `is_compr` dependence on the sequential path.
+
+**Class F — negative immediates on each taken path.** Vary one path at a time with `imm = 0xFFFFFFF8` (-8), `pc = 0x00001000`.
+- F1 (branch): `pc_src = "01"`, `imm_b = 0xFFFFFFF8` → `next_pc = 0x00000FF8`.
+- F2 (`JAL`): `pc_src = "10"`, `imm_j = 0xFFFFFFF8` → `next_pc = 0x00000FF8`.
+- F3 (`JALR`): `pc_src = "11"`, `rs1_data = 0x00001000`, `imm_i = 0xFFFFFFF8` → sum `0x00000FF8` → `next_pc = 0x00000FF8`.
+
+**Class G — trap override and vector masking.**
+- G1: `trap = '1'`, `trap_vec = 0x00003000`, `pc_src = "11"`, `mret = '1'`, `imm_b = 0xDEADBEEF`, `imm_j = 0x12345678`, `imm_i = 0x00000001`, `rs1_data = 0xA5A5A5A5`, `pc = 0x00001000` → `next_pc = 0x00003000`. Trap must win over `MRET` and over every `pc_src` code.
+- G2 (low-bit masking): `trap = '1'`, `trap_vec = 0x00000107` → `next_pc = 0x00000104`.
+- G3: `trap = '1'`, `trap_vec = 0xFFFFFFFF` → `next_pc = 0xFFFFFFFC`.
+- G4: `trap = '1'`, `trap_vec = 0x00000003` → `next_pc = 0x00000000`.
+- G5 (`pc_seq` unaffected): in G1, assert `pc_seq = 0x00001004` (`is_compr = '0'`) and `0x00001002` (`is_compr = '1'`).
+- G6 (trap ignores `pc`): with `trap = '1'` and `trap_vec = 0x00003000`, sweep `pc` over `0x00000000`, `0x00001000`, `0xFFFFFFFC` and `is_compr` over `'0'`/`'1'`; `next_pc` must remain `0x00003000` in all cases.
+
+**Class H — `MRET` passthrough.**
+- H1: `trap = '0'`, `mret = '1'`, `mepc = 0x00004000`, `pc_src = "00"`, `pc = 0x00001000` → `next_pc = 0x00004000` (not `pc_seq`).
+- H2: same with `pc_src = "11"` and hostile operands → `next_pc = 0x00004000` (`MRET` beats `JALR`).
+- H3 (bit 1 preserved): `mepc = 0x00002002` → `next_pc = 0x00002002`. A mask of `0xFFFFFFFC` would give `0x00002000` and must fail.
+- H4: `mepc = 0x00000000` → `next_pc = 0x00000000`.
+- H5: `mepc = 0x00002001` → `next_pc = 0x00002001` (no masking at all on this path; the CSR unit guarantees `mepc(0) = '0'`).
+
+**Class I — full priority matrix.** Enumerate `trap` × `mret` × `pc_src` (2 × 2 × 4 = 16 combinations) with set `S`, and check `next_pc` against the expected target for each:
+
+| `trap` | `mret` | `pc_src` | expected `next_pc` |
+|---|---|---|---|
+| 1 | x | xx | `0x00003000` |
+| 0 | 1 | xx | `0x00004000` |
+| 0 | 0 | `"00"` | `0x00001004` |
+| 0 | 0 | `"01"` | `0x00001020` |
+| 0 | 0 | `"10"` | `0x00001010` |
+| 0 | 0 | `"11"` | `0x00002030` |
+
+Repeat the matrix with `is_compr = '1'` so that the `"00"` row expects `0x00001002`.
+
+In every class, also assert `pc_seq` as a second observable (Class A value for the driven `pc`/`is_compr`), since `pc_seq` is always-on and must remain correct regardless of the selected route.

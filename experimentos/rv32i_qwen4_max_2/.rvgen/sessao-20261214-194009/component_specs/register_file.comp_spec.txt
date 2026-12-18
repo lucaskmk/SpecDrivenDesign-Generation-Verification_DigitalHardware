@@ -1,0 +1,175 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end register_file;
+```
+
+## Responsibility
+Architectural state x0..x31 as a 1-D array of 32-bit words. Two asynchronous read ports (rs1, rs2) and one synchronous write port (rd) on the rising edge of clk. x0 always reads as zero and writes to x0 are discarded. Asynchronous, active-high level reset: while rst = '1' every read port returns 0x00000000 immediately (no clock edge needed) and the stored array is cleared.
+
+## Timing
+
+- Single clock domain: `clk`. The only active edge is the **rising edge** (`'0'` → `'1'`). Falling edges have no architectural effect.
+- **Write port is synchronous**: the tuple (`we`, `rd_addr`, `rd_data`) is sampled at a rising edge of `clk` and, if permitted, updates the addressed register at that edge. Write latency is exactly one rising edge; there is no multi-cycle or pipelined behavior.
+- **Read ports are asynchronous (combinational, zero clock cycles)**: `rs1_data` is a pure function of (`rst`, `rs1_addr`, current register state) and `rs2_data` is a pure function of (`rst`, `rs2_addr`, current register state). Any change of address, of `rst`, or of the stored word propagates to the corresponding output without requiring a clock edge. Outputs are continuously driven; they never hold a stale value from a previous cycle and never depend on `clk`, `we`, `rd_addr`, or `rd_data` except through the state those signals may have changed at a past rising edge.
+- **Reset is asynchronous and level-sensitive**: assertion takes effect immediately, with no clock edge; deassertion takes effect immediately for the read outputs (which then reflect the cleared state).
+- Read-during-write ordering at a rising edge: before the edge the read ports present the **pre-edge** word; after the edge (once combinational settling completes) they present the **post-edge** word. There is no separate bypass path and no additional cycle of delay.
+- Sampling convention for evidence: stimulus is applied away from the rising edge, combinational results are observed after a settling delay with no intervening clock edge, and synchronous results are observed after a rising edge plus a settling delay.
+
+## Reset
+
+- `rst` is **asynchronous, active high, level sensitive**. It dominates every other input, including `we` and any rising edge of `clk`.
+- While `rst = '1'`:
+  - `rs1_data = 0x00000000` and `rs2_data = 0x00000000` for **every** value of `rs1_addr` and `rs2_addr`, immediately, without any clock edge.
+  - The entire stored array `x0..x31` is cleared to `0x00000000`.
+  - All writes are suppressed: rising edges occurring while `rst = '1'` commit nothing, regardless of `we`, `rd_addr`, `rd_data`. A write pending at an edge that occurs during reset is lost, not deferred.
+- After `rst` returns to `'0'` (even with no subsequent clock edge): every register reads `0x00000000`; the outputs stay `0x00000000` until some later rising edge commits a permitted write.
+- Reset is idempotent and may be asserted for any duration, including less than one clock period, and re-asserted at any phase of `clk`.
+
+## Behavior
+
+**Inputs**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `clk` | 1 | Clock; only rising edges are architecturally significant. |
+| `rst` | 1 | Asynchronous active-high level reset; highest priority. |
+| `we` | 1 | Write enable for the single write port, effective only at a rising edge with `rst = '0'`. |
+| `rs1_addr` | 5 | Unsigned read-port-1 index, 0..31. |
+| `rs2_addr` | 5 | Unsigned read-port-2 index, 0..31. |
+| `rd_addr` | 5 | Unsigned write-port index, 0..31. |
+| `rd_data` | 32 | Full 32-bit word to be written. |
+
+**Outputs**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `rs1_data` | 32 | `0x00000000` if `rst = '1'` or `rs1_addr = 0`; otherwise the current stored word `x[unsigned(rs1_addr)]`. |
+| `rs2_data` | 32 | `0x00000000` if `rst = '1'` or `rs2_addr = 0`; otherwise the current stored word `x[unsigned(rs2_addr)]`. |
+
+**State and update rule**
+
+- Architectural state is exactly 32 words of 32 bits, `x0..x31`. `x0` is architecturally constant zero: it reads `0x00000000` on both ports at all times, and any write targeting index 0 is discarded entirely.
+- At a rising edge of `clk`, the state update is, in priority order:
+  1. `rst = '1'` → clear all of `x0..x31` (write ignored).
+  2. `rst = '0'` and `we = '1'` and `unsigned(rd_addr) ≠ 0` → `x[unsigned(rd_addr)] := rd_data` (whole-word replacement).
+  3. otherwise → state unchanged.
+- Writes are **whole-word**: all 32 bits of `rd_data` replace all 32 bits of the target. There is no byte/halfword enable, no masking, no merging with the previous value, no sign or zero extension, and no arithmetic transformation. `rd_data = 0x00000000` is a normal, effective write of zero.
+- Reads have **no side effects**: they never modify state, never consume or clear anything, and are repeatable.
+- The two read ports are **fully independent**: `rs1_addr` influences only `rs1_data`, `rs2_addr` influences only `rs2_data`. Simultaneous reads of the same index return identical values. Any pair of indices, including equal pairs and index 0 on either or both ports, is legal.
+- There is exactly one write port; no ordering or arbitration rules beyond the single update above exist.
+- Address encoding is dense and non-aliasing: each of the 32 encodings denotes a distinct register, with index 0 special-cased as described. No address is reserved, illegal, or trapped; no error/exception/valid/ready signaling exists.
+
+## Operations
+
+There is no opcode field. The encoded controls are `we`, the reset level, and the three 5-bit index fields; their complete encodings are normative below.
+
+**Write control, evaluated at a rising edge of `clk` (priority top to bottom):**
+
+| `rst` | `we` | `unsigned(rd_addr)` | Effect at the rising edge |
+|---|---|---|---|
+| `1` | `0` | any | Clear `x0..x31`; no write. |
+| `1` | `1` | any | Clear `x0..x31`; write discarded. |
+| `0` | `0` | any | No state change; `rd_addr` and `rd_data` are don't-care. |
+| `0` | `1` | `0` (`"00000"`) | No state change (write to `x0` discarded); no other register is affected. |
+| `0` | `1` | `1..31` | `x[rd_addr] := rd_data`, full 32 bits. |
+
+**Index encoding (identical for `rs1_addr`, `rs2_addr`, `rd_addr`):** plain unsigned binary, MSB = bit 4, LSB = bit 0.
+
+| Encoding | Index | Read meaning | Write meaning |
+|---|---|---|---|
+| `"00000"` | 0 | forced `0x00000000` | discarded |
+| `"00001"` | 1 | `x1` | write `x1` |
+| `"00010"` … `"11110"` | 2 … 30 | `x2` … `x30` | write `x2` … `x30` |
+| `"11111"` | 31 | `x31` | write `x31` |
+
+**Read output selection (combinational, per port, independent):**
+
+| `rst` | `unsigned(rsN_addr)` | `rsN_data` |
+|---|---|---|
+| `1` | any | `0x00000000` |
+| `0` | `0` | `0x00000000` |
+| `0` | `1..31` | current `x[rsN_addr]` |
+
+## Edge cases
+
+- **Write to `x0`**: with `we = '1'`, `rd_addr = "00000"`, any `rd_data` (including `0xFFFFFFFF`), no state changes anywhere; `x0` still reads zero and every other register keeps its prior value.
+- **Read `x0` while writing `x0`**: both ports pointing at index 0 read `0x00000000` before and after the edge.
+- **Read/write address collision** (`rs1_addr = rd_addr` or `rs2_addr = rd_addr`, index ≠ 0, `we = '1'`): the port shows the old word before the edge and the new word after the same edge; the non-colliding port is unaffected.
+- **Both read ports on the same index**: outputs are bit-identical at all times, including across a write to that index.
+- **Never-written register**: after reset deassertion, any index reads `0x00000000` until written.
+- **`we = '1'` with no rising edge**: no state change, regardless of how long `we` stays high or how `rd_data`/`rd_addr` change meanwhile. A `we` pulse entirely between two edges commits nothing.
+- **`rd_data` changes while `we = '1'` before the edge**: only the value present at the rising edge is committed.
+- **Reset asserted between edges**: outputs go to zero immediately; the stored array is cleared; a write staged for the next edge is lost. Deasserting reset without an edge leaves all registers reading zero.
+- **Reset asserted for less than one clock period**, or re-asserted repeatedly: each assertion clears state and forces zero outputs; no partial or delayed clearing is observable.
+- **Back-to-back writes** on consecutive rising edges to different indices: all persist. Repeated writes to the same index: the last committed value wins. Writing the same value twice is indistinguishable from writing it once.
+- **Data boundaries**: `0x00000000`, `0x00000001`, `0x80000000`, `0x7FFFFFFF`, `0xFFFFFFFF`, `0xAAAAAAAA`, `0x55555555` are all stored and returned bit-exactly; bit 31 is data, never a sign to be extended, and bit 0 is never dropped.
+- **Index boundaries**: indices 0, 1, 30, 31 are exercised explicitly; index 31 must not alias index 0 or any other index.
+- **Value domain**: this contract is defined only for inputs whose bits are `'0'` or `'1'`. Behavior for `'X'`, `'Z'`, `'U'`, `'W'`, `'L'`, `'H'`, `'-'` on any input is unspecified and makes no claim; conforming tests drive only `'0'`/`'1'`.
+- **No error reporting**: illegal situations do not exist; there is no stall, trap, or status output, and no input combination may cause an output to be undriven or latched.
+
+## Test strategy
+
+All evidence is obtained **only** through `rs1_data` and `rs2_data`; register state is inspected by reading it. Common harness rules, normative for every test:
+
+- Drive all inputs to `'0'`/`'1'` only. Change stimulus away from the rising edge; observe combinational results after a fixed settling delay (`Timer(1 ns)`) with **no** clock edge in between; observe post-edge results after `RisingEdge(clk)` followed by the same settling delay.
+- Each test varies **exactly one semantic factor** per step (`rst`, `we`, `rd_addr`, `rd_data`, `rs1_addr`, `rs2_addr`, or the occurrence of a rising edge); all other inputs are held constant across that step.
+- Wherever a wrong selection could still pass, the candidate source words are **pairwise distinct and non-degenerate**: use per-index tags `TAG(i) = 0xC0DE0000 + i` (distinct in low bits and never zero) and pattern pairs such as `P = 0xA5A5_5A5A`, `Q = 0x5A5A_A5A5` with `P ≠ Q`, `P ≠ 0`, `Q ≠ 0`, `P ≠ TAG(i)` for all `i`.
+
+**T1 — Asynchronous reset assertion (factor: `rst`, no clock edge).**
+Seed at least `x1`, `x2`, `x31` with distinct tags via committed writes. Then, mid-cycle with no rising edge, set `rst = '1'`, wait the settling delay, and assert `rs1_data = rs2_data = 0x00000000`. While still in reset and still without any edge, sweep `rs1_addr` over all 32 encodings and, separately, `rs2_addr` over all 32 encodings (32×2 observations), asserting zero each time. Causal relation proven: reset alone forces zero reads, independent of address and of stored content.
+
+**T2 — Reset dominance over the write port (factor: `rst` with `we` fixed at `'1'`).**
+With `rst = '1'`, hold `we = '1'`, `rd_addr = k` for `k ∈ {1, 31}`, `rd_data = P`, and apply at least two rising edges. Deassert `rst`, wait the settling delay with no edge, and read `k` on both ports: expect `0x00000000`, not `P`. Repeat with `we = '0'` to show the reset outcome is independent of `we`.
+
+**T3 — Post-reset default state (factor: read address).**
+After T1/T2-style reset and deassertion with no intervening edge, sweep both read ports over indices 0..31 and assert `0x00000000` for every index. This establishes the cleared-array baseline used by later tests.
+
+**T4 — Write enable classes (factor: `we`).**
+For `k ∈ {1, 17, 31}`: commit `Q` to `x[k]`; read back `Q`. Then set `rd_addr = k`, `rd_data = P`, `we = '0'`, apply one rising edge, read `k`: expect `Q` (unchanged). Then change only `we` to `'1'`, apply one rising edge, read `k`: expect `P`. Distinguishable `P`/`Q` make a stuck-at-enabled or stuck-at-disabled write port fail.
+
+**T5 — Write-index decode and non-aliasing (factor: `rd_addr`).**
+Starting from reset, for `i = 1..31` commit `TAG(i)` to index `i` (one write per edge, `rd_data` derived deterministically from `i`). Then sweep `rs1_addr = 1..31` and assert `rs1_data = TAG(i)` exactly; repeat on `rs2_addr`. Assert index 0 reads zero. A one-off index mapping, a shifted decode, or an aliased pair produces a tag mismatch. Additionally, re-write only index 31 with `P` and re-sweep all indices: only index 31 changes.
+
+**T6 — Read-port routing and independence (factors: `rs1_addr`, then `rs2_addr`).**
+Seed `x[a] = TAG(a)`, `x[b] = TAG(b)` with `a ≠ b`, `a,b ≠ 0`, `TAG(a) ≠ TAG(b)`. Hold `rs2_addr = b` and sweep `rs1_addr` over all 32 encodings: assert `rs1_data` equals the expected word for that index (zero at 0) **and** `rs2_data` remains `TAG(b)` at every step. Then hold `rs1_addr = a` and sweep `rs2_addr` over all 32 encodings with the symmetric assertions. Finally sample the cross product subset `{0,1,a,b,31} × {0,1,a,b,31}` (25 pairs) and assert each port independently matches its own index, including the equal-index pairs.
+
+**T7 — `x0` read forcing and write discard (factor: `rd_addr = 0` vs nonzero).**
+Seed `x1 = TAG(1)` and `x31 = TAG(31)` as canaries. For each `D ∈ {0xFFFFFFFF, 0x80000000, 0x00000001, P}`: set `rd_addr = "00000"`, `rd_data = D`, `we = '1'`, apply one rising edge, then assert `x0` reads `0x00000000` on both ports and both canaries are unchanged. Then change only `rd_addr` to `"00001"` with the same `D` and one edge: `x1` must become `D`, proving the discard was caused by index 0 and not by a disabled write path.
+
+**T8 — Read-during-write ordering (factor: occurrence of the rising edge).**
+Seed `x[k] = Q` (`k ≠ 0`). Set `rs1_addr = rs2_addr = k`, `rd_addr = k`, `rd_data = P`, `we = '1'`. Before any edge, after settling, assert both ports read `Q`. Apply one rising edge, settle, assert both ports read `P`. Repeat with `rs2_addr = j ≠ k` (where `x[j] = TAG(j)`): after the edge, `rs1_data = P` and `rs2_data = TAG(j)` unchanged.
+
+**T9 — Whole-word data fidelity (factor: `rd_data`).**
+Fix `k = 5`, `we = '1'`. For each `D ∈ {0x00000000, 0x00000001, 0x80000000, 0x7FFFFFFF, 0xFFFFFFFF, 0xAAAAAAAA, 0x55555555, 0x0000FFFF, 0xFFFF0000}`, apply one rising edge and assert the read-back equals `D` bit-exactly on both ports. Consecutive patterns differ in both halves and in bit 31, so truncation, sign extension, bit-31 loss, or halfword merging cannot pass. Writing `0x00000000` after a nonzero value must read back zero (proves zero writes are effective).
+
+**T10 — No commit without an edge (factor: edge occurrence, `we` held `'1'`).**
+Seed `x[k] = Q`. Set `we = '1'`, `rd_addr = k`, `rd_data = P`; wait several settling delays with no rising edge and assert reads stay `Q`. Change only `rd_data` to `P2 ≠ P` (still no edge): reads stay `Q`. Pulse `we` high then low entirely between edges: reads stay `Q`. Then apply one edge with `rd_data = P2`: reads become `P2`, proving only the value present at the edge is committed.
+
+**T11 — Reset aborts a staged write (factor: `rst` timing relative to the edge).**
+Seed `x[k] = Q`. Stage `we = '1'`, `rd_addr = k`, `rd_data = P`. Assert `rst = '1'` before the next rising edge; after settling with no edge assert both ports read zero. Apply one rising edge while `rst = '1'`. Deassert `rst`, settle with no edge, read `k`: expect `0x00000000` (write lost, state cleared, not `P` and not `Q`).
+
+**T12 — Reset deassertion without an edge (factor: `rst` falling, no edge).**
+From reset, deassert `rst` and, with no rising edge, sweep both ports over all 32 indices asserting zero. Then commit one write and confirm only that index changed. Also assert `rst` for a sub-period pulse between two edges and confirm the full sweep is zero afterwards.
+
+**T13 — Sequential accumulation and last-write-wins (factor: sequence of edges).**
+From reset, on consecutive rising edges write `TAG(1)`, `TAG(2)`, …, `TAG(8)` to indices 1..8; sweep and assert all eight persist simultaneously. Then write `P` then `P2` to index 3 on two consecutive edges; read back `P2`. Then write `P2` again; read back `P2` (idempotence).
+
+**T14 — Read side-effect freedom (factor: read activity only).**
+Snapshot all 32 indices via `rs1_addr` sweep. Perform 200 additional read operations with pseudo-random address pairs (including 0, 1, 31 and equal pairs), no writes (`we = '0'`) and no reset. Re-snapshot all 32 indices and assert equality with the first snapshot.
+
+**T15 — Randomized differential check against an architectural model.**
+Maintain a reference model `m[0..31]` of 32 integers with `m[0]` pinned to 0. Run ≥2000 iterations. Per iteration, randomly choose `we` (≈50%), `rd_addr` (uniform over 0..31 with extra weight on 0, 1, 31), `rd_data` (mix of uniform random and the T9 pattern set), and independent `rs1_addr`/`rs2_addr` (with extra weight on collisions `rs1_addr = rd_addr`, `rs2_addr = rd_addr`, `rs1_addr = rs2_addr`, and index 0). Before each rising edge, after settling, assert `rs1_data == expected(rs1_addr)` and `rs2_data == expected(rs2_addr)` against the pre-edge model; then apply the edge, update the model with the T4/T7 update rule, settle, and re-assert both ports against the post-edge model. Inject `rst` pulses at random non-edge phases with probability ≈2%: on assertion, immediately (no edge) assert both ports zero, clear the model, and skip the write update for any edge occurring while `rst = '1'`. Any divergence in selection, indexing, reset dominance, or write timing fails the run with the offending iteration's full input tuple and both observed/expected words reported.

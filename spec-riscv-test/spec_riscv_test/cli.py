@@ -22,9 +22,15 @@ RV32I_TESTS = (
 # riscv-tests' ma_data exercises LH/LW crossing byte and word boundaries.
 # Misaligned memory accesses are explicitly outside specs/cpu.md's RV32I scope.
 RV32M_TESTS = "div divu mul mulh mulhsu mulhu rem remu".split()
+RV32A_TESTS = "amoadd_w amoand_w amomax_w amomaxu_w amomin_w amominu_w amoor_w amoswap_w amoxor_w lrsc".split()
 ISA_PROFILES = {
     "rv32i": [("rv32ui", name) for name in RV32I_TESTS],
     "rv32im": [("rv32ui", name) for name in RV32I_TESTS] + [("rv32um", name) for name in RV32M_TESTS],
+    "rv32ima": (
+        [("rv32ui", name) for name in RV32I_TESTS]
+        + [("rv32um", name) for name in RV32M_TESTS]
+        + [("rv32ua", name) for name in RV32A_TESTS]
+    ),
 }
 
 

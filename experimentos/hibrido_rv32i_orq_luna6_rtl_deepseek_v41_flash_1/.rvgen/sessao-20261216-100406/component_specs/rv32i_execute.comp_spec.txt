@@ -1,0 +1,136 @@
+# Component semantic contract: rv32i_execute
+
+## Public interface
+```vhdl
+entity rv32i_execute is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        rs1_addr : out std_logic_vector(4 downto 0);
+        rs2_addr : out std_logic_vector(4 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        rd_data : out std_logic_vector(31 downto 0);
+        rd_write : out std_logic;
+        next_pc : out std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0)
+    );
+end rv32i_execute;
+```
+
+## Responsibility
+Decode instr_data and implement RV32I instruction behavior: immediate construction, integer ALU and comparisons, branch and jump decisions, load selection and extension, and load/store bus control. Generate register addresses and writeback controls for the register file.
+
+## Timing
+
+`rv32i_execute` is purely combinational. It has no clock, state, or handshake. Its outputs are functions of the current `pc`, `instr_data`, `rs1_data`, `rs2_data`, and `data_read_data`; they must update when any of those inputs change and settle to the specified values without waiting for a clock edge.
+
+## Reset
+
+None. The component has no reset input and retains no state.
+
+## Behavior
+
+- Instruction fields are taken directly from `instr_data`:
+  - `opcode = instr_data(6 downto 0)`
+  - `rd_addr = instr_data(11 downto 7)`
+  - `funct3 = instr_data(14 downto 12)`
+  - `rs1_addr = instr_data(19 downto 15)`
+  - `rs2_addr = instr_data(24 downto 20)`
+- `rs1_addr`, `rs2_addr`, and `rd_addr` always expose those fields, including for instructions that do not read or write the corresponding register.
+- For an implemented instruction that writes a destination, `rd_data` is its specified result and `rd_write` is `'1'`. This includes instructions whose `rd_addr` is x0; suppressing writes to x0 is the responsibility of the register file. For instructions that do not write a destination, or for unsupported encodings, `rd_write` is `'0'` and `rd_data` is all zeroes.
+- `next_pc` is always defined:
+  - Taken `JAL` or `JALR` selects its jump target.
+  - Otherwise, a taken branch selects its branch target.
+  - Otherwise, `next_pc = pc + 4`.
+  - PC addition wraps modulo 2³².
+- For loads and stores, `data_addr` is the effective byte address and is not rounded or masked. For other instructions, `data_addr` is zero.
+- `data_write` is `'1'` only for a valid `SB`, `SH`, or `SW`; otherwise it is `'0'`.
+- For a valid store, `data_write_data = rs2_data` without shifting or masking. The consuming memory uses the low 8, 16, or 32 bits according to `data_width`. For non-stores, `data_write_data` is zero.
+- `data_width` is `"00"` for byte accesses, `"01"` for halfword accesses, and `"10"` for word accesses. For instructions that are not valid loads or stores, it is `"10"`.
+- Loads use `data_read_data`, which represents the aligned 32-bit word containing the effective address. Byte loads select the byte at address offset `data_addr(1 downto 0)`. Halfword loads at offset `"00"` select bits `15 downto 0`; at offset `"10"` they select bits `31 downto 16`. `LB` and `LH` sign-extend their selected values to 32 bits; `LBU` and `LHU` zero-extend. `LW` returns all 32 bits. The supported test domain assumes loads and stores are naturally aligned.
+
+## Operations
+
+All unspecified opcode, `funct3`, or required `funct7` combinations are unsupported. An unsupported encoding has no register or memory side effect, returns `rd_data = 0`, `data_addr = 0`, `data_write_data = 0`, `data_width = "10"`, and advances to `pc + 4`.
+
+- **`LUI` (`opcode = 0x37`)**: `rd_data = instr_data(31 downto 12) || 12'b0`; write destination.
+- **`AUIPC` (`opcode = 0x17`)**: `rd_data = pc + U`, where `U = instr_data(31 downto 12) || 12'b0`; write destination.
+- **`JAL` (`opcode = 0x6F`)**: write `pc + 4` to the destination; `next_pc = pc + J`.
+- **`JALR` (`opcode = 0x67`, `funct3 = 0`)**: write `pc + 4` to the destination; `next_pc = (rs1_data + I) & 0xFFFFFFFE`.
+- **Branches (`opcode = 0x63`)** use `B` as the target offset and do not write a destination:
+  - `funct3 = 0`: `BEQ`, taken when `rs1_data = rs2_data`.
+  - `funct3 = 1`: `BNE`, taken when `rs1_data /= rs2_data`.
+  - `funct3 = 4`: `BLT`, taken when signed `rs1_data < rs2_data`.
+  - `funct3 = 5`: `BGE`, taken when signed `rs1_data >= rs2_data`.
+  - `funct3 = 6`: `BLTU`, taken when unsigned `rs1_data < rs2_data`.
+  - `funct3 = 7`: `BGEU`, taken when unsigned `rs1_data >= rs2_data`.
+- **Loads (`opcode = 0x03`)** use `data_addr = rs1_data + I`, write the loaded result to the destination, and set the access width:
+  - `funct3 = 0`: `LB`, byte width, sign-extended.
+  - `funct3 = 1`: `LH`, halfword width, sign-extended.
+  - `funct3 = 2`: `LW`, word width.
+  - `funct3 = 4`: `LBU`, byte width, zero-extended.
+  - `funct3 = 5`: `LHU`, halfword width, zero-extended.
+- **Stores (`opcode = 0x23`)** use `data_addr = rs1_data + S`, assert `data_write`, and set `data_write_data = rs2_data`:
+  - `funct3 = 0`: `SB`, byte width.
+  - `funct3 = 1`: `SH`, halfword width.
+  - `funct3 = 2`: `SW`, word width.
+- **Register-register integer operations (`opcode = 0x33`)** write the result to the destination:
+  - `funct3 = 0`, `funct7 = 0x00`: `ADD`, `rs1_data + rs2_data`.
+  - `funct3 = 0`, `funct7 = 0x20`: `SUB`, `rs1_data - rs2_data`.
+  - `funct3 = 1`, `funct7 = 0x00`: `SLL`, left shift by `rs2_data(4 downto 0)`.
+  - `funct3 = 2`, `funct7 = 0x00`: `SLT`, signed less-than result, zero-extended from one bit.
+  - `funct3 = 3`, `funct7 = 0x00`: `SLTU`, unsigned less-than result, zero-extended from one bit.
+  - `funct3 = 4`, `funct7 = 0x00`: `XOR`.
+  - `funct3 = 5`, `funct7 = 0x00`: `SRL`, logical right shift by `rs2_data(4 downto 0)`.
+  - `funct3 = 5`, `funct7 = 0x20`: `SRA`, arithmetic right shift by `rs2_data(4 downto 0)`.
+  - `funct3 = 6`, `funct7 = 0x00`: `OR`.
+  - `funct3 = 7`, `funct7 = 0x00`: `AND`.
+- **Register-immediate integer operations (`opcode = 0x13`)** write the result to the destination. `I` is the sign-extended 12-bit immediate; shifts use `instr_data(24 downto 20)` as the shift amount:
+  - `funct3 = 0`: `ADDI`, `rs1_data + I`.
+  - `funct3 = 1`, `instr_data(31 downto 25) = 0x00`: `SLLI`.
+  - `funct3 = 2`: `SLTI`, signed `rs1_data < I`, zero-extended from one bit.
+  - `funct3 = 3`: `SLTIU`, unsigned `rs1_data < I`, zero-extended from one bit.
+  - `funct3 = 4`: `XORI`.
+  - `funct3 = 5`, `instr_data(31 downto 25) = 0x00`: `SRLI`.
+  - `funct3 = 5`, `instr_data(31 downto 25) = 0x20`: `SRAI`.
+  - `funct3 = 6`: `ORI`.
+  - `funct3 = 7`: `ANDI`.
+
+Immediate construction is defined as follows, with signed immediates sign-extended to 32 bits:
+
+- `I = instr_data(31 downto 20)`.
+- `S = instr_data(31 downto 25) || instr_data(11 downto 7)`.
+- `B = instr_data(31) || instr_data(7) || instr_data(30 downto 25) || instr_data(11 downto 8) || 0`.
+- `U = instr_data(31 downto 12) || 12'b0`.
+- `J = instr_data(31) || instr_data(19 downto 12) || instr_data(20) || instr_data(30 downto 21) || 0`.
+
+## Edge cases
+
+- Integer addition, subtraction, address calculation, and PC calculation retain only the low 32 bits; arithmetic overflow does not trap.
+- Signed comparisons interpret operands as two’s-complement 32-bit values. Unsigned comparisons treat all 32 bits as an unsigned value.
+- Shift amounts are limited to five bits. Arithmetic right shifts replicate the operand’s sign bit; logical right shifts insert zeroes.
+- `JALR` clears bit 0 of its computed target. No other target bit is cleared by this rule.
+- Branch and jump immediates include their specified implicit zero low bit; signed offsets are added modulo 2³².
+- The supported memory-access domain is naturally aligned. Behavior for misaligned loads or stores is not specified.
+- No behavior is required for opcodes or encodings outside the listed RV32I operations; they must follow the unsupported-encoding behavior defined above.
+
+## Test strategy
+
+The following is the required executable evidence plan. Tests shall drive inputs directly, observe every output, and use instruction encoders that place fields at the bit positions specified above. Unless a test is explicitly varying one operand or encoding bit, hold other inputs constant. Select source values so that incorrect choices produce observably different outputs.
+
+- **Field routing:** For each test instruction, assign distinct values to the encoded `rs1`, `rs2`, and `rd` fields. Check that all three address outputs equal their respective instruction fields. Repeat with each field varied independently, including fields set to zero and 31.
+- **Immediate construction and effective addresses:** For each of I, S, B, and J formats, vary one immediate source bit at a time and check the resulting load/store address or control-flow target against the defined immediate. Include zero, positive, negative, minimum, and maximum representable offsets. For I- and S-type effective addresses, use a nonzero base with distinguishable low bits and verify the byte address is not rounded. For B and J, hold `pc` fixed while varying each immediate field independently, then vary `pc` independently.
+- **U-type results:** Test `LUI` with each one-hot bit in `instr_data(31 downto 12)` and with sign-bit and all-zero/all-one patterns; verify the exact shifted result. Test `AUIPC` with the same U values, then vary `pc` independently and verify modulo-32-bit addition.
+- **Integer ALU decode and results:** For every listed `OP` and `OP-IMM` encoding, test operands that distinguish the operation from every other operation sharing its opcode or `funct3` where applicable. Use asymmetric bit patterns for XOR/OR/AND, unequal operands for arithmetic, and values with different signed and unsigned orderings for comparisons. For each operation, vary one operand at a time. Test arithmetic wraparound at zero and `0xFFFFFFFF`, and shift amounts 0, 1, 31, and values whose upper bits differ but low five bits match. For right shifts, use both positive and negative operands to distinguish logical from arithmetic behavior. For shift-immediate instructions, vary only the required upper encoding bits to distinguish valid SRLI/SRAI encodings from unsupported ones.
+- **Branch decisions:** For each of BEQ, BNE, BLT, BGE, BLTU, and BGEU, test one taken and one not-taken pair while holding `pc` and the branch immediate fixed. Include equality, signed-boundary values (`0x7FFFFFFF`, `0x80000000`), and values whose signed and unsigned orderings disagree. Check both the selected target and the sequential `pc + 4` result.
+- **Jump decisions and link values:** Test `JAL` with positive, negative, zero, and boundary offsets; independently vary `pc` and verify both target and `pc + 4` link value. Test `JALR` with positive and negative I immediates and source sums with bit 0 both set and clear; verify bit 0 is cleared from the target and the link remains `pc + 4`.
+- **Load selection and extension:** For each load `funct3`, use `data_read_data` with four different, non-equal bytes, and vary the effective address offset independently across all byte offsets for byte loads and the aligned offsets for halfword loads. Use selected values with their sign bits both clear and set to distinguish sign extension from zero extension. For `LW`, verify all 32 bits are returned unchanged. Vary `data_read_data` while holding instruction and address fixed, then vary only the address offset while holding the word fixed.
+- **Store controls and data routing:** For SB, SH, and SW, use an `rs2_data` pattern with distinguishable high and low bits; check `data_write`, `data_width`, unrounded effective byte address, and the unshifted, unmasked `data_write_data`. Vary `rs2_data`, base, and immediate separately. Check that changing `data_read_data` has no effect on store outputs.
+- **Write-control and defaults:** For every destination-writing operation, verify `rd_write = '1'` and the specified result, including with `rd_addr = 0`; for branches and stores verify `rd_write = '0'`. Exercise every unsupported opcode and unsupported `funct3`/required-`funct7` class, checking the specified no-side-effect outputs and sequential PC. Independently vary `pc`, register data, and memory data for unsupported encodings to confirm they do not create side effects.
+- **Output independence and combinational response:** For representative valid instructions from each operation class, change each input independently and verify only outputs causally affected by that input change. Apply successive input vectors without clocking and verify outputs follow the current vector rather than retaining prior results.

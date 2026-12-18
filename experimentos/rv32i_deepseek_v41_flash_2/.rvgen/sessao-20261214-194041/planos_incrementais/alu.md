@@ -1,0 +1,44 @@
+## Publica — incremento 1
+
+Behavior: `zero` is '1' exactly when `result` equals 0x00000000, even when the two operands are unequal.
+Coverage gap: The declared `zero` output has no public witness at all: the only passing case asserts `result` for one ADD vector and never reads `zero`, so the rule "`zero` is '1' if and only if `result` = 0x00000000, derived from `result` and not from operand equality" is unverified.
+Prerequisites: Existing ADD witness: driving `a`, `b`, `alu_op` and waiting a short Timer yields a settled `result` on the public port (combinational response, no clock or reset).
+New factor: Derivation of the `zero` flag from `result` rather than from equality of the operands.
+Stimulus: Scenario class: with `alu_op` set to the ADD encoding, drive an operand pair of unequal values chosen so that the sum wraps modulo 2^32 to exactly 0x00000000 (all-ones first operand together with 1 as second operand), then observe the `zero` output on the public port.
+Support/witness path: Reuse the existing ADD stimulus path (drive `a`, `b`, `alu_op`, wait a short Timer for combinational settling) and read `zero` at the same observation point where `result` is read; this path is support only and its ADD/result behavior is not counted as newly covered.
+Public observations: `result` reads 0x00000000 while `a` and `b` are unequal, so `zero` cannot be an operand-equality flag.; `zero` reads '1' for that vector, witnessing that it tracks the zero-valued `result`.; `zero` is exactly '0' or '1' (never undriven or unknown) after the propagation delay.
+Forbidden: Reading any internal signal, register, or hierarchy path instead of the declared ports `a`, `b`, `alu_op`, `result`, `zero`.; Asserting `zero` against the equality of `a` and `b` (that is the rejected interpretation of the flag).; Re-asserting the already-witnessed ADD `result` value as if it were new evidence, or adding further ADD operand literals that repeat the same causal relation.; Enumerating many operand pairs or several opcodes in this case, or asserting results for operations whose decoding has no prior witness.; Using reserved, unallocated, or malformed `alu_op` encodings, or any encoding without a legal assembly witness.; Asserting clock edges, resets, or timing behavior that this purely combinational component does not declare.
+
+## Publica — incremento 2
+
+Behavior: When alu_op is set to a representative non-ADD defined encoding (bitwise XOR), result is the bitwise exclusive-or of a and b and zero reflects whether that result equals 0x00000000.
+Coverage gap: Opcode decoding for a non-ADD encoding: every current witness drives alu_op only to ADD, so no defined alu_op value other than ADD has public-port evidence and operation selection (a non-ADD code must not alias onto ADD, a constant, or a pass-through) is unverified.
+Prerequisites: The ADD result path and the zero-from-result rule already have passing public-port witnesses (the ADD smoke case and the approved zero-tracking case); both observe result and zero purely through the public ports, so the combinational drive-and-observe path is established.
+New factor: the alu_op value selects which operation the ALU performs
+Stimulus: Scenario class: hold a and b at one fixed operand pair that yields a nonzero, operand-sensitive result, then drive alu_op to a single non-ADD defined encoding (bitwise XOR) and observe result and zero after the combinational delay.
+Support/witness path: No extra support transactions are required: the existing ADD case already establishes that result is a pure combinational function of a and b, so the same drive-inputs-then-observe-outputs path isolates the new selector behavior without touching internals.
+Public observations: result equals the bitwise XOR of the driven a and b for the selected non-ADD encoding; zero is '1' exactly when that XOR result is 0x00000000 and '0' otherwise
+Forbidden: reading internal signals, hierarchy, or memory; treating zero as an operand-equality or sign flag; assuming a rotate (barrel-rotate) interpretation of any shift; enumerating reserved encodings or additional opcodes within this single case
+
+## Publica — incremento 3
+
+Behavior: When alu_op selects SLL, the ALU performs a logical left shift that discards any bit shifted past bit 31, rather than a rotate-left that re-enters that bit at the low end.
+Coverage gap: The shift operation class (SLL/SRL/SRA) has no public-port witness: no current test drives any shift alu_op, so the 'shift, not rotate' semantics (bits shifted out of the 32-bit word are discarded) is unverified.
+Prerequisites: The opcode-decode path is already witnessed: the ADD smoke test and the XOR selection test show that alu_op selects a defined operation and that result/zero are driven from the selected operation. No prior shift witness is required, because this case itself drives the shift selector.
+New factor: Shift-class semantics: SLL discards bits shifted out of the 32-bit word (logical shift) instead of rotating them.
+Stimulus: Drive the public inputs with alu_op set to the SLL encoding and an operand pair chosen so that a high-order bit of a would be lost: an a whose most-significant bit is set together with lower-order bits set, and a b whose low five bits give a shift amount large enough that the top bit of a is pushed past bit 31.
+Support/witness path: The ALU is purely combinational, so no support sequence or prior state is needed: drive a, b and alu_op, let the combinational delay settle, then read result and zero on the public ports.
+Public observations: result equals the logical left shift of a by b(4 downto 0) with the overflowed high bit discarded (not the rotate-left value that would re-insert it), zero reads '0' for that nonzero result, and both result and zero are fully defined '0'/'1' values.
+Forbidden: Do not read any internal signal or infer internal state; do not use reserved alu_op encodings; do not assert the rotate-left value; do not assume a clock, enable, or stored operand; do not drive or observe anything beyond a, b, alu_op, result and zero.
+
+## Publica — incremento 4
+
+Behavior: When alu_op selects SLT, the ALU compares signed(a) with signed(b) as two's-complement 32-bit integers and drives result = 0x00000001 when signed(a) < signed(b) and result = 0x00000000 otherwise; zero follows result, so it reads '0' for the true case and '1' for the false case. The signed ordering, not the unsigned ordering, must decide the result.
+Coverage gap: The comparison semantic class is entirely without a public-port witness. The accumulated suite covers only ADD (wrap + zero-from-result), XOR (opcode selection) and SLL (logical shift discards bits); no case exercises SLT, so the requirement that SLT interpret its operands as two's-complement signed values (result exactly 0x00000001 for true, 0x00000000 for false) is untested. A signed/unsigned disagreement pair is the only way to make that interpretation observable.
+Prerequisites: Opcode decoding through the public alu_op port is already witnessed: the XOR case shows a non-ADD selector (alu_op = 0x4) selects the matching operation.; result and zero are observable through the public ports after the combinational propagation delay: witnessed by the ADD-wrap zero case and the SLL discard case.; Output validity (result fully binary, zero exactly '0' or '1') is already witnessed by the SLL case.
+New factor: SLT interprets its operands as two's-complement signed integers.
+Stimulus: Select SLT on the public alu_op port and drive the sign-boundary operand pair in which the signed and unsigned orderings disagree: the most negative two's-complement 32-bit value as the first operand against a small positive value as the second operand. Observe result and zero on the public outputs after the ALU settles.
+Support/witness path: Direct combinational observation through the declared ports: drive a, b and alu_op, allow the propagation delay to elapse, then read result and zero. No prior state, no internal signal, and no support transaction beyond the drive-settle-observe step already used by the passing cases is needed.
+Public observations: result equals 0x00000001 for the sign-boundary pair, since the first operand is the most negative signed value and is less than the small positive second operand, while an unsigned comparison of the same bit patterns would give the opposite answer.; zero equals '0' for that vector because the comparison result is 0x00000001, not 0x00000000.
+Forbidden: Reading or driving any signal not declared in the alu entity, or inspecting hierarchy paths or internal state.; Treating the comparison as unsigned, or accepting 0xFFFFFFFF or any other nonzero encoding as a true comparison result.; Enumerating operand combinations beyond the single sign-boundary disagreement pair, or adding a second semantic factor such as an alternate selector to this case.
+

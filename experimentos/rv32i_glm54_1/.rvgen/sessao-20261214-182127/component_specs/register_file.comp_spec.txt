@@ -1,0 +1,84 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rd_we : in std_logic
+    );
+end register_file;
+```
+
+## Responsibility
+32 x 32-bit register array with two asynchronous read ports and one synchronous write port. Writes to x0 are ignored, x0 always reads as zero, and asynchronous rst clears every register so all reads return zero during reset.
+
+## Timing
+
+- `clk` rising edge is the only state-commit point. A write is committed exclusively at a rising edge of `clk` when `rd_we = '1'`, `rd_addr /= 00000`, and `rst = '0'`; `rd_addr`, `rd_data`, and `rd_we` are sampled at that edge. Falling edges never commit anything.
+- Both read ports are fully asynchronous and combinational: at every instant, `rs1_data` and `rs2_data` output the currently committed value of the register selected by `rs1_addr` and `rs2_addr`, respectively. A change on a read address propagates to the corresponding data output with no clock edge required.
+- Read-during-write boundary: a read port never observes an in-flight write before the committing edge. If `rs1_addr` (or `rs2_addr`) equals `rd_addr` while a write is pending, the read output holds the previously committed value up to the committing rising edge and shows the new value after it. There is no bypass path.
+- `data` outputs are valid whenever the read addresses are stable, both during and between clock cycles.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- While `rst = '1'`: every register reads as zero on both read ports for every address, independent of clock edges, and no write is committed — rising edges occurring during reset leave all registers zero.
+- After `rst` falls to `'0'`: all 32 registers are zero and remain zero until committed by a write. No clock edge is required to observe the cleared state.
+
+## Behavior
+
+- Storage: 32 registers `x0`–`x31`, 32 bits each.
+- `rs1_data`: combinational read of the register selected by `rs1_addr`; if `rs1_addr = 00000`, the output is 32 bits of zero regardless of any write attempt.
+- `rs2_data`: identical semantics using `rs2_addr`. The two read ports are independent and may select the same register simultaneously, in which case both outputs are identical.
+- Write: at a qualifying rising edge, register `rd_addr` takes `rd_data` as a whole 32-bit word; all other registers are unchanged.
+- `x0` always reads as zero on both ports; a write targeted at `x0` changes no register.
+- `rd_we = '0'` inhibits the write port entirely: no register changes, whatever `rd_addr` and `rd_data` are.
+
+## Operations
+
+Selectors and their encodings:
+
+| Selector | Encoding | Meaning |
+|---|---|---|
+| `rs1_addr` | 5-bit binary, value `N` in 0..31 | `rs1_data` = value of `xN`; `00000` yields zero |
+| `rs2_addr` | 5-bit binary, value `N` in 0..31 | `rs2_data` = value of `xN`; `00000` yields zero |
+| `rd_addr` | 5-bit binary, value `N` in 0..31 | write target `xN`; `00000` is a no-op target |
+| `rd_we` | `'1'` = write enabled, `'0'` = write inhibited | gates the write port |
+
+All 32 address encodings are valid and alias-free: each of the 32 encodings selects exactly one distinct register. There is no out-of-range or don't-care address.
+
+## Edge cases
+
+- `rd_addr = 00000` with `rd_we = '1'` and `rd_data` nonzero: no register changes; both read ports still return zero for address `00000`, and no other register is affected.
+- `rd_we = '0'` with arbitrary `rd_addr`/`rd_data`: no state change, even across rising edges.
+- Read and write of the same address in one cycle: old value before the committing edge, new value after (no bypass).
+- Both read ports addressed to the same register: identical outputs at all times.
+- `rst = '1'` while `rd_we = '1'` and rising edges occur: nothing is committed; all reads return zero during and after (while reset is held).
+- A write commits all 32 bits of `rd_data` atomically; no partial update is observable.
+- A write to one register leaves the other 31 registers bit-identical.
+- Boundary indices `00001` (lowest writable) and `11111` (highest) behave exactly like any other writable index.
+
+## Test strategy
+
+All checks are made exclusively through the public ports (`rs1_data`, `rs2_data`); no internal probes. Clock: 10 ns period via cocotb; drive inputs 1 ns before an edge, sample outputs 1 ns after an edge or 1 ns after an asynchronous input change. To make any wrong-index selection detectable, register `xN` (N ≥ 1) is loaded with the pairwise-distinct, nonzero value `V(N) = 32'hF00D0000 + N * 32'h00000101`; any observed value equal to `V(M)` with `M ≠ N`, or zero, is a failure.
+
+- **T1 — Asynchronous clear of written state.** Load `V(1)`, `V(15)`, `V(31)` into `x1`, `x15`, `x31` and verify readback. Then assert `rst = '1'` mid-cycle with no clock edge; immediately assert both read ports return `0` for addresses `00001`, `01111`, `11111`, and `00000`. Deassert `rst` (still no edge) and re-assert all four reads are `0`. Vary only `rst`; addresses and data held fixed.
+- **T2 — Write commit and per-address readback.** For each `N` from 1 to 31: drive `rd_addr = N`, `rd_data = V(N)`, `rd_we = '1'`, one rising edge, then `rd_we = '0'`. Afterwards, for each `N`, set `rs1_addr = rs2_addr = N` and assert both outputs equal `V(N)`; for `N = 0` assert both are `0`. Distinct values prove write addressing and both read ports; a mis-indexed write or read yields a mismatched `V(M)`.
+- **T3 — Read-port selection, one factor at a time.** With state from T2, sweep `rs1_addr` over all 32 encodings while holding `rs2_addr = 00111` constant; at each step assert `rs1_data = V(N)` (or `0` for `N = 0`) and `rs2_data = V(7)` unchanged. Then sweep `rs2_addr` over all 32 encodings with `rs1_addr = 00111` held; symmetric assertions. Only the swept address varies per step.
+- **T4 — Asynchronous read.** With state from T2, change `rs1_addr` from `00010` to `10101` between clock edges (no edge occurs) and assert `rs1_data` changes from `V(2)` to `V(21)` without any clock activity. Repeat for `rs2_addr`.
+- **T5 — x0 write ignored.** Drive `rd_addr = 00000`, `rd_data = 32'hFFFFFFFF`, `rd_we = '1'`, one rising edge. Assert both read ports return `0` for address `00000`, and that `x1` still reads `V(1)` (the write landed nowhere).
+- **T6 — Write inhibit.** Drive `rd_addr = 00101`, `rd_data = 32'h12345678` (≠ `V(5)`), `rd_we = '0'`, one rising edge. Assert `x5` still reads `V(5)`.
+- **T7 — Read-during-write boundary.** Set `rs1_addr = rd_addr = 01001`, `rd_data = 32'h0BADBEEF` (≠ `V(9)`), `rd_we = '1'`. Before the rising edge, assert `rs1_data = V(9)` (old value, no bypass). Apply the rising edge; assert `rs1_data = 32'h0BADBEEF`. Then, with `rd_we = '1'` and `rd_data = 32'h11111111`, apply only a falling edge and assert `x9` still reads `32'h0BADBEEF` (falling edges do not commit).
+- **T8 — Write isolation.** Read and record all 32 registers. Write `V(17) xor 32'h000000FF` to `x17` with one rising edge. Re-read all 32 registers and assert exactly `x17` changed; the other 31 values are bit-identical to the record.
+- **T9 — Reset overrides write.** Hold `rst = '1'`; drive `rd_addr = 00011`, `rd_data = 32'hFFFFFFFF`, `rd_we = '1'`, and apply one rising edge. Assert reads of `x3` and `x31` are `0` while `rst` is held, and remain `0` after `rst` is released with no further edges.
+- **T10 — Simultaneous same-address reads.** With state from T2, set `rs1_addr = rs2_addr = 01100` and assert both outputs equal `V(12)` at the same instant.
+
+Each test varies exactly one semantic factor (reset, write address, write enable, read address, or clock edge) while holding all others fixed, and every selection check uses distinguishable source values so that a wrong register, a dropped write, or a stuck output cannot pass.

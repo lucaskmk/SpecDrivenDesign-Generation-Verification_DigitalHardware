@@ -1,0 +1,44 @@
+## Publica — incremento 1
+
+Behavior: Varying only alu_op with fixed distinguishable operands selects the exact corresponding operation result for every defined encoding and outputs zero for every reserved encoding without selector aliasing.
+Coverage gap: Operation decoding and result selection across all alu_op selector encodings (defined RV32I operations and reserved zero-output encodings)
+Prerequisites: Basic combinational ADD evaluation through public ports op_a, op_b, alu_op, and result (witnessed by test_alu_add_smoke)
+New factor: alu_op operation selector decoding across all selector encodings
+Stimulus: Hold a fixed pair of distinguishable non-zero operands with opposite sign bits and non-zero low shift-amount bits so every defined operation yields a distinct result, sweeping alu_op across all defined and reserved encodings; then swap the operand pair for the comparison and reserved encodings so the alternate unsigned comparison produces a non-zero true result while reserved encodings stay zero.
+Support/witness path: Direct combinational observation on result after driving op_a, op_b, and alu_op; no prior state or support sequence is needed.
+Public observations: Under the primary operand pair, result matches the exact semantic output of each defined operation (ADD, SUB, SLL, SRL, SRA, SLT, SLTU, XOR, OR, AND, PASS_B) with no selector aliasing.; Under every reserved alu_op encoding for both operand orderings, result equals zero.; Under the swapped operand pair, SLTU evaluates to one and SLT evaluates to zero, distinguishing both comparison encodings from reserved encodings.
+Forbidden: Do not access internal signals, hierarchy, or implementation details; use only op_a, op_b, alu_op, and result.; Do not assume, import, or drive any clock or reset signal, since alu is purely combinational with no clk or rst ports.; Do not mix operation-specific edge-case sweeps (arithmetic overflow, shift-distance boundaries, or full comparison quadrants) into this selector-decoding case.; Do not use trivial or homogeneous operand pairs that fail to distinguish different operations.
+
+## Publica — incremento 2
+
+Behavior: ADD produces the 32-bit modulo sum with carry propagation and unsigned or signed wrap-around without saturation, while SUB produces the non-commutative 32-bit modulo difference with borrow propagation, unsigned borrow wrap-around, signed underflow or overflow, and zero self-cancellation.
+Coverage gap: Modular 32-bit arithmetic wrap-around boundaries for ADD and SUB (Test strategy section 2)
+Prerequisites: Basic combinational ADD operation witnessed through public ports (test_alu_add_smoke); Full alu_op selector decoding distinguishing ADD and SUB encodings (test_alu_op_selector_decoding)
+New factor: 32-bit modular arithmetic wrap-around behavior
+Stimulus: Combinational operand pairs exercising modular 32-bit ADD and SUB across non-wrapping operator distinction, swapped-operand SUB ordering, full-width carry propagation, unsigned addition wrap-around, signed positive and negative addition overflow, full-width borrow propagation, unsigned subtraction borrow wrap-around, signed subtraction underflow and overflow, and equal-operand self-cancellation.
+Support/witness path: Direct combinational observation on public output port result after driving public input ports op_a, op_b, and alu_op; no sequential support sequence is needed.
+Public observations: Toggling only alu_op between ADD and SUB for a fixed operand pair produces distinct sum and difference values on result; Swapping op_a and op_b under SUB wraps modulo 2^32 rather than preserving the positive magnitude, confirming non-commutative subtraction ordering; ADD propagates carries across halfword and sign boundaries and wraps modulo 2^32 on unsigned wrap-around and signed positive or negative overflow; SUB propagates borrows across halfword and sign boundaries, wraps modulo 2^32 on unsigned borrow wrap-around and signed underflow or overflow, and outputs zero when op_a equals op_b
+Forbidden: Do not access internal signals, hierarchy paths, or undeclared ports; Do not assume or drive clock or reset ports not declared on entity alu; Do not mix unrelated operation classes such as shifts, comparisons, bitwise logic, PASS_B isolation, or reserved encodings into this case; Do not exhaustively enumerate operand domains
+
+## Publica — incremento 3
+
+Behavior: Verify that SLT and SLTU output one strictly when op_a is smaller than op_b and zero when op_a is equal to or greater than op_b across both non-negative and negative same-sign operand pairs, including signed and unsigned extreme boundary values.
+Coverage gap: Signed (SLT) and unsigned (SLTU) strict less-than comparison for same-sign operand quadrants and equal-operand boundaries
+Prerequisites: Selector decoding of SLT and SLTU through alu_op (witnessed in lote-001-caso-01.py); Signed versus unsigned divergence on opposite-sign operand pairs (witnessed in lote-001-caso-01.py)
+New factor: Strict less-than ordering within same-sign operand quadrants
+Stimulus: Drive same-sign non-negative operand pairs and same-sign negative operand pairs in both forward and swapped operand orders, together with equal operand pairs at zero, maximum signed positive, minimum signed negative, and maximum unsigned values, under both SLT and SLTU selector modes on op_a, op_b, and alu_op.
+Support/witness path: Direct combinational observation through public ports op_a, op_b, alu_op, and result without any support sequence.
+Public observations: result equals one for SLT and SLTU only when op_a is strictly less than op_b within the same sign quadrant; result equals zero for SLT and SLTU when op_a is strictly greater than op_b within the same sign quadrant; result equals zero for both SLT and SLTU whenever op_a equals op_b across all sign and magnitude boundaries; All upper bits of result above the least-significant bit remain zero for every comparison outcome
+Forbidden: Accessing internal signals or architecture hierarchy; Assuming or driving undeclared clock or reset ports; Exhaustively enumerating operand domains; Testing unrelated arithmetic, shift, bitwise, passthrough, or reserved alu_op behaviors as focal targets
+
+## Publica — incremento 4
+
+Behavior: For logical left shift (SLL), logical right shift (SRL), and arithmetic right shift (SRA), the ALU extracts only the lowest five bits of op_b as an unsigned shift distance from zero through thirty-one, ignores the upper twenty-seven bits of op_b, discards shifted-out bits, and fills vacated bit positions according to the selected shift mode.
+Coverage gap: Five-bit shift-amount slicing across zero, single-bit weight, and maximum shift boundaries with upper-bit masking for SLL, SRL, and SRA (Test strategy section 3)
+Prerequisites: Operation selector decoding for SLL, SRL, and SRA on fixed operands (witnessed in lote-001-caso-01.py); Stateless combinational propagation from op_a, op_b, and alu_op to result (witnessed in test_alu.py and lote-001-caso-01.py)
+New factor: Five-bit shift-amount slicing across boundary shift distances
+Stimulus: Hold a primary operand with distinct most-significant and least-significant bits and non-repeating nibble structure while selecting each shift operation (SLL, SRL, SRA) in turn. Vary the secondary operand across the five-bit shift-distance range covering zero shift, each single-bit weight, a multi-bit shift distance, and the maximum shift of thirty-one. For each shift operation, also hold a fixed five-bit shift distance (both zero and a non-zero distance) while varying only the upper twenty-seven bits of the secondary operand between all-zero and representative non-zero patterns, including the upper-bit pattern arising from immediate arithmetic right shifts.
+Support/witness path: Direct public-port observation: drive op_a, op_b, and alu_op directly and observe result after combinational settling, with no support sequence required.
+Public observations: Zero shift leaves result equal to op_a for SLL, SRL, and SRA even when upper bits of op_b are non-zero; Each single-bit weight and multi-bit shift distance shifts op_a by the exact five-bit unsigned amount with zero fill for SLL and SRL and sign-bit fill for SRA; Maximum shift of thirty-one places bit zero of op_a at bit thirty-one with zero fill for SLL, places bit thirty-one of op_a at bit zero with zero fill for SRL, and fills all thirty-two bits with the sign bit of op_a for SRA; Varying only the upper twenty-seven bits of op_b while holding the lower five bits fixed leaves result invariant across SLL, SRL, and SRA
+Forbidden: Accessing internal DUT signals, hierarchy, or undeclared ports; Driving or expecting clock or reset ports since alu is purely combinational; Enumerating all thirty-two shift distances or Cartesian products of arbitrary operands; Repeating full alu_op selector decoding sweeps or mixing unrelated non-shift operations
+

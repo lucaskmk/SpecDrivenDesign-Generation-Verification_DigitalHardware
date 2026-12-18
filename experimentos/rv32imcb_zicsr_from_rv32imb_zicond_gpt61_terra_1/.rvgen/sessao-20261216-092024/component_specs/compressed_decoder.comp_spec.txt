@@ -1,0 +1,173 @@
+# Component semantic contract: compressed_decoder
+
+## Public interface
+```vhdl
+entity compressed_decoder is
+    port(
+        instr_in : in std_logic_vector(31 downto 0);
+        instr_out : out std_logic_vector(31 downto 0);
+        is_compressed : out std_logic;
+        illegal : out std_logic
+    );
+end compressed_decoder;
+```
+
+## Responsibility
+For compressed input, expand every required RV32C instruction to an equivalent canonical 32-bit instruction and flag reserved or unsupported encodings. Classify required architectural HINTs as legal no-ops. Expand C.EBREAK to EBREAK. For noncompressed input, pass the complete instruction through unchanged and report it as noncompressed and not illegal at this stage.
+
+## Timing
+
+The decoder is purely combinational. Outputs reflect the current inputs after combinational propagation; no clock or cycle latency is involved.
+
+## Reset
+
+None. The component has no reset input or retained state.
+
+## Behavior
+
+For binary-valued inputs:
+
+- If `instr_in(1 downto 0) = "11"`, set `is_compressed = '0'`, `illegal = '0'`, and pass all 32 bits unchanged to `instr_out`. Legality of the passed-through instruction is outside this component’s responsibility.
+- Otherwise, set `is_compressed = '1'` and decode `ci = instr_in(15 downto 0)`. Bits `instr_in(31 downto 16)` have no effect.
+  - For a supported instruction, set `illegal = '0'` and emit the canonical 32-bit expansion specified below.
+  - For a required architectural HINT, set `illegal = '0'` and emit canonical NOP `0x00000013`.
+  - For a reserved or unsupported encoding, set `illegal = '1'` and emit `0x00000013`. This output is a deterministic placeholder, not authorization to execute the instruction.
+
+Compressed control-transfer expansions use ordinary 32-bit JAL, JALR, or branch encodings. `is_compressed` identifies their original length; the consumer must use `pc + 2` for their sequential address and link value.
+
+Behavior for input bits other than `'0'` and `'1'` is unspecified.
+
+## Operations
+
+### Notation and canonical formats
+
+`rd'`, `rs1'`, and `rs2'` mean the five-bit register number `"01" & ci(field)`, selecting `x8`–`x15`. Unprimed register fields are five-bit register numbers. `sext` means sign extension to the width required by the canonical instruction.
+
+Canonical encodings use these fields:
+
+| Format | Bits 31:0 |
+|---|---|
+| I | `imm[11:0] | rs1 | funct3 | rd | opcode` |
+| R | `funct7 | rs2 | rs1 | funct3 | rd | opcode` |
+| S | `imm[11:5] | rs2 | rs1 | funct3 | imm[4:0] | opcode` |
+| B | `imm[12] | imm[10:5] | rs2 | rs1 | funct3 | imm[4:1] | imm[11] | opcode` |
+| U | `imm[31:12] | rd | opcode` |
+| J | `imm[20] | imm[10:1] | imm[11] | imm[19:12] | rd | opcode` |
+
+The canonical operations used below have these encodings:
+
+| Operation | Format | Opcode | `funct3` | `funct7` or other constraint |
+|---|---|---|---|---|
+| ADDI | I | `0x13` | `000` | — |
+| ANDI | I | `0x13` | `111` | — |
+| SLLI | I | `0x13` | `001` | `imm[11:5] = 0000000` |
+| SRLI | I | `0x13` | `101` | `imm[11:5] = 0000000` |
+| SRAI | I | `0x13` | `101` | `imm[11:5] = 0100000` |
+| LW | I | `0x03` | `010` | — |
+| SW | S | `0x23` | `010` | — |
+| ADD | R | `0x33` | `000` | `0000000` |
+| SUB | R | `0x33` | `000` | `0100000` |
+| XOR | R | `0x33` | `100` | `0000000` |
+| OR | R | `0x33` | `110` | `0000000` |
+| AND | R | `0x33` | `111` | `0000000` |
+| LUI | U | `0x37` | — | — |
+| JAL | J | `0x6F` | — | — |
+| JALR | I | `0x67` | `000` | — |
+| BEQ | B | `0x63` | `000` | — |
+| BNE | B | `0x63` | `001` | — |
+
+For immediate shifts, `imm[4:0]` is the specified five-bit shift amount. EBREAK is exactly `0x00100073`.
+
+### Immediate definitions
+
+Unspecified low bits shown as zero are part of the immediate. All signed immediates are sign-extended to their canonical format; unsigned offsets are zero-extended.
+
+| Name | Value before extension |
+|---|---|
+| `ci_imm` | signed `{ci[12], ci[6:2]}` |
+| `addi4spn_imm` | unsigned bits `[9:6]=ci[10:7]`, `[5:4]=ci[12:11]`, `[3]=ci[5]`, `[2]=ci[6]`, `[1:0]=0` |
+| `lw_sw_imm` | unsigned bits `[6]=ci[5]`, `[5:3]=ci[12:10]`, `[2]=ci[6]`, `[1:0]=0` |
+| `addi16sp_imm` | signed bits `[9]=ci[12]`, `[8:7]=ci[4:3]`, `[6]=ci[5]`, `[5]=ci[2]`, `[4]=ci[6]`, `[3:0]=0` |
+| `lui_imm` | signed `{ci[12], ci[6:2]}`, shifted left 12 bits and sign-extended to 32 bits |
+| `jump_imm` | signed bits `[11]=ci[12]`, `[10]=ci[8]`, `[9:8]=ci[10:9]`, `[7]=ci[6]`, `[6]=ci[7]`, `[5]=ci[2]`, `[4]=ci[11]`, `[3:1]=ci[5:3]`, `[0]=0` |
+| `branch_imm` | signed bits `[8]=ci[12]`, `[7:6]=ci[6:5]`, `[5]=ci[2]`, `[4:3]=ci[11:10]`, `[2:1]=ci[4:3]`, `[0]=0` |
+| `lwsp_imm` | unsigned bits `[7:6]=ci[3:2]`, `[5]=ci[12]`, `[4:2]=ci[6:4]`, `[1:0]=0` |
+| `swsp_imm` | unsigned bits `[7:6]=ci[8:7]`, `[5:2]=ci[12:9]`, `[1:0]=0` |
+
+### Quadrant `ci[1:0] = 00`
+
+| `ci[15:13]` | Classification and expansion |
+|---|---|
+| `000` | C.ADDI4SPN: `ADDI rd', x2, addi4spn_imm`, where `rd'=ci[4:2]`. Immediate zero is illegal. |
+| `010` | C.LW: `LW rd', lw_sw_imm(rs1')`, with `rd'=ci[4:2]`, `rs1'=ci[9:7]`. |
+| `110` | C.SW: `SW rs2', lw_sw_imm(rs1')`, with `rs2'=ci[4:2]`, `rs1'=ci[9:7]`. |
+| All others | Illegal: reserved or unsupported in this profile. |
+
+### Quadrant `ci[1:0] = 01`
+
+Let `rd = ci[11:7]`, `rd' = ci[9:7]`, and `rs2' = ci[4:2]`.
+
+| `ci[15:13]` | Classification and expansion |
+|---|---|
+| `000` | C.ADDI: `ADDI rd, rd, ci_imm`. If `rd=x0` or `ci_imm=0`, it is a HINT. |
+| `001` | C.JAL: `JAL x1, jump_imm`. |
+| `010` | C.LI: `ADDI rd, x0, ci_imm`. If `rd=x0`, it is a HINT. |
+| `011` | If `rd=x2`: C.ADDI16SP, `ADDI x2, x2, addi16sp_imm`; zero immediate is illegal. Otherwise: C.LUI, `LUI rd, lui_imm`; zero immediate is illegal, and a nonzero immediate with `rd=x0` is a HINT. |
+| `100` | Decode using the following table. |
+| `101` | C.J: `JAL x0, jump_imm`. |
+| `110` | C.BEQZ: `BEQ rs1', x0, branch_imm`, where `rs1'=ci[9:7]`. |
+| `111` | C.BNEZ: `BNE rs1', x0, branch_imm`, where `rs1'=ci[9:7]`. |
+
+For `ci[15:13]=100`:
+
+| `ci[11:10]` | Classification and expansion |
+|---|---|
+| `00` | C.SRLI: if `ci[12]=0`, `SRLI rd', rd', ci[6:2]`; shift amount zero is a HINT. If `ci[12]=1`, illegal. |
+| `01` | C.SRAI: if `ci[12]=0`, `SRAI rd', rd', ci[6:2]`; shift amount zero is a HINT. If `ci[12]=1`, illegal. |
+| `10` | C.ANDI: `ANDI rd', rd', ci_imm`. |
+| `11` | If `ci[12]=0`, select by `ci[6:5]`: `00` SUB, `01` XOR, `10` OR, `11` AND; each expands to `operation rd', rd', rs2'`. If `ci[12]=1`, illegal. |
+
+### Quadrant `ci[1:0] = 10`
+
+Let `rd = ci[11:7]` and `rs2 = ci[6:2]`.
+
+| `ci[15:13]` | Classification and expansion |
+|---|---|
+| `000` | C.SLLI: if `ci[12]=0`, `SLLI rd, rd, ci[6:2]`; `rd=x0` or shift amount zero is a HINT. If `ci[12]=1`, illegal. |
+| `010` | C.LWSP: `LW rd, lwsp_imm(x2)`; `rd=x0` is illegal. |
+| `100` | Decode using the following table. |
+| `110` | C.SWSP: `SW rs2, swsp_imm(x2)`. |
+| All others | Illegal: reserved or unsupported in this profile. |
+
+For `ci[15:13]=100`:
+
+| `ci[12]` | Register conditions | Classification and expansion |
+|---|---|---|
+| `0` | `rs2=x0`, `rd≠x0` | C.JR: `JALR x0, 0(rd)`. |
+| `0` | `rs2=x0`, `rd=x0` | Illegal. |
+| `0` | `rs2≠x0`, `rd≠x0` | C.MV: `ADD rd, x0, rs2`. |
+| `0` | `rs2≠x0`, `rd=x0` | HINT. |
+| `1` | `rs2=x0`, `rd=x0` | C.EBREAK: `0x00100073`. |
+| `1` | `rs2=x0`, `rd≠x0` | C.JALR: `JALR x1, 0(rd)`. |
+| `1` | `rs2≠x0`, `rd≠x0` | C.ADD: `ADD rd, rd, rs2`. |
+| `1` | `rs2≠x0`, `rd=x0` | HINT. |
+
+## Edge cases
+
+- `0x0001` is a legal HINT and expands to `0x00000013`.
+- `0xA001` expands to `JAL x0, 0`, while remaining marked compressed.
+- `0x9002` expands to EBREAK, not an illegal instruction.
+- Zero is illegal for C.ADDI4SPN, C.ADDI16SP, and C.LUI immediates, including the C.LUI `rd=x0` case.
+- RV32 shift encodings with `ci[12]=1` are illegal, including otherwise HINT-like register or shift values.
+- No alignment checking, trap generation, PC update, register access, or memory access is performed by this interface.
+
+## Test strategy
+
+Use an independent reference model of the tables above and compare all three outputs after allowing combinational propagation.
+
+1. **Exhaustive compressed decode:** Apply every 16-bit value whose low bits are not `11`. For each, compare `is_compressed`, `illegal`, and the complete expansion against the model. Repeat with upper halves `0x0000`, `0xFFFF`, and `0xA5A5`; changing only the upper half must not change any output.
+2. **Pass-through:** For each low-bit pattern ending in `11`, test instructions with varied upper and lower fields, including `0x00000003`, `0xFFFFFFFF`, and `0x00100073`. Require exact 32-bit identity, `is_compressed='0'`, and `illegal='0'`, irrespective of whether another component would consider the instruction legal.
+3. **Selectors and registers:** For every quadrant and `funct3`, exercise every subordinate selector and its boundary conditions. Vary each register field independently across its range; use unequal source and destination register numbers so swaps, wrong fields, or omission of the `x8`–`x15` prefix change the expected output.
+4. **Immediate routing and extension:** For each immediate definition, start with a legal baseline and toggle each contributing `ci` bit independently where legality permits. Compare the complete canonical word, including scattered B/J fields and sign extension. Include zero, smallest and largest positive, negative, and extreme signed values, and distinct bit patterns that reveal swapped positions.
+5. **Legality and HINT boundaries:** Pair cases that differ only in the relevant zero/nonzero register, immediate, shift amount, or `ci[12]`. Require the specified change among ordinary expansion, legal NOP, and illegal placeholder. Explicitly test zero-immediate reserved cases, all listed HINT classes, unsupported selectors, C.JR with `rd=x0`, and C.EBREAK.
+6. **Combinational response:** Change inputs successively without a clock or reset, including compressed-to-pass-through and legal-to-illegal transitions. After propagation, require outputs to match only the current input.

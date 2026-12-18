@@ -1,0 +1,380 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+32-bit combinational arithmetic/logic unit shared by register-register ops, register-immediate ops, LUI/AUIPC and effective-address computation. Operations selected by alu_op: ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND, PASS_B (LUI). Shift amounts always come from b(4 downto 0), which equals instr[24:20] for immediate shifts because the I immediate carries shamt in its low five bits. Results wrap modulo 2^32; comparisons produce a zero-extended 1-bit result.
+
+## Timing
+
+- Purely combinational. The component has no clock port, no enable, and no
+  sequential element. `result` is a total function of the currently applied
+  `(a, b, alu_op)` triple only.
+- `result` must be valid after input propagation settles (simulation delta
+  cycles); no waiting for a clock edge, no handshake, no latency in cycles.
+- Holding the inputs stable must hold `result` stable indefinitely. Re-applying
+  a previously applied input triple must reproduce exactly the same `result`,
+  regardless of the vectors applied in between (history independence).
+- There is no storage of operands, opcode, or result between evaluations.
+- For any input triple composed exclusively of `'0'`/`'1'` bits, every bit of
+  `result` must resolve to `'0'` or `'1'` (no `'U'`, `'X'`, `'Z'`, `'-'`).
+
+## Reset
+
+`none`. There is no reset port and no reset-dependent behavior. `result` is
+defined at all times, including before any clock edge and while any external
+reset is asserted; the component's output depends only on its inputs. In
+particular, an external reset that zeroes a producer's registers changes `result`
+only through the operand values that subsequently reach `a`/`b`; the ALU itself
+has no reset-conditioned output.
+
+## Behavior
+
+Interface (normative widths and directions):
+
+| Port | Direction | Width | Semantics |
+|---|---|---|---|
+| `a` | in | 32 | First operand. Interpreted as two's-complement signed for `SLT` and `SRA`; as unsigned for `SLTU` and `SRL`; as a plain bit vector for `SLL`, `XOR`, `OR`, `AND`. Ignored entirely by `PASS_B`. |
+| `b` | in | 32 | Second operand. For `ADD`/`SUB`/`SLT`/`SLTU`/`XOR`/`OR`/`AND` all 32 bits participate. For `SLL`/`SRL`/`SRA` **only `b(4 downto 0)`** is the shift amount; `b(31 downto 5)` has no effect whatsoever. For `PASS_B`, `b` is the value transferred to `result`. |
+| `alu_op` | in | 4 | Operation selector, encodings in `## Operations`. |
+| `result` | out | 32 | Operation result, always fully driven. |
+
+General rules:
+
+1. **Width and wrap.** All arithmetic is reduced modulo 2^32. Overflow and
+   borrow are discarded silently; there are no flag, carry, zero, or exception
+   outputs, and no side effects of any kind.
+2. **Comparisons.** `SLT` and `SLTU` produce a *zero-extended* 1-bit boolean:
+   `result = 0x00000001` when the relation holds, `0x00000000` otherwise.
+   `result(31 downto 1)` is always zero for these two operations.
+3. **Signed vs unsigned.** `SLT` compares `signed(a) < signed(b)`. `SLTU`
+   compares `unsigned(a) < unsigned(b)`. Strictly less-than: equality yields 0
+   for both. `SRA` replicates `a(31)` into vacated high bits; `SRL` fills
+   vacated high bits with zero; `SLL` fills vacated low bits with zero.
+4. **Shift amount.** The effective shift amount is `to_integer(unsigned(b(4 downto 0)))`,
+   in the range 0..31. This is the same value as `instr[24:20]` for immediate
+   shifts, because the sign-extended I immediate carries `shamt` in its low
+   five bits; any higher bits of that immediate (including the `instr[30]`
+   function bit and sign-extension copies) must not influence the shift.
+5. **Address arithmetic.** `ADD` is the operation used for effective-address
+   computation (`rs1 + I`, `rs1 + S`), for `pc + 4`, for `pc + U` (AUIPC) and
+   for branch/jump targets. The ALU applies no alignment masking, no shifting
+   and no truncation of low address bits: `result` is the plain 32-bit sum.
+6. **LUI path.** `PASS_B` transfers `b` unchanged. The U-immediate is already
+   positioned in bits 31..12 by the producer; the ALU performs no shift, no
+   sign extension and no masking, and must not consult `a`.
+7. **Totality.** Every one of the 16 selector codes has a defined output for
+   every operand pair. Codes marked reserved produce `0x00000000`.
+8. **No instruction visibility (normative scope boundary).** The ALU has no
+   `instr`, `opcode`, `funct3`, `funct7` or `pc` port and must not infer any of
+   them. Consequently *instruction-level* properties — such as "which
+   `funct3` slots are sensitive to `instr[30]`" — are **not** ALU properties and
+   are not observable at ALU ports. The ALU only sees the already-selected
+   `alu_op` and the already-materialised operands. Any statement about
+   instruction-bit sensitivity in this document is an integration note about
+   the values a parent may present, never an additional ALU input.
+9. **Selector encoding is private to `alu` (normative).** The 4-bit encoding in
+   `## Operations` is the sole authority for the `alu.alu_op` port. It is *not*
+   required to match the encoding emitted by any other component. In
+   particular the `control` component's `alu_op` output uses a **different**
+   encoding (nine of the eleven defined codes disagree). A direct wire
+   `control.alu_op -> alu.alu_op` is therefore **incorrect**. The parent must
+   either (a) apply the explicit remap of `## Operations`, or (b) derive
+   `alu.alu_op` itself from `opcode`/`funct3`/`funct7`. Neither option changes
+   the `alu` entity, the `control` entity, or any port width. The ALU never
+   adapts, aliases or auto-detects a foreign encoding: for every code it
+   implements exactly the row of its own table.
+10. **`instr[30]` sensitivity count is exactly three (integration note).** At
+   decode level the funct7/`instr[30]`-sensitive slots are exactly
+   **OP/`funct3=000`** (ADD vs SUB), **OP/`funct3=101`** (SRL vs SRA) and
+   **OP-IMM/`funct3=101`** (SRLI vs SRAI) — **three, never four**. This matches
+   the `control` and `regfile` contracts. No fourth slot exists; OP-IMM/`001`
+   (SLLI) is *not* `instr[30]`-sensitive.
+11. **Decode insensitivity ≠ result invariance (integration note).** For
+   OP-IMM/`funct3=000` (ADDI) the selector is insensitive to `instr[30]`, but
+   `instr[30]` is `imm[10]` of the I immediate (`imm[11:0] = instr[31:20]`).
+   Toggling `instr[30]` therefore changes the operand `b` by `0x400` and the
+   ADDI result by `±0x400`. The ALU must reflect that change faithfully; it
+   must **not** mask, fold or ignore `b(10)` for `ADD`. Result invariance under
+   an `instr[30]` toggle holds only where `instr[30]` is not an operand bit:
+   the OP register slots (operands come from the register file) and
+   OP-IMM/`001` (SLLI, where `b(10)` is discarded by the `b(4 downto 0)` slice).
+
+## Operations
+
+`alu_op` encoding (4 bits, exact) — authority for the `alu.alu_op` port only:
+
+| `alu_op` | Name | `result` definition |
+|---|---|---|
+| `0000` | ADD | `(a + b) mod 2^32` |
+| `0001` | SLL | `a` shifted left by `b(4 downto 0)`, low bits zero-filled, high bits discarded |
+| `0010` | SLT | `1` if `signed(a) < signed(b)` else `0`, zero-extended to 32 bits |
+| `0011` | SLTU | `1` if `unsigned(a) < unsigned(b)` else `0`, zero-extended to 32 bits |
+| `0100` | XOR | bitwise `a xor b` |
+| `0101` | SRL | `a` shifted right logically by `b(4 downto 0)`, high bits zero-filled |
+| `0110` | OR | bitwise `a or b` |
+| `0111` | AND | bitwise `a and b` |
+| `1000` | SUB | `(a - b) mod 2^32` |
+| `1001` | SRA | `a` shifted right arithmetically by `b(4 downto 0)`, vacated high bits equal `a(31)` |
+| `1010` | PASS_B | `b` (bit-for-bit), `a` ignored |
+| `1011` | reserved | `0x00000000` |
+| `1100` | reserved | `0x00000000` |
+| `1101` | reserved | `0x00000000` |
+| `1110` | reserved | `0x00000000` |
+| `1111` | reserved | `0x00000000` |
+
+No other selector code exists on this port. Reserved codes must not alias a
+defined operation, and no defined code may be re-assigned to accommodate
+another component's encoding.
+
+**Parent-side selector adaptation (normative for the parent, not for `alu`).**
+`control.alu_op` and `alu.alu_op` are different private encodings. The parent
+must translate as follows (or generate the right-hand column directly from the
+instruction fields). Both entities and all port widths remain unchanged.
+
+| Operation | `control.alu_op` (emitted) | `alu.alu_op` (required) |
+|---|---|---|
+| ADD | `0000` | `0000` |
+| SUB | `0001` | `1000` |
+| SLL | `0010` | `0001` |
+| SLT | `0011` | `0010` |
+| SLTU | `0100` | `0011` |
+| XOR | `0101` | `0100` |
+| SRL | `0110` | `0101` |
+| SRA | `0111` | `1001` |
+| OR | `1000` | `0110` |
+| AND | `1001` | `0111` |
+| PASS_B (LUI) | `1010` | `1010` |
+
+Nine of the eleven rows differ; only ADD and PASS_B coincide. A combinational
+`with ... select` remap in the parent, or a parent-local decoder, satisfies this
+rule. The ALU itself performs no remap and exposes no second encoding.
+
+## Edge cases
+
+- **Shift amount 0.** `SLL`, `SRL`, `SRA` all return `a` unchanged, including
+  for `a = 0x80000000` under `SRA`.
+- **Shift amount 31.** `SLL` returns `a(0) & 31'b0`; `SRL` returns
+  `0x00000000` with only `a(31)` in bit 0; `SRA` returns `0x00000000` when
+  `a(31)='0'` and `0xFFFFFFFF` when `a(31)='1'`.
+- **High bits of `b` are don't-care for shifts.** `b = 0x00000000`,
+  `0x80000000`, `0xFFFFFFE0` all select shift 0; `b = 0x00000020` (32) selects
+  shift 0, **not** shift 32 and not a zero result; `b = 0xFFFFFFFF` selects
+  shift 31. `b = 0x00000400 | k` (SRAI-style immediate) selects shift `k`.
+- **`b(10)` is significant for ADD/SUB/bitwise/compare.** The don't-care rule
+  above applies to shifts *only*. With `a = 0x80000001`:
+  `ADD(a, 0x00000004) = 0x80000005` and `ADD(a, 0x00000404) = 0x80000405`
+  (difference exactly `+0x400`); `ADD(a, 0xFFFFFFFC) = 0x7FFFFFFD` and
+  `ADD(a, 0xFFFFFBFC) = 0x7FFFFBFD` (difference exactly `-0x400`). These are the
+  ADDI operand pairs produced by toggling `instr[30]` (= `imm[10]`) with
+  `instr[31]=0` and `instr[31]=1` respectively. An ADDI result is therefore
+  **never** invariant under an `instr[30]` toggle; only its *selector* is.
+- **Arithmetic wrap.** `ADD(0xFFFFFFFF, 0x00000001) = 0x00000000`;
+  `ADD(0x7FFFFFFF, 0x00000001) = 0x80000000`;
+  `SUB(0x00000000, 0x00000001) = 0xFFFFFFFF`;
+  `SUB(0x80000000, 0x00000001) = 0x7FFFFFFF`;
+  `SUB(x, x) = 0`; `ADD(x, 0) = x`.
+- **Signed/unsigned divergence.** With `a = 0x80000003`, `b = 0x00000006`:
+  `SLT = 1`, `SLTU = 0`. With `a = 0x00000001`, `b = 0x80000000`:
+  `SLT = 0`, `SLTU = 1`. Equality (`a = b`, including `0x80000000` and
+  `0xFFFFFFFF`) gives 0 for both.
+- **Comparison result width.** For every operand pair, `SLT`/`SLTU` results are
+  exactly `0x00000000` or `0x00000001`; never `0xFFFFFFFF` for true.
+- **PASS_B independence.** `result = b` even when `a` is `0xFFFFFFFF`,
+  `0xDEADBEEF`, `0x00000000`, or `not b`; also for `b = 0xFFFFF000` (LUI-shaped)
+  and `b = 0x00000000`.
+- **Negative effective address.** `ADD(0x00000010, 0xFFFFFFFC) = 0x0000000C`;
+  `ADD(0x00000000, 0xFFFFFFFC) = 0xFFFFFFFC` (low bits preserved, no masking).
+- **Reserved codes.** With nonzero `a` and `b`, codes `1011`..`1111` return
+  `0x00000000` and must not alias any defined operation.
+- **Bitwise identities.** `XOR(a,a)=0`, `OR(a,a)=a`, `AND(a,a)=a`,
+  `XOR(a,0)=a`, `OR(a,0)=a`, `AND(a,0)=0`, `AND(a,0xFFFFFFFF)=a`.
+- **Foreign-encoding codes are still legal local codes.** Applying `0001`
+  (which means SUB in `control`) must produce `SLL` here, and applying `1000`
+  (OR in `control`) must produce `SUB` here. This is correct ALU behaviour, not
+  a bug; the mismatch is resolved exclusively by the parent remap.
+- **Operand-bit participation is not instruction-bit participation.** Because
+  the ALU has no instruction port, "non-participating instruction bit" sweeps
+  are undefined here. If a parent-level test sweeps single instruction bits of
+  an `addi x5, x0, imm` template, it must either restrict the sweep to
+  `instr[14:0]` with `rs1` (`instr[19:15]`) and `funct3` pinned, or state the
+  precondition that all registers read zero at that point — otherwise setting
+  `instr[19:15]` selects a nonzero `rs1` and the expected result is that
+  register's content, not 0. At the ALU boundary the equivalent, well-posed
+  property is the per-operand-bit sweep of T14.
+
+## Test strategy
+
+All tests are cocotb coroutines that drive `a`, `b`, `alu_op`, await settling
+(`await Timer(1, units="ns")` or equivalent settle without any clock), then
+compare `result` against a Python reference using `MASK = 0xFFFFFFFF`,
+`sgn(x) = x - (1<<32) if x >> 31 else x`. Every check asserts the full 32-bit
+value and asserts `result` contains no metavalue bits. No clock is driven at any
+point; a test that requires an edge to observe an output is a contract failure.
+No test may claim to observe an internal selector, an instruction word, or a
+`control` output through this component's ports: only `a`, `b`, `alu_op` are
+driven and only `result` is observed.
+
+**T1 — Opcode routing / decode discrimination (one factor: `alu_op`).**
+Fix `a = 0x80000003`, `b = 0x00000006`. These are *distinguishable sources*: the
+eleven defined operations yield eleven pairwise-distinct results
+(`ADD=0x80000009`, `SUB=0x7FFFFFFD`, `SLL=0x000000C0`, `SLT=0x00000001`,
+`SLTU=0x00000000`, `XOR=0x80000005`, `SRL=0x02000000`, `SRA=0xFE000000`,
+`OR=0x80000007`, `AND=0x00000002`, `PASS_B=0x00000006`). Sweep `alu_op` over
+`0000`..`1010`, changing only `alu_op` between applications, and require the
+exact expected value per the Operations table. Any swapped, aliased, or
+off-by-one decode is caught because no two expected values coincide.
+
+**T2 — Reserved-code class.** Same `a`, `b` as T1; sweep `alu_op` over
+`1011`..`1111`; require `0x00000000` for each, and additionally assert each
+observed value differs from the T1 expected value of every defined operation
+whose result is nonzero (proves reserved codes do not silently route to a
+defined operation).
+
+**T3 — Shift-amount slicing (one factor: `b(4 downto 0)`).**
+For each of `SLL`, `SRL`, `SRA`, hold `a = 0x80000001` (sign bit and LSB both
+set, so left/logical-right/arithmetic-right are mutually distinguishable) and
+sweep `k = 0..31` with `b = 0xFFFFFFE0 | k` — i.e. all high bits of `b` pinned
+to ones while only the low five bits vary. Require the reference shift by `k`.
+This proves the amount is taken from `b(4 downto 0)` and that high bits are
+ignored.
+
+**T4 — Shift-amount high-bit invariance (one factor: `b(31 downto 5)`).**
+For each of `SLL`, `SRL`, `SRA`, for `k` in `{0, 1, 5, 16, 31}`, hold `a`
+at `0x80000001` and then at `0x7FFFFFFF`, and apply the four `b` values
+`k`, `k | 0x80000000`, `k | 0xFFFFFFE0`, `0x00000400 | k`. All four must give
+the identical result equal to the reference shift by `k`. Include the explicit
+aliasing traps `b = 0x00000020` (must behave as shift 0, not zero/undefined) and
+`b = 0xFFFFFFFF` (must behave as shift 31). This invariance claim is scoped to
+the three shift selectors only; it must not be extended to `ADD`.
+
+**T5 — Shift data routing, exhaustive amount × pattern.**
+For `a` in `{0x00000001, 0x80000000, 0xFFFFFFFF, 0x7FFFFFFF, 0xAAAAAAAA,
+0x55555555, 0x00000000}` and `k = 0..31` (with `b = k`), check `SLL`, `SRL`,
+`SRA` against the reference. Explicitly assert: `SRA(0x80000000, 31) =
+0xFFFFFFFF`, `SRL(0x80000000, 31) = 0x00000001`, `SLL(0x00000001, 31) =
+0x80000000`, and shift-by-0 identity for all three.
+
+**T6 — Comparison signedness class (one factor: interpretation).**
+Cross product of the boundary set `V = {0x00000000, 0x00000001, 0x7FFFFFFF,
+0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF}` for `a` and `b` (49 pairs),
+checking `SLT` against `sgn(a) < sgn(b)` and `SLTU` against `a < b`. Require
+each result to be exactly 0 or 1 (upper 31 bits zero). Include the two
+divergence witnesses of `## Edge cases` as named assertions so a signed/unsigned
+swap cannot pass, plus all `a = b` pairs asserting 0 for both.
+
+**T7 — Comparison one-factor sweeps.** Hold `b = 0x00000000` and sweep `a`
+through `V`; then hold `b = 0x80000000` and sweep `a` through `V`; then hold
+`a = 0x00000000` and sweep `b` through `V`. Each sweep varies only one operand
+and must match the reference, isolating operand-role confusion (`a<b` vs `b<a`).
+
+**T8 — ADD/SUB wrap and operand roles.** Directed pairs, each checked for both
+`ADD` and `SUB`: `(0,0)`, `(0,1)`, `(1,0)`, `(0xFFFFFFFF,1)`, `(1,0xFFFFFFFF)`,
+`(0x7FFFFFFF,1)`, `(0x80000000,1)`, `(0x80000000,0xFFFFFFFF)`,
+`(0x00000010,0xFFFFFFFC)`, `(0xDEADBEEF,0xDEADBEEF)`. Assert `ADD` commutativity
+on these pairs and `SUB` non-commutativity wherever the two directions differ
+(proves `a` is the minuend). Assert `ADD(x,0)=x` and `SUB(x,x)=0`.
+
+**T9 — Address/immediate integration vectors.** With `ADD`, verify
+`pc`-shaped sums `(0x00000000,0x00000004)`, `(0x00001000,0xFFFFF000)`,
+`(0x00000FFC,0x00000004)`, and negative-offset store/load shapes
+`(0x00002000,0xFFFFFFFC)`, `(0x00002000,0x00000007)` — the last must return
+`0x00002007` with low bits unmasked.
+
+**T10 — Bitwise per-bit independence (one factor: one bit position).**
+For `XOR`, `OR`, `AND`: hold `b = 0xAAAAAAAA` and sweep `a` over the 32
+walking-one values and the 32 walking-zero values; then hold `b = 0x55555555`
+and repeat. Each result must equal the reference, proving bit *i* of the result
+depends only on bit *i* of each operand (no cross-bit routing). Add the
+identity set from `## Edge cases` with `a = 0xDEADBEEF` and with `a` = each
+walking-one value.
+
+**T11 — PASS_B source selection (one factor: `a`).**
+For `b` in `{0x00000000, 0xFFFFFFFF, 0xFFFFF000, 0x12345678, 0x80000000}` and
+each of `a` in `{0x00000000, 0xFFFFFFFF, 0xDEADBEEF, not b}`, require
+`result == b` exactly. Because `a` is deliberately chosen different from `b`
+(including its complement), an accidental `a`-route or an `a`-contaminated
+result cannot pass. Also assert `PASS_B` does not shift: `b = 0xFFFFF000`
+must not become `0xF0000000` or `0x000FFFFF`.
+
+**T12 — Combinational purity / history independence.**
+Apply the T1 witness vector for every defined opcode in a randomized order,
+then re-apply the full T1 sweep in the original order and require byte-identical
+results. Interleave a reserved-code application between two identical defined
+applications and require the defined result to be unchanged. No clock, no
+reset, and no initialization sequence may be used to obtain these results.
+
+**T13 — Seeded randomized regression.** With a fixed, logged seed, run 3000
+vectors: uniformly random 32-bit `a` and `b` and uniformly random `alu_op`
+over all 16 codes, compared against the reference model (including the
+reserved-code zero rule and the `b(4 downto 0)` shift rule). Additionally run
+1000 vectors with `b` constrained to `0..31` and 1000 with `b` constrained to
+`0xFFFFFFE0..0xFFFFFFFF` to stress the shift-amount boundary. Any mismatch must
+report `a`, `b`, `alu_op`, expected and observed values.
+
+**T14 — Operand-bit participation (well-posed replacement for an instruction-bit
+sweep).** This test drives operand bits, not instruction bits; the ALU has no
+instruction port. Two halves:
+- *Non-participating operand bits for shifts.* For each of `SLL`, `SRL`, `SRA`,
+  hold `a = 0x00000000` and `b = 0x00000000`, then set each single bit of
+  `b(31 downto 5)` alone (27 applications). Every result must be `0x00000000`
+  (shift amount 0 of a zero operand). Then repeat with `a = 0xDEADBEEF`: every
+  result must be exactly `0xDEADBEEF`.
+- *Participating operand bits for ADD.* Hold `a = 0x00000000`, `alu_op = ADD`,
+  and set each single bit of `b` alone (32 applications, covering all of
+  `b(31 downto 0)` including `b(10)`). Result must equal that bit value; in
+  particular `b = 0x00000400` must give `0x00000400`, never 0. This is the
+  precise sense in which "only the low five bits are ignored", and it must not
+  be generalised to a claim that `b(10)` is dead for `ADD`.
+No precondition about register contents is needed here, because no register
+file is involved.
+
+**T15 — Selector-encoding independence witness.** Using the T1 operand pair,
+apply, for each row of the adaptation table in `## Operations`, the
+**`alu.alu_op`** code and require the result of the operation *named* in that
+row. Then apply the corresponding **`control.alu_op`** code to this same port
+and require the result of *this component's* table row for that numeric code
+(e.g. `0001` → `SLL = 0x000000C0`, `1000` → `SUB = 0x7FFFFFFD`). For the nine
+disagreeing rows the two observations must differ. This pins the ALU's private
+encoding and documents that the remap is the parent's duty; it observes only
+`result` and makes no claim about internal wiring or about CPU public-port
+visibility of any selector.
+
+**T16 — `instr[30]`-derived operand vectors (three sensitive slots, ADDI
+change).** The test constructs operand pairs offline from instruction words and
+drives only `a`, `b`, `alu_op`.
+- *Exactly three sensitive decode slots.* For the slot set
+  {OP/`000`, OP/`101`, OP-IMM/`101`} — **three entries, asserted to have
+  length 3** — build the `instr[30]=0` and `instr[30]=1` variants, map each to
+  its `alu.alu_op` per the Operations/adaptation tables, and require the two
+  results to differ for a witness operand pair (`a = 0x80000003`,
+  `b = 0x00000006` for the OP slots; `a = 0x80000003`, `b = 0x00000406` for
+  OP-IMM/`101`, where the shift amount stays 6 but SRL vs SRA differ).
+  ADD vs SUB, SRL vs SRA, SRLI vs SRAI: three toggles, never four.
+- *Result-invariant slots.* For the OP register slots other than `000`/`101`
+  (`001`, `010`, `011`, `100`, `110`, `111`) and for OP-IMM/`001` (SLLI), the
+  `instr[30]=0` and `instr[30]=1` variants must give bit-identical results,
+  because `instr[30]` either does not reach the operands (register slots) or
+  lands in `b(10)`, which the shift slice discards (SLLI).
+- *ADDI must change.* For OP-IMM/`000` with `a = 0x80000001`, assert
+  `ADD(a, 0x00000004) = 0x80000005` and `ADD(a, 0x00000404) = 0x80000405`
+  (`instr[31]=0` pair, delta `+0x400`), and `ADD(a, 0xFFFFFFFC) = 0x7FFFFFFD`
+  and `ADD(a, 0xFFFFFBFC) = 0x7FFFFBFD` (`instr[31]=1` pair, delta `-0x400`).
+  Assert the deltas explicitly; asserting invariance here is a contract
+  failure, not an implementation bug.
+
+**Pass criterion.** T1–T16 all pass with zero mismatches and zero metavalue
+observations; no test observes an output that depends on anything other than
+the currently applied `a`, `b`, `alu_op`; the sensitive-slot set has exactly
+three members; and no test asserts ADDI result invariance under an
+`instr[30]`/`b(10)` change.

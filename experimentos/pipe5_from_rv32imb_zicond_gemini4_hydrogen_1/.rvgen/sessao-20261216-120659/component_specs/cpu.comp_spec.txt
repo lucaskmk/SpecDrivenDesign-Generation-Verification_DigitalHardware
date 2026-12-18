@@ -1,0 +1,357 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+5-stage pipelined RV32IMB_Zicond top-level CPU implementing IF/ID/EX/MEM/WB stages and pipeline registers, asynchronous active-high reset clearing PC, registers, pipeline bubbles, data_write, and divider state, data forwarding, load-use and multicycle division stalling, branch/jump target resolution and speculative flush in EX, and external instruction/data bus interfacing.
+
+## Timing
+
+- **5-stage pipelined execution**: Outside of reset (`rst = '0'`), instructions flow through five pipeline stages—`IF` (Instruction Fetch), `ID` (Instruction Decode & Register Read), `EX` (Execute, Branch/Jump & Iterative Div/Rem), `MEM` (Memory Access), and `WB` (Write Back)—separated by four synchronous pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) updated on the rising edge of `clk`.
+- **Pipeline throughput and latencies**:
+  - Single-cycle `EX` instructions (all RV32I, `MUL*`, `Zba`, `Zbb`, `Zbs`, and `Zicond` instructions) advance one stage per rising clock edge with a steady-state throughput of 1 instruction retired per cycle when no hazards occur, updating `MEM` bus outputs on the rising edge entering `MEM` and committing `reg_file` writeback on the rising edge exiting `WB`.
+  - **Load-use stall**: Inserts a 1-cycle stall (freezing `PC` and `IF/ID` for 1 clock cycle and injecting a NOP bubble into `ID/EX`).
+  - **Control redirect flush**: Taken branches, `JAL`, and `JALR` resolve in `EX`, flushing the two speculative instructions in `IF/ID` and `ID/EX` on the rising clock edge that updates `PC` to the target address (a 2-cycle control penalty).
+  - **Multi-cycle `DIV`/`DIVU`/`REM`/`REMU` stall**: Because `div_unit` latches inputs on the rising edge when `start = '1'`, asserts `busy = '1'` for 32 cycles, and asserts `done = '1'` on the 33rd cycle, a valid division/remainder instruction in `ID/EX` stalls `PC`, `IF/ID`, and `ID/EX` (inserting NOP bubbles into `EX/MEM`) from initial `EX` entry until `div_unit.done = '1'` (33 stall cycles total: 1 launch cycle + 32 busy cycles), advancing into `EX/MEM` on the rising edge following `done = '1'`.
+- **Instruction fetch (`IF`)**: `instr_addr` continuously drives the current 32-bit `PC` register. `instr_data` is an asynchronous read from external instruction memory at `instr_addr`; when `if_id_en = '1'` and `if_id_flush = '0'`, `instr_data` and `PC` are latched into `IF/ID` on the rising edge of `clk`.
+- **Registered data memory bus (`MEM`)**:
+  - `data_addr`, `data_write`, `data_width`, and `data_write_data` are driven strictly from the `EX/MEM` pipeline registers (never combinationally from `instr_data`, `ID`, or `EX`), updating synchronously on the rising edge of `clk`.
+  - Reads are asynchronous during `MEM`: `data_read_data` supplies the 32-bit little-endian word at aligned address `data_addr and 0xFFFFFFFC`, propagating combinationally through `lsu` to be registered in `MEM/WB` on the rising edge of `clk`.
+  - Writes are synchronous at the end of `MEM`: for valid store instructions (`SB`, `SH`, `SW`) in `EX/MEM` when `rst = '0'`, `data_write = '1'`, `data_width`, `data_addr`, and `data_write_data` remain stable throughout the `MEM` cycle so external memory commits the store on the rising edge of `clk`.
+- **Register file (`WB`) and `WB`-to-`ID` bypass**:
+  - `reg_file` updates occur strictly on the rising edge of `clk` when `rst = '0'`, `mem_wb.reg_write = '1'`, and `mem_wb.rd_addr /= "00000"`.
+  - Intra-cycle `WB`-to-`ID` forwarding (`wb_bypass_a`, `wb_bypass_b`) operates combinationally in `ID`, routing `mem_wb.wb_data` directly to the `ID` operand outputs prior to the rising edge whenever `MEM/WB` concurrently writes the non-zero register read in `ID`.
+- **Combinational settling**: `control_unit`, `imm_gen`, `reg_file` reads, `WB`-to-`ID` bypass muxes, `forwarding_unit`, `hazard_unit`, `EX` forwarding muxes, `alu`, `branch_unit`, `div_op` adaptation logic, and `lsu` all settle combinationally prior to each rising edge of `clk`.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`'1'`).
+- Whenever `rst = '1'`, immediately and without waiting for a clock edge:
+  - The 32-bit `PC` register is cleared to `0x00000000`, so `instr_addr` outputs `0x00000000`.
+  - All 32 general-purpose registers (`x0` through `x31`) in `reg_file` are cleared to `0x00000000` and read as `0x00000000`.
+  - All four pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) are cleared to NOP bubbles (`valid = '0'`, `reg_write = '0'`, `mem_write = '0'`, `mem_read = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `is_div = '0'`, `rd_addr = "00000"`, `instr = 0x00000000`).
+  - `div_unit` is asynchronously reset to idle (`busy = '0'`, `done = '0'`, `result = 0x00000000`), aborting any active division.
+  - `data_write` is immediately deasserted (`'0'`), and `data_addr`, `data_width`, and `data_write_data` are cleared to zeros.
+  - Rising edges of `clk` occurring while `rst = '1'` are ignored for `PC`, pipeline registers, `reg_file`, and `div_unit`.
+- When `rst` transitions from `'1'` to `'0'`, execution begins fetching from `instr_addr = 0x00000000` with empty (NOP bubble) `IF/ID`, `ID/EX`, `EX/MEM`, and `MEM/WB` stages, idle `div_unit`, and zeroed general-purpose registers.
+
+## Behavior
+
+### Mandatory Subcomponent Decomposition
+
+`cpu` instantiates each of the following nine components **exactly once** and does not reimplement their behavior internally: `imm_gen`, `reg_file`, `control_unit`, `branch_unit`, `lsu`, `alu`, `div_unit`, `forwarding_unit`, and `hazard_unit`.
+
+### External Port Semantics
+
+- **`clk`**: System clock; rising edge updates `PC`, pipeline registers, `div_unit`, `reg_file` writeback, and external memory stores when `rst = '0'`.
+- **`rst`**: Asynchronous active-high reset.
+- **`instr_addr(31 downto 0)`**: Current 32-bit byte address from the `IF`-stage `PC` register.
+- **`instr_data(31 downto 0)`**: 32-bit instruction word fetched asynchronously at `instr_addr`.
+- **`data_addr(31 downto 0)`**: Registered effective 32-bit byte address from `EX/MEM` (`fwd_rs1 + imm_i` for loads; `fwd_rs1 + imm_s` for stores). Bits `data_addr(1 downto 0)` are never masked off.
+- **`data_write`**: Registered store write enable from `EX/MEM` (`ex_mem.mem_write and ex_mem.valid`). Driven to `'1'` only when `rst = '0'` and a valid store (`SB`, `SH`, `SW`) resides in `MEM`; driven to `'0'` for all non-store instructions, unrecognized encodings, flushed/NOP bubbles, and whenever `rst = '1'`.
+- **`data_width(1 downto 0)`**: Registered access width from `EX/MEM`: `"00"` for byte (`LB`, `LBU`, `SB`, or non-memory default), `"01"` for halfword (`LH`, `LHU`, `SH`), `"10"` for word (`LW`, `SW`).
+- **`data_write_data(31 downto 0)`**: Registered unmodified 32-bit forwarded `rs2` value from `EX/MEM` for store instructions. External data memory writes the low 8, 16, or 32 bits according to `data_width` at byte address `data_addr`.
+- **`data_read_data(31 downto 0)`**: 32-bit little-endian word from external data memory at aligned address `data_addr and 0xFFFFFFFC` (bytes at `7:0`, `15:8`, `23:16`, `31:24`; halfwords at `15:0` and `31:16`).
+
+### Five-Stage Pipeline Architecture and Datapath Routing
+
+#### 1. `IF` Stage and `IF/ID` Pipeline Register
+- `instr_addr` outputs `pc`.
+- Combinational `pc_plus_4` equals `pc + 4` (32-bit modular addition).
+- On a rising edge of `clk` (`rst = '0'`):
+  - **Next `PC`**: If `pc_en = '1'`, `pc` updates to `ex_target_pc` when `ex_redirect = '1'`, else `pc_plus_4`. If `pc_en = '0'`, `pc` holds its value.
+  - **`IF/ID` register**: When `if_id_en = '1'`, if `if_id_flush = '1'`, `IF/ID` is cleared to a NOP bubble (`valid <= '0'`, `instr <= 0x00000000`, `pc <= 0x00000000`, `pc_plus_4 <= 0x00000000`); otherwise `IF/ID` latches `pc`, `pc_plus_4`, `instr_data`, and `valid <= '1'`. When `if_id_en = '0'`, `IF/ID` holds its contents.
+
+#### 2. `ID` Stage and `ID/EX` Pipeline Register
+- `control_unit` decodes `if_id.instr`; `imm_gen` extracts `imm_i`, `imm_s`, `imm_b`, `imm_u`, and `imm_j` from `if_id.instr`.
+- `id_rs1_addr = if_id.instr(19 downto 15)`, `id_rs2_addr = if_id.instr(24 downto 20)`, `id_rd_addr = if_id.instr(11 downto 7)`, `id_opcode = if_id.instr(6 downto 0)`.
+- `reg_file` reads `rf_rs1_data` at `id_rs1_addr` and `rf_rs2_data` at `id_rs2_addr`.
+- **`WB`-to-`ID` bypass muxes**: Driven by `forwarding_unit`:
+  - `id_rs1_data` selects `mem_wb.wb_data` when `wb_bypass_a = '1'`, else `rf_rs1_data`.
+  - `id_rs2_data` selects `mem_wb.wb_data` when `wb_bypass_b = '1'`, else `rf_rs2_data`.
+- `hazard_unit` monitors `(id_rs1_addr, id_rs2_addr, id_opcode)` against `(id_ex.mem_read and id_ex.valid, id_ex.rd_addr)`, `div_busy`, and `ex_redirect` to drive `pc_en`, `if_id_en`, `if_id_flush`, `id_ex_en`, `id_ex_flush`, and `ex_mem_flush`.
+- Control signals gated with `if_id.valid` (so NOP bubbles always carry `reg_write = '0'`, `mem_read = '0'`, `mem_write = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `is_div = '0'`) advance into `ID/EX`:
+  - On a rising edge of `clk` (`rst = '0'`): when `id_ex_en = '1'`, if `id_ex_flush = '1'`, `ID/EX` is cleared to a NOP bubble (`valid <= '0'` and all state-modifying/control-transfer flags cleared to `'0'`); otherwise `ID/EX` latches `if_id.pc`, `if_id.pc_plus_4`, `id_rs1_data`, `id_rs2_data`, `id_rs1_addr`, `id_rs2_addr`, `id_rd_addr`, all five immediates, and decoded controls (`alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_read`, `mem_write`, `data_width`, `load_unsigned`, `branch_op`, `is_branch`, `is_jal`, `is_jalr`, `is_div`, `valid <= if_id.valid`). When `id_ex_en = '0'`, `ID/EX` holds its contents.
+  - Note: `mem_read` is `'1'` if and only if `if_id.valid = '1'` and `wb_sel = "01"` (a decoded `LOAD` instruction). `is_div` is `'1'` if and only if `if_id.valid = '1'` and `alu_op` is in `0x0F..0x12` (`DIV`, `DIVU`, `REM`, `REMU`).
+
+#### 3. `EX` Stage, Forwarding, Iterative Divider, Redirect, and `EX/MEM` Register
+- **`EX` Operand Forwarding (`forwarding_unit`)**:
+  - `fwd_a` selects `fwd_rs1`: `"10"` selects `ex_mem.alu_result` (which carries `pc + 4` for `JAL`/`JALR`, `div_unit.result` for `DIV*`/`REM*`, or `alu.result` for all other non-load instructions); `"01"` selects `mem_wb.wb_data`; `"00"` selects `id_ex.rs1_data`.
+  - `fwd_b` selects `fwd_rs2`: `"10"` selects `ex_mem.alu_result`; `"01"` selects `mem_wb.wb_data`; `"00"` selects `id_ex.rs2_data`.
+  - Forwarded `fwd_rs1` and `fwd_rs2` feed all `EX` consumers: `alu` operand muxes, `branch_unit`, `div_unit` (`dividend` and `divisor`), `JALR` target adder, and the store write data (`fwd_rs2`) latched into `EX/MEM`.
+- **ALU execution (`alu`)**:
+  - Operand A (`id_ex.alu_src_a`): `'0'` selects `fwd_rs1`; `'1'` selects `id_ex.pc`.
+  - Operand B (`id_ex.alu_src_b`): `"00"` selects `fwd_rs2`; `"01"` selects `id_ex.imm_i`; `"10"` selects `id_ex.imm_s`; `"11"` selects `id_ex.imm_u`.
+- **Iterative division/remainder (`div_unit`)**:
+  - **Explicit `div_op` adaptation**: Because `control_unit.alu_op` encodings `0x0F..0x12` have low two bits `alu_op(1 downto 0)` equal to `"11"`, `"00"`, `"01"`, `"10"` respectively—which do not match `div_unit.div_op` (`"00"` = `DIV`, `"01"` = `DIVU`, `"10"` = `REM`, `"11"` = `REMU`)—and `ID/EX` does not latch `funct3`, `cpu` adapts `id_ex.alu_op` combinationally in `EX` to drive `div_unit.div_op`:
+    - `"001111"` (`0x0F`, `DIV`) -> `"00"`
+    - `"010000"` (`0x10`, `DIVU`) -> `"01"`
+    - `"010001"` (`0x11`, `REM`) -> `"10"`
+    - `"010010"` (`0x12`, `REMU`) -> `"11"`
+    - All other `id_ex.alu_op` values -> `"00"` (safe default; `div_start = '0'`).
+  - `div_start = id_ex.valid and id_ex.is_div and (not div_unit.busy) and (not div_unit.done)`. A NOP bubble or flushed instruction never starts `div_unit`.
+  - `div_busy` (driven to `hazard_unit`) = `id_ex.valid and id_ex.is_div and (not div_unit.done)`. Thus, `hazard_unit` stalls `PC`, `IF/ID`, and `ID/EX` and flushes `EX/MEM` on the launch cycle and all 32 busy cycles until `div_unit.done = '1'`.
+- **`EX` Result Selection**:
+  - `ex_result` selects `id_ex.pc_plus_4` when `id_ex.wb_sel = "10"` (`JAL` / `JALR`), selects `div_unit.result` when `id_ex.is_div = '1'`, and selects `alu.result` otherwise. This unified `ex_result` is latched into `ex_mem.alu_result`, enabling `EX/MEM` forwarding for `JAL`/`JALR` link values (`pc + 4`) and `DIV*`/`REM*` results as well as ALU/MUL/Zba/Zbb/Zbs/Zicond/`LUI`/`AUIPC` results.
+- **Branch/Jump Resolution (`branch_unit`)**:
+  - `branch_unit` evaluates `branch_taken` from `fwd_rs1`, `fwd_rs2`, `id_ex.branch_op`, and `id_ex.is_branch and id_ex.valid`.
+  - `ex_redirect = id_ex.valid and (id_ex.is_jal or id_ex.is_jalr or (id_ex.is_branch and branch_taken))`.
+  - Target address `ex_target_pc`:
+    - If `id_ex.is_jalr = '1'`: `(fwd_rs1 + id_ex.imm_i) and 0xFFFFFFFE` (bit 0 forced to `'0'`, equivalent to `(fwd_rs1 + id_ex.imm_i)(31 downto 1) & '0'`).
+    - Else if `id_ex.is_jal = '1'`: `id_ex.pc + id_ex.imm_j` (32-bit modular addition).
+    - Else (`branch_taken = '1'`): `id_ex.pc + id_ex.imm_b` (32-bit modular addition).
+  - Note: `JAL`/`JALR` continues normally into `EX/MEM` to write `pc + 4` to `rd` while `hazard_unit` flushes `IF/ID` and `ID/EX`.
+- **`EX/MEM` register**:
+  - On a rising edge of `clk` (`rst = '0'`): when `ex_mem_flush = '1'`, `EX/MEM` is cleared to a NOP bubble (`valid <= '0'`, `reg_write <= '0'`, `mem_read <= '0'`, `mem_write <= '0'`); otherwise `EX/MEM` latches `ex_result`, `fwd_rs2` (as `write_data`), `id_ex.rd_addr`, `id_ex.reg_write and id_ex.valid`, `id_ex.wb_sel`, `id_ex.mem_read and id_ex.valid`, `id_ex.mem_write and id_ex.valid`, `id_ex.data_width`, `id_ex.load_unsigned`, and `valid <= id_ex.valid`.
+
+#### 4. `MEM` Stage and `MEM/WB` Pipeline Register
+- External data bus outputs are driven directly from `EX/MEM`:
+  - `data_addr <= ex_mem.alu_result`
+  - `data_write <= ex_mem.mem_write and ex_mem.valid`
+  - `data_width <= ex_mem.data_width`
+  - `data_write_data <= ex_mem.write_data`
+- `lsu` combinationally produces 32-bit aligned and sign/zero-extended `load_data` from `ex_mem.alu_result(1 downto 0)`, `ex_mem.data_width`, `ex_mem.load_unsigned`, and `data_read_data`.
+- `mem_wb_data` selects `lsu.load_data` when `ex_mem.wb_sel = "01"` (`LOAD`), else `ex_mem.alu_result`.
+- On a rising edge of `clk` (`rst = '0'`), `MEM/WB` latches `mem_wb_data` (as `wb_data`), `ex_mem.rd_addr`, `ex_mem.reg_write and ex_mem.valid`, and `valid <= ex_mem.valid` (unconditionally draining `MEM` into `WB` even during `div_busy` or `load-use` stalls).
+
+#### 5. `WB` Stage
+- `reg_file` receives `rd_addr <= mem_wb.rd_addr`, `rd_data <= mem_wb.wb_data`, and `reg_write <= mem_wb.reg_write and mem_wb.valid`.
+- On the rising edge of `clk` (`rst = '0'`), `reg_file` writes `mem_wb.wb_data` into `mem_wb.rd_addr` if `reg_write = '1'` and `rd_addr /= "00000"`. Writes to `x0` are always ignored.
+
+### Rising-Edge Control Priority
+
+On every rising edge of `clk`, control events take effect in strict priority order:
+1. **`rst = '1'` (asynchronous)**: Clear `PC` to `0x00000000`, clear all GPRs, clear `IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB` to NOP bubbles, reset `div_unit` to idle, and force `data_write = '0'`.
+2. **`div_busy` stall (`div_busy = '1'`)**: Freeze `PC`, `IF/ID`, and `ID/EX` (`pc_en = '0'`, `if_id_en = '0'`, `id_ex_en = '0'`), inject NOP bubble into `EX/MEM` (`ex_mem_flush = '1'`), and let `MEM/WB` advance normally.
+3. **`EX` control redirect (`ex_redirect = '1'`, `div_busy = '0'`)**: Update `PC <= ex_target_pc`, flush `IF/ID` and `ID/EX` (`if_id_flush = '1'`, `id_ex_flush = '1'`), and advance `EX/MEM` and `MEM/WB` normally.
+4. **`ID` load-use stall (`div_busy = '0'`, `ex_redirect = '0'`, load-use hazard)**: Freeze `PC` and `IF/ID` (`pc_en = '0'`, `if_id_en = '0'`), inject NOP bubble into `ID/EX` (`id_ex_flush = '1'`), and advance `EX/MEM` and `MEM/WB` normally.
+5. **Normal advance**: Update `PC <= PC + 4` and advance all four pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`).
+
+### Halt Loop (`JAL x0, 0`)
+
+Executing `JAL x0, 0` (`0x0000006F`) at address `H` advances `PC` speculatively to `H + 4` and `H + 8` while `JAL` propagates through `IF` and `ID`; when `JAL` reaches `EX`, `ex_redirect = '1'` redirects `PC` back to `H + 0 = H` and flushes the speculative instructions in `IF/ID` and `ID/EX` to NOP bubbles. Thus `cpu` traps in `H -> H + 4 -> H + 8 -> H` without ever allowing any instruction past `H` to reach `EX/MEM` or `WB`, asserting `data_write = '0'` and leaving all registers unchanged.
+
+## Operations
+
+The `cpu` executes all 76 instructions of RV32IMB_Zicond encoded in `instr_data(31 downto 0)`, plus safe no-op behavior for unrecognized encodings. Every arithmetic result is reduced modulo $2^{32}$ with no traps, CSRs, or exceptions.
+
+### Pipeline and Datapath Control Encodings
+
+#### Pipeline Control Priority (`hazard_unit` + `rst`)
+| Priority | Condition | `PC` | `IF/ID` | `ID/EX` | `EX/MEM` | `MEM/WB` |
+|---|---|---|---|---|---|---|
+| 1 | `rst = '1'` (async) | `0x00000000` | Bubble | Bubble | Bubble | Bubble |
+| 2 | `div_busy = '1'` | Hold | Hold | Hold | Bubble | Advance |
+| 3 | `ex_redirect = '1'` (`div_busy = '0'`) | `ex_target_pc` | Bubble | Bubble | Advance | Advance |
+| 4 | Load-use hazard (`div_busy = '0'`, `ex_redirect = '0'`) | Hold | Hold | Bubble | Advance | Advance |
+| 5 | Normal advance | `PC + 4` | Advance | Advance | Advance | Advance |
+
+#### `EX` Forwarding Selectors (`fwd_a`, `fwd_b`)
+| Encoding | Source | Condition |
+|---|---|---|
+| `"00"` | `ID/EX` operand (`rs1_data` / `rs2_data`) | Neither `EX/MEM` nor `MEM/WB` hazard holds |
+| `"10"` | `EX/MEM` result (`ex_mem.alu_result`, incl. `JAL`/`JALR` `pc+4` & `DIV*` result) | `ex_mem.reg_write='1'`, `ex_mem.mem_read='0'`, `ex_mem.rd /= 0`, `ex_mem.rd = ex_rsX` |
+| `"01"` | `MEM/WB` writeback (`mem_wb.wb_data`) | `EX/MEM` condition false, `mem_wb.reg_write='1'`, `mem_wb.rd /= 0`, `mem_wb.rd = ex_rsX` |
+| `"11"` | Reserved (never emitted) | — |
+
+#### `data_width` (Registered External Bus Output)
+| Encoding | Access Width | Used By |
+|---|---|---|
+| `"00"` | Byte (8-bit) / non-memory default | `LB`, `LBU`, `SB`, non-load/store, NOP bubble |
+| `"01"` | Halfword (16-bit) | `LH`, `LHU`, `SH` |
+| `"10"` | Word (32-bit) | `LW`, `SW` |
+| `"11"` | Reserved (never emitted) | — |
+
+#### Explicit `id_ex.alu_op` to `div_unit.div_op` Adaptation in `EX`
+| `id_ex.alu_op` | Instruction `funct3` (reference) | Adapted `div_unit.div_op` | Instruction | Execution |
+|---|---|---|---|---|
+| `"001111"` (`0x0F`) | `"100"` | `"00"` | `DIV` | 32-cycle iterative signed quotient (`div_unit`) |
+| `"010000"` (`0x10`) | `"101"` | `"01"` | `DIVU` | 32-cycle iterative unsigned quotient (`div_unit`) |
+| `"010001"` (`0x11`) | `"110"` | `"10"` | `REM` | 32-cycle iterative signed remainder (`div_unit`) |
+| `"010010"` (`0x12`) | `"111"` | `"11"` | `REMU` | 32-cycle iterative unsigned remainder (`div_unit`) |
+| Any other value | — | `"00"` | Non-division | Default (`div_start = '0'`, `is_div = '0'`) |
+
+### Complete 76-Instruction ISA Summary
+
+#### RV32I Base Integer Instructions (37 Instructions)
+| Instruction | Format | `opcode` | `funct3` | `funct7` | Architectural Effect |
+|---|---|---|---|---|---|
+| `LUI` | U | `0110111` | `---` | `-------` | `rd := imm_u`; `pc := pc + 4` |
+| `AUIPC` | U | `0010111` | `---` | `-------` | `rd := pc + imm_u`; `pc := pc + 4` |
+| `JAL` | J | `1101111` | `---` | `-------` | `rd := pc + 4`; `pc := pc + imm_j` (flushes `IF/ID`, `ID/EX`) |
+| `JALR` | I | `1100111` | `000` | `-------` | `rd := pc + 4`; `pc := (rs1 + imm_i) and 0xFFFFFFFE` (flushes `IF/ID`, `ID/EX`) |
+| `BEQ` | B | `1100011` | `000` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `rs1 = rs2` else `pc + 4` |
+| `BNE` | B | `1100011` | `001` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `rs1 /= rs2` else `pc + 4` |
+| `BLT` | B | `1100011` | `100` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `signed(rs1) < signed(rs2)` else `pc + 4` |
+| `BGE` | B | `1100011` | `101` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `signed(rs1) >= signed(rs2)` else `pc + 4` |
+| `BLTU` | B | `1100011` | `110` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `unsigned(rs1) < unsigned(rs2)` else `pc + 4` |
+| `BGEU` | B | `1100011` | `111` | `-------` | `pc := pc + imm_b` (flushes `IF/ID`, `ID/EX`) if `unsigned(rs1) >= unsigned(rs2)` else `pc + 4` |
+| `LB` | I | `0000011` | `000` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "00"`; `rd := sext(mem8)` |
+| `LH` | I | `0000011` | `001` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "01"`; `rd := sext(mem16)` |
+| `LW` | I | `0000011` | `010` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "10"`; `rd := mem32` |
+| `LBU` | I | `0000011` | `100` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "00"`; `rd := zext(mem8)` |
+| `LHU` | I | `0000011` | `101` | `-------` | `data_addr := rs1 + imm_i`; `data_width := "01"`; `rd := zext(mem16)` |
+| `SB` | S | `0100011` | `000` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "00"`; `data_write := '1'`; `data_write_data := rs2` |
+| `SH` | S | `0100011` | `001` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "01"`; `data_write := '1'`; `data_write_data := rs2` |
+| `SW` | S | `0100011` | `010` | `-------` | `data_addr := rs1 + imm_s`; `data_width := "10"`; `data_write := '1'`; `data_write_data := rs2` |
+| `ADDI` | I | `0010011` | `000` | `-------` | `rd := rs1 + imm_i` |
+| `SLTI` | I | `0010011` | `010` | `-------` | `rd := 1` if `signed(rs1) < signed(imm_i)` else `0` |
+| `SLTIU` | I | `0010011` | `011` | `-------` | `rd := 1` if `unsigned(rs1) < unsigned(imm_i)` else `0` |
+| `XORI` | I | `0010011` | `100` | `-------` | `rd := rs1 xor imm_i` |
+| `ORI` | I | `0010011` | `110` | `-------` | `rd := rs1 or imm_i` |
+| `ANDI` | I | `0010011` | `111` | `-------` | `rd := rs1 and imm_i` |
+| `SLLI` | I | `0010011` | `001` | `0000000` | `rd := rs1 << instr_data(24 downto 20)` |
+| `SRLI` | I | `0010011` | `101` | `0000000` | `rd := logical_right(rs1, instr_data(24 downto 20))` |
+| `SRAI` | I | `0010011` | `101` | `0100000` | `rd := arith_right(rs1, instr_data(24 downto 20))` |
+| `ADD` | R | `0110011` | `000` | `0000000` | `rd := rs1 + rs2` |
+| `SUB` | R | `0110011` | `000` | `0100000` | `rd := rs1 - rs2` |
+| `SLL` | R | `0110011` | `001` | `0000000` | `rd := rs1 << rs2(4 downto 0)` |
+| `SLT` | R | `0110011` | `010` | `0000000` | `rd := 1` if `signed(rs1) < signed(rs2)` else `0` |
+| `SLTU` | R | `0110011` | `011` | `0000000` | `rd := 1` if `unsigned(rs1) < unsigned(rs2)` else `0` |
+| `XOR` | R | `0110011` | `100` | `0000000` | `rd := rs1 xor rs2` |
+| `SRL` | R | `0110011` | `101` | `0000000` | `rd := logical_right(rs1, rs2(4 downto 0))` |
+| `SRA` | R | `0110011` | `101` | `0100000` | `rd := arith_right(rs1, rs2(4 downto 0))` |
+| `OR` | R | `0110011` | `110` | `0000000` | `rd := rs1 or rs2` |
+| `AND` | R | `0110011` | `111` | `0000000` | `rd := rs1 and rs2` |
+
+#### RV32M Multiply/Divide Instructions (8 Instructions, `opcode = 0110011`, `funct7 = 0000001`)
+| Instruction | `funct3` | Execution Mode | Architectural Effect |
+|---|---|---|---|
+| `MUL` | `000` | 1-cycle `alu` | `rd := (rs1 * rs2)(31 downto 0)` |
+| `MULH` | `001` | 1-cycle `alu` | `rd := (signed(rs1) * signed(rs2))(63 downto 32)` |
+| `MULHSU` | `010` | 1-cycle `alu` | `rd := (signed(rs1) * unsigned(rs2))(63 downto 32)` |
+| `MULHU` | `011` | 1-cycle `alu` | `rd := (unsigned(rs1) * unsigned(rs2))(63 downto 32)` |
+| `DIV` | `100` | Multi-cycle `div_unit` (`div_op="00"`) | `rd := signed(rs1) / signed(rs2)` toward 0 (`0xFFFFFFFF` if `rs2=0`; `0x80000000` if `rs1=0x80000000` and `rs2=0xFFFFFFFF`) |
+| `DIVU` | `101` | Multi-cycle `div_unit` (`div_op="01"`) | `rd := unsigned(rs1) / unsigned(rs2)` (`0xFFFFFFFF` if `rs2=0`) |
+| `REM` | `110` | Multi-cycle `div_unit` (`div_op="10"`) | `rd := signed(rs1) rem signed(rs2)` (`rs1` if `rs2=0`; `0` if `rs1=0x80000000` and `rs2=0xFFFFFFFF`) |
+| `REMU` | `111` | Multi-cycle `div_unit` (`div_op="11"`) | `rd := unsigned(rs1) rem unsigned(rs2)` (`rs1` if `rs2=0`) |
+
+#### Zba Address-Generation Instructions (3 Instructions, `opcode = 0110011`, `funct7 = 0010000`)
+| Instruction | `funct3` | Architectural Effect |
+|---|---|---|
+| `SH1ADD` | `010` | `rd := (rs1 << 1) + rs2` |
+| `SH2ADD` | `100` | `rd := (rs1 << 2) + rs2` |
+| `SH3ADD` | `110` | `rd := (rs1 << 3) + rs2` |
+
+#### Zbb Basic Bit-Manipulation Instructions (18 Instructions)
+| Instruction | `opcode` | `funct3` | `instr_data(31:25)` | `instr_data(24:20)` | Architectural Effect |
+|---|---|---|---|---|---|
+| `ANDN` | `0110011` | `111` | `0100000` | `rs2` | `rd := rs1 and (not rs2)` |
+| `ORN` | `0110011` | `110` | `0100000` | `rs2` | `rd := rs1 or (not rs2)` |
+| `XNOR` | `0110011` | `100` | `0100000` | `rs2` | `rd := not (rs1 xor rs2)` |
+| `MIN` | `0110011` | `100` | `0000101` | `rs2` | `rd := min_signed(rs1, rs2)` |
+| `MINU` | `0110011` | `101` | `0000101` | `rs2` | `rd := min_unsigned(rs1, rs2)` |
+| `MAX` | `0110011` | `110` | `0000101` | `rs2` | `rd := max_signed(rs1, rs2)` |
+| `MAXU` | `0110011` | `111` | `0000101` | `rs2` | `rd := max_unsigned(rs1, rs2)` |
+| `ZEXT.H` | `0110011` | `100` | `0000100` | `00000` | `rd := 0x0000 & rs1(15 downto 0)` |
+| `ROL` | `0110011` | `001` | `0110000` | `rs2` | `rd := rotate_left(rs1, rs2(4 downto 0))` |
+| `ROR` | `0110011` | `101` | `0110000` | `rs2` | `rd := rotate_right(rs1, rs2(4 downto 0))` |
+| `CLZ` | `0010011` | `001` | `0110000` | `00000` | `rd := leading_zeros(rs1)` (`0..32`) |
+| `CTZ` | `0010011` | `001` | `0110000` | `00001` | `rd := trailing_zeros(rs1)` (`0..32`) |
+| `CPOP` | `0010011` | `001` | `0110000` | `00010` | `rd := popcount(rs1)` (`0..32`) |
+| `SEXT.B` | `0010011` | `001` | `0110000` | `00100` | `rd := sext(rs1(7 downto 0))` |
+| `SEXT.H` | `0010011` | `001` | `0110000` | `00101` | `rd := sext(rs1(15 downto 0))` |
+| `RORI` | `0010011` | `101` | `0110000` | `shamt` | `rd := rotate_right(rs1, shamt)` |
+| `ORC.B` | `0010011` | `101` | `0010100` | `00111` | `rd` byte `i := 0xFF` if `rs1` byte `i /= 0` else `0x00` |
+| `REV8` | `0010011` | `101` | `0110100` | `11000` | `rd := byte_reverse(rs1)` |
+
+#### Zbs Single-Bit Instructions (8 Instructions)
+| Instruction | `opcode` | `funct3` | `instr_data(31:25)` | Index `idx` | Architectural Effect |
+|---|---|---|---|---|---|
+| `BCLR` / `BCLRI` | `0110011` / `0010011` | `001` | `0100100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 and not (1 << idx)` |
+| `BEXT` / `BEXTI` | `0110011` / `0010011` | `101` | `0100100` | `rs2(4:0)` / `instr(24:20)` | `rd := (rs1 >> idx) and 1` |
+| `BINV` / `BINVI` | `0110011` / `0010011` | `001` | `0110100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 xor (1 << idx)` |
+| `BSET` / `BSETI` | `0110011` / `0010011` | `001` | `0010100` | `rs2(4:0)` / `instr(24:20)` | `rd := rs1 or (1 << idx)` |
+
+#### Zicond Conditional-Zero Instructions (2 Instructions, `opcode = 0110011`, `funct7 = 0000111`)
+| Instruction | `funct3` | Architectural Effect |
+|---|---|---|
+| `CZERO.EQZ` | `101` | `rd := 0x00000000` if `rs2 = 0x00000000` else `rs1` |
+| `CZERO.NEZ` | `111` | `rd := 0x00000000` if `rs2 /= 0x00000000` else `rs1` |
+
+## Edge cases
+
+- **Reset supremacy and mid-flight abort**: Asserting `rst = '1'` while a `SW` is active in `EX/MEM` (`data_write = '1'`) or while `div_unit` is mid-operation (`busy = '1'`) must immediately force `instr_addr = 0x00000000`, `data_write = '0'`, all pipeline registers to NOP bubbles, all registers to `0x00000000`, and `div_unit` to idle without waiting for a clock edge; rising clock edges during `rst = '1'` must be ignored.
+- **Speculative store and side-effect suppression on branch/jump flush**: When a taken branch, `JAL`, or `JALR` executes in `EX`, the two speculative instructions following it in `IF/ID` and `ID/EX` (even if they are `SB`/`SH`/`SW`, `DIV`, or register-writing ops) must be flushed to NOP bubbles before reaching `EX/MEM` or `MEM/WB` and must never assert `data_write = '1'`, trigger `div_unit`, or modify any register.
+- **Double data hazard (`EX/MEM` vs. `MEM/WB` priority)**: When an instruction in `EX` reads `rs1` or `rs2` matching both a valid non-load in `EX/MEM` (`reg_write = '1'`, `mem_read = '0'`, `rd /= x0`) and a valid writeback in `MEM/WB` (`reg_write = '1'`, `rd /= x0`), `EX/MEM` strictly wins (`fwd_a`/`fwd_b = "10"`).
+- **Load-use hazard coverage and false-stall avoidance**:
+  - Back-to-back `LOAD` (`ID/EX`) followed by an instruction (`IF/ID`) reading `id_ex.rd` (`rd /= x0`) in `rs1` (ALU, `OP-IMM`, `LOAD`, `STORE` base, `JALR`, `BRANCH`) or `rs2` (`OP`, `BRANCH`, `STORE` data) must stall `PC` and `IF/ID` for 1 cycle, inject a NOP bubble into `ID/EX`, and forward the loaded word from `MEM/WB` (`"01"`) on the subsequent cycle.
+  - A `LOAD` targeting `x0` (`id_ex.rd = "00000"`), a non-load in `ID/EX`, or an `IF/ID` instruction that does not read the matching field (`LUI`, `AUIPC`, `JAL`, or `OP-IMM`/`LOAD`/`JALR` whose `instr(24 downto 20)` happens to match `id_ex.rd`) must **not** stall.
+- **`WB`-to-`ID` bypass and `x0` protection**: When `MEM/WB` writes `rd /= x0` while `ID` reads the same register, `ID` receives `mem_wb.wb_data` directly; when `mem_wb.rd = "00000"`, `wb_bypass_a`/`wb_bypass_b` stay `'0'` and `x0` always reads `0x00000000`.
+- **`JAL` / `JALR` link forwarding and target alignment**: `JAL`/`JALR` passes `pc + 4` into `ex_mem.alu_result` (and `mem_wb.wb_data`), ensuring any dependent instruction at the jump target reading `rd` receives `pc + 4` via `WB`-to-`ID` bypass (or `EX/MEM` forwarding). `JALR` clears bit 0 of `(fwd_rs1 + imm_i)` and supports `rd = rs1` (computing target from pre-update `fwd_rs1` while writing `pc + 4` to `rd`).
+- **Multi-cycle `div_unit` pipeline interaction**:
+  - A valid `DIV`/`DIVU`/`REM`/`REMU` in `ID/EX` adapts `id_ex.alu_op` (`0x0F..0x12` -> `"00".."11"`), latches its forwarded `fwd_rs1`/`fwd_rs2` operands on its initial `EX` cycle, stalls `PC`/`IF/ID`/`ID/EX` while draining `MEM`/`WB` with NOP bubbles into `EX/MEM` (so preceding `SW`/`LW` instructions retire cleanly), and releases on `div_unit.done = '1'`.
+  - A NOP bubble or flushed speculative `DIV*`/`REM*` must never start `div_unit`.
+  - `DIV`/`DIVU` by `0` return `0xFFFFFFFF`, `REM`/`REMU` by `0` return `rs1`, `DIV(0x80000000, 0xFFFFFFFF)` returns `0x80000000`, `REM(0x80000000, 0xFFFFFFFF)` returns `0x00000000`, and `MULHSU` treats `rs1` as signed and `rs2` as unsigned.
+- **Hardwired `x0` immutability**: Any instruction with `rd = "00000"` leaves `x0 = 0x00000000` and never triggers forwarding or load-use stalls.
+- **Halt loop (`JAL x0, 0` = `0x0000006F`)**: Loops at the halt address (`H -> H + 4 -> H + 8 -> H`), continuously flushing speculative fetches at `H + 4` and `H + 8` so `data_write = '0'` and no architectural state changes.
+- **32-bit PC wraparound**: When `pc = 0xFFFFFFFC`, sequential fetch advances `instr_addr` to `0x00000000`; negative branch/jump offsets crossing `0x00000000` wrap modulo $2^{32}$.
+- **Registered unmasked data bus**: For `LB`, `LBU`, `LH`, `LHU`, `SB`, `SH`, `data_addr` exposes the exact byte address `fwd_rs1 + imm` in `MEM` with `data_addr(1 downto 0)` preserved, and `SB`/`SH` drive the full 32-bit forwarded `rs2` on `data_write_data`.
+- **`data_write` suppression and illegal encodings**: All non-store instructions, NOP bubbles, and illegal encodings (`0x00000000`, `0xFFFFFFFF`, `FENCE`, `ECALL`, `EBREAK`, RV64 `REV8` `0x6B805093`, `ZEXT.H` with `rs2 /= 0`) keep `data_write = '0'`, perform no register write, and advance `PC` by `4`.
+- **Zbb/Zbs/Zicond corner cases**: `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, `CPOP(0xFFFFFFFF) = 32`, `ROL`/`ROR`/`RORI` by `0` preserve `rs1`, `BEXT`/`BEXTI` zero bits `31 downto 1`, `REV8` uses RV32 immediate `0x698`, `ZEXT.H` requires `rs2 = "00000"`, and `CZERO.EQZ`/`CZERO.NEZ` treat `rs2 = 0x80000000` as non-zero.
+
+## Test strategy
+
+The Cocotb test plan drives `cpu` via its public ports (`clk`, `rst`, `instr_data`, `data_read_data`) connected to a behavioral virtual ROM (responding combinationally to `instr_addr`) and behavioral virtual RAM (returning aligned little-endian words combinationally on `data_read_data` for `data_addr and 0xFFFFFFFC` during `MEM`, and committing 8/16/32-bit little-endian writes on rising `clk` when `data_write = '1'`). Because general-purpose registers and internal control/forwarding/divider selectors are not exposed on public ports, all architectural results and pipeline timing effects are observed directly on `instr_addr`, `data_addr`, `data_write`, `data_width`, and `data_write_data` (in the `MEM` cycle, 3 clock edges after `IF`) or via subsequent `SW` instructions draining through `WB` to virtual RAM. Every test varies one semantic factor at a time using distinct, non-zero operand values.
+
+1. **Asynchronous Reset (Idle, Mid-Store, and Mid-Division), Post-Reset Initial State, and Reset Suppression**
+   - *Control classes*: `rst = '1'` vs `rst = '0'`; `clk` static vs rising edge during `rst = '1'`; reset asserted while a `SW` is driving `data_write = '1'` in `MEM` and while `div_unit` is mid-division (`DIV` stalled in `EX`).
+   - *Procedure*: Execute instructions populating `x1 = 0x11111111`, `x5 = 0x22222222`, `x31 = 0x33333333`. Issue `SW x1, 0(x5)` and advance until it enters `MEM` (`data_write = '1'`). With `clk = '0'`, assert `rst = '1'` and verify immediately before any clock edge that `instr_addr = 0x00000000` and `data_write = '0'`. Apply 3 rising clock edges while keeping `rst = '1'` (with `SW` at ROM `0x00000000`), verifying `instr_addr` remains `0x00000000`, `data_write = '0'`, and RAM at `0x22222222` is untouched. Deassert `rst = '0'` and store `x1`, `x5`, `x31` via `SW` (draining 5 cycles) to confirm all read `0x00000000`. Repeat asserting `rst = '1'` on busy cycle 10 of a `DIV`, then releasing `rst = '0'` and executing a fresh `ADD` sequence to verify `div_unit` does not stall or complete the aborted division.
+
+2. **Sequential PC Progression, 32-Bit PC Wrap, and `JAL x0, 0` Halt Loop**
+   - *Control classes*: Sequential `ADDI` stream, `0xFFFFFFFC -> 0x00000000` wraparound, and `JAL x0, 0` (`0x0000006F`) at non-zero `PC`.
+   - *Procedure*: Execute 4 `ADDI` instructions from `0x00000000`, verifying `instr_addr` advances `+4` per rising edge (`0x00000000 -> 0x00000004 -> 0x00000008 -> 0x0000000C -> 0x00000010`). Jump via `JALR` to `0xFFFFFFFC` and verify `instr_addr` wraps `0xFFFFFFFC -> 0x00000000`. Place `JAL x0, 0` at `H = 0x00000020` followed by `SW x1, 0(x0)` at `H + 4` and `SW x1, 4(x0)` at `H + 8`; clock for 12 cycles and verify `instr_addr` loops strictly within `{0x00000020, 0x00000024, 0x00000028}` returning to `0x00000020` every 3 cycles, `data_write = '0'` on every cycle, and RAM remains unchanged.
+
+3. **Control Transfers, Speculative Flush, and All 6 `BRANCH` Types (`JAL`, `JALR`, `BEQ`..`BGEU`)**
+   - *Control classes*: `JAL`, `JALR` (odd sum alignment and `rd = rs1`), and all 6 `BRANCH` instructions (taken vs. untaken), each with speculative `SW` and `ADDI` instructions in the two shadow slots (`pc + 4`, `pc + 8`).
+   - *Procedure*:
+     - **`JAL`**: Place `JAL x1, +0x20` at `0x00000010` with `SW x5, 0(x0)` at `0x00000014` and `ADDI x5, x0, 0x77` at `0x00000018`. Verify `PC` redirects to `0x00000030` in `EX`, neither speculative instruction reaches `MEM`/`WB` (`data_write = '0'`, `x5` unchanged), and `x1 = 0x00000014` is observable immediately at target `0x00000030` (via `WB`-to-`ID` bypass when `0x00000030` executes `SW x1, 8(x0)` or `ADDI x6, x1, 0`). Test backward `JAL x2, -0x10` as well.
+     - **`JALR`**: With `x3 = 0x00000101` (odd base), execute `JALR x4, x3, 2` at `0x00000040` (with speculative `SW` in shadow slots) -> verify `PC` jumps to `0x00000102` (bit 0 cleared), `x4 = 0x00000044`, and no shadow store writes RAM. Test `rd = rs1` (`JALR x3, x3, 4` with `x3 = 0x00000200` at `0x000000F0`), verifying jump to `0x00000204` and `x3 = 0x000000F4`.
+     - **`BRANCH` (all 6 opcodes)**: Using `x5 = 0xFFFFFFFF`, `x6 = 0x00000001`, `x7 = 0xFFFFFFFF`, run one taken (with speculative `SW`/`ADDI` in `pc + 4` and `pc + 8`) and one untaken case (confirming `pc + 4` and `pc + 8` *do* execute when not taken) for each of `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`.
+
+4. **Data Hazard Forwarding (`EX/MEM -> EX`, `MEM/WB -> EX`, `WB -> ID` Bypass, Double Hazards)**
+   - *Control classes*: Distance-1 (`EX/MEM -> EX`), distance-2 (`MEM/WB -> EX`), distance-3 (`WB -> ID` bypass), double hazard (`EX/MEM` overrides `MEM/WB`), forwarding to `rs1` vs `rs2`, forwarding into `branch_unit`, `JALR`, and `SW` `data_write_data`.
+   - *Procedure* (without `NOP` padding between dependent instructions):
+     - **Distance-1 / 2 / 3 chain**: Compute `ADDI x1, x0, 0x10` (`x1 := 0x10`), immediately followed by `ADDI x2, x1, 0x20` (`EX/MEM -> EX` on `rs1`, `x2 := 0x30`), `ADD x3, x2, x1` (`EX/MEM -> EX` on `rs1` and `MEM/WB -> EX` on `rs2`, `x3 := 0x40`), `ADD x4, x3, x1` (`EX/MEM -> EX` on `rs1` and `WB -> ID` bypass on `rs2`, `x4 := 0x50`).
+     - **Double hazard priority**: Execute `ADDI x1, x0, 0x11`, `ADDI x1, x0, 0x22`, `ADDI x2, x1, 0x01` back-to-back (`EX/MEM` holds `0x22`, `MEM/WB` holds `0x11`); store `x2` and verify `0x23` (`/= 0x12`), proving `EX/MEM` priority via RAM output.
+     - **Forwarding to `SW` data, `BRANCH`, and `JALR`**: Execute `ADDI x8, x0, 0x44` immediately followed by `SW x8, 0(x9)` (`EX/MEM -> EX` on `rs2` store data, verifying `data_write_data = 0x00000044`); execute `ADDI x10, x0, 0x55` immediately followed by `BEQ x10, x11, target` (`x11 = 0x55`); execute `ADDI x12, x0, 0x200` immediately followed by `JALR x13, x12, 4`.
+     - **Zero-register forwarding suppression**: Execute `ADDI x0, x0, 0x99` immediately followed by `ADDI x14, x0, 1` and verify `x14 = 1`.
+
+5. **Load-Use Hazard Stalling (`LW` Followed by Dependent Consumers and False-Stall Avoidance)**
+   - *Control classes*: `LOAD` in `ID/EX` followed immediately by consumer on `rs1` (`ADDI`, `LW`, `JALR`, `SW` base), consumer on `rs2` (`ADD`, `BEQ`, `SW` store data), `LOAD` targeting `x0`, and `LUI`/`AUIPC`/`JAL`/`OP-IMM` with bits `24:20` equal to `id_ex.rd`.
+   - *Procedure*:
+     - Seed RAM with distinct non-zero words (`0x00001000` -> `0x12340000`, `0x00001004` -> `0x00005678`).
+     - Execute `LW x1, 0(x8)` immediately followed by `ADDI x2, x1, 5` -> verify `PC` freezes for 1 cycle on `instr_addr` and `x2 = 0x12340005`.
+     - Execute `LW x3, 4(x8)` immediately followed by `SW x3, 8(x8)` (`rs2` load-use) -> verify 1-cycle stall and RAM at `+8` receives `0x00005678`.
+     - Execute `LW x4, 0(x8)` immediately followed by `BEQ x4, x1, taken_target` -> verify 1-cycle stall and branch is taken.
+     - Execute `LW x5, 4(x8)` immediately followed by `JALR x6, x5, 0` (where RAM word is `0x00000300`) -> verify 1-cycle stall and jump to `0x00000300`.
+     - Execute `LW x0, 0(x8)` followed by `ADDI x7, x0, 1` and `LW x9, 0(x8)` followed by `LUI x10, 0x00900` (`instr(24:20) = 9`), checking cycle-by-cycle `instr_addr` advances without stalling.
+
+6. **Multi-Cycle Iterative `div_unit` Pipeline Integration (`DIV`, `DIVU`, `REM`, `REMU`)**
+   - *Control classes*: All 4 `div_unit` operations (`DIV`, `DIVU`, `REM`, `REMU` exercising `alu_op`-to-`div_op` adaptation), stall + pipeline drain of preceding `SW`/`LW`, forwarded inputs into `DIV`, forwarded output from `DIV`, corner cases (`div-by-0`, `0x80000000 / -1`), and flushed speculative `DIV`.
+   - *Procedure*:
+     - **Drain + stall duration + forwarding**: Execute `ADDI x2, x0, -7`, `ADDI x3, x0, 2`, `SW x1, 0(x8)`, `DIV x4, x2, x3`, `ADD x5, x4, x3` back-to-back. Verify `SW` completes in `MEM` during the `DIV` launch/stall cycle without duplication (`data_write = '1'` for 1 cycle, `'0'` during remaining stall cycles), `instr_addr` freezes for exactly 33 cycles while `DIV` stalls in `EX`, `x4 = 0xFFFFFFFD` (`-3`), and `x5 = 0xFFFFFFFF` (`-3 + 2`) via `EX/MEM -> EX` forwarding. Also execute `ADDI x6, x0, -7`, `ADDI x7, x0, 2`, `DIV x9, x6, x7` back-to-back to verify direct `EX/MEM -> EX` forwarding into `div_unit` operands.
+     - **All 4 ops & special cases**: Run `DIV`, `DIVU`, `REM`, `REMU` on `(-7, 2)` (producing four mutually distinct values `0xFFFFFFFD`, `0x7FFFFFFC`, `0xFFFFFFFF`, `0x00000001` that verify `id_ex.alu_op`-to-`div_op` adaptation via RAM), `(0x12345678, 0)`, and `(0x80000000, 0xFFFFFFFF)`, storing results to RAM after pipeline drain.
+     - **Speculative `DIV` flush**: Place `DIV x4, x2, x3` in the shadow slot `pc + 4` of a taken `BEQ` and verify `PC` redirects immediately with zero 33-cycle stall and `x4` unchanged.
+
+7. **Registered `MEM` Bus Interfacing, Complete 76-Instruction ISA Matrix, `x0` Protection, and Illegal Instructions**
+   - *Control classes*: `data_width in {"00", "01", "10"}`, all byte/halfword offsets `data_addr(1 downto 0)`, `load_unsigned in {'0', '1'}`, `LUI`/`AUIPC`, all 76 instructions across RV32I/M/Zba/Zbb/Zbs/Zicond, `rd = x0`, and illegal opcodes (`0x00000000`, `0xFFFFFFFF`, `FENCE`, `ECALL`, `EBREAK`, RV64 `REV8` `0x6B805093`, `ZEXT.H` with `rs2 = 1`).
+   - *Procedure*:
+     - **Registered `MEM` timing & alignment**: Issue `SB x9, 1(x8)`, `SH x9, 2(x8)`, `SW x9, 4(x8)`, `SB x9, -1(x8)` (`x9 = 0xA1B2C3D4`, `x8 = 0x00002000`), verifying `data_write = '1'`, exact unmasked `data_addr`, `data_width`, and `data_write_data = 0xA1B2C3D4` appear strictly in the `MEM` cycle (3 rising edges after `IF`, `'0'` in preceding cycles). Seed RAM at `0x00002000` with `0x81_72_93_34` and execute `LB`, `LBU` (offsets `0..3`), `LH`, `LHU` (offsets `0, 2`), and `LW` (offset `0`), verifying `data_write = '0'`, exact `data_addr`, and stored results (`0x00000034`, `0xFFFFFF93`, `0x00000072`, `0xFFFFFF81`, `0x00000093`, `0x00000081`, `0xFFFF9334`, `0xFFFF8172`, `0x00009334`, `0x00008172`, `0x81729334`).
+     - **`LUI`/`AUIPC` & 76-Instruction Sweep**: Verify `LUI` vs `AUIPC` at non-zero `PC` (`0x00000100` vs `0x00000104`), and execute all 76 RV32IMB_Zicond instructions with distinguishable operands (including `MULHSU` operand asymmetry, `SH1/2/3ADD` wraparound, `Zbb` `CLZ`/`CTZ`/`CPOP`/`MIN`/`MAX`/`SEXT.*`/`ZEXT.H`/`ROL`/`ROR`/`RORI`/`ORC.B`/`REV8`, `Zbs` `BCLR*`/`BEXT*`/`BINV*`/`BSET*`, and `Zicond` `CZERO.EQZ`/`CZERO.NEZ` with `0x80000000`), draining through `SW` to RAM.
+     - **`x0` & Illegal Safety**: Execute `ADDI x0, x1, 5`, `LUI x0, 0xFFFFF`, `LW x0, 0(x0)`, and illegal encodings while `x1 = 0xCAFEBABE`, verifying `x0 = 0x00000000`, `x1` preserved, `data_write = '0'`, and sequential `+4` progression.

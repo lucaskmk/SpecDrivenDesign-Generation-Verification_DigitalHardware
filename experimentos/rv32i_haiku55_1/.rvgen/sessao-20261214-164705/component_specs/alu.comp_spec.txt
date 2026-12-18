@@ -1,0 +1,296 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Perform the 32-bit integer operations ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR and AND, with the shift amount taken from the low 5 bits of operand b, and output a 32-bit result.
+
+## Timing
+
+- `alu` is purely combinational. It has no clock input, no internal state, and no latency.
+- `result` is a function of `a`, `b`, and `alu_op` only. When any of these inputs changes, `result` must settle to the value defined in `## Operations` without a clock edge.
+- **Settle check point (normative for testing):** a check is made after an input change once a fixed simulation delay of **1 ns** (`Timer(1, unit='ns')` in cocotb) has elapsed with no further input change. This delay is a test-bench convention, not a design latency. The DUT is correct if `result` equals the value defined in `## Operations` at that check point. A zero-delay implementation satisfies this rule.
+- A parent that feeds `result` back into `a` or `b` in the same cycle creates a combinational path. The parent contract must account for this. `alu` adds no restriction of its own.
+- The parent's sequential elements sample `result` only through the parent's own registers and memory. `alu` never causes a state change.
+
+## Reset
+
+- `alu` has no reset input, no internal state, and no reset behavior of its own.
+- While `rst = '1'`, `result` is defined only by the current values of `a`, `b`, and `alu_op`. `alu` does not force `result` to zero during reset.
+- **Parent obligations (owned by the CPU contract, not performed by `alu`):**
+  - The parent gates every architectural write with reset: `data_write = mem_write AND NOT rst` and `rd_we = reg_we AND NOT rst`. `alu` does not read `rst` and is not a source of gating.
+  - The parent drives `a`, `b`, and `alu_op` from its own datapath. It need not hold them at any value during reset, because `alu` output has no architectural effect while reset is asserted.
+  - The parent's next-PC and writeback paths are forced to their reset outcome by the parent's own reset logic. `alu` does not participate.
+- These parent obligations must also appear in the CPU contract's Reset and Timing sections. The `alu` contract does not define them as CPU-level requirements.
+
+## Behavior
+
+### Operand use per operation
+
+- `a`: 32-bit first operand, interpreted as unsigned bits for all operations. Signed interpretation applies only where stated (SLT, SRA).
+- `b`: 32-bit second operand. Its use per operation is fixed:
+
+| Operation(s) | `a` bits used | `b` bits used |
+|---|---|---|
+| ADD, SUB, XOR, OR, AND | all 32 | all 32 |
+| SLT, SLTU | all 32 | all 32 |
+| SLL, SRL, SRA | all 32 | only `b(4 downto 0)` |
+| undefined selectors | none | none |
+
+- For SLL, SRL, and SRA, changing `b(31 downto 5)` must not change `result`.
+- `result` is always exactly 32 bits. There are no status outputs (no carry, zero, or overflow).
+
+### General rules
+
+- Every arithmetic result is taken modulo 2^32. Overflow wraps silently; no exception or flag is produced.
+- Comparison results are exactly `0x00000001` when true and exactly `0x00000000` when false. No other pattern is produced.
+- `result` depends on `a` and `b` only as stated in the operand-use table above.
+- For any defined input vector containing only `'0'` and `'1'`, `result` contains only `'0'` and `'1'` (no `'X'`, `'U'`, `'Z'`, or `'-'`).
+- **No pass-through selector.** No `alu_op` value returns `a` or `b` unchanged. There is no COPY_B operation. Pure copies and immediates (`LUI`'s `imm_u`, `rd = pc + 4` for JAL/JALR) are produced outside `alu`, by the parent's writeback selection.
+
+### Private selector and parent adaptation
+
+- `alu_op` is a **private selector** between `alu` and its parent. No ISA field is passed to `alu` directly, so no RV32I encoding rule applies to it.
+- `alu` has no generated dependencies and no semantic contracts for direct dependencies. This contract does not require `alu_op` to share any numeric encoding with the parent's control decoder or with any other entity.
+- **Adaptation rule.** The parent performs any adaptation between its own decoder encoding and the `alu_op` encoding in `## Operations`. The `alu` port and the `alu_op` encoding are not changed to suit a different parent encoding.
+- **Parent-owned mapping.** The table below belongs to the **parent CPU contract**. `alu` does not enforce it and carries no dependency on it. It is reproduced here only so that the `alu` tests can be traced to the values the parent will issue.
+- The parent must issue only `0000` to `1001`. It must not issue `1010` to `1111`. `alu` returns zero for those selectors (see `## Edge cases`), but this is not a conforming parent behavior.
+- Operand selection (`rs1` or PC for A; `rs2` or an immediate for B) is performed by the parent. `alu` sees only the selected values.
+
+| Instruction class | Operand A | Operand B | `alu_op` (parent-issued) | `result` consumer |
+|---|---|---|---|---|
+| OP (`0x33`) | `rs1` | `rs2` | by `funct3` and `funct7` (table below) | writeback to `rd` |
+| OP-IMM (`0x13`) ADDI/SLTI/SLTIU/XORI/ORI/ANDI | `rs1` | `imm_i` | by `funct3` | writeback to `rd` |
+| OP-IMM shifts SLLI/SRLI/SRAI | `rs1` | `imm_i`, with `imm_i[4:0] = instr[24:20]` | SLL / SRL / SRA by `funct3` and `instr[30]` | writeback to `rd` |
+| `AUIPC` | PC | `imm_u` | `0000` (ADD) | writeback to `rd` |
+| Loads | `rs1` | `imm_i` | `0000` (ADD) | `data_addr` (full unmasked sum) |
+| Stores | `rs1` | `imm_s` | `0000` (ADD) | `data_addr` (full unmasked sum) |
+| `JAL` | PC | `imm_j` | `0000` (ADD) | JAL next-PC candidate (`result` unmodified) |
+| `JALR` | `rs1` | `imm_i` | `0000` (ADD) | JALR sum; parent clears bit 0 |
+| `BEQ`, `BNE` | `rs1` | `rs2` | `0001` (SUB) | branch comparison |
+| `BLT`, `BGE` | `rs1` | `rs2` | `0011` (SLT) | branch comparison |
+| `BLTU`, `BGEU` | `rs1` | `rs2` | `0100` (SLTU) | branch comparison |
+| `LUI` | not used | not used | not issued | `imm_u` written directly by the parent |
+
+Mapping from RV32I fields to `alu_op` (parent-owned):
+
+| RV32I operation | `funct3` | `funct7` / `instr[30]` | `alu_op` |
+|---|---|---|---|
+| ADD / ADDI | `000` | `0000000` / n/a | `0000` |
+| SUB | `000` | `0100000` | `0001` |
+| SLL / SLLI | `001` | `0000000` | `0010` |
+| SLT / SLTI | `010` | n/a | `0011` |
+| SLTU / SLTIU | `011` | n/a | `0100` |
+| XOR / XORI | `100` | n/a | `0101` |
+| SRL / SRLI | `101` | `0000000` | `0110` |
+| SRA / SRAI | `101` | `0100000` | `0111` |
+| OR / ORI | `110` | n/a | `1000` |
+| AND / ANDI | `111` | n/a | `1001` |
+
+For OP-IMM, `funct7` does not select ADD, SLT, SLTU, XOR, OR, or AND. For SLLI, SRLI, and SRAI, `instr[30]` selects SRA over SRL. In a `funct7(6 downto 0)` decoder index this bit is `funct7(5)`.
+
+### JAL, JALR, and branch target ownership
+
+This split is the same one the CPU contract must state.
+
+- **JAL and JALR sums are produced by `alu` (ADD).** The JAL sum `pc + J` and the JALR sum `rs1 + I` are both `alu` results with `alu_op = 0000`. The parent implements no separate adder for these two sums.
+- **The branch target `pc + B` is the only target computed outside `alu`.** It uses a dedicated adder in the parent.
+- **Next-PC priority (parent rule):** JAL or JALR (using the `alu` sums) > taken branch (using the branch-target adder) > `pc + 4`.
+- **`rd = pc + 4` for JAL and JALR** comes from the parent's own `pc + 4` incrementer. No `alu_op` selects it.
+
+### Branch decision (parent side, in terms of `result`)
+
+`alu` supplies only the comparison. The parent decides:
+
+**`branch_taken = is_branch AND comparison(result)`**
+
+- `is_branch` is the parent's branch decode (`opcode = 0x63`).
+- The AND is mandatory. Non-branch instructions can issue the same selectors (for example, ADDI uses ADD, and OP or OP-IMM with a SUB, SLT, or SLTU selector produces a comparison-shaped `result`). Without the qualifier they would redirect the PC.
+
+| Instruction | `alu_op` | `comparison(result)` is true when |
+|---|---|---|
+| `BEQ` | `0001` | `result = 0x00000000` |
+| `BNE` | `0001` | `result /= 0x00000000` |
+| `BLT` | `0011` | `result(0) = '1'` (equivalently `result = 0x00000001`) |
+| `BGE` | `0011` | `result(0) = '0'` (equivalently `result = 0x00000000`) |
+| `BLTU` | `0100` | `result(0) = '1'` |
+| `BGEU` | `0100` | `result(0) = '0'` |
+
+- Equality uses SUB, because `a - b = 0` (mod 2^32) exactly when `a = b`. `alu` has no equality operation.
+- JALR bit 0: `alu` returns the unmasked sum. The parent computes `(rs1 + I) AND 0xFFFFFFFE`. `alu` does not mask bit 0.
+- Alignment is not checked by `alu`. Misaligned data accesses are outside the conformance scope.
+
+## Operations
+
+Operation selector encoding (`alu_op`, 4 bits, binary). This is a private rule of `alu`, not an ISA property and not a shared encoding with any other entity.
+
+| `alu_op` | Operation | `result` |
+|---|---|---|
+| `0000` | ADD | `a + b` (mod 2^32) |
+| `0001` | SUB | `a - b` (mod 2^32) |
+| `0010` | SLL | `a` shifted left logically by `s = b(4 downto 0)`; vacated low bits are `0` |
+| `0011` | SLT | `0x00000001` if `signed(a) < signed(b)`, else `0x00000000` |
+| `0100` | SLTU | `0x00000001` if `unsigned(a) < unsigned(b)`, else `0x00000000` |
+| `0101` | XOR | bitwise `a xor b` |
+| `0110` | SRL | `a` shifted right logically by `s = b(4 downto 0)`; vacated high bits are `0` |
+| `0111` | SRA | `a` shifted right arithmetically by `s = b(4 downto 0)`; vacated high bits take `a(31)` |
+| `1000` | OR | bitwise `a or b` |
+| `1001` | AND | bitwise `a and b` |
+| `1010` to `1111` | undefined | `0x00000000` for every `a` and `b` |
+
+### Change record for this revision
+
+- **Encoding: unchanged.** The `alu_op` values `0000` to `1001`, the undefined-selector rule, and the port list are the same as before.
+- **Operand use: made explicit.** The per-operation table in `## Behavior` states which bits of `a` and `b` each operation reads. Previously this was implied by prose. The rule itself is unchanged.
+- **Parent-owned mapping: labeled.** The `funct3`/`funct7` mapping and the instruction table are marked as parent contract content, not `alu` requirements.
+- **JAL and JALR sums:** assigned to `alu` ADD. Only `pc + B` uses a dedicated parent adder. This matches the CPU ownership split.
+- **Branch gating:** `branch_taken = is_branch AND comparison(result)`. `alu` supplies only the comparison.
+- **Reset gating:** `data_write` and `rd_we` are gated by `NOT rst` in the parent. `alu` has no reset input.
+- **`rd = pc + 4` and `LUI`:** produced by the parent's writeback selection, not by `alu`.
+
+## Edge cases
+
+- **Shift amount masking:** `s = b(4 downto 0)`. For example, `b = 0x00000020` gives `s = 0`; `b = 0xFFFFFFE6` gives `s = 6`; `b = 0x0000001F` gives `s = 31`.
+- **Shift by zero:** SLL, SRL, and SRA with `s = 0` return `a` unchanged.
+- **Shift by 31:** SRA of `0x80000000` with `s = 31` gives `0xFFFFFFFF`. SRL of `0x80000000` with `s = 31` gives `0x00000001`. SLL of `0x00000001` with `s = 31` gives `0x80000000`.
+- **SRA sign fill:** SRA with `a(31) = '0'` behaves identically to SRL for the same `s`. With `a(31) = '1'`, vacated bits are `'1'`.
+- **Signed versus unsigned comparison:** `a = 0x80000000`, `b = 0x00000001`: SLT gives `1`, SLTU gives `0`. Reversed operands give SLT `0` and SLTU `1`.
+- **Maximum signed value:** `a = 0x7FFFFFFF`, `b = 0x80000000`: SLT gives `0`; SLTU gives `1`.
+- **Equal operands:** for `a = b`, SLT and SLTU give `0`; SUB and XOR give `0x00000000`; AND and OR give `a`.
+- **Subtraction wrap:** `a = 0x00000000`, `b = 0x00000001`: SUB gives `0xFFFFFFFF`.
+- **Addition wrap:** `a = 0x7FFFFFFF`, `b = 0x00000001`: ADD gives `0x80000000`. `a = 0xFFFFFFFF`, `b = 0x00000001`: ADD gives `0x00000000`.
+- **Unaligned sums:** `alu` returns the exact sum, including odd values. Bit clearing for JALR and alignment are the parent's responsibility.
+- **Undefined selectors:** every `alu_op` in `1010` to `1111` gives `0x00000000` for every `a` and `b`. This is a rule of `alu`, not an RV32I requirement. No undefined selector may produce a value derived from `a` or `b`.
+- **Non-branch comparison selectors:** a non-branch instruction issuing `0001`, `0011`, or `0100` produces a valid comparison-shaped `result` for writeback. The parent must not use it for redirection unless `is_branch` is set.
+- **Operand isolation for logic operations:** with a zero operand, AND always gives zero, so zero-operand sweeps cannot show AND lane sensitivity. The all-ones sweeps in T5 cover this.
+- **Out of scope for `alu`:** immediate generation, load byte or halfword extraction, store data alignment, and misaligned memory access. These belong to the CPU contract and are not checked here.
+
+## Test strategy
+
+All tests are combinational. Drive `a`, `b`, and `alu_op`, wait for the settle check point in `## Timing` (1 ns after the last input change, no clock), then sample `result`. Expected values are 32-bit hexadecimal constants. The directed vectors are normative. A reference model may cross-check randomized vectors.
+
+These tests cover `alu` alone. CPU public-port tests do **not** observe `alu_op` or any other internal selector. Parent-level effects (next `instr_addr` for JAL, JALR, and taken branches; `rd = pc + 4`; `data_addr`; the non-branch qualifier) are checked in the CPU contract, not here.
+
+### T1. Operation selection
+
+Fixed vector: `a = 0xF0000003`, `b = 0x00000006`. Only `alu_op` varies.
+
+| `alu_op` | Expected `result` |
+|---|---|
+| `0000` | `F0000009` |
+| `0001` | `EFFFFFFD` |
+| `0010` | `000000C0` |
+| `0011` | `00000001` |
+| `0100` | `00000000` |
+| `0101` | `F0000005` |
+| `0110` | `03C00000` |
+| `0111` | `FFC00000` |
+| `1000` | `F0000007` |
+| `1001` | `00000002` |
+
+The ten values are pairwise distinct. Repeat with `a = 0x80000081`, `b = 0x00000004`: SLL `00000810`, SRL `08000008`, SRA `F8000008`.
+
+For each undefined selector `1010`, `1011`, `1100`, `1101`, `1110`, `1111`, run the vectors above and also `a = 0xFFFFFFFF`, `b = 0xFFFFFFFF`. Require `result = 00000000` in every case.
+
+### T2. Shift amount extraction
+
+Scope: SLL, SRL, and SRA only. For each `b`, `result` must equal the reference shift of `a` by exactly `b(4 downto 0)`.
+
+- **Low-bit sweep:** with `a = 0xF0000003`, sweep `b = 0x00000000` through `0x0000001F` for SLL, SRL, and SRA. Compare each result against the reference shift. The SRA results for `s = 28..31` are all `0xFFFFFFFF`, so this source does not separate those amounts. Use the `0x7FFFFFFF` source below for that.
+- **Source `a = 0x7FFFFFFF`:** SRA equals SRL, and `0x7FFFFFFF >> s = 2^(31-s) - 1`, so the 32 results are pairwise distinct.
+- **High-bit variation:** keep `b(4 downto 0) = 00110` (6) and vary `b(31 downto 5)`.
+
+  Source `a = 0xF0000003`:
+
+  | `b` (full width) | SLL | SRL | SRA |
+  |---|---|---|---|
+  | `0x00000006` | `000000C0` | `03C00000` | `FFC00000` |
+  | `0x00000026` | `000000C0` | `03C00000` | `FFC00000` |
+  | `0xFFFFFFE6` | `000000C0` | `03C00000` | `FFC00000` |
+  | `0xB4B4B4A6` | `000000C0` | `03C00000` | `FFC00000` |
+
+  Source `a = 0x7FFFFFFF`:
+
+  | `b` (full width) | SLL | SRL | SRA |
+  |---|---|---|---|
+  | `0x00000006` | `FFFFFFC0` | `01FFFFFF` | `01FFFFFF` |
+  | `0x00000026` | `FFFFFFC0` | `01FFFFFF` | `01FFFFFF` |
+  | `0xFFFFFFE6` | `FFFFFFC0` | `01FFFFFF` | `01FFFFFF` |
+  | `0xB4B4B4A6` | `FFFFFFC0` | `01FFFFFF` | `01FFFFFF` |
+
+- **Boundary amounts:** `b = 0x00000020` (s = 0) returns `a` for SLL, SRL, and SRA. `b = 0x0000001F` (s = 31) matches the reference.
+
+Fail if any SLL, SRL, or SRA result changes when only `b(31 downto 5)` changes, or if any result differs from the reference shift for `b(4 downto 0)`.
+
+### T3. Shift direction and fill
+
+- `a = 0x80000001`, `b = 0x00000001`: SLL `00000002`; SRL `40000000`; SRA `C0000000`.
+- `a = 0x00000001`, `b = 0x00000001`: SRA `00000000`.
+- `b = 0x00000004`: SRL of `0x7FFFFFFF` = `07FFFFFF`; SRL of `0xFFFFFFFF` = `0FFFFFFF` (differ only in bit 27). SRA of `0x7FFFFFFF` = `07FFFFFF`; SRA of `0xFFFFFFFF` = `FFFFFFFF`.
+
+### T4. Comparison signedness
+
+| `a` | `b` | SLT | SLTU |
+|---|---|---|---|
+| `00000001` | `00000002` | `1` | `1` |
+| `80000000` | `00000001` | `1` | `0` |
+| `00000001` | `80000000` | `0` | `1` |
+| `FFFFFFFF` | `00000000` | `1` | `0` |
+
+Also: `a = b = 0x12345678` gives `0` for both. `a = 0x7FFFFFFF`, `b = 0x80000000`: SLT `0`, SLTU `1`.
+
+Fail if any comparison result is not exactly `00000001` or `00000000`.
+
+### T5. Operand role and per-lane sensitivity
+
+For each of ADD, SUB, XOR, OR, AND:
+
+- `b = 0x00000000`, `a` = each one-hot value. Expected: ADD `a`; SUB `a`; XOR `a`; OR `a`; AND `0x00000000`.
+- `a = 0x00000000`, `b` = each one-hot value. Expected: ADD `b`; SUB `0 - b`; XOR `b`; OR `b`; AND `0x00000000`.
+- **AND lane sensitivity:** `b = 0xFFFFFFFF`, `a` = each one-hot value; expected `a`. `a = 0xFFFFFFFF`, `b` = each one-hot value; expected `b`.
+
+### T6. Arithmetic wrap
+
+- ADD: `(0x7FFFFFFF, 0x00000001) -> 80000000`; `(0xFFFFFFFF, 0x00000001) -> 00000000`; `(0x80000000, 0x80000000) -> 00000000`.
+- SUB: `(0x00000000, 0x00000001) -> FFFFFFFF`; `(0x80000000, 0x00000001) -> 7FFFFFFF`; `(0x7FFFFFFF, 0xFFFFFFFF) -> 80000000`.
+
+### T7. Metamorphic and randomized cross-check
+
+- **Identity (executable chain):** `SUB(a, b)` must equal `ADD(a, ADD(NOT(b), 1))`, computed as three DUT steps:
+  1. `alu_op = 0101`, `a = b`, `b = 0xFFFFFFFF`. Result `t1 = NOT(b)`.
+  2. `alu_op = 0000`, `a = t1`, `b = 0x00000001`. Result `t2 = NOT(b) + 1`.
+  3. `alu_op = 0000`, `a = a`, `b = t2`. Result `t3`.
+
+  The DUT's `alu_op = 0001` result for `(a, b)` must equal `t3`. Each step is checked at the settle point.
+- **Commutativity:** ADD, XOR, OR, and AND commute. With `d = a - b`, `SUB(b, a) = -d`. So `SUB(a, b) = SUB(b, a)` exactly when `d = 0` or `d = 0x80000000`. When `a != b` and `d != 0x80000000`, `SUB(a, b) != SUB(b, a)` must hold.
+- **Randomized sweep:** at least 10,000 seeded random `(a, b, alu_op)` vectors, with `alu_op` uniform over all 16 codes. Every vector must match the reference in `## Operations`, including zero for undefined selectors.
+- **Unknown-value check:** for vectors with no `'X'`/`'U'` inputs, `result` must contain only `'0'` and `'1'`.
+
+### T8. Combinational settling
+
+For a fixed `(a, b, alu_op)`:
+
+1. Apply the initial vector and check `result` at the settle point.
+2. Change exactly one input (`a`, `b`, or `alu_op`) so the expected `result` changes.
+3. Wait 1 ns (`Timer(1, unit='ns')`) with no clock edge and no further input change.
+4. Sample `result` and require the new expected value.
+
+Repeat for each of the three inputs. Fail if `result` still holds the previous value at the check point.
+
+### T9. Parent-mapping consistency (component level)
+
+These vectors check the values that the parent mapping depends on. They do not check CPU behavior.
+
+- **Address and target sums:** `(a = 0x00001000, b = 0xFFFFFFFC, 0000)` gives `0x00000FFC`. `(a = 0x00000100, b = 0x00000005, 0000)` gives `0x00000105`, unmasked, so `alu` does not clear bit 0.
+- **JAL sum:** `(a = 0x00000010, b = 0xFFFFFFF0, 0000)` gives `0x00000000`.
+- **Branch comparison inputs:** for `a = b`, SUB (`0001`) gives `0x00000000`. For `a != b`, SUB gives a nonzero result. The `result(0)` tests for BLT, BGE, BLTU, and BGEU use the T4 vectors with `0011` and `0100`.

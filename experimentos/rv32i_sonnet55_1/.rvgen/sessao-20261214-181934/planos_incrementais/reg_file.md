@@ -1,0 +1,44 @@
+## Publica — incremento 1
+
+Behavior: After reset is released, a single write (rd_we=1, rd_addr = a nonzero register k, rd_data = the reference value V(k)) is committed at one rising edge of clk. Afterwards a read of k returns exactly V(k) on both read ports.
+Coverage gap: Strategy items 3 and 5 (committed synchronous write of one nonzero register, observed on the read ports after a rising edge). No current witness exists: the suite only shows that rst forces both reads to zero before any clock edge. It never performs a write or reads back a stored value.
+Prerequisites: Asynchronous reset forces both read ports to zero with no clock edge (existing smoke test).; The DUT is driven with a single clock started once, with every input driven to a known value before any read.
+New factor: A committed rising-edge write with rd_we=1 to a nonzero register
+Stimulus: Support: assert rst, then release it, so the register file starts in a known all-zero state. Focal: choose one representative nonzero register k (for example x5) and a reference value V(k) that is nonzero and distinct from zero. With rst=0, set rd_we=1, rd_addr=k and rd_data=V(k), and hold the read addresses on a different register so the pre-edge reads are zero. Apply exactly one rising edge of clk, then deassert rd_we. Point rs1_addr and rs2_addr at k and read after a short delay.
+Support/witness path: Reset assertion and release, then one rising clock edge with the write enabled, followed by reading register k through rs1_data and rs2_data. Reset behavior is support only and is not counted as newly covered.
+Public observations: Before the rising edge, rs1_data and rs2_data at k read 0x00000000.; After the rising edge, rs1_data equals V(k) and rs2_data equals V(k).; Use only rs1_data and rs2_data. Do not inspect internals.
+Forbidden: Do not combine this case with reset-after-write, x0 writes, read-before-write on the same register, rd_we=0, write timing between edges, or data-pattern sweeps.; Do not sweep all 31 registers or all 32 read addresses.; Do not use internal signals or hierarchy.; Do not repeat the reset-reads-zero causal relation.; Do not drive metavalues on any input.; Do not treat the reset support sequence as newly covered.
+
+## Publica — incremento 2
+
+Behavior: With rd_we = 0, a rising edge of clk does not commit a write to the addressed nonzero register, even when rd_data is a nonzero reference value. A register that was not written keeps its reset value of zero.
+Coverage gap: Write enable (rd_we) as the varied factor: rd_we = 0 at a rising edge with a nonzero rd_addr and nonzero rd_data must not change any register. The suite has no witness for it. The only write witnessed so far is the rd_we = 1 case.
+Prerequisites: Asynchronous reset gives a known all-zero state (witnessed by the smoke test and by the support step of the approved case).; A committed write with rd_we = 1 at a rising edge is read back on both ports (witnessed by test_reg_file_single_committed_write_readback).
+New factor: rd_we deasserted (0) at the rising edge
+Stimulus: Support: apply reset, release it, and keep clk low. Focal: reuse the approved write scenario, with the same register k, the same V(k) as rd_data, the same read addresses and exactly one rising edge. The only change is that rd_we is held at 0 for the whole cycle. Afterwards, return clk low and point both read ports at k.
+Support/witness path: Reset support sequence, same as in the approved single-write case. The contrast with the existing rd_we = 1 test, which shows the same stimulus does write, is the witness that the write path is live. This support is not counted as newly covered.
+Public observations: rs1_data and rs2_data read 0x00000000 at register k before the edge.; rs1_data and rs2_data still read 0x00000000 at register k after the rising edge and after the following falling edge.; Assert only that reads at k are zero. Do not assert any other behavior.
+Forbidden: Do not combine this case with x0 writes, reset-clears-nonzero-state, same-register read-before-write, or overwrite of an existing nonzero value.; Do not preload other registers or sweep addresses.; Do not inspect internal signals or the hierarchy.; Do not repeat the rd_we = 1 write-and-readback relation with different literals.; Do not drive metavalues on any input.
+
+## Publica — incremento 3
+
+Behavior: A write with rd_we = 1 and rd_addr = x0 at a rising edge, with a nonzero rd_data, changes nothing. Address x0 reads 0x00000000 on both rs1_data and rs2_data. Nonzero neighbouring registers (x1 and x31) are not modified or aliased.
+Coverage gap: Control class 7 (x0 hardwiring): no public-port witness that a committed write with rd_addr = x0 and nonzero rd_data is ignored. This covers address 0 reading zero on both ports and no other register being changed. The current suite only shows committed writes to a nonzero register (x5) and ignored writes when rd_we = 0.
+Prerequisites: Reset to an all-zero state, already witnessed by the smoke test and the approved cases. A committed rising-edge write is observable on both read ports, witnessed by lote-001-caso-01. The rd_we = 0 no-write relation is witnessed by lote-002-caso-01.
+New factor: rd_addr equal to x0 on a write-enabled rising edge
+Stimulus: Support: bring the register file to the all-zero state with an asynchronous reset and release it with clk low. Focal: with rd_we = 1, rd_addr = x0, and rd_data a nonzero full-width value, apply exactly one rising edge and then a falling edge. Observe address x0 on both read ports, and observe x1 and x31 on both read ports. Keep every other input fixed, and do not add a nonzero-register write to this case.
+Support/witness path: Reset with clk low to reach the zero state. Then read x0, x1 and x31 through the public read ports after the single write-enabled edge to x0. Do not count the reset behaviour as newly covered.
+Public observations: After the edge, rs1_data and rs2_data are both 0x00000000 when addressing x0. They are also both 0x00000000 when addressing x1 and when addressing x31. Both ports are checked, and the pre-edge reads of x0 are also zero.
+Forbidden: Do not preload V(1..31) or use any other prior-state setup. Do not test read-before-write, reset-clears-nonzero-state, address sweeps or data patterns. Do not use metavalues. Do not access internal signals. Do not repeat the x5 write, or the rd_we = 0 no-write case, with different literals. Do not use multiple nonzero writes.
+
+## Publica — incremento 4
+
+Behavior: Asserting rst while a nonzero register holds a committed value forces both read ports to zero at once, with no clock edge and clk held low. After rst is released, the register still reads zero on both ports until a later committing edge.
+Coverage gap: Reset clearing a register that holds a nonzero stored value (control class 1). The current reset witness asserts rst when all state is already zero, so it cannot tell clearing from never having been written. No test asserts rst over a committed nonzero value, and none checks that the value stays zero after rst is released.
+Prerequisites: The write-enable case already shows that one rising-edge write to a nonzero register reads back on both ports. The reset smoke case already shows that rst forces zero reads with no clock edge. The write-disabled case shows reads of a nonzero register return zero when no write is committed.
+New factor: Asynchronous assertion of rst over a nonzero stored register value
+Stimulus: Support: from a known reset state, perform one committed write of the nonzero reference value V(k) to a single nonzero register k, using one rising edge, then return clk low. As part of the support, read k on both ports to confirm it holds V(k); do not count this as new coverage. Focal: with clk held low and no further clock edge, assert rst and observe both ports at k. Then release rst with clk still low and observe both ports at k again. Use the same k on both ports, with all other inputs held fixed.
+Support/witness path: Reset to a known state. Commit one write of V(k) to register k at a rising edge. Read k on rs1_data and rs2_data and confirm V(k). This is the established single committed write readback path.
+Public observations: After the support write, rs1_data and rs2_data at k both equal V(k). While rst=1, with no clock edge and clk low, rs1_data and rs2_data at k both equal 0x00000000. After rst is released, with clk low and no new rising edge, rs1_data and rs2_data at k still both equal 0x00000000.
+Forbidden: Do not add the clk-high or mid-period reset-pulse variants, or rising edges with rd_we=1 while rst=1. Do not add multi-register sweeps, a post-reset write, or read-before-write checks. Do not use all 31 addresses or randomization. Do not inspect internal signals. Do not drive metavalues. Do not repeat the zero-state reset smoke case.
+

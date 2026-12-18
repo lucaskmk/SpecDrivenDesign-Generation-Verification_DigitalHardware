@@ -1,0 +1,445 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit arithmetic/logic unit covering OP and OP-IMM: add, sub, sll, slt, sltu, xor, srl, sra, or, and. Selects the operation from a 4-bit op code (op(2 downto 0) = funct3, op(3) = instr(30) to distinguish SRA/SRAI from SRL/SRLI). Shifts use only the low 5 bits of the shift amount. Signed comparisons use signed(...), unsigned comparisons use unsigned(...); results are truncated to 32 bits with wraparound.
+
+## Timing
+
+- The component is **purely combinational**. It has no clock port, no enable port, and no handshake (`valid`/`ready`).
+- `result` is a function of the instantaneous values of `a`, `b`, and `op`. There is no latency, no staging, and no notion of a "cycle" in which the result becomes available.
+- `result` changes only when at least one of `a`, `b`, or `op` changes. If all three are held constant, `result` is constant.
+- Only the **settled** value of `result` is specified. Values observed while `a`, `b`, or `op` are in transition are not specified and must not be consumed.
+- The contract places no ordering requirement among the three inputs: `op` may change in the same simulation delta as `a` and `b`. What is required is that all three are driven to stable, fully specified values whenever `result` is read.
+- Propagation delay is an implementation property and is not part of this contract. In a single-cycle enclosing machine the settled value must simply be available before the capturing edge; that budget belongs to the parent, not to `alu`.
+- Because `alu` has no state element, it contributes no pipeline stage, no stall, and no flush path. A parent may not insert a register "for stability" behind `result` without changing the parent's own timing contract.
+
+## Reset
+
+**None for the component.**
+
+`alu` holds no state. It has no reset port, no initialization requirement, and no power-on value for `result`. Before `a`, `b`, and `op` are driven to specified values, `result` is unspecified. After reset is de-asserted in a surrounding system, no settling sequence is required: the first valid stimulus produces the correct `result` immediately.
+
+**Interaction with system reset (normative for the enclosing datapath, not for `alu`).** The following three statements replace any implication that reset handling is shared with the ALU:
+
+1. `alu` is **not** reset, disabled, gated, or flushed by `rst`. It has no such port and must not acquire one. While `rst = '1'` it continues to compute `F(a, b, op)` for whatever the parents drive; the value it produces during reset is a defined 32-bit function of the driven inputs but is **architecturally irrelevant and must not be tested or relied upon**.
+2. The CPU's public-port contract requires `data_write = '0'` while `rst = '1'`. The control block's `mem_write` output may legitimately be `'1'` during reset and must not be overridden inside the control block. Therefore the gating of `data_write` is performed **at the CPU boundary** (`data_write <= '0' when rst = '1' else mem_write`), not by the control block and not by the ALU. This contract states that boundary explicitly rather than leaving it implied.
+3. Register write-back during reset is likewise prevented by the register file's asynchronous reset (all registers read as zero), not by suppressing `alu.result`. A parent that instead tried to "freeze" the ALU during reset would be adding a mechanism this component does not have.
+
+Consequence for testing: no reset-sequence test exists for `alu`, and no CPU-level reset test may be cited as evidence about `op`, `a`, `b`, or `result`.
+
+## Behavior
+
+`alu` realizes a total, deterministic function
+
+```
+result = F(a, b, op)
+```
+
+over the domain `a, b ∈ {0,1}^32`, `op ∈ {0,1}^4`, with `result ∈ {0,1}^32`.
+
+- The function is **total**: every one of the 16 `op` encodings has a defined result. There is no reserved, illegal, or undefined selector.
+- The function is **stateless**: `result` depends only on the current `a`, `b`, `op`, never on history.
+- The function is **side-effect free**: it writes nothing, drives nothing else, and has no observable effect other than `result`.
+- All arithmetic is performed on the full 32-bit operand values and reduced modulo 2^32. There is no carry-out, no borrow-out, no overflow flag, no saturation, and no sticky status of any kind.
+- Two's-complement (signed) interpretation is applied **only** where the Operations table says so (`SLT`, `SRA`). Every other operation is either purely bitwise or purely modular-integer.
+- `alu` is a leaf component. Under the approved decomposition it has **no generated dependencies** and instantiates nothing. It does not interpret `op` as an instruction encoding beyond the table below; in particular it never decodes `funct7`, `opcode`, or any other instruction field. LUI, AUIPC, JAL, JALR, branches, loads and stores are outside its scope. Any statement elsewhere in the project that makes `alu` depend on another generated component is out of scope for this contract; the couplings described below are **parent-level obligations**, not dependency edges of `alu`.
+
+**The `op` encoding is private to `alu`.** It is not shared with, and need not match, any other component's selector encoding. `alu` never sees the instruction word; it sees only `op`. Every relationship between `op` and the instruction is created by the parent datapath and is the parent's responsibility, not part of the `alu` interface. No test may require `alu`'s encoding to coincide with another entity's.
+
+### Parent adaptation, option 1 — derive `op` from the instruction fields
+
+`op(2 downto 0)` is `funct3 = instr(14 downto 12)` for both OP and OP-IMM. `op(3)` is **not** a bare copy of `instr(30)`, because `instr(30)` is a control bit (`funct7(5)`) in OP but an immediate bit (`imm[10]`) in most OP-IMM forms. The adaptation is:
+
+| Instruction class | `opcode` | `op(2 downto 0)` | `op(3)` |
+|---|---|---|---|
+| OP (R-type) | `0110011` | `instr(14 downto 12)` (`funct3`) | `instr(30)` (this is `funct7(5)`; never written as `funct7(30)`) |
+| OP-IMM with `funct3 = "101"` (SRLI / SRAI) | `0010011` | `"101"` | `instr(30)` |
+| OP-IMM with any other `funct3` (ADDI, SLLI, SLTI, SLTIU, XORI, ORI, ANDI) | `0010011` | `funct3` | `'0'` — **forced**, `instr(30)` masked off |
+
+Equivalently, as a single illustrative expression in the parent (parent-side code; not part of `alu`):
+
+```vhdl
+op(2 downto 0) <= instr(14 downto 12);
+op(3)          <= instr(30) when (opcode = "0110011")
+                            or (opcode = "0010011" and instr(14 downto 12) = "101")
+                    else '0';
+```
+
+The rejected alternative — `op(3) <= instr(30)` unconditionally — is arithmetically wrong **for OP-IMM with `funct3 = "000"`**, and behaviourally inert for the other six OP-IMM `funct3` values. Concrete counterexample, the only class in which it bites: `addi x1, x0, -1024` encodes as `16#C0000093#`; here `funct3 = "000"` and `instr(30) = imm[10] = '1'`. The bare mapping yields `op = "1000"` = SUB, so with `a = rs1 = 16#00000000#` and `b = I = 16#FFFFFC00#` the unit would produce `16#00000400#` instead of the required `rs1 + I = 16#FFFFFC00#`. The masking term removes that failure mode without changing either the `alu` interface or the `op` encoding.
+
+**Scope of the masking requirement.** The mask is required **uniformly** for every OP-IMM form whose `funct3 ≠ "101"`, but the *failure argument* applies to exactly one class:
+
+- `funct3 = "000"` (ADDI): `op(3)` is the sole discriminator between ADD and SUB. An unmasked `instr(30)` mis-decodes every ADDI whose immediate has `imm[10] = 1`. This is a genuine decode defect.
+- `funct3 ∈ {"001","010","011","100","110","111"}` (SLLI, SLTI, SLTIU, XORI, ORI, ANDI): `op(3)` is a **don't-care** at these classes (Operations table). An unmasked `instr(30)` selects the same operation and produces the same `result`. Omitting the mask here is **not** a decode defect, is not observable, and must never be reported as one.
+
+The uniform rule is therefore stated as a **defensive / uniformity requirement**: it makes the parent's selector a pure function of the decoded class rather than of incidental immediate bits, and it keeps the parent correct if the don't-care set ever changes. Where this contract demands the mask, it demands it for uniformity; only the ADDI case is offered as evidence of a behavioural failure.
+
+### Parent adaptation, option 2 — translate a control-block selector
+
+An alternative parent strategy consumes a pre-decoded selector from the control block instead of decoding the instruction word itself. **This is admissible only with an explicit translation, because the two selector spaces are different private contracts and share no numeric meaning.** The control block's `alu_op` and this component's `op` encode the same operation names at different codes, and the control block offers a pass-through code that has **no counterpart** in `alu`. The fourth column records what a *numeric* (untranslated) connection would actually execute, taken directly from the Operations table; it is a prediction of a defective parent, never a requirement:
+
+| Operation | control-block `alu_op` | `alu.op` | numeric wiring would execute |
+|---|---|---|---|
+| SUB | `0001` | `1000` | SLL (`alu` `0001`) |
+| AND | `0010` | `0111` | SLT (`alu` `0010`) |
+| OR | `0011` | `0110` | SLTU (`alu` `0011`) |
+| SLL | `0101` | `0001` | SRL (`alu` `0101`) |
+| SRL | `0110` | `0101` | OR (`alu` `0110`) |
+| SRA | `0111` | `1101` | AND (`alu` `0111`) |
+| SLT | `1000` | `0010` | SUB (`alu` `1000`) |
+| SLTU | `1001` | `0011` | SLL (`alu` `1001`) |
+| PASS_B | `1010` | **— none —** | SLT (`alu` `1010`) — see rule 2 |
+| ADD, XOR | remaining control-block codes (deliberately **not** asserted here) | `0000`, `0100` | mapped **by operation name** from the Operations table |
+
+The last row is intentionally open: the numeric codes the control block assigns to ADD and XOR are part of *its* private encoding, and this contract neither fixes nor infers them. The translation obligation is unaffected — it is by operation name, and the two `alu` codes above are the only ones this contract asserts.
+
+Normative rules for this option:
+
+1. The translation is **by operation name**, never by numeric value. A parent that wires `alu_op` straight into `op` is defective. Concrete mis-decodes it produces: control-block `0001` (SUB) would be executed by `alu` as **SLL**, so `sub x1, x2, x3` would commit a shift instead of a difference; control-block `0111` (SRA) would be executed as **AND**; control-block `1000` (SLT) would be executed as **SUB**.
+2. **`PASS_B` has no `alu` counterpart and must never be forwarded.** Per the Operations table, `alu.op = "1010"` is **SLT** — identical to `"0010"`, because `op(2 downto 0) = "010"` names SLT and `op(3)` is a don't-care at that class. Forwarding a pass-through request would therefore silently execute a **signed** comparison and write its `0`/`1` result into the destination register — a wrong-value failure with no error indication. A pass-through is satisfied by the parent's **write-back mux selecting its source operand directly**, bypassing `alu` entirely.
+   *(Correction, normative: an earlier revision of this contract named `"1010"` as SLTU. That naming contradicted the Operations table and is withdrawn; the table governs — `1010` = SLT, `1011` = SLTU. No encoding, port, or expected numeric value changes. The committed-value conclusion is unchanged: a `0`/`1` comparison result is committed instead of the intended `U` or `pc + 4`. Only the identity of the erroneously executed operation changes, from SLTU to SLT.)*
+3. **LUI obtains `U` without the ALU.** `U = instr(31 downto 12) & 12"0"` is routed by the write-back mux. `alu` has no U-type input and no pass-through code, so LUI is structurally outside this component.
+4. **AUIPC** may be realised either by a dedicated parent adder or by driving `alu` with `a = pc`, `b = U`, `op = "0000"` (ADD). Both are parent choices; neither creates an `alu` requirement, and neither may be expressed by inventing a `PASS_B`-like code in `alu`'s space.
+5. For instruction classes outside OP/OP-IMM the value of `op` is a don't-care **provided** the write-back mux does not select `result`. Driving a defined value anyway is recommended so that no undefined value propagates into a mux that a later bug might select.
+
+Options 1 and 2 are mutually exclusive alternatives for the same selector net. Whichever is chosen, **neither dependency interface changes**: `alu` keeps its four ports and its encoding, and the control block keeps its own encoding.
+
+### Restated responsibility summary (normative)
+
+Any one-line summary — in this document or in the retained `Responsibility` section — that describes the selector as `op(3) = instr(30)` "to distinguish SRA/SRAI from SRL/SRLI" is **withdrawn** and must be read as follows:
+
+> Combinational 32-bit arithmetic/logic unit covering OP and OP-IMM: add, sub, sll, slt, sltu, xor, srl, sra, or, and. It selects the operation from the private 4-bit code `op`, in which `op(2 downto 0)` is `funct3` and `op(3)` refines the class at exactly two points — `"000"` (ADD versus SUB) and `"101"` (SRL versus SRA) — and is a don't-care elsewhere. `op(3)` is produced by the parent according to the adaptation above; it is **never** a bare copy of `instr(30)`, and for OP-IMM with `funct3 ≠ "101"` it is forced to `'0'` as a uniform rule, with an observable effect only at `funct3 = "000"`. When the selector originates from a control block, the parent translates it by operation name and never forwards a pass-through request; note that `alu.op = "1010"` is SLT, not a pass-through. Shifts use only the low 5 bits of the shift amount. Signed comparisons use `signed(...)`, unsigned comparisons use `unsigned(...)`; results are truncated to 32 bits with wraparound.
+
+This restatement is the single authoritative summary. Wherever a shorter phrasing states the bare derivation, the tables above and this paragraph govern, and the shorter phrasing carries no normative weight.
+
+**Status of the retained `Responsibility` section (normative override).** That section is fixed and is reproduced verbatim by the agent, so it cannot be edited from this contract. Its clause `op(3) = instr(30)` "to distinguish SRA/SRAI from SRL/SRLI" is **withdrawn in its entirety** and carries no normative weight, for two independent reasons:
+
+1. **It is incomplete.** `op(3)` is meaningful at exactly two classes, `"000"` (ADD versus SUB) and `"101"` (SRL versus SRA). Naming only the shift pair understates the selector and hides the reason the OP-IMM mask is required at `funct3 = "000"`.
+2. **It is wrong as a derivation.** `instr(30)` is `funct7(5)` in OP but `imm[10]` in most OP-IMM forms, so copying it unconditionally mis-decodes every ADDI with `imm[10] = 1` (canonical instance `addi x1, x0, -1024` = `16#C0000093#`, documented in Edge cases).
+
+Where the retained section and this contract disagree, **this contract governs**. A generator must not act on the bare-derivation clause; acting on it is a decode defect, not a stylistic choice. No test may be written that expects the bare derivation, and no test may cite the retained section as authority for it.
+
+**Operand routing in the parent.** For both classes `a` is the value of `rs1`. For OP, `b` is the value of `rs2`. For OP-IMM, `b` is the sign-extended immediate `I = resize(signed(instr(31 downto 20)), 32)`. Because the ALU observes only `b(4 downto 0)` for the three shift operations, and because `I(4 downto 0) = instr(24 downto 20)` is exactly the `shamt` field, routing either the raw `shamt` field or the sign-extended immediate produces the identical shift amount; the two choices are interchangeable and neither may be "corrected" by sign extension of the shift count.
+
+**Write-back mux sources (parent obligation).** The register write-back value is **not** always `alu.result`. At minimum the parent mux must provide: the ALU result (OP, OP-IMM), the link value `pc + 4` (JAL, JALR), the load data (loads), and the upper immediate `U` (LUI). In particular, a control-block `wb_sel` value of `'0'` for JAL/JALR denotes the **link value `pc + 4`, never the ALU sum**; `alu` has no PC input and cannot produce it, so the link source must exist as a separate mux input. Selecting `alu.result` for a jump would commit `rs1 + I` (or whatever the stale operands yield) instead of `pc + 4`.
+
+**Scope of the purity claim.** "`result` depends only on the current inputs" is a statement about **this component only**. It must not be generalised to the enclosing CPU's public ports: `instr_addr`, `data_addr`, and the value committed to `rd` are functions of the accumulated PC and register-file state, and a same-instruction replay after a different history legitimately produces different public-port records. No property proved at the `alu` boundary may be quoted as a CPU-level invariance.
+
+**Observability limit.** Tests of the enclosing CPU observe only `instr_addr`, `instr_data`, `data_addr`, `data_write`, `data_width`, `data_write_data`, and `data_read_data`. They cannot observe `op`, `a`, `b`, `result`, or any control-block selector directly, and no such test may be cited as direct evidence about a selector. Conformance of the selector mapping is established by unit-level stimuli on the `alu` ports plus inspection of the parent's wiring; CPU-level programs contribute only *indirect* architectural evidence (see E12, E13).
+
+**Corrections made explicit across revisions.**
+
+1. The bare derivation `op(3) = instr(30)` is **rejected for every instruction class** and is replaced by the adaptation table above. Any summary — including a one-line responsibility statement — that presents `op(3)` as a plain copy of `instr(30)` is superseded by this section; the table is normative.
+2. The role of `op(3)` is stated completely, not partially: it is meaningful at exactly **two** classes, `"000"` (ADD versus SUB) and `"101"` (SRL versus SRA). A description that names only the shift pair understates the selector and hides the reason the OP-IMM mask is required for `funct3 = "000"` (ADDI).
+3. The E12 encoding claim for `addi x1, x0, 1024` is corrected: that instruction has `instr(30) = '1'`, not `'0'`.
+4. The E5 "flip both sign bits" rule keeps its conclusion; its justification is the half-space exchange argument given there, not an order-preserving-offset argument.
+5. **The SRA fill-geometry prose is corrected.** The previous claim that, for `a(31) = '1'`, "the visible run of leading ones may be `sh + 1` bits long and never longer" — and the matching Edge-case claim that the run is "`sh` or `sh + 1` bits" — is **withdrawn**. The corrected statements are: the sign-replication mechanism writes **exactly `sh` bits** (positions `31` down to `32 - sh`); position `31 - sh` copies the **source** bit `a(31)`; and the total leading-ones run of `result` is bounded **below** by `sh + 1` when `a(31) = '1'` and `sh ≥ 1`, but is **not** bounded above by `sh + 1`. See the "SRA fill geometry (exact)" note in Operations.
+6. **No numeric expectation changed in that revision.** Every concrete value in Operations, Edge cases, and the Test strategy was derived from the normative per-bit rule `result(i) = a(i + sh)` for `i + sh ≤ 31`, else `a(31)` (SRL fills `'0'`), and was retained verbatim. One regression guard was added (E6, dense-source SRA).
+7. **Exactly one numeric expectation changed in that revision, and it was a correction of an expectation, not of the rules.** The E6 dense-source group listed five SRL values for `a = 16#FFFFFFFF#` beginning with a duplicated `16#7FFFFFFF#`. The per-bit rule gives SRL at `sh = 0` equal to `a` unchanged, i.e. `16#FFFFFFFF#`. The corrected sequence is `16#FFFFFFFF#, 16#7FFFFFFF#, 16#1FFFFFFF#, 16#0001FFFF#, 16#00000001#`.
+8. **The responsibility-level contradiction is resolved in text.** The replacement wording is stated normatively under "Restated responsibility summary" and is the only permitted formulation of the selector at summary level.
+9. The control-block-to-ALU selector relationship is stated explicitly (translation table plus five normative rules). Earlier revisions said only that the two encodings are private and unrelated, which left the parent free to connect them numerically. **No interface, port, or encoding of either entity changes.**
+10. The write-back mux source for JAL/JALR is specified: a control-block `wb_sel` of `'0'` for a jump denotes `pc + 4`, never the ALU sum.
+11. Reset boundary gating is stated rather than implied: `data_write` is forced low by `rst` at the CPU boundary; the control block's `mem_write` may be `'1'` during reset and is not overridden internally; `alu` is neither reset nor gated. See Reset.
+12. The scope of the statelessness claim is bounded: purity is a property of `alu` alone and may not be promoted to a claim about the CPU's public ports.
+13. Totality of `op` is not instruction-legality. See the "Rejected generalisations" block in Test strategy.
+14. **The identity of `alu.op = "1010"` is fixed to SLT.** Two prose sites (Behavior option 2 rule 2, and the E13 pass-through discriminator) asserted that `"1010"` is SLTU, contradicting the Operations table, which defines `1010` = SLT (identical to `0010`) and `1011` = SLTU. The table is normative and **unchanged**; both prose sites are corrected to SLT. No encoding, port, or expected committed value changes anywhere: the pass-through discriminator still expects `16#ABC00000#` for `lui` and `pc + 4` for `jalr`, and still predicts a `0`/`1` result from a numeric connection. Only the cited operation name changes.
+15. **The pass-through evidence is now stated through the correct code.** E13's discriminator reads "a direct connection would execute control-block `1010` as **SLT**". The conclusion (a `0`/`1` comparison result committed instead of `U` / `pc + 4`) is retained verbatim; the reason now agrees with the table, so the reference model and the prose no longer disagree about why the case discriminates.
+16. **The masking requirement is split into a uniform rule and a narrow failure argument.** Presence of the OP-IMM mask is required for all seven `funct3 ≠ "101"` forms as a defensive/uniformity requirement, but the *behavioural* failure exists only for `funct3 = "000"` (ADDI → SUB). For SLLI, SLTI, SLTIU, XORI, ORI and ANDI, `op(3)` is a don't-care, so an unmasked `instr(30)` is behaviourally invisible. E12's structural check is re-labelled accordingly and no longer treats absence of the mask in those six classes as a decode defect.
+17. **E13 gains discriminating cases for the remaining mistranslations** (AND→SLT, OR→SLTU, SLL→SRL, SRL→OR, SLTU→SLL), each with the correct committed value and the value a numeric connection would commit. These are additions of coverage only; no existing expectation is altered.
+18. **NEW — the E13 `srl` row's "correct commit" is corrected from `16#10000000#` to `16#40000000#`.** In that row `b = rs2 = x3 = 16#00000001#`, so `sh = unsigned(b(4 downto 0)) = 1`, and the normative per-bit rule `result(i) = a(i + sh)` for `i + sh ≤ 31`, else `'0'`, gives `16#80000000# >> 1 = 16#40000000#`. The previously quoted `16#10000000#` is the `sh = 3` value and belongs to the *other* operand pair used in E1/E3 (`a = 16#8000000E#`, `sh = 3`) and E3/E4 (`a = 16#80000001#`, `sh = 3`); reusing it here contradicted the Operations table and would have caused a reference model built from this row to reject a correct implementation. The "numeric wiring executes" column for this row (`control 0110` → `alu 0110` = OR → `16#80000001#`) was already correct and is retained verbatim. **No encoding, port, or operational rule changes.**
+19. **NEW — the E12 `andi x1, x0, 1024` example is corrected.** `andi` computes `rs1 & I` with `rs1 = x0 = 16#00000000#`, so the committed value is `16#00000000#`, not the previously quoted `16#0000000400#`. The malformed literal `16#0000000400#` (ten hex digits) is removed everywhere; every 32-bit literal in this contract is written with exactly eight hex digits. The case's *purpose* is unchanged and survives the correction: it remains explicitly non-discriminating about the OP-IMM mask, because `op = "0111"` and `op = "1111"` are both AND.
+20. **NEW — the retained `Responsibility` section's bare-derivation clause is withdrawn by explicit override** (see "Status of the retained `Responsibility` section" above). The section itself is fixed and cannot be edited from this contract, so the withdrawal is stated here normatively rather than by rewriting it.
+
+**Net effect of this revision.** No `op` encoding, no port, and no operational rule of `alu` is changed. The only substantive changes are (a) two defective quoted expectations (items 18 and 19), both moved *toward* the Operations table, and (b) the removal of a contradictory summary-level claim about the selector (item 20). The Operations table remains the single source of truth for every numeric value in this document.
+
+## Operations
+
+`op(2 downto 0)` selects the operation class. `op(3)` refines the class **only** for `op(2 downto 0) = "000"` and `op(2 downto 0) = "101"`; for the other six class values `op(3)` is a don't-care and must not change `result`.
+
+Notation: `sh = unsigned(b(4 downto 0))`, an integer in the range 0..31. Bit indices are `0` (LSB) to `31` (MSB).
+
+| `op(3 downto 0)` | Operation | `result` |
+|---|---|---|
+| `0000` | ADD | `(unsigned(a) + unsigned(b)) mod 2^32` |
+| `0001` | SLL | `result(i) = '0'` for `i < sh`; `result(i) = a(i - sh)` for `i ≥ sh` |
+| `0010` | SLT | `16#00000001#` if `signed(a) < signed(b)` else `16#00000000#` |
+| `0011` | SLTU | `16#00000001#` if `unsigned(a) < unsigned(b)` else `16#00000000#` |
+| `0100` | XOR | `result(i) = a(i) xor b(i)` |
+| `0101` | SRL | `result(i) = a(i + sh)` for `i + sh ≤ 31`; else `'0'` |
+| `0110` | OR | `result(i) = a(i) or b(i)` |
+| `0111` | AND | `result(i) = a(i) and b(i)` |
+| `1000` | SUB | `(unsigned(a) - unsigned(b)) mod 2^32` |
+| `1001` | SLL | identical to `0001` (`op(3)` don't-care) |
+| `1010` | SLT | identical to `0010` (`op(3)` don't-care) |
+| `1011` | SLTU | identical to `0011` (`op(3)` don't-care) |
+| `1100` | XOR | identical to `0100` (`op(3)` don't-care) |
+| `1101` | SRA | `result(i) = a(i + sh)` for `i + sh ≤ 31`; else `a(31)` |
+| `1110` | OR | identical to `0110` (`op(3)` don't-care) |
+| `1111` | AND | identical to `0111` (`op(3)` don't-care) |
+
+Operational notes. **The per-bit expressions in the table are normative.** The notes below are commentary; where a note and the table disagree, the table governs.
+
+- **Selector identities are fixed by this table and by nothing else.** `1001` = SLL, `1010` = **SLT**, `1011` = **SLTU**, `1100` = XOR, `1110` = OR, `1111` = AND. No other section of this contract, and no other document in the project, may assign a different operation to any of these codes. Where prose elsewhere disagrees with a row above, the row governs. In particular, `"1010"` is never a pass-through, never an identity, and never SLTU.
+- **ADD / SUB** are modular integer operations on the full 32-bit operands. `SUB` is equivalent to `a + (not b) + 1` modulo 2^32. Neither operation inspects the sign bit.
+- **SLL / SRL / SRA** observe **only** `b(4 downto 0)`. Bits `b(31 downto 5)` are not part of the shift amount and have no influence on `result`. Equivalently, for these three operations `result` is a function of `a` and `sh` alone.
+- **SRL** fills the vacated high bits with `'0'`. **SRA** fills them with `a(31)`, the sign of the left operand. When `a(31) = '0'`, SRA and SRL produce identical results; when `a(31) = '1'` and `sh ≥ 1`, they differ. At `sh = 0` the two are identical for every `a`, including `a = 16#FFFFFFFF#`, where both return `16#FFFFFFFF#`.
+- **SRA fill geometry (exact).** `result(i) = a(i + sh)` for `0 ≤ i ≤ 31 - sh`, and `result(i) = a(31)` for `31 - sh < i ≤ 31`. The bits written *purely* by sign replication are bits `31` down to `32 - sh`, i.e. **exactly `sh` bits**. Position `31 - sh` is **not** part of the fill: it copies the source bit `a(31)`. Therefore, when `a(31) = '1'` and `sh ≥ 1`, positions `31` down to `31 - sh` are all `'1'` and the leading-ones run of `result` is **at least `sh + 1` bits**. That is a **lower bound only**. Every position below `31 - sh` copies a source bit, so the run keeps growing through the source bits `a(30 - sh)` down to `a(0)` and can reach the full 32 bits. **There is no upper bound of the form "at most `sh + 1` leading ones"; such a claim is false and is withdrawn.**
+  - Exact characterization of the all-ones result: `result = 16#FFFFFFFF#` **iff** `a(31) = '1'` and `a(31 downto sh)` are all `'1'` (for `sh = 0` this reduces to `a = 16#FFFFFFFF#`). Necessity and sufficiency both follow directly from the per-bit rule.
+  - Sparse-source instance (run at its minimum): `a = 16#80000001#`, `sh = 3` → bits 31..29 replicated from `a(31)`, bit 28 copied from `a(31)`, bits 27..0 copied from `a(30..3) = 0` → `16#F0000000#`, a run of exactly `sh + 1 = 4` bits. This is the **minimum** run for this operand, not the maximum.
+  - Dense-source instance (run maximal): `a = 16#FFFFFFFF#`, `sh = 1` → the fill contributes 1 bit, bit 30 copies `a(31) = '1'`, and bits 29..0 copy `a(30..0)`, all `'1'` → `16#FFFFFFFF#`, a run of **32** bits, far exceeding `sh + 1 = 2`. The extra ones come from the **source operand**, not from the fill mechanism.
+- **SLT** compares `a` and `b` as two's-complement signed 32-bit values. **SLTU** compares them as unsigned 32-bit values. Both compare the full 32-bit operand; neither truncates, extends, or masks either operand.
+- **SLT / SLTU** produce exactly `16#00000000#` or `16#00000001#`. Bits `31 downto 1` of `result` are `'0'` in both cases.
+- **XOR / OR / AND** are bitwise and are insensitive to operand sign. Each `result(i)` depends only on `a(i)` and `b(i)`; no position influences any other position.
+- **Complete role of `op(3)`.** `op(3)` is the sole discriminator between ADD and SUB at class `"000"`, and the sole discriminator between SRL and SRA at class `"101"`. At the other six classes it carries no meaning. Consequently a consumer must never rely on `op(3)` at those six classes, and a parent must never let an unrelated instruction bit become the *only* reason a meaningful class is selected — which is precisely why `instr(30)` is masked off for every OP-IMM form whose `funct3` is not `"101"`, ADDI included. The mask is applied uniformly; its behavioural necessity is confined to `funct3 = "000"`.
+- **No pass-through operation exists.** The table lists ten behaviours and no identity/bypass entry. A request to forward an operand unchanged is satisfied outside this component (Behavior, option 2, rules 2–4), never by a fabricated `op` code.
+
+## Edge cases
+
+- **`sh = 0`**: SLL, SRL, and SRA all return `a` unchanged. This is an identity for **every** operand, including `a = 16#FFFFFFFF#`, whose SRL is `16#FFFFFFFF#` and not `16#7FFFFFFF#`; `16#7FFFFFFF#` is the `sh = 1` value. Any expectation that breaks the identity at `sh = 0` is a defect in the expectation.
+- **`sh = 31`**: SLL leaves only `a(0)` at bit 31 and zeroes bits 30..0. SRL leaves only `a(31)` at bit 0 and zeroes bits 31..1. SRA returns all-`a(31)`.
+- **`sh` between 1 and 30**: bits shifted past either end are discarded (SLL, SRL) or replicated from `a(31)` (SRA); no bit wraps around to the other end.
+- **Sign-fill width versus visible run (corrected).** For SRA the number of bits written *purely* from the sign is exactly `sh` (bits `31` down to `32 - sh`); bit `31 - sh` copies the source bit `a(31)`. When `a(31) = '1'` and `sh ≥ 1`, the visible leading-ones run of `result` is therefore **at least `sh + 1` bits**, and it grows by one for each `'1'` among the source bits `a(30 - sh)` down to `a(0)`, up to a maximum of 32. A previous revision stated the run was "`sh` or `sh + 1` bits"; that upper bound is **withdrawn** — the *fill width* is `sh`, the *run* is unbounded above by `sh`. Worked instances: `a = 16#80000001#`, `sh = 3` → `16#F0000000#` (sparse source, run = `sh + 1 = 4`, the minimum); `a = 16#FFFFFFFF#`, `sh = 1` → `16#FFFFFFFF#` (dense source, run = 32).
+- **Shift amount ≥ 32 is unreachable**: because only `b(4 downto 0)` is observed, the largest possible shift is 31. A `b` value such as `16#00000100#` (bit 8 set, low 5 bits zero) is a shift by **0**, not by 8.
+- **`sh` must be re-derived from whichever operand is currently in `b`**: any test that exchanges the operands must recompute `sh = unsigned(b(4 downto 0))` for the new `b`. Reusing the pre-swap shift amount is an error. Example: with `a = 16#00000003#` and `b = 16#8000000E#`, `sh = 14`, so SLL is `3 << 14 = 16#0000C000#`, not `3 << 3 = 16#00000018#`.
+- **ADD wraparound**: `16#FFFFFFFF# + 16#00000001# = 16#00000000#`. `16#80000000# + 16#80000000# = 16#00000000#`. `16#7FFFFFFF# + 16#00000001# = 16#80000000#`. No flag is produced.
+- **SUB wraparound**: `16#00000000# - 16#00000001# = 16#FFFFFFFF#`. `16#80000000# - 16#FFFFFFFF# = 16#80000001#`. No flag is produced.
+- **`a = b`**: ADD returns `2a mod 2^32`; SUB returns `16#00000000#`; SLT and SLTU both return `16#00000000#`.
+- **Comparison boundary**: `signed(16#80000000#) < signed(16#7FFFFFFF#)` is true, so SLT returns 1 while SLTU returns 0. `signed(16#FFFFFFFF#) < signed(16#00000001#)` is true, so SLT returns 1 while SLTU returns 0.
+- **SRA of zero and of all-ones**: SRA of `16#00000000#` is `16#00000000#` for every `sh`. SRA of `16#FFFFFFFF#` is `16#FFFFFFFF#` for every `sh` — including `sh = 1`, which is the direct counterexample to any claimed bound of `sh + 1` on the leading-ones run.
+- **SRA vs SRL divergence**: they differ only when `a(31) = '1'` and `sh ≥ 1`. For `a(31) = '0'` they are identical for all `sh`, including `sh = 0`. Equivalently, coincidence holds iff `a(31) = '0'` **or** `sh = 0`; the `sh = 0` disjunct is what forces SRL of `16#FFFFFFFF#` to be `16#FFFFFFFF#`.
+- **Masked bitwise flips**: for OR, a change in `b(i)` has no effect on `result` when `a(i) = '1'`; for AND, it has no effect when `a(i) = '0'`. For XOR, a change in `b(i)` always changes `result(i)`. This is normal bitwise behavior, not an error condition, and it means a single-bit change in `b` may legitimately leave `result` completely unchanged for OR or AND.
+- **`op(3)` is not a free don't-care where it matters**: for `op(2 downto 0) = "000"` the value of `op(3)` is the sole discriminator between ADD and SUB, and for `op(2 downto 0) = "101"` it is the sole discriminator between SRL and SRA. A consumer that needs addition under `op(2 downto 0) = "000"` must present `op(3) = '0'`; a consumer that needs logical right shift under `op(2 downto 0) = "101"` must present `op(3) = '0'`.
+- **`op(3)` sourced from a non-control instruction bit — the failure is confined to `funct3 = "000"`.** The only instruction bit that may drive `op(3)` is `instr(30)`, and only under the parent adaptation in Behavior. A datapath that copies `instr(30)` unconditionally mis-decodes **every OP-IMM instruction with `funct3 = "000"` whose immediate has `imm[10] = 1`**. Canonical instances:
+  - `addi x1, x0, -1024` = `16#C0000093#` (`I = 16#FFFFFC00#`) must select ADD (`op = "0000"`), not SUB (`op = "1000"`).
+  - `addi x1, x0, 1024` = `16#40000093#` (`I = 16#00000400#`) must likewise select ADD; the bare mapping would yield SUB.
+- **An unmasked `instr(30)` is *not* observable at the six don't-care classes.** For `funct3 ∈ {"001","010","011","100","110","111"}` (SLLI, SLTI, SLTIU, XORI, ORI, ANDI) the Operations table makes `1001/1011/1100/1110/1111` behaviourally identical to their `op(3) = '0'` counterparts, so the bare and the masked mappings select the same operation and commit the same value. Claiming otherwise is a defect in the claim, not in the design. The authoritative evidence for don't-care semantics is the unit-level toggle test E2 on the `alu` ports; the uniform mask demanded in Behavior is a defensive/uniformity requirement, and its absence in those six classes is a style deviation only.
+- **Immediates with `imm[10] = 0` do not exercise the mask**: for such an instruction (e.g. `addi x1, x0, 1` = `16#00100093#`) both the bare and the masked mapping select ADD, so the case is a non-regression check only and must not be presented as evidence that the masking term exists.
+- **Cross-component selector mismatch is a silent-failure edge case, not an error condition.** If a control-block selector is connected without translation, `alu` reports no fault: it faithfully executes the operation its own encoding names. The observable symptom is a wrong committed value (e.g. a shift where a subtraction was intended, or a `0`/`1` comparison result where an immediate was intended), so this class of defect is detectable only by comparing committed architectural results against the ISA, never by looking for an error signal.
+- **Totality of `op` does not imply totality of the instruction space.** All 16 `op` codes are defined here, but an instruction word whose `funct7`/`funct3` pair is not a legal RV32I form (for example `funct3 = "001"` with `funct7 = 16#00000020#`, which is not SLLI) is decoded by the *parent* into the default class — no register write, `pc + 4`. Nothing in this component may be cited to require such a word to behave like SLLI.
+
+## Test strategy
+
+**Harness.** Drive `a`, `b`, `op` from the testbench and read `result`. An independent reference model, written directly from the Operations table, computes the expected 32-bit value for every stimulus. Every check is an exact equality on all 32 bits of `result`; a match on a subset of bits is a failure. Each stimulus is applied and checked in isolation, with no reliance on the previous stimulus. Because the component is combinational, no clocking or waiting sequence is part of the evidence. All stimuli E1–E11 are applied at the `alu` boundary; E12 and E13 are parent-level checks with the evidence limits stated inside them. No test in this strategy claims to observe `op`, `a`, `b`, or `result` through the enclosing CPU's public ports. Every expected value quoted below is derived from the Operations table for the operands stated in the same bullet; where operands are exchanged, `sh` is recomputed from the exchanged `b`. Where a flip rule or a geometry note is stated, the rule is a cross-check and the reference model remains the source of truth. Wherever a quoted expectation and the Operations table disagree, the table-derived value governs; the corrections carried by earlier revisions are recorded inside E6 and E13, and the correction carried by this revision is recorded inside E12 and E13.
+
+**E1 — Selector decode (`op` → operation class).**
+Control classes: the 16 values of `op`, collapsing to the **ten** distinct behaviors named in the Operations table (ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND).
+Causal relation: with `a` and `b` held fixed, `result` is a function of `op` alone, and each of the ten behaviors must be reachable and mutually distinguishable.
+Distinguishable source values: `a = 16#8000000E#`, `b = 16#00000003#` (`sh = 3`). The ten expected results are pairwise distinct, so any mis-decode of `op` yields a different value:
+
+| `op` | Operation | expected `result` |
+|---|---|---|
+| `0000` | ADD | `16#80000011#` |
+| `1000` | SUB | `16#8000000B#` |
+| `0001` | SLL | `16#00000070#` |
+| `0010` | SLT | `16#00000001#` |
+| `0011` | SLTU | `16#00000000#` |
+| `0100` | XOR | `16#8000000D#` |
+| `0101` | SRL | `16#10000001#` |
+| `1101` | SRA | `16#F0000001#` |
+| `0110` | OR | `16#8000000F#` |
+| `0111` | AND | `16#00000002#` |
+
+One-factor-at-a-time: sweep `op` over all 16 encodings with `a` and `b` frozen at the values above; then repeat the sweep with a second frozen operand pair whose ten results are also pairwise distinct, e.g. `a = 16#C0000003#`, `b = 16#00000006#` (`sh = 6`): ADD `16#C0000009#`, SUB `16#BFFFFFFD#`, SLL `16#000000C0#`, SLT `16#00000001#`, SLTU `16#00000000#`, XOR `16#C0000005#`, SRL `16#03000000#`, SRA `16#FF000000#`, OR `16#C0000007#`, AND `16#00000002#`.
+
+**E2 — `op(3)` don't-care (authoritative evidence for the don't-care semantics).**
+Control classes: `op(2 downto 0) ∈ {"001","010","011","100","110","111"}` (don't-care) versus `{"000","101"}` (meaningful).
+Causal relation: for the six don't-care classes, `result(op(3)='0')` must equal `result(op(3)='1')`; for the two meaningful classes the two `op(3)` values must produce the two *different* operations named in the table.
+Distinguishable source values: reuse the E1 pair, which already separates ADD from SUB and SRL from SRA.
+One-factor-at-a-time: for each of the six don't-care classes, toggle only `op(3)` and require bit-exact equality; for `"000"` and `"101"`, toggle only `op(3)` and require the two specified results.
+**Status of this test.** E2 is the *only* admissible evidence that `op(3)` is a don't-care at the six classes, and it is a unit-level test on the `alu` ports. It is also the reason E12's structural check cannot treat a missing OP-IMM mask as a decode defect in those six classes: by construction the two mappings are indistinguishable there.
+
+**E3 — Shift-amount slicing (`b(4 downto 0)` only).**
+Control classes: the ignored-bits dimension `b(31 downto 5)`, crossed with the three shift operations.
+Causal relation: for SLL, SRL, and SRA, `result` is invariant under any change confined to `b(31 downto 5)`; equivalently, `result` depends on `b` only through `sh = unsigned(b(4 downto 0))`.
+Stimulus construction (stated explicitly so that the invariant and the stimulus cannot disagree): every `b` is built as
+
+```
+b = (mask << 5) or 16#00000003#     -- mask is a 27-bit pattern occupying b(31 downto 5)
+```
+
+which guarantees `b(4 downto 0) = "00011"`, i.e. `sh = 3`, for every stimulus. The five masks and the resulting 32-bit `b` values are:
+
+| mask in `b(31 downto 5)` | resulting `b` | `b(4 downto 0)` |
+|---|---|---|
+| `27#0000000#` | `16#00000003#` | `"00011"` |
+| `27#7FFFFFF#` | `16#FFFFFFE3#` | `"00011"` |
+| `27#1555555#` | `16#2AAAAAA3#` | `"00011"` |
+| `27#2AAAAAA#` | `16#55555543#` | `"00011"` |
+| `27#0000008#` | `16#00000103#` | `"00011"` |
+
+Hold `a = 16#8000000E#` fixed. All five `b` values must produce exactly the same results as `b = 16#00000003#`: SLL = `16#00000070#`, SRL = `16#10000001#`, SRA = `16#F0000001#`.
+One-factor-at-a-time: vary only `b(31 downto 5)`; keep `a` and `b(4 downto 0)` constant. Then repeat the five-value sweep with `a = 16#80000001#` (`a(31) = '1'`, `a(0) = '1'`, all other bits `'0'`), for which the three shifts at `sh = 3` yield three pairwise-distinct values:
+
+- SLL = `16#00000008#` — `a(0)` moves to bit 3, `a(31)` is shifted out.
+- SRL = `16#10000000#` — `a(31)` moves to bit 28, zeros fill bits 31..29 and bit 0 is shifted out.
+- SRA = `16#F0000000#` — bits 31..29 are replicated from `a(31) = '1'`, bit 28 copies `a(31)` itself, and bits 27..0 come from `a(30..3)`, which are all `'0'`.
+
+`16#FFFFFFFF#` is **not** the SRA result for this operand and `sh = 3`; for this operand the all-ones result occurs only at `sh = 31`. Any expectation of all-ones here is a defect in the expectation, not in the component. Note the converse direction, which is equally a defect: expecting a *short* run for a *dense* operand (see E6) is wrong for the same reason — the run length is determined by the per-bit rule, not by `sh` alone.
+As a converse check, `b = 16#00000100#` (bit 8 set, `b(4 downto 0) = "00000"`) is a shift by 0, not by 8, so all three shifts must return `a` unchanged.
+
+**E4 — Shift-amount boundaries.**
+Control classes: `sh ∈ {0, 1, 15, 16, 30, 31}`.
+Causal relation: `sh = 0` is the identity for all three shifts; `sh = 31` is the maximal displacement; the SRA fill region grows linearly with `sh`.
+Distinguishable source values: `a = 16#80000001#` (sign set, LSB set, interior zero) and `a = 16#00000001#`. Expected results, derived from the Operations table:
+
+| `sh` | SLL (`a = 16#80000001#`) | SRL (`a = 16#80000001#`) | SRA (`a = 16#80000001#`) | SLL (`a = 16#00000001#`) | SRL / SRA (`a = 16#00000001#`) |
+|---|---|---|---|---|---|
+| `0` | `16#80000001#` | `16#80000001#` | `16#80000001#` | `16#00000001#` | `16#00000001#` |
+| `1` | `16#00000002#` | `16#40000000#` | `16#C0000000#` | `16#00000002#` | `16#00000000#` |
+| `15` | `16#00008000#` | `16#00010000#` | `16#FFFF0000#` | `16#00008000#` | `16#00000000#` |
+| `16` | `16#00010000#` | `16#00008000#` | `16#FFFF8000#` | `16#00010000#` | `16#00000000#` |
+| `30` | `16#40000000#` | `16#00000002#` | `16#FFFFFFFE#` | `16#40000000#` | `16#00000000#` |
+| `31` | `16#80000000#` | `16#00000001#` | `16#FFFFFFFF#` | `16#80000000#` | `16#00000000#` |
+
+Note the SRA column: the replicated region is exactly `sh` bits wide and bit `31 - sh` also copies `a(31)`; the remaining low bits come from the source operand and happen to be `'0'` for this operand, so `16#FFFF0000#` (not `16#FFFFFFFF#`) is correct at `sh = 15` and `16#FFFF8000#` at `sh = 16`. These values are properties of *this* operand's sparseness, not of a general bound on the SRA run.
+One-factor-at-a-time: vary only `sh`; keep `a` fixed within each sub-sweep.
+
+**E5 — Signed versus unsigned comparison.**
+Control classes: SLT and SLTU; operand sign combinations (both positive, both negative, mixed).
+Causal relation: SLT and SLTU agree exactly when `a(31) = b(31)`; they disagree when `a(31) ≠ b(31)`.
+Distinguishable source values: `a = 16#80000000#`, `b = 16#00000001#` (SLT = 1, SLTU = 0) and `a = 16#00000001#`, `b = 16#80000000#` (SLT = 0, SLTU = 1). Also `a = 16#FFFFFFFF#`, `b = 16#00000001#` (SLT = 1, SLTU = 0), and the pair used as the counterexample below, `a = 16#7FFFFFFF#`, `b = 16#80000000#` (SLT = 0, SLTU = 1).
+One-factor-at-a-time, with the following exact rules:
+
+- Flip **exactly one** sign bit (`a(31)` xor `b(31)` changes). Require that **exactly one** of the two comparisons changes value and the other is unchanged. This holds for every starting combination: moving one operand across the `2^31` boundary reverses the unsigned order while leaving the signed order determined by the opposite side of the boundary, so the two outcomes always diverge by exactly one.
+- Flip **both** sign bits (toggle `a(31)` and `b(31)`; equivalently add `16#80000000#` modulo 2^32 to both operands). Require that both comparisons change if and only if the original sign bits differed, and that **neither** changes when the original sign bits were equal.
+  - Correct justification: the transform leaves bits `30..0` untouched and complements bit `31`. When the two sign bits are **equal**, both operands receive the *same* additive offset (`+2^31` or `-2^31` modulo 2^32), which is an order-preserving translation, so both the signed and the unsigned order are preserved. When the two sign bits **differ**, the map sends the upper half-space `[2^31, 2^32)` into the lower half and vice versa, so the two operands exchange halves and their relative position reverses under *both* interpretations.
+  - **Do not** justify this with "adding the same `2^31` offset to both operands preserves both the unsigned order and the signed order". That claim is false in exactly the differing-sign-bit case. Counterexample: `a = 16#7FFFFFFF#`, `b = 16#80000000#` → `a' = 16#FFFFFFFF#`, `b' = 16#00000000#`; the unsigned order flips (`16#7FFFFFFF# < 16#80000000#` before, `16#FFFFFFFF# > 16#00000000#` after) and the signed order flips too (`16#7FFFFFFF#` was greater, `16#FFFFFFFF#` is now less).
+  - Worked instances to anchor the rule: `a = 16#00000003#`, `b = 16#00000007#` (equal signs) → SLT = 1, SLTU = 1; after flipping both, `a' = 16#80000003#`, `b' = 16#80000007#` → SLT = 1, SLTU = 1 (neither changes). `a = 16#80000000#`, `b = 16#00000001#` (differing signs) → SLT = 1, SLTU = 0; after flipping both, `a' = 16#00000000#`, `b' = 16#80000001#` → SLT = 0, SLTU = 1 (both change).
+- Also test `a = b` for both, requiring `16#00000000#`.
+
+All expectations in E5 come from the reference model applied to the post-flip operands; the flip rules above are consistency checks on those expectations, never substitutes for them.
+
+**E6 — SRA sign propagation versus SRL zero fill.**
+Control classes: `a(31) ∈ {'0','1'}` crossed with `sh ∈ {0, 1, 31}`, plus the dense-source group.
+Causal relation: SRA and SRL coincide iff `a(31) = '0'` **or** `sh = 0`.
+Distinguishable source values: `a = 16#80000000#` and `a = 16#7FFFFFFF#`, each with `sh ∈ {0, 1, 31}`. For `a = 16#80000000#`: `sh = 0` gives SRL = SRA = `16#80000000#`; `sh = 1` gives SRL = `16#40000000#`, SRA = `16#C0000000#`; `sh = 31` gives SRL = `16#00000001#`, SRA = `16#FFFFFFFF#`. For `a = 16#7FFFFFFF#`: `sh = 0` gives both `16#7FFFFFFF#`; `sh = 1` gives both `16#3FFFFFFF#`; `sh = 31` gives both `16#00000000#`.
+
+**Dense-source regression group.** `a = 16#FFFFFFFF#` with `sh ∈ {0, 1, 3, 15, 31}`:
+
+| `sh` | SRA (`a = 16#FFFFFFFF#`) | SRL (`a = 16#FFFFFFFF#`) |
+|---|---|---|
+| `0` | `16#FFFFFFFF#` | `16#FFFFFFFF#` |
+| `1` | `16#FFFFFFFF#` | `16#7FFFFFFF#` |
+| `3` | `16#FFFFFFFF#` | `16#1FFFFFFF#` |
+| `15` | `16#FFFFFFFF#` | `16#0001FFFF#` |
+| `31` | `16#FFFFFFFF#` | `16#00000001#` |
+
+SRA must give `16#FFFFFFFF#` in **every** case; the SRL column follows the per-bit rule `result(i) = a(i + sh)` for `i + sh ≤ 31`, else `'0'`, applied to an all-ones source.
+**Correction carried by an earlier revision.** The SRL sequence previously quoted here began with a duplicated `16#7FFFFFFF#` at `sh = 0`. That entry was wrong: at `sh = 0` no bit is displaced, so SRL returns `a` unchanged, `16#FFFFFFFF#`. The error contradicted both the Operations table and this group's own causal relation, so a reference model built from the old list would have failed a correct implementation. The corrected sequence is the one tabulated above.
+This group exists specifically to prevent the withdrawn claim ("the leading-ones run never exceeds `sh + 1`") from reappearing as a test expectation: at `sh = 1` the SRA run is 32 bits, not 2. Expectations here come from the per-bit rule, not from any run-length formula.
+One-factor-at-a-time: vary only `a(31)` within the sparse groups; keep `sh` and the remaining 31 bits of `a` fixed. Within the dense group, vary only `sh`.
+
+**E7 — ADD/SUB modular wraparound.**
+Control classes: no-overflow, overflow, underflow, and the `a = b` identity.
+Causal relation: `result` is the 32-bit residue of the exact integer sum or difference; no carry or borrow is observable.
+Distinguishable source values: `16#FFFFFFFF# + 16#00000001# = 16#00000000#`; `16#00000000# - 16#00000001# = 16#FFFFFFFF#`; `16#80000000# + 16#80000000# = 16#00000000#`; `16#7FFFFFFF# + 16#00000001# = 16#80000000#`; `16#12345678# - 16#12345678# = 16#00000000#`.
+One-factor-at-a-time: vary only the second operand by ±1 around a boundary; require the result to step by exactly ±1 modulo 2^32.
+
+**E8 — Bitwise transforms (XOR, OR, AND).**
+Control classes: the three bitwise operations, each crossed with bit positions where a single-bit change in `b` is observable and positions where it is masked by `a`.
+Causal relation: each `result` bit depends only on the corresponding `a` and `b` bits; there is no carry propagation between positions. Flipping `b(i)` changes `result(i)` **if and only if** the bitwise relation at that position is sensitive to `b(i)`: always for XOR; only when `a(i) = '0'` for OR; only when `a(i) = '1'` for AND. Positions `j ≠ i` never change.
+Distinguishable source values: `a = 16#F0F0F0F0#`, `b = 16#0FF00FF0#` (XOR = `16#FF00FF00#`, OR = `16#FFF0FFF0#`, AND = `16#00F000F0#`), plus `a = 16#00000000#`, `b = 16#FFFFFFFF#` and `a = 16#FFFFFFFF#`, `b = 16#00000000#`.
+Checks:
+
+1. **Primary check:** exact equality of all 32 `result` bits against the reference model for every stimulus, including every single-bit-flipped variant of `b`.
+2. **Structural check on single-bit flips of `b`:** for each operation and each flipped position `i`, require `result(j)` for all `j ≠ i` to equal the value produced by the un-flipped `b`, and require `result(i)` to follow the sensitivity rule above. Do **not** require "exactly one bit of `result` changes" for OR or AND. With `a = 16#F0F0F0F0#` and `b = 16#0FF00FF0#`:
+   - flipping bit 0 (`a(0) = '0'`): XOR `16#FF00FF00#` → `16#FF00FF01#` (changes), OR `16#FFF0FFF0#` → `16#FFF0FFF1#` (changes), AND stays `16#00F000F0#` (**zero** bits change, masked by `a(0) = '0'`).
+   - flipping bit 4 (`a(4) = '1'`, `b(4) = '1'`): XOR `16#FF00FF00#` → `16#FF00FF10#` (changes), AND `16#00F000F0#` → `16#00F000E0#` (changes), OR stays `16#FFF0FFF0#` (**zero** bits change, masked by `a(4) = '1'`).
+3. **Observable-flip coverage:** no single operand pair makes the flip observable for all three operations at the same position, because OR requires `a(i) = '0'` while AND requires `a(i) = '1'`. Sweep `i` over all 32 positions twice — with `a = 16#00000000#`, `b = 16#FFFFFFFF#` (XOR and OR flips observable, AND masked) and with `a = 16#FFFFFFFF#`, `b = 16#00000000#` (XOR and AND flips observable, OR masked) — and require the reference-model value in every case.
+
+**E9 — Operand roles and commutativity.**
+Control classes: commutative operations (ADD, XOR, OR, AND) versus non-commutative ones (SUB, SLT, SLTU, SLL, SRL, SRA).
+Causal relation: swapping `a` and `b` must leave `result` unchanged for the commutative set and must change it for the non-commutative set. **When the operands are swapped, `sh` is recomputed from the new `b(4 downto 0)`; the pre-swap shift amount must not be reused.**
+Distinguishable source values: `a = 16#8000000E#`, `b = 16#00000003#` from E1 (`sh = 3`). After the swap the operands are `a = 16#00000003#`, `b = 16#8000000E#`, and the new shift amount is `sh = unsigned(b(4 downto 0)) = unsigned("01110") = 14`. Swapping must change:
+
+| Operation | before swap (`a = 16#8000000E#`, `b = 16#00000003#`) | after swap (`a = 16#00000003#`, `b = 16#8000000E#`, `sh = 14`) |
+|---|---|---|
+| SUB | `16#8000000B#` | `16#7FFFFFF5#` |
+| SLT | `16#00000001#` | `16#00000000#` |
+| SLTU | `16#00000000#` | `16#00000001#` |
+| SLL | `16#00000070#` | `16#0000C000#` (`3 << 14`) |
+| SRL | `16#10000001#` | `16#00000000#` (`3 >> 14`) |
+| SRA | `16#F0000001#` | `16#00000000#` (`3 >> 14`, `a(31) = '0'`) |
+
+`16#00000018#` is **not** a legal post-swap SLL expectation: it equals `3 << 3`, which reuses the pre-swap shift amount. The correct post-swap value is `16#0000C000#`.
+One-factor-at-a-time: swap only `a` and `b`; keep `op` fixed.
+
+**E10 — Statelessness (component-scoped).**
+Control classes: repeated identical stimuli separated by differing histories.
+Causal relation: `result` is a function of the current inputs only.
+Distinguishable source values: apply a long sequence of varied stimuli, then re-apply the E1 stimulus ten times interleaved with unrelated stimuli; every occurrence must return the E1 expected value.
+One-factor-at-a-time: vary only the intervening history; the re-applied stimulus and its expected result are held fixed.
+**Scope limit (normative).** This test establishes history independence **of `alu` only**. It must not be generalised into a claim that the enclosing CPU is history-independent: `instr_addr`, `data_addr`, and the value committed to `rd` are functions of the accumulated PC and register-file state, so the same instruction word replayed at the same address after a different history legitimately produces a different public-port record. No pass/fail criterion in this contract may be phrased as "forward and reversed execution orders produce identical records".
+
+**E11 — Result width and comparison packing.**
+Control classes: all ten behaviors.
+Causal relation: `result` is exactly 32 bits; for SLT and SLTU, bits `31 downto 1` are always `'0'`.
+Distinguishable source values: for SLT and SLTU, use operand pairs that make the comparison true and false, and require `result ∈ {16#00000000#, 16#00000001#}` exactly — in particular `16#00000003#` or any value with a set bit above bit 0 is a failure.
+One-factor-at-a-time: vary only the truth value of the comparison; require the high 31 bits to remain zero in both cases.
+
+**E12 — Parent adaptation of `op` from instruction fields (indirect evidence only).**
+Control classes: OP (`opcode = 0110011`) versus OP-IMM (`opcode = 0010011`), crossed with `funct3 ∈ {"000","101"}` (where `instr(30)` is meaningful) and the remaining `funct3` values (where the mask is required by the uniform rule but is behaviourally inert).
+Causal relation: the parent must present `op(2 downto 0) = instr(14 downto 12)` in both classes, `op(3) = instr(30)` for OP and for OP-IMM with `funct3 = "101"`, and `op(3) = '0'` for every other OP-IMM form.
+Evidence limits: `op` is internal to the datapath and is **not** observable on the CPU's public ports. Only two forms of evidence are admissible:
+
+1. **Structural — uniformity conformance, not defect detection.** Inspect the parent's selector assignment and confirm that the masking term for OP-IMM with `funct3 ≠ "101"` is present, i.e. that `instr(30)` cannot reach `op(3)` for ADDI, SLLI, SLTI, SLTIU, XORI, ORI or ANDI, and that for OP (`opcode = 0110011`) `instr(30)` reaches `op(3)` unmasked, since SUB and SRA depend on it.
+   **How to read this check.** For `funct3 = "000"` (ADDI) it detects a genuine decode defect. For the other six classes it verifies conformance to the uniform adaptation rule **only**: `op(3)` is a don't-care there (Operations table; proven at unit level by E2), so a missing mask in one of those classes is a style/uniformity deviation and **must not be reported as a behavioural defect**. No structural finding in those six classes may be escalated into a functional failure.
+2. **Indirect architectural.** Run CPU programs whose committed effects depend on the decode, and observe only public ports:
+   - `addi x1, x0, -1024` (encoding `16#C0000093#`; `imm[10] = instr(30) = '1'`, `funct3 = "000"`) followed by a store of `x1` must present `data_write = '1'`, `data_width = "10"`, and `data_write_data = 16#FFFFFC00#`. Under the rejected bare mapping (`op = "1000"` = SUB, `a = 16#00000000#`, `b = 16#FFFFFC00#`) the stored word would be `16#00000400#`, so this observation discriminates the two mappings without ever naming `op`. **This is the only OP-IMM class in which the mask changes the committed value.**
+   - `addi x1, x0, 1024` encodes as `16#40000093#`, **not** as an instruction with `instr(30) = '0'`: `imm = 16#00000400#` has `imm[10] = 1`, hence `instr(30) = '1'`. It must commit `16#00000400#`; under the bare mapping (`op = "1000"` = SUB, `a = 16#00000000#`, `b = 16#00000400#`) the committed value would be `16#FFFFFC00#`. This is the mirror-image discriminator of the previous case.
+   - `srli x1, x2, 3` and `srai x1, x2, 3` with `x2 = 16#80000001#` must commit `16#10000000#` and `16#F0000000#` respectively, confirming that `instr(30)` *is* honoured where it is meaningful (`funct3 = "101"`).
+   - Non-discriminating sanity check only: an immediate with `imm[10] = 0`, e.g. `addi x1, x0, 1` = `16#00100093#`, must commit `16#00000001#`. Both the bare and the masked mapping select ADD here, so this case proves nothing about the masking term and must not be offered as evidence for it.
+   - **Explicitly non-discriminating (do not cite as mask evidence):** any program whose only OP-IMM class is SLLI, SLTI, SLTIU, XORI, ORI or ANDI with `imm[10] = 1`. Example: `andi x1, x0, 1024` = `16#40007093#` (`funct3 = "111"`, `instr(30) = '1'`) commits `16#00000000#` under both mappings, because `op = "1111"` and `op = "0111"` are both AND **and** because `rs1 = x0 = 16#00000000#`, so `16#00000000# AND 16#00000400# = 16#00000000#`. Such a case carries no information about the mask.
+     *(Correction carried by this revision. The committed value previously quoted for this example was `16#0000000400#`, which is doubly defective: it ignores that `rs1` is `x0`, and it is written with ten hex digits, violating the eight-digit convention used throughout this contract. The corrected value is `16#00000000#`. The case's purpose — demonstrating that the mask is unobservable at `funct3 = "111"` — is unaffected.)*
+     Optional strengthening, still non-discriminating about the mask but informative about the AND datapath: `andi x1, x2, 1024` with `x2 = 16#0000FFFF#` must commit `16#00000400#` under both mappings. It exercises the same `op` pair (`"0111"` / `"1111"`) with a non-zero `rs1`, so it distinguishes AND from a mis-selected comparison while still proving nothing about the masking term.
+
+Never cite a CPU-level test as a direct observation of `op`; the selector value itself is observable only at the `alu` boundary, and the CPU-level checks above are evidence about committed architectural state, not about the encoding.
+
+**E13 — Parent translation of a control-block selector (parent-level, structural plus indirect).**
+Applies only if the parent adopts adaptation option 2 in Behavior. Control classes: each operation name emitted by the control block, plus the pass-through code.
+Causal relation: for every control-block code, the committed architectural effect must equal the effect of the same operation reached through `alu`'s own encoding; the pass-through code must never reach `alu.op`.
+Evidence forms, in order of strength:
+
+1. **Structural.** Confirm the presence of an explicit name-based translation (or of adaptation option 1, in which case the control-block selector is simply unused for the ALU). Assert that no net connects a control-block selector bit-position-for-bit-position to `alu.op`. The translation must reproduce the mapping of the option-2 table, including the fact that `alu.op = "1010"` names **SLT** and therefore has no pass-through meaning.
+2. **Discriminating indirect cases.** Each row pairs the correct committed value with the value a numeric connection would commit. The "numeric wiring executes" column is a prediction of a defective parent, derived from the Operations table; it is not a requirement and is never observed directly.
+
+| Program (operands in `x2`, `x3`) | correct commit | numeric wiring executes | wrong commit |
+|---|---|---|---|
+| `sub x1, x2, x3`, `x2 = 16#00000010#`, `x3 = 16#00000003#` | `16#0000000D#` | control `0001` → `alu` `0001` = SLL, `sh = 3` | `16#00000080#` |
+| `and x1, x2, x3`, `x2 = 16#80000000#`, `x3 = 16#00000001#` | `16#00000000#` | control `0010` → `alu` `0010` = SLT | `16#00000001#` |
+| `or x1, x2, x3`, `x2 = 16#80000000#`, `x3 = 16#00000001#` | `16#80000001#` | control `0011` → `alu` `0011` = SLTU | `16#00000000#` |
+| `sll x1, x2, x3`, `x2 = 16#00000003#`, `x3 = 16#00000003#` | `16#00000018#` | control `0101` → `alu` `0101` = SRL, `sh = 3` | `16#00000000#` |
+| `srl x1, x2, x3`, `x2 = 16#80000000#`, `x3 = 16#00000001#` | `16#40000000#` | control `0110` → `alu` `0110` = OR | `16#80000001#` |
+| `sra x1, x2, x3`, `x2 = 16#80000000#`, `x3 = 16#00000001#` | `16#C0000000#` | control `0111` → `alu` `0111` = AND | `16#00000000#` |
+| `slt x1, x2, x3`, `x2 = 16#80000000#`, `x3 = 16#00000001#` | `16#00000001#` | control `1000` → `alu` `1000` = SUB | `16#7FFFFFFF#` |
+| `sltu x1, x2, x3`, `x2 = 16#00000003#`, `x3 = 16#00000001#` | `16#00000000#` | control `1001` → `alu` `1001` = SLL, `sh = 1` | `16#00000006#` |
+| `lui x1, 16#ABC#` | `16#ABC00000#`, with **no** ALU involvement | control `1010` (PASS_B) → `alu` `1010` = **SLT** | `16#00000000#` or `16#00000001#` |
+| `jalr x1, x2, 0` | the link value `pc + 4`, never an ALU sum | same pass-through path | a `0`/`1` comparison result |
+
+   **Derivation of the `srl` row (correction carried by this revision).** Here `a = rs2 = x2 = 16#80000000#` and `b = rs2`… more precisely `b = rs2 = x3 = 16#00000001#`, so `sh = unsigned(b(4 downto 0)) = 1`. The normative SRL rule `result(i) = a(i + sh)` for `i + sh ≤ 31`, else `'0'`, moves bit 31 to bit 30 and zeroes bit 31, giving `16#40000000#`. The previously quoted `16#10000000#` is `16#80000000# >> 3`, i.e. the `sh = 3` value; it belongs to the E1/E3 pair (`a = 16#8000000E#`, `sh = 3`) and to E3/E4 (`a = 16#80000001#`, `sh = 3`), not to this row. Quoting it here contradicted the Operations table and would have made a reference model built from this row reject a correct implementation. The neighbouring `sra` row is unaffected: at the same `sh = 1` it correctly gives `16#C0000000#`, and the "numeric wiring executes" column for `srl` (`control 0110` → `alu 0110` = OR → `16#80000001#`) was already correct and is retained verbatim. **No encoding, port, or operational rule changes; only this one quoted expectation moves, and it moves toward the table.**
+   **Guard against recurrence.** Whenever a shift row is written, recompute `sh` from the `b` operand stated *in that row* before quoting a value. Never import a shift result from a neighbouring row whose `sh` differs.
+
+   **Correction carried by an earlier revision.** The two pass-through rows previously justified the discriminator by saying a numeric connection "would execute control-block `1010` as SLTU". Per the Operations table `1010` is **SLT** (identical to `0010`), so the cited operation is corrected to SLT. The committed-value conclusions are unchanged and are retained verbatim: `lui` must commit `16#ABC00000#` and `jalr` must commit `pc + 4`, whereas a forwarded pass-through commits a `0`/`1` comparison result. Only the reason changes, and it now agrees with the table.
+3. **Non-discriminating sanity check.** Any single operation whose mistranslation coincidentally yields the same value proves nothing and must not be counted as coverage. Example of a coincidence to avoid relying on: `sltu` with `x2 = 16#80000000#`, `x3 = 16#00000002#` commits `16#00000000#` correctly, and the mistranslated SLL (`16#80000000# << 2`) also yields `16#00000000#`.
+
+**Rejected generalisations (normative exclusions).** The following obligations are **not** part of this contract and must not be reintroduced as pass/fail criteria:
+
+- Sweeping an instruction's `funct7` field over values that are not legal shift keys and requiring identical results. For `funct3 = "001"` only `funct7 = 16#0000000#` decodes to SLLI; every other value falls into the parent's default class (no register write, `pc + 4`). For `funct3 = "101"` only `16#0000000#` and `16#00000020#` decode. Three `funct7` values therefore produce three architecturally different outcomes, and any invariance demand across them is unsatisfiable. The totality of `alu`'s 16 `op` codes says nothing about instruction-word legality.
+- Sweeping `instr[31:25]` over all 128 values and requiring the committed result and the next PC to be invariant for I-, S-, B-, U- or J-type instructions. Those bits *are* immediate bits (`imm[11:5]`, `imm[12]|imm[10:5]`, `imm[31:25]`, …), so the effective address, the loaded/stored word, the branch or JAL target and the `addi` result all change. Only the nine *outputs* of a control block may be claimed invariant under such a sweep; the CPU-level record cannot be.
+- Any claim that a unit-level purity property transfers to the CPU's public ports, in any execution order. See the scope limit in E10.
+- Any claim that an unmasked `instr(30)` mis-decodes SLLI, SLTI, SLTIU, XORI, ORI or ANDI. `op(3)` is a don't-care at those six classes, so the bare and masked mappings are indistinguishable there by construction (E2). The mask is required for uniformity; the failure argument is confined to `funct3 = "000"`.
+- Any claim that `alu.op = "1010"` denotes SLTU, a pass-through, or an identity. It denotes SLT. No test may be written against the withdrawn reading, and no test may require `alu` to expose a bypass code.
+- **NEW — any claim that the retained `Responsibility` section's bare derivation `op(3) = instr(30)` is normative.** That clause is withdrawn by the explicit override in Behavior and carries no weight; no test, reference model, or generator decision may be based on it. The adaptation tables and the restated summary are the only permitted sources for the selector.
+- **NEW — any expectation that quotes a shift result without recomputing `sh` from the operand stated in the same row.** The E13 `srl` correction is the canonical instance; the rule is general and applies to every row of every table in this contract.

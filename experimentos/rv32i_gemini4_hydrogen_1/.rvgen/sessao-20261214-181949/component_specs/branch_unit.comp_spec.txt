@@ -1,0 +1,82 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Evaluates conditional branch predicates (BEQ, BNE, BLT, BGE, BLTU, BGEU) between rs1_data and rs2_data selected by funct3.
+
+## Timing
+
+Purely combinational. The component has no clock input and introduces no sequential latency; `taken` updates continuously as a function of the current `rs1_data`, `rs2_data`, and `funct3` inputs.
+
+## Reset
+
+none
+
+## Behavior
+
+`branch_unit` evaluates a 32-bit RV32I conditional branch predicate over two operand vectors and drives a 1-bit decision output:
+
+- `rs1_data` (`std_logic_vector(31 downto 0)`): First 32-bit comparison operand. Interpreted as a 32-bit bit-vector for equality/inequality, a 32-bit two's-complement signed integer for signed comparisons, or a 32-bit unsigned integer for unsigned comparisons, as selected by `funct3`.
+- `rs2_data` (`std_logic_vector(31 downto 0)`): Second 32-bit comparison operand, interpreted under the same representation as `rs1_data`.
+- `funct3` (`std_logic_vector(2 downto 0)`): 3-bit RV32I B-type branch condition selector.
+- `taken` (`std_logic`): Predicate result. Outputs `'1'` if and only if `funct3` selects a defined branch condition and that condition holds between `rs1_data` and `rs2_data`; outputs `'0'` when the selected condition is false or when `funct3` is a reserved encoding.
+
+Instruction opcode qualification (determining whether an instruction is a branch) and branch target address computation are outside the scope of this component.
+
+## Operations
+
+| `funct3` | Mnemonic | Interpretation | Condition for `taken = '1'` |
+|---|---|---|---|
+| `"000"` | `BEQ` | 32-bit bit-vector | `rs1_data == rs2_data` |
+| `"001"` | `BNE` | 32-bit bit-vector | `rs1_data != rs2_data` |
+| `"010"` | Reserved | — | Never (`taken` is always `'0'`) |
+| `"011"` | Reserved | — | Never (`taken` is always `'0'`) |
+| `"100"` | `BLT` | 32-bit two's-complement signed | `rs1_data < rs2_data` |
+| `"101"` | `BGE` | 32-bit two's-complement signed | `rs1_data >= rs2_data` |
+| `"110"` | `BLTU` | 32-bit unsigned | `rs1_data < rs2_data` |
+| `"111"` | `BGEU` | 32-bit unsigned | `rs1_data >= rs2_data` |
+
+## Edge cases
+
+- **Equal operands (`rs1_data = rs2_data`)**: Including `0x00000000` vs. `0x00000000` and `0xFFFFFFFF` vs. `0xFFFFFFFF`, `BEQ`, `BGE`, and `BGEU` output `'1'`; `BNE`, `BLT`, and `BLTU` output `'0'`.
+- **Signed vs. unsigned sign-bit divergence**: When one operand has MSB `'1'` (negative in two's complement, `>= 2^31` unsigned) and the other has MSB `'0'` (non-negative in two's complement, `< 2^31` unsigned), signed and unsigned comparisons must produce opposite ordering results (e.g., for `rs1_data = 0x80000000` and `rs2_data = 0x7FFFFFFF`, `BLT` and `BGEU` output `'1'`, whereas `BGE` and `BLTU` output `'0'`).
+- **Signed extremum overflow boundary**: Comparing `0x80000000` (`-2147483648`) and `0x7FFFFFFF` (`+2147483647`) must preserve true 32-bit signed ordering without wraparound distortion in either operand order.
+- **Single-bit differences**: Operands differing only at bit 0 (e.g., `0x00000000` vs. `0x00000001`) or only at bit 31 (e.g., `0x00000000` vs. `0x80000000`) must be distinguished by all equality and ordering predicates.
+- **Operand-order asymmetry**: For any distinct `rs1_data` and `rs2_data`, swapping the two inputs must invert `BLT` and `BLTU` (and invert `BGE` and `BGEU`), while leaving `BEQ` (`'0'`) and `BNE` (`'1'`) unchanged.
+- **Reserved selectors**: `funct3 = "010"` and `funct3 = "011"` must output `taken = '0'` for all operand combinations, including equal operands and strictly ordered operands.
+
+## Test strategy
+
+The test suite must exercise all four control classes encoded by `funct3`—equality (`"000"`, `"001"`), signed relational (`"100"`, `"101"`), unsigned relational (`"110"`, `"111"`), and reserved (`"010"`, `"011"`)—using distinguishable operand pairs and single-factor variation:
+
+1. **Equality and complement-pair verification across fixed operand classes**:
+   - Drive each of the 8 `funct3` values (`"000"` through `"111"`) while holding the operand pair fixed, then repeat across these distinguishable operand pairs:
+     - Equal zero: `(0x00000000, 0x00000000)` -> expect `BEQ='1'`, `BGE='1'`, `BGEU='1'`, all others `'0'`.
+     - Equal non-zero with alternating bits: `(0xA5A55A5A, 0xA5A55A5A)` -> expect `BEQ='1'`, `BGE='1'`, `BGEU='1'`, all others `'0'`.
+     - Both non-negative (`rs1 < rs2`): `(0x00000005, 0x0000000A)` -> expect `BNE='1'`, `BLT='1'`, `BLTU='1'`, all others `'0'`.
+     - Both negative (`rs1 < rs2` signed and unsigned): `(0xFFFFFFF0, 0xFFFFFFFF)` -> expect `BNE='1'`, `BLT='1'`, `BLTU='1'`, all others `'0'`.
+     - Opposite-sign extrema (`rs1` negative, `rs2` positive): `(0x80000000, 0x7FFFFFFF)` -> expect `BNE='1'`, `BLT='1'`, `BGEU='1'`, all others `'0'`.
+     - Opposite-sign small magnitudes: `(0xFFFFFFFF, 0x00000001)` -> expect `BNE='1'`, `BLT='1'`, `BGEU='1'`, all others `'0'`.
+   - Assert for every operand pair that `BEQ` and `BNE` are logical complements, `BLT` and `BGE` are logical complements, and `BLTU` and `BGEU` are logical complements, and that `"010"` and `"011"` always produce `'0'`.
+
+2. **Operand-swap factor (detecting swapped `rs1_data`/`rs2_data` routing)**:
+   - Holding `funct3` fixed for each defined operation, swap `(a, b)` to `(b, a)` for `(0x00000005, 0x0000000A)`, `(0xFFFFFFF0, 0xFFFFFFFF)`, `(0x80000000, 0x7FFFFFFF)`, and `(0xFFFFFFFF, 0x00000001)`.
+   - Verify `BEQ` remains `'0'` and `BNE` remains `'1'`, while `BLT`, `BGE`, `BLTU`, and `BGEU` each flip their output value between `(a, b)` and `(b, a)`.
+
+3. **Bit-boundary sensitivity (detecting bit-slice or width truncation)**:
+   - Vary only a single bit between operands while holding `funct3` fixed:
+     - LSB difference: `(0x00000000, 0x00000001)` and `(0x00000001, 0x00000000)`.
+     - MSB difference: `(0x00000000, 0x80000000)` and `(0x80000000, 0x00000000)`.
+     - Middle-bit difference: `(0x00008000, 0x00000000)` and `(0x00000000, 0x00008000)`.
+   - Verify `BEQ='0'`, `BNE='1'`, and exact signed/unsigned ordering for every pair across all 8 `funct3` values.

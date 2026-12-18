@@ -1,0 +1,139 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        valid : in std_logic;
+        rs1_data : in std_logic_vector(31 downto 0);
+        csr_commit : in std_logic;
+        fp_flags_valid : in std_logic;
+        fp_flags : in std_logic_vector(4 downto 0);
+        fp_state_dirty : in std_logic;
+        external_exception_valid : in std_logic;
+        external_exception_cause : in std_logic_vector(31 downto 0);
+        external_exception_tval : in std_logic_vector(31 downto 0);
+        retire_valid : in std_logic;
+        csr_read_data : out std_logic_vector(31 downto 0);
+        csr_result_write : out std_logic;
+        csr_result : out std_logic_vector(31 downto 0);
+        csr_illegal : out std_logic;
+        trap_valid : out std_logic;
+        trap_cause : out std_logic_vector(31 downto 0);
+        trap_tval : out std_logic_vector(31 downto 0);
+        trap_target : out std_logic_vector(31 downto 0);
+        mret : out std_logic;
+        mret_target : out std_logic_vector(31 downto 0);
+        fs_enabled : out std_logic;
+        frm : out std_logic_vector(2 downto 0);
+        mepc : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+Own architectural CSR state and provide CSR instruction results, legality, trap metadata/target, MRET redirection, FP enable/rounding state, and cycle/retirement counters.
+
+## Timing
+- `csr_read_data`, `csr_result`, `csr_result_write`, `csr_illegal`, `trap_valid`, `trap_cause`, `trap_tval`, `trap_target`, `mret`, `mret_target`, `fs_enabled`, `frm`, and `mepc` are combinational outputs of the current CSR state and current inputs. State changes only on a rising edge of `clk`, except for asynchronous reset.
+- CSR reads return the architectural value before any state update at the next rising edge. A committed CSR write takes effect on that edge; a simultaneous CSR result is the old value.
+- `csr_commit` identifies a valid CSR operation whose state write may take effect on the next rising edge. It does not delay or qualify the combinational CSR read or CSR result.
+- A trap is reported combinationally for the current valid instruction or a current valid external exception. Trap state is updated on the next rising edge. Trap redirection uses the current `mtvec` value.
+- `mret` and `mret_target` describe the current valid, non-trapping MRET instruction. The return state update occurs on the next rising edge.
+- `mcycle` advances on each rising edge outside reset. `minstret` advances on a rising edge only when `retire_valid` is asserted and no trap is taken.
+
+## Reset
+- `rst` is active high and asynchronous. Assertion immediately resets all state and deasserts `trap_valid`, `csr_result_write`, `csr_illegal`, and `mret`. Outputs that depend on reset state reflect that state without waiting for a clock.
+- Reset state:
+  - `mstatus.MIE = 0`, `mstatus.MPIE = 0`, `mstatus.MPP = "11"`, and `mstatus.FS = "01"`. All other `mstatus` bits read as zero.
+  - `fflags = 0`, `frm = 0`, `mtvec = 0`, `mepc = 0`, `mcause = 0`, `mtval = 0`, and `mscratch = 0`.
+  - `mcycle = 0` and `minstret = 0`.
+  - All other writable CSR state is reset to zero. `misa` and `mhartid` retain their defined constant values.
+- While reset is asserted, no CSR write, trap update, MRET update, FP-flag update, or counter increment takes effect.
+
+## Behavior
+- CSR instruction fields are taken from `instr`: opcode `[6:0]`, `funct3` `[14:12]`, `rd` `[11:7]`, `rs1` `[19:15]`, and CSR address `[31:20]`.
+- For a valid legal CSR instruction, `csr_read_data` and `csr_result` are the old value of the selected CSR. `csr_result_write` is asserted exactly when that instruction has a nonzero `rd`; it does not depend on `csr_commit`. For all other inputs, `csr_result_write` is deasserted and `csr_result` is zero.
+- `csr_read_data` is the selected CSR’s current value for a valid CSR instruction whose address exists and whose access is legal; otherwise it is zero.
+- `csr_illegal` is asserted for a valid illegal CSR instruction, a valid unsupported SYSTEM instruction, a valid FP instruction executed with `mstatus.FS = "00"`, or a valid FP arithmetic/conversion instruction with an invalid effective rounding mode. It is deasserted when `valid = '0'`.
+- `trap_valid` is asserted for a valid external exception, a valid internal illegal instruction, a valid ECALL, or a valid EBREAK. A valid external exception has priority over any internal trap for the output cause and value. Internal trap causes and values are:
+  - Illegal instruction: cause `2`, `trap_tval = instr`.
+  - EBREAK: cause `3`, `trap_tval = pc`.
+  - ECALL from M-mode: cause `11`, `trap_tval = 0`.
+  External exceptions use `external_exception_cause` and `external_exception_tval` unchanged.
+- When `trap_valid` is asserted, `trap_target` is the current `mtvec` base with bits `[1:0]` cleared. On the rising edge, `mepc` becomes `pc` with bit 0 cleared; `mcause` and `mtval` take the reported trap values; `mstatus.MPIE` takes the old `mstatus.MIE`; `mstatus.MIE` becomes zero; and `mstatus.MPP` becomes `"11"`. Trap handling suppresses CSR writes, FP flag/state updates, MRET updates, and retirement counting on that edge.
+- A valid exact MRET encoding asserts `mret` if no trap is active and sets `mret_target` to the current `mepc`. On its rising edge, `mstatus.MIE` takes the old `mstatus.MPIE`, `mstatus.MPIE` becomes one, and `mstatus.MPP` remains `"11"`.
+- A valid committed legal CSR instruction writes only if its CSR operation requests a write. Trap handling takes priority over the write. An MRET update takes priority over a CSR write if both are presented together.
+- `fp_flags_valid` ORs `fp_flags` into `fflags` on the rising edge when `valid = '1'`, `mstatus.FS /= "00"`, and no trap is taken. FP flags are cumulative unless explicitly changed by a CSR write.
+- `fp_state_dirty` marks `mstatus.FS` dirty (`"11"`) on the rising edge when `valid = '1'`, `mstatus.FS /= "00"`, and no trap is taken. A valid FP flag update and a committed write to an FP CSR also mark FS dirty. An explicit `mstatus` write does not prevent a simultaneous qualifying FP-state update from marking FS dirty.
+- An explicit committed write to `mcycle` or `minstret` takes precedence over that counter’s normal increment on the same edge. A trap suppresses `minstret` increment; `mcycle` still increments on every non-reset rising edge unless explicitly written.
+- `fs_enabled` is one exactly when `mstatus.FS /= "00"`. `frm` is the current three-bit rounding mode. `mepc` exposes the current architectural value with bit 0 cleared.
+- The effective rounding mode for FP arithmetic/conversion instructions is `instr[14:12]` unless that field is `"111"`, in which case it is `frm`. Modes `"101"` and `"110"` are illegal; a dynamic mode is also illegal if `frm` is `"101"`, `"110"`, or `"111"`. Rounding-mode checks apply to FADD.S, FSUB.S, FMUL.S, FDIV.S, FSQRT.S, all four fused multiply-add instructions, FCVT.W.S, FCVT.WU.S, FCVT.S.W, and FCVT.S.WU. They do not apply to sign-injection, min/max, comparison, move, class, load, or store instructions.
+
+## Operations
+- **CSR opcode:** `instr[6:0] = "1110011"` (`0x73`).
+- **CSR address:** `instr[31:20]`. Supported addresses and read semantics:
+  - `0x001` `fflags`: bits `[4:0]` are `fflags`; all upper bits are zero.
+  - `0x002` `frm`: bits `[2:0]` are `frm`; all upper bits are zero.
+  - `0x003` `fcsr`: bits `[7:5]` are `frm`, bits `[4:0]` are `fflags`; all upper bits are zero.
+  - `0x300` `mstatus`: only MIE bit 3, MPIE bit 7, MPP bits `[12:11]`, and FS bits `[14:13]` are nonzero. MPP reads as `"11"`.
+  - `0x301` `misa`: constant **`0x40001126`**. This is MXL=`"01"` plus I (bit 8), M (bit 12), F (bit 5), C (bit 2), and B (bit 1). Bit 1 is set because the implemented RV32B profile includes Zba, Zbb, and Zbs. This explicitly replaces the previous `0x40001124`, which omitted B. Writes are legal but have no effect.
+  - `0x305` `mtvec`: current stored value. Trap target uses bits `[31:2]` and returns zero in bits `[1:0]`.
+  - `0x340` `mscratch`: current stored value.
+  - `0x341` `mepc`: current stored value with bit 0 always zero; bit 1 is preserved.
+  - `0x342` `mcause`: current stored value with bit 31 zero.
+  - `0x343` `mtval`: current stored value.
+  - `0xB00` / `0xB80`: low / high halves of `mcycle`.
+  - `0xB02` / `0xB82`: low / high halves of `minstret`.
+  - `0xC00` / `0xC80`: read-only low / high halves of `mcycle`.
+  - `0xC02` / `0xC82`: read-only low / high halves of `minstret`.
+  - `0xF14` `mhartid`: constant zero.
+  - Any other CSR address is illegal.
+- **CSR funct3 operations:**
+  - `"001"` CSRRW: write `rs1_data`; always requests a write, including when `rs1 = x0`.
+  - `"010"` CSRRS: write old CSR value OR `rs1_data`; suppress the write when `rs1 = x0`.
+  - `"011"` CSRRC: write old CSR value AND NOT `rs1_data`; suppress the write when `rs1 = x0`.
+  - `"101"` CSRRWI: write zero-extended `instr[19:15]`; always requests a write, including when the immediate is zero.
+  - `"110"` CSRRSI: write old CSR value OR zero-extended `instr[19:15]`; suppress the write when that immediate is zero.
+  - `"111"` CSRRCI: write old CSR value AND NOT zero-extended `instr[19:15]`; suppress the write when that immediate is zero.
+  - All other `funct3` values are illegal for a CSR instruction.
+- An effective write to any CSR whose address has `instr[31:30] = "11"` is illegal. A suppressed CSRRS/CSRRC/CSRRSI/CSRRCI write is not an effective write and is legal even for a read-only CSR.
+- `fflags` writes replace only bits `[4:0]`; `frm` writes replace only bits `[2:0]`; `fcsr` writes replace bits `[7:0]` with the specified `frm` and `fflags` fields. Writes to upper reserved bits are ignored.
+- `mstatus` writes update only MIE, MPIE, and FS; MPP remains `"11"` and all other bits remain zero. `mepc` writes clear bit 0 and preserve bit 1. `mcause` writes clear bit 31. Other writable machine CSRs retain the written 32-bit value, subject to the specified counter-half selection.
+- Access to `fflags`, `frm`, or `fcsr` is illegal whenever `mstatus.FS = "00"`, including reads that request no write.
+- **System encodings:** exact `0x00000073` is ECALL; exact `0x00100073` is EBREAK; exact `0x30200073` is MRET. Any other valid SYSTEM encoding not accepted as a CSR instruction is illegal.
+- **FP enable and rounding selectors:** FP instruction opcodes are `0x07`, `0x27`, `0x43`, `0x47`, `0x4B`, `0x4F`, and `0x53`. A valid instruction with one of these opcodes is illegal when FS is Off. For the rounding-sensitive instructions listed in Behavior, an invalid effective rounding mode is illegal.
+- **Counter selectors:** `mcycle` and `minstret` are 64-bit counters; each low or high CSR write changes only its selected 32-bit half. Read-only `cycle`, `instret`, and `mhartid` do not change state.
+
+## Edge cases
+- `valid = '0'` suppresses instruction-derived CSR results, illegal indications, traps, and MRET, regardless of `instr`. It does not suppress the normal `mcycle` increment.
+- `csr_commit = '0'` suppresses CSR state writes but does not change the combinational old-value read or result for a valid legal CSR instruction.
+- Writing `x0` as the CSR source is distinct from writing zero: CSRRW with `rs1 = x0` writes zero; CSRRS and CSRRC with `rs1 = x0` suppress their writes.
+- Writes to `mepc` preserve bit 1 and clear bit 0. Trap entry also clears only bit 0, so a compressed-instruction PC with bit 1 set remains representable.
+- An effective write to a read-only CSR is illegal even when `rd = x0`; an omitted CSRRS/CSRRC write to that same CSR remains legal.
+- MISA writes are legal and ignored; MPP writes are ignored and MPP always reads `"11"`.
+- If a trap and retirement are both indicated for the same edge, the trap wins and `minstret` does not increment.
+- If `fp_flags_valid` or `fp_state_dirty` is asserted while FS is Off, neither FP state nor flags are changed; the corresponding valid FP instruction is reported illegal.
+- Counter reads expose the current pre-edge value. A same-edge explicit counter write wins over the increment, and a write to one half leaves the other half unchanged.
+- `trap_target` is always the aligned current `mtvec` base; `mret_target` is always the current `mepc`. `mepc` output is the current state, not a predicted return value.
+
+## Test strategy
+- **Asynchronous reset:** assert `rst` between clock edges and check all reset values, `fs_enabled = 1`, `frm = 0`, `mepc = 0`, and deasserted action outputs immediately. Deassert reset without a clock and verify the values remain unchanged until an active edge.
+- **CSR old-value result and destination enable:** for each of the six CSR funct3 encodings, present a valid instruction with a known CSR value and vary only `rd` between zero and nonzero. Check `csr_read_data` and `csr_result` equal the pre-edge value; check `csr_result_write` is asserted only for nonzero `rd`. Use distinct nonzero values in the CSR and `rs1_data`.
+- **Register/immediate source selection:** separately test each register-source operation with `rs1_data` values distinct from the old CSR value, then each immediate operation with a `zimm` distinct from both. Check the post-edge CSR value against the operation’s defined expression. Change only the source class or source value between cases.
+- **CSR write suppression:** test CSRRS, CSRRC, CSRRSI, and CSRRCI with their respective zero source selectors and verify the CSR is unchanged. Test CSRRW with `rs1 = x0` and CSRRWI with `zimm = 0` and verify they write zero. Keep the selected CSR’s initial value nonzero to distinguish a suppressed write from a zero write.
+- **Commit qualification:** repeat one effective CSR write with `csr_commit = '0'` and then `'1'`, keeping all other inputs fixed. Verify only the committed case changes state.
+- **CSR address decoding and read routing:** initialize every writable CSR under test to a distinct pattern, then read each supported address and compare the exact returned value. Read each counter low/high half with different values in each half. Check the `misa` constant is `0x40001126`, including bit 1, and check `mhartid` is zero. Vary only the CSR address per case.
+- **CSR packing and masking:** write different nonzero patterns to `fflags`, `frm`, `fcsr`, `mstatus`, `mepc`, and `mcause`; read them back and check the specified fields, reserved-bit zeros, fixed MPP, bit-0 clearing, and bit-31 clearing. Change one written bit field at a time so each mask or slice is independently observable.
+- **Read-only and unknown-address legality:** test reads of each read-only CSR, effective writes to each read-only CSR with both zero and nonzero `rd`, and suppressed set/clear writes. Separately test an unmapped address. Check legality, trap cause/value, and absence of state change; vary only address or effective-write status between cases.
+- **FS enable and FP rounding:** read `fs_enabled` and `frm` at reset and after writes to each FS/frm field. With FS Off, test reads and writes of each FP CSR and each FP opcode class; with FS non-Off, repeat the same accesses. For every rounding-sensitive instruction, test each valid static mode, dynamic mode with each valid `frm`, static invalid modes, and dynamic invalid `frm` values. Keep instruction class fixed while varying only the mode or FS value.
+- **FP flags and dirty state:** initialize `fflags` to a nonzero pattern, assert `fp_flags_valid` with a distinct `fp_flags` pattern, and verify the post-edge OR result. Repeat with `fp_flags_valid = '0'`, `valid = '0'`, and FS Off to prove each qualification independently. Assert `fp_state_dirty` for each nonzero FS state and verify FS becomes `"11"`; separately verify FS Off remains Off. Test a committed FP-CSR write and verify it also marks FS dirty.
+- **Trap decode and metadata:** test ECALL, EBREAK, an illegal CSR instruction, an illegal SYSTEM instruction, an invalid rounding mode, and each external exception with distinct `pc`, `instr`, cause, and tval values. Check exact cause, tval, target, and post-edge `mepc`, `mcause`, `mtval`, MIE, MPIE, and MPP. Vary only the trap class or external cause/value at a time.
+- **Trap priority and side-effect suppression:** assert an external exception alongside a CSR write, FP flag update, dirty-state request, MRET, and retirement request, testing each pairing separately. Verify external metadata wins and no lower-priority state change occurs.
+- **MRET routing and state:** set `mepc` to an address with bit 1 set and set MIE/MPIE to distinguishable values. Present exact MRET and check `mret`, `mret_target`, and post-edge MIE/MPIE/MPP. Change only the MIE/MPIE values in subsequent cases.
+- **Counter selection and update:** check `mcycle` increments once per non-reset rising edge even with `valid = '0'`; check `minstret` increments only for `retire_valid = '1'` without a trap. Write low and high halves separately using distinct patterns, verify the other half is preserved, and verify explicit writes take precedence over same-edge increments. Test trap suppression of retirement independently.
+- **Validity gating:** hold an illegal instruction, CSR write request, external exception, and MRET encoding stable while toggling only `valid`. Verify instruction-derived outputs and state effects occur only when valid, while `mcycle` behavior remains unchanged.

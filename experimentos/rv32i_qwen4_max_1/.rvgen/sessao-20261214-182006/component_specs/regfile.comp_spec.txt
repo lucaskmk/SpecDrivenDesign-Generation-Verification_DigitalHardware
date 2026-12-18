@@ -1,0 +1,254 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end regfile;
+```
+
+## Responsibility
+RV32I integer register bank x0..x31: two asynchronous read ports, one synchronous write port, x0 hardwired to zero (writes to x0 discarded), asynchronous level-high reset that clears every register and forces both read ports to zero without waiting for a clock edge.
+
+## Timing
+
+- **Read ports are asynchronous (combinational).** `rs1_data` and `rs2_data` must reflect the current stored state and the current `rs1_addr` / `rs2_addr` / `rst` after combinational settling, with **no clock edge required**. A change of `rs1_addr`, `rs2_addr`, `rst`, or of stored state (caused by a write edge or by reset) is the only cause of a read-output change.
+- **Write port is synchronous, rising-edge only.** A write commits at a rising edge of `clk` if and only if `rst = '0'` and `we = '1'` at that edge. The values sampled are `rd_addr` and `rd_data` as present at that edge.
+- **Committing edges are unconditional (normative clarification).** Every rising edge traversed with `rst = '0'` and `we = '1'` commits a write. There is no "harmless", "parking", "alignment" or "observation" rising edge: intent does not suppress the write. The only ways to traverse a rising edge without changing state are `we = '0'` or `rst = '1'` at that edge. Any test that needs a rising edge purely to move the clock level must gate it with `we = '0'` (or hold `rst = '1'`).
+- **Falling edges of `clk` never change state.** Level changes of `clk` (high or low steady state) never change state. A falling edge cannot commit a write even with `we = '1'`, `rst = '0'`.
+- **Repeated falling edges imply rising edges.** Because `clk` is a two-level signal, a sequence of *n* falling edges necessarily contains *n − 1* intervening rising edges. Those rising edges are subject to the committing-edge rule above and must be gated (`we = '0'` or `rst = '1'`) if the sequence is claimed to be state-preserving.
+- **No pre-edge write bypass.** While `we = '1'` and no rising edge has occurred, changing `rd_data` or `rd_addr` must **not** change `rs1_data` / `rs2_data`, even when a read address equals `rd_addr`.
+- **Read-during-write ordering.** For a read address equal to the written address (`≠ 0x00`): immediately before the committing rising edge the read port shows the **old** value; after that edge (and after combinational settling) it shows the **new** value. There is no cycle of latency after the edge: the first observation after the edge already sees the new value.
+- **No read side effects.** Reading never modifies state; read ports are mutually independent and independent of `we`, `rd_addr`, `rd_data` except through committed state.
+- **Reset timing is asynchronous** (see `## Reset`); it dominates the synchronous write rule at every instant, including at rising edges.
+
+## Reset
+
+- `rst` is **asynchronous, active high, level-sensitive** (not edge-sensitive).
+- While `rst = '1'`: every register `x0..x31` reads as `0x00000000`, and `rs1_data = rs2_data = 0x00000000` for **all** values of `rs1_addr`, `rs2_addr`, `we`, `rd_addr`, `rd_data`, and independently of `clk`. This must hold after combinational settling following the assertion of `rst`, **without any clock edge** and regardless of whether `clk` is low, high, or toggling.
+- While `rst = '1'`, all writes are discarded, including writes whose rising edge occurs during reset. Reset has priority over `we`.
+- Any duration of `rst = '1'` (no minimum number of clock cycles) fully clears the bank.
+- After `rst` returns to `'0'`, the whole bank remains `0x00000000` until the first qualifying rising edge; no clock edge is needed for the release itself, and reads immediately reflect the cleared state.
+- The bank is fully writable again on the first rising edge with `rst = '0'`, `we = '1'`.
+
+## Behavior
+
+- State: 32 registers, each exactly 32 bits, indexed `0..31`. Index `i` is the unsigned binary value of the corresponding 5-bit address port.
+- **Read semantics** (combinational, `rst = '0'`):
+  - `rs1_data = 0x00000000` if `unsigned(rs1_addr) = 0`, otherwise the stored value of register `unsigned(rs1_addr)`.
+  - `rs2_data = 0x00000000` if `unsigned(rs2_addr) = 0`, otherwise the stored value of register `unsigned(rs2_addr)`.
+  - Both ports evaluate simultaneously and independently; equal addresses on both ports must yield identical 32-bit values.
+- **Write semantics** (rising edge, `rst = '0'`, `we = '1'`):
+  - If `unsigned(rd_addr) = 0`: nothing changes (write discarded).
+  - Otherwise: register `unsigned(rd_addr)` becomes exactly `rd_data`, all 32 bits, with no masking, truncation, sign/zero extension, or bit reordering. All other registers keep their previous values.
+- **Hold semantics:** at any rising edge with `we = '0'` (or `rst = '1'`), no register changes.
+- `x0` reads as `0x00000000` at all times, in every reset/write/read situation; it can never be made nonzero by any input sequence.
+- Outputs are always fully driven 32-bit vectors. This contract is defined only for inputs whose bits are `'0'`/`'1'`; behavior with metavalue (`'U'`, `'X'`, …) inputs is unspecified and is not tested.
+- No stall, acknowledge, error, or validity output exists; there is no additional handshake.
+- **No arithmetic and no instruction semantics.** `regfile` never adds, shifts, compares or sign-extends. Any claim about an instruction *result* (for example an ADDI result changing when an immediate bit is toggled) is a property of the parent datapath, not of this component, and is neither required nor forbidden here.
+
+## Operations
+
+There is no opcode or mode selector. The only encoded controls are the write-enable level, the reset level, and the three register-index fields; their encodings are normative below.
+
+**Instruction-bit sensitivity (normative count).** `regfile` is instruction-agnostic: it has **no instruction input and examines zero instruction bits**. In particular `instr[30]` is *not* a port of this component and is never decoded here; the number of `instr[30]`-sensitive slots owned by `regfile` is **zero**. The ISA's `instr[30]`-sensitive decode slots are **exactly three, never four**: OP with `funct3 = 000` (ADD/SUB), OP with `funct3 = 101` (SRL/SRA), and OP-IMM with `funct3 = 101` (SRLI/SRAI). Those three slots belong to the parent's decode/`control` contract and are exercised there, not through this component. No test in `## Test strategy` drives or toggles an instruction bit, and no pass criterion of this component counts instruction-bit toggles.
+
+**Explicit non-claim about `instr[30]` result invariance (normative).** Decode-level `funct7` insensitivity is *not* architectural result invariance. Per the I-immediate map (`imm[11:0] = instr[31:20]`), `instr[30]` is `imm[10]`, so for OP-IMM/`000` (ADDI) toggling only `instr[30]` necessarily changes the result by `0x00000400` (mod 2^32); likewise `instr[30]` is an operand bit for every other non-shift OP-IMM slot. Result invariance under an `instr[30]`-only toggle can therefore be claimed only for slots where that bit is not an operand bit (the OP register slots other than the two sensitive ones, and OP-IMM/`001` SLLI). This distinction is recorded here only to prevent the parent from importing a false invariance rule into `regfile`'s expectations: `regfile` itself has no instruction input, so **no result-invariance or result-change expectation of any kind is part of this contract**.
+
+**Dependency selectors and adaptation (normative).** `regfile` has **no generated dependencies**, so there is no dependency selector to adapt and no cross-component encoding to reconcile inside this component. Specifically, `regfile` neither produces nor consumes an ALU operation selector; the known disagreement between `control.alu_op` (`0001`=SUB, `0010`=SLL, `0011`=SLT, `0100`=SLTU, `0101`=XOR, `0110`=SRL, `0111`=SRA, `1000`=OR, `1001`=AND) and `alu.alu_op` (`0001`=SLL, `0010`=SLT, `0011`=SLTU, `0100`=XOR, `0101`=SRL, `0110`=OR, `0111`=AND, `1000`=SUB, `1001`=SRA) is a **parent-level obligation**: the parent must remap `control.alu_op` to `alu.alu_op` (or derive the ALU selector directly from `opcode`/`funct3`/`instr[30]`) without changing either dependency's interface. That remapping is invisible to `regfile` and is not tested here.
+
+The parent supplies `rs1_addr`, `rs2_addr`, `rd_addr` from the instruction fields (`instr[19:15]`, `instr[24:20]`, `instr[11:7]`); that derivation belongs to the parent contract. The index encoding below is `regfile`'s own private encoding and imposes no numeric encoding on any other component. CPU public-port tests do **not** observe these internal address ports, nor any internal selector; all evidence for this contract is taken directly on the `regfile` ports.
+
+**Write enable (`we`)**
+
+| `we` | Effect at a rising edge with `rst = '0'` |
+|---|---|
+| `0` | Hold: no register changes (this is the only non-reset way to traverse a rising edge without committing) |
+| `1` | Write `rd_data` into register `unsigned(rd_addr)`; discarded if `rd_addr = 0x00`. The write happens at **every** such edge, including edges used only to move the clock level |
+
+**Reset level (`rst`)**
+
+| `rst` | Effect |
+|---|---|
+| `1` | Asynchronous clear of all registers; both read ports forced to `0x00000000`; writes discarded (dominant), including at rising edges |
+| `0` | Normal operation per the rules above |
+
+**Register index encoding** — applies identically and independently to `rs1_addr`, `rs2_addr`, `rd_addr`. Bit weights: `addr(4)=16`, `addr(3)=8`, `addr(2)=4`, `addr(1)=2`, `addr(0)=1`. The mapping is total and bijective over `0..31`. The binary column below is an *encoding definition only*; all stimulus and expected values in `## Test strategy` are written in hex (`0x00`…`0x1F`, which fit the 5-bit width).
+
+| `addr(4 downto 0)` | Register | Hex | | `addr(4 downto 0)` | Register | Hex |
+|---|---|---|---|---|---|---|
+| `00000` | x0 (reads 0, writes discarded) | `0x00` | | `10000` | x16 | `0x10` |
+| `00001` | x1 | `0x01` | | `10001` | x17 | `0x11` |
+| `00010` | x2 | `0x02` | | `10010` | x18 | `0x12` |
+| `00011` | x3 | `0x03` | | `10011` | x19 | `0x13` |
+| `00100` | x4 | `0x04` | | `10100` | x20 | `0x14` |
+| `00101` | x5 | `0x05` | | `10101` | x21 | `0x15` |
+| `00110` | x6 | `0x06` | | `10110` | x22 | `0x16` |
+| `00111` | x7 | `0x07` | | `10111` | x23 | `0x17` |
+| `01000` | x8 | `0x08` | | `11000` | x24 | `0x18` |
+| `01001` | x9 | `0x09` | | `11001` | x25 | `0x19` |
+| `01010` | x10 | `0x0A` | | `11010` | x26 | `0x1A` |
+| `01011` | x11 | `0x0B` | | `11011` | x27 | `0x1B` |
+| `01100` | x12 | `0x0C` | | `11100` | x28 | `0x1C` |
+| `01101` | x13 | `0x0D` | | `11101` | x29 | `0x1D` |
+| `01110` | x14 | `0x0E` | | `11110` | x30 | `0x1E` |
+| `01111` | x15 | `0x0F` | | `11111` | x31 | `0x1F` |
+
+## Edge cases
+
+- **`x0` write discard:** `we = '1'`, `rd_addr = 0x00`, any `rd_data` (including `0xFFFFFFFF`, `0x80000000`, `0x00000001`) at any number of rising edges → `x0` still reads `0x00000000` on both ports and no other register changes.
+- **`x0` read while writing `x0`:** both ports addressed to `0x00` remain `0x00000000` before, during, and after the edge.
+- **Index boundaries:** indices `0x00`, `0x01`, `0x1F` behave per the table; `0x1F` is writable and readable, `0x01` is writable and readable, `0x00` is not writable. Indices whose binary weight is a single high bit (e.g. `0x10`) must select exactly that register, not a weight-permuted one. Indices with asymmetric low/middle weights (e.g. `0x05`) must likewise select exactly that register: a permutation of `addr(1)`/`addr(2)` maps `0x05` to `0x03` and is a violation.
+- **Aliased read addresses (equal-operand class, required):** `rs1_addr = rs2_addr` (any index, including `0x00` and `0x1F`) → identical outputs. Equal-address pairs are an explicitly required semantic class and are never excluded by a "distinct operands" requirement. Changing one address must not perturb the other port.
+- **Read of the register being written:** old value strictly before the committing edge, new value strictly after it; no pre-edge bypass. A read port addressed to a *different* register keeps that register's value across the edge.
+- **Data transparency:** all-zero (`0x00000000`), all-ones (`0xFFFFFFFF`), only-MSB-set (`0x80000000`, bit position 31), only-LSB-set (`0x00000001`, bit position 0), and alternating `0xAAAAAAAA` / `0x55555555` words must be stored and read back bit-exact (no sign extension, no bit loss at positions 0 and 31).
+- **Repeated writes:** two consecutive committing edges to the same index with different data → last write wins; writing the same value again is idempotent. Writing `0x00000000` over a nonzero register is a normal write, not a hold.
+- **Disabled write:** with `we = '0'`, arbitrary `rd_addr` / `rd_data` activity across any number of edges leaves every register at its previous value. This is the mechanism that makes level-transition ("parking" / "re-high") edges non-committing.
+- **No-edge activity:** changing `we`, `rd_addr`, `rd_data` while `clk` is steady high or steady low, and any falling edge, leaves state and read outputs unchanged. In particular, `we = '1'` with a nonzero `rd_addr` and arbitrary `rd_data` is *inert only while no rising edge occurs*; it is not inert across a rising edge.
+- **Reset dominance:** `rst` asserted between edges (no clock edge) forces both ports to zero immediately; `rst = '1'` held across a rising edge with `we = '1'` and `rd_addr ≠ 0x00` discards that write; after release all registers read zero.
+- **Reset release without a clock edge:** reads stay zero; the first subsequent qualifying edge writes normally.
+- **Reset mid-sequence:** asserting `rst` after a partially populated bank clears every register, not only the addressed ones.
+- **Non-participating inputs:** the only inputs that can influence a read output are `rst`, the stored state, and that port's own address field. `we`, `rd_addr`, `rd_data` and the *other* port's address are non-participating for that output as long as no committing edge occurs; this is a statement about `regfile` ports only and is never expressed as a sweep over instruction bits (there is no instruction input here).
+
+## Test strategy
+
+**Scope rule (normative).** No test enumerates an index domain or a data domain, and no test forms a cartesian product of two homogeneous domains (in particular never `0..31 × 0..31`, and never a product of two operand-value sets). No test drives, sweeps or counts instruction bits: `regfile` has no instruction port, so an "instruction non-participating-bit sweep" is not expressible here and is explicitly out of scope. Each test uses **one representative case per semantic class** plus the declared boundaries: index `0x00` (hardwired zero), the nonzero indices `0x01` and `0x05`, the single-high-weight index `0x10`, the boundary index `0x1F`, and data bit positions 0 and 31. Address bit-weight correctness is evidenced by a few distinguishable indices (`0x01`, `0x05`, `0x10`, `0x1F`) whose stored words differ, not by a sweep. Every list below is an explicitly enumerated fixed list of class representatives, never a product and never a range sweep.
+
+**Single-factor rule (normative).** Within a *phase*, exactly one input field varies while all other inputs are pinned at the stated values. Where a semantic class is intrinsically a combination of fields (aliased vs. non-aliased read addresses in T4; write-side control classes in T12), the combinations are given as a **fixed enumerated list of named classes**, one row per class, and the varied factor is the *class selector*, not two independently swept fields. No such list may be generated as a product, and no test may simultaneously sweep two homogeneous domains.
+
+**Edge-gating rule (normative, replaces any "inert stimulus" reading).** A stimulus value on `rd_addr` / `rd_data` is *inert* only if no committing edge occurs while it is applied. Therefore:
+- Every rising edge that a test traverses **without intending a write** must be gated: `we = '0'` at that edge, or `rst = '1'` held across it. The test text must state which gate is used.
+- Parking `clk` at a static level, re-raising `clk` between falling edges, and aligning `clk` low before an intended write are all level transitions and are subject to this rule.
+- The gating toggles of `we` (and the holding of `rst`) are part of the observation protocol, **not** an additional swept factor. The declared varied factor of a phase remains the one named in that phase.
+- Address/data values applied while `clk` is static, or across gated edges only, are inert stimulus and are explicitly declared as such in the phase text.
+
+**Collateral-expectation rule (normative).** Preservation expectations are **cumulative and per observation point**: after each committing write, the expected witness words are exactly the ones listed for that step. A test must never assert the initial preload image after a write that legitimately changes a witness. Where a step's expected words are not tabulated, the test text states them explicitly. There is no "all other registers still equal the initial image" blanket assertion in this component.
+
+**Literal rule (normative).** All driven and expected values are written in hex: 5-bit address ports as `0x00`…`0x1F`, 32-bit data as 8 hex digits. Single-bit `clk`, `rst`, `we` are `'0'`/`'1'`. Binary strings appear only in the encoding table of `## Operations`.
+
+**Observation protocol (cocotb-2 conformant, normative).**
+- Drive stimulus on `await FallingEdge(dut.clk)` or with `clk` held static (`dut.clk.value = 0` / `= 1`); never drive in a read-only phase.
+- After any stimulus change with no clock edge, advance simulation time with `await Timer(1, unit="ns")` before sampling. Positional time units (`Timer(1, 'ns')`) are forbidden.
+- After **each** committing `await RisingEdge(dut.clk)`, the check happens only after `await Timer(1, unit="ns")` (or `await ReadOnly()`), so the new state has settled; the pre-edge observation is taken before that `RisingEdge`.
+- Asserting or deasserting `rst` is followed by `await Timer(1, unit="ns")` — simulation time, **not** a clock edge — when the test claims "no clock edge".
+- **Parking:** to park `clk` at `'0'`, set `we = '0'` (or `rst = '1'`) *before* `await FallingEdge(dut.clk)`, then `await Timer(1, unit="ns")`. To park `clk` at `'1'`, set `we = '0'` (or `rst = '1'`) *before* `await RisingEdge(dut.clk)`, then `await Timer(1, unit="ns")`. Only after the parked level is reached may `we` be raised to `'1'` for a no-edge observation. A parking edge traversed with `rst = '0'`, `we = '1'` is a write, and the phase's expectations must then account for it.
+- **Edge alignment:** before an intended committing rising edge, ensure `clk` is low by awaiting a falling edge with `we = '0'`; then set `we = '1'` and the intended `rd_addr` / `rd_data`, take the pre-edge observation, and await the rising edge.
+- Compare full 32-bit vectors for exact equality and require every output bit to be `'0'`/`'1'` (e.g. `dut.rs1_data.value.is_resolvable`); reject any metavalue bit.
+
+**Fixed preload image `IMG`** (used by several tests). Starting from reset, apply one rising edge per row with `we = '1'`, `rst = '0'`, `rd_addr` and `rd_data` as listed; after each edge `await Timer(1, unit="ns")`. Every register not listed remains `0x00000000`. After the last preload edge, set `we = '0'` before any level transition. The expected words are exactly these literals; no further uniqueness, complement, or bit-reversal property is claimed or relied upon.
+
+| `rd_addr` | Register | `rd_data` (expected read word) |
+|---|---|---|
+| `0x01` | x1 | `0x5A5A011E` |
+| `0x05` | x5 | `0xA5A50505` |
+| `0x07` | x7 | `0x11111111` |
+| `0x08` | x8 | `0x88888888` |
+| `0x0A` | x10 | `0x0A0A0A0A` |
+| `0x10` | x16 | `0x1010F0EF` |
+| `0x15` | x21 | `0x15151515` |
+| `0x1E` | x30 | `0x1E1E1E1E` |
+| `0x1F` | x31 | `0x1F1F1F1F` |
+
+**Fixed witness set `W`** = {`0x00`, `0x01`, `0x07`, `0x10`, `0x1F`}. "Check `W`" means: for each of these five indices, drive it on `rs1_addr` and then on `rs2_addr` (no clock edge, `await Timer(1, unit="ns")` after each change) and compare against the stated expected word. `W` is a fixed five-element list, never a sweep.
+
+**`IMG_W`** (shorthand, in `W` order `0x00`, `0x01`, `0x07`, `0x10`, `0x1F`) = `0x00000000`, `0x5A5A011E`, `0x11111111`, `0x1010F0EF`, `0x1F1F1F1F`. "Check `W` against `IMG`" means exactly these five words on both ports.
+
+**T1 — Asynchronous reset assertion (no clock).**
+Load `IMG`; set `we = '0'`. Park `clk = '0'` via a gated `await FallingEdge(dut.clk)` (`we = '0'`), `Timer(1, unit="ns")`. With `clk` static low and **no edge**, set `we = '1'`, `rd_addr = 0x01`, `rd_data = 0xDEADBEEF`, then assert `rst = '1'` and `await Timer(1, unit="ns")` — still no clock edge. Check three address combinations, each after `Timer(1, unit="ns")`: (`rs1_addr = 0x1F`, `rs2_addr = 0x01`), (`0x00`, `0x10`), (`0x10`, `0x00`); both ports must be `0x00000000` in every case. Second phase: repeat the whole check with `clk` parked `'1'`; the low→high transition is traversed with `rst = '1'` still asserted, so it is non-committing by reset dominance (stated gate: `rst`). Factor varied: `rst` level, then the parked clock level as a second phase; addresses are a fixed three-row class list, not a product. Causal relation: `rst = '1'` ⇒ outputs zero, independent of addresses, `we`, and clock level.
+
+**T2 — Reset dominance over write edges, and release.**
+Load `IMG`. Keep `rst = '1'`, `we = '1'`, `rd_addr = 0x1F`, `rd_data = 0xFFFFFFFF`; apply two rising edges (each followed by `Timer(1, unit="ns")`). Then change `rd_addr` to `0x01` (still `rst = '1'`, `we = '1'`) and apply one more rising edge. All three edges are discarded by reset dominance. Deassert `rst` with **no** clock edge, `await Timer(1, unit="ns")`, and check `W` on both ports: all `0x00000000` (the reset cleared the whole bank, so the expected words here are zero, **not** `IMG`). Then one normal write `rd_addr = 0x10`, `rd_data = 0x0BADF00D`, `we = '1'`, one rising edge (aligned per the edge-alignment rule); after `Timer(1, unit="ns")` the expected `W` words are, in order: `0x00000000`, `0x00000000`, `0x00000000`, `0x0BADF00D`, `0x00000000`, on both ports. Phases: write edges during reset, then reset release, then one post-release write.
+
+**T3 — Read index decode, per port, with distinguishable sources.**
+Load `IMG`; set `we = '0'` and park `clk = '0'` via a gated falling edge. No clock edges during the checks. One address field varies per phase; the other is pinned.
+- Phase A: pin `rs2_addr = 0x1F`; drive `rs1_addr` through the fixed representative list `0x00`, `0x01`, `0x05`, `0x10`, `0x1F` with expected `rs1_data` = `0x00000000`, `0x5A5A011E`, `0xA5A50505`, `0x1010F0EF`, `0x1F1F1F1F` respectively; `rs2_data` must stay `0x1F1F1F1F` at every step.
+- Phase B: pin `rs1_addr = 0x01`; drive `rs2_addr` through the same fixed list `0x00`, `0x01`, `0x05`, `0x10`, `0x1F` with the same expected word list on `rs2_data`; `rs1_data` must stay `0x5A5A011E`.
+
+This is a five-element fixed list per phase, **not** an ordered pair product and **not** a `1..31` sweep. Because the words at `0x01`, `0x05`, `0x10`, `0x1F` are pairwise different literals, any permutation of address bit weights is detected: swapping `addr(0)`/`addr(4)` returns `0x1010F0EF` for `0x01`, and swapping `addr(1)`/`addr(2)` returns `0x00000000` (x3) for `0x05`. Factor varied: one read-address field per phase.
+
+**T4 — Read port independence / aliasing (fixed class list).**
+Load `IMG`; `we = '0'`, `clk` parked `'0'` via a gated falling edge; no clock edges. Drive exactly these six `(rs1_addr, rs2_addr)` rows, one semantic class per row, and require both outputs simultaneously:
+
+| Class | `rs1_addr` | `rs2_addr` | expected `rs1_data` | expected `rs2_data` |
+|---|---|---|---|---|
+| both zero | `0x00` | `0x00` | `0x00000000` | `0x00000000` |
+| nonzero alias (equal operands) | `0x07` | `0x07` | `0x11111111` | `0x11111111` |
+| distinct nonzero, order 1 | `0x01` | `0x1F` | `0x5A5A011E` | `0x1F1F1F1F` |
+| distinct nonzero, order 2 | `0x1F` | `0x01` | `0x1F1F1F1F` | `0x5A5A011E` |
+| zero/nonzero mixed, order 1 | `0x00` | `0x10` | `0x00000000` | `0x1010F0EF` |
+| zero/nonzero mixed, order 2 | `0x10` | `0x00` | `0x1010F0EF` | `0x00000000` |
+
+The equal-operand (aliased) rows are required, not excluded. Factor varied: the enumerated pairing class, one row at a time; this six-row list is fixed and is not a cartesian product of two index domains.
+
+**T5 — Write index decode with cumulative collateral check.**
+Start from reset (`rst = '1'`, `Timer(1, unit="ns")`, `rst = '0'`, `Timer(1, unit="ns")`; all registers zero). Apply one rising edge per step with `we = '1'` (each preceded by a gated falling edge for alignment), then check `W` against the words listed **for that step**:
+
+| Step | `rd_addr` | `rd_data` | expected `W` after the edge (`0x00`,`0x01`,`0x07`,`0x10`,`0x1F`) |
+|---|---|---|---|
+| 1 | `0x01` | `0xC0DE0001` | `0x00000000`, `0xC0DE0001`, `0x00000000`, `0x00000000`, `0x00000000` |
+| 2 | `0x10` | `0xC0DE0010` | `0x00000000`, `0xC0DE0001`, `0x00000000`, `0xC0DE0010`, `0x00000000` |
+| 3 | `0x1F` | `0xC0DE001F` | `0x00000000`, `0xC0DE0001`, `0x00000000`, `0xC0DE0010`, `0xC0DE001F` |
+| 4 | `0x10` | `0x00000000` | `0x00000000`, `0xC0DE0001`, `0x00000000`, `0x00000000`, `0xC0DE001F` |
+
+Steps 1–3 vary `rd_addr` over the representative low / single-high-weight / boundary indices with distinguishable data (`rd_data` is a per-step label chosen to differ, not a second swept factor); step 4 is a separate phase covering the all-zero data class overwriting a nonzero register, with `rd_addr` pinned to `0x10`. Alignment falling edges are traversed with `we = '0'` and commit nothing. This test concerns register indices and stored words only; it makes no claim about any ALU operation or ALU selector encoding.
+
+**T6 — `x0` hardwired zero.**
+Load `IMG`. Pin `rd_addr = 0x00`, `we = '1'`. For `rd_data` in the ordered list `0xFFFFFFFF`, `0x80000000`, `0x00000001` (all-ones, MSB-only, LSB-only classes), apply one rising edge each; after each edge read index `0x00` on both ports (`0x00000000`) and check the nonzero witnesses `0x01`, `0x07`, `0x10`, `0x1F` against `IMG` — unchanged, because every write in this test targets `x0` and is discarded, so no cumulative expectation changes. Then, with `clk` static low and **no** clock edge, set `rs1_addr = rs2_addr = 0x00` and toggle `rd_data` `0x00000000` → `0xFFFFFFFF`: both outputs stay `0x00000000`. Factor varied: `rd_data` only, with `rd_addr` pinned to `0x00`. No instruction bit is driven or toggled in this test, and no instruction-result invariance is asserted.
+
+**T7 — Write-enable classes.**
+Load `IMG`. Phase `we = '0'`: apply four rising edges with (`rd_addr`, `rd_data`) = (`0x01`, `0xFFFFFFFF`), (`0x10`, `0x00000000`), (`0x1F`, `0xA5A5A5A5`), (`0x07`, `0x12345678`); these are inert stimulus for the disabled-write class because `we = '0'` at every edge. After the sequence check `W` against `IMG` (`IMG_W`) — unchanged. Phase `we = '1'`: align `clk` low with a gated falling edge (`we = '0'`), then set `rd_addr = 0x05`, `rd_data = 0x12345678`, `we = '1'` and apply one rising edge; read `0x05` on both ports (`0x12345678`) and check `W` against `IMG` — unchanged, since `0x05` is not in `W`. Factor varied: `we` only.
+
+**T8 — Data-path transparency (bit positions 0 and 31).**
+Pin `rd_addr = 0x07`, `rs1_addr = rs2_addr = 0x07`. For each word in the ordered single-operand list `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x00000001`, `0xAAAAAAAA`, `0x55555555`: one rising edge with `we = '1'`, then `Timer(1, unit="ns")` and read back on both ports, requiring bit-exact equality with the driven word. Between words, `clk` returns low only through falling edges (never committing); `we` may stay `'1'` throughout because every rising edge here is an intended write. This is a **one-operand list**, never a set of operand pairs and never a product; no walking-bit or full data-domain enumeration is performed. Positions 0 and 31 are covered by the LSB-only and MSB-only classes. Factor varied: `rd_data` only.
+
+**T9 — Read-during-write ordering and absence of pre-edge bypass.**
+Preload **both** `x7 = 0x11111111` (`rd_addr = 0x07`) and `x8 = 0x88888888` (`rd_addr = 0x08`), one rising edge each; then set `we = '0'`.
+- Phase 1 (aliased on both ports): park `clk = '0'` with a gated falling edge (`we = '0'`), `Timer(1, unit="ns")`. With `clk` static low, set `rs1_addr = rs2_addr = 0x07`, `rd_addr = 0x07`, `rd_data = 0x22222222`, `we = '1'`; `Timer(1, unit="ns")` ⇒ both ports `0x11111111`. Change `rd_data` to `0x33333333`, still no edge, `Timer(1, unit="ns")` ⇒ both ports still `0x11111111`. Apply one rising edge (the intended commit), `Timer(1, unit="ns")` ⇒ both ports `0x33333333`.
+- Phase 2 (only one port aliased): set `we = '0'`, await a falling edge (alignment, non-committing), then restore `x7 = 0x11111111` with one rising edge (`rd_addr = 0x07`, `rd_data = 0x11111111`, `we = '1'`) and confirm `0x08` still reads `0x88888888`. Set `we = '0'`, park `clk = '0'` with a gated falling edge, `Timer(1, unit="ns")`. With `clk` static low set `rs1_addr = 0x07`, `rs2_addr = 0x08`, `rd_addr = 0x07`, `rd_data = 0x44444444`, `we = '1'`; `Timer(1, unit="ns")` ⇒ `rs1_data = 0x11111111`, `rs2_data = 0x88888888`. Apply one rising edge, `Timer(1, unit="ns")` ⇒ `rs1_data = 0x44444444` and `rs2_data = 0x88888888` (the pinned, preloaded content of `x8`, which is never written in this test).
+
+Factors varied, one per phase in sequence: edge occurrence, then `rd_data`, then the read-aliasing configuration. All parking/alignment edges are gated with `we = '0'`.
+
+**T10 — Edge sensitivity (all non-writing edges explicitly gated).**
+Load `IMG`; then set `we = '0'`. The varied factor is the **clock activity kind** (steady low / steady high / falling / rising). Every address/data value applied in Phases 1–3 is inert stimulus: it is applied only while `clk` is static or across edges gated by `we = '0'`, so no write commits before Phase 4. The `we` toggles below are the mandatory gating of the observation protocol, not a second swept factor.
+
+- **Phase 1 — steady low, no edge.** With `we = '0'`, `await FallingEdge(dut.clk)` to park `clk = '0'`; `Timer(1, unit="ns")`. Then, with `clk` static low, set `we = '1'`, `rd_addr = 0x01`, `rd_data = 0xFFFFFFFF`; `Timer(1, unit="ns")`; check `W` against `IMG` (`IMG_W`) on both ports. No edge has occurred since the parking, so nothing committed.
+- **Phase 2 — steady high, gated transition.** First set `we = '0'` (gate for the upcoming rising edge) and set `rd_addr = 0x1F`, `rd_data = 0xA5A5A5A5`. `await RisingEdge(dut.clk)` — non-committing because `we = '0'` — then `Timer(1, unit="ns")`; check `W` against `IMG`. Now, with `clk` static high and **no further edge**, set `we = '1'`; `Timer(1, unit="ns")`; check `W` against `IMG` again. A steady high level with `we = '1'` commits nothing.
+- **Phase 3 — falling edges only, gated re-high transitions.** Set `we = '0'` (gate). Repeat the following three-row fixed list, one row per iteration, with `rd_addr = 0x10` throughout:
+
+  | Iteration | `rd_data` applied while `clk` is low | expected `W` at both observation points |
+  |---|---|---|
+  | 1 | `0x00000000` | `IMG_W` |
+  | 2 | `0xDEADBEEF` | `IMG_W` |
+  | 3 | `0x12345678` | `IMG_W` |
+
+  Iteration body: (a) `await FallingEdge(dut.clk)` with `we = '0'` (falling edges never commit); `Timer(1, unit="ns")`. (b) With `clk` static low, set `rd_data` to the row's value and `we = '1'`; `Timer(1, unit="ns")`; check `W` against `IMG` — in particular `0x10` still reads `0x1010F0EF`. (c) Set `we = '0'` (gate for the re-high transition), `await RisingEdge(dut.clk)`; `Timer(1, unit="ns")`; check `W` against `IMG` again. The re-high rising edges are traversed with `we = '0'` and therefore commit nothing; this is what makes the three falling-edge observations realizable. Phase 3 ends with `clk` high and `we = '0'`.
+- **Phase 4 — exactly one committing rising edge.** With `we = '0'`, `await FallingEdge(dut.clk)` (alignment). Set `rd_addr = 0x10`, `rd_data = 0x0BADF00D`, `we = '1'`; `Timer(1, unit="ns")`; pre-edge check `W` against `IMG`. `await RisingEdge(dut.clk)` — this is the only committing edge of the test — then `Timer(1, unit="ns")`; the expected `W` words are `0x00000000`, `0x5A5A011E`, `0x11111111`, `0x0BADF00D`, `0x1F1F1F1F` on both ports.
+
+**T11 — Last-write-wins and idempotence.**
+Pin `rd_addr = 0x1E`, `rs1_addr = rs2_addr = 0x1E`, `we = '1'`. Edge 1 writes `0x0F0F0F0F`, read back `0x0F0F0F0F`; edge 2 writes `0xF0F0F0F0`, read back `0xF0F0F0F0`; edge 3 writes `0xF0F0F0F0` again, read back `0xF0F0F0F0`. Each edge is an intended commit; `clk` returns low between edges only via falling edges. Each read follows `Timer(1, unit="ns")` after its edge and compares against **that edge's** written word, never against the first word or a preload image. Factor varied: `rd_data` per edge, with the index pinned.
+
+**T12 — Read outputs independent of write-side inputs.**
+Load `IMG`; pin `rs1_addr = 0x0A`, `rs2_addr = 0x15`. With `we = '0'`, `await FallingEdge(dut.clk)` to park `clk = '0'`, `Timer(1, unit="ns")`; **no clock edge of any kind occurs after this parking**, so all rows below are no-edge stimulus. Drive exactly this fixed list of (`we`, `rd_addr`, `rd_data`) class rows, each followed by `Timer(1, unit="ns")`: (`0`, `0x0A`, `0xFFFFFFFF`) disabled-aliased, (`1`, `0x0A`, `0xFFFFFFFF`) enabled-aliased, (`1`, `0x0A`, `0x00000000`) enabled-aliased zero data, (`1`, `0x15`, `0xA5A5A5A5`) enabled-other-port, (`1`, `0x00`, `0xFFFFFFFF`) enabled-to-x0, (`0`, `0x1F`, `0x12345678`) disabled-other. Throughout, `rs1_data = 0x0A0A0A0A` and `rs2_data = 0x15151515`. The enabled rows are inert solely because `clk` is static; the test must not await any edge while they are applied. The two read operands here are distinct by design; the equal-operand class is covered by T4 and T9 and is not excluded anywhere. Factor varied: the enumerated write-side class, one row at a time — a fixed six-row list, not a cartesian product.
+
+**T13 — Reset mid-sequence, full-bank scope.**
+Load `IMG`; set `we = '0'` and park `clk = '0'` with a gated falling edge. Assert `rst = '1'` between edges, `Timer(1, unit="ns")`, and check `W` on both ports: all `0x00000000` — including registers that were never addressed by the last write. Deassert `rst`, `Timer(1, unit="ns")`, check `W` again: all `0x00000000`. Then apply three normal writes, one rising edge each (each aligned by a falling edge traversed with `we = '0'`, `rst` already released), reading back the written index on both ports and checking `W` after each against the cumulative words below:
+
+| Step | `rd_addr` | `rd_data` | expected `W` after the edge (`0x00`,`0x01`,`0x07`,`0x10`,`0x1F`) |
+|---|---|---|---|
+| 1 | `0x01` | `0x00000001` | `0x00000000`, `0x00000001`, `0x00000000`, `0x00000000`, `0x00000000` |
+| 2 | `0x10` | `0x00010000` | `0x00000000`, `0x00000001`, `0x00000000`, `0x00010000`, `0x00000000` |
+| 3 | `0x1F` | `0x80000000` | `0x00000000`, `0x00000001`, `0x00000000`, `0x00010000`, `0x80000000` |
+
+Factor varied: reset assertion point in the write sequence, then one write per step with its own tabulated cumulative expectation.
+
+**Pass criteria.** Every test T1–T13 must pass with exact 32-bit equality on both read ports at every observation point, with all output bits resolvable, and with the per-step expected words stated above (never a stale preload image after a legitimate write). Every rising edge traversed in a phase that claims state preservation must be gated by `we = '0'` or `rst = '1'`, as stated in that phase; a phase that traverses an ungated `we = '1'`, `rst = '0'` rising edge must instead tabulate the resulting committed word. Any deviation in read/write selection (T3–T5), zero hardwiring (T6), enable class (T7), data transparency (T8), edge/ordering semantics (T9–T11), write-side input independence (T12), or reset scope/timing (T1, T2, T13) is a contract violation. No pass criterion of this component refers to instruction bits, to `instr[30]` toggle counts (the ISA-wide count is three and belongs to the parent), to ALU selector encodings or their remapping, or to observations made on CPU public ports.

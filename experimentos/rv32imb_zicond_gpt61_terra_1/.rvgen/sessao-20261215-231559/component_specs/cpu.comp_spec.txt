@@ -1,0 +1,200 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Instantiate register_file and integer_alu. Maintain the asynchronously reset PC; decode instructions and form I, S, B, U and J immediates. Execute lui, auipc, jal, jalr and all six branches; compute effective byte addresses and implement lb, lh, lw, lbu, lhu, sb, sh and sw using the external asynchronous memory bus. Select register writeback and next PC, expose the current PC on instr_addr, and suppress stores during reset. Execute one instruction per rising edge outside reset.
+
+## Timing
+
+- Outside reset, exactly one current instruction completes on each rising edge, with no handshake, stall, or additional latency.
+- `instr_addr` continuously exposes the current PC. `instr_data` is the asynchronous ROM value at that address. Allow combinational settling after input or PC changes.
+- Loads use asynchronous `data_read_data` and write the selected result at the rising edge. Stores present their address, width, source value, and asserted `data_write` during the instruction cycle; external memory commits the write at the rising edge.
+- A falling edge does not execute an instruction or change architectural state. Inputs must be stable around the committing rising edge.
+- After a rising edge and settling, `instr_addr` exposes the next PC.
+
+## Reset
+
+- `rst` is asynchronous and active high. While asserted, the PC is `0x00000000`, all architectural registers read zero, and `data_write` is `'0'`, without waiting for a clock edge.
+- Reset takes priority over instruction completion and register writes, including at a coincident rising edge. No store is requested during reset.
+- Deasserting reset does not itself execute an instruction. Execution starts at PC zero on the next rising edge.
+- Before the first reset, the PC and registers other than x0 are unspecified.
+
+## Behavior
+
+- `cpu` **shall instantiate exactly one** `register_file` and exactly one `integer_alu` and shall not reimplement their behavior.
+- Connect the instruction’s `rs1`, `rs2`, and `rd` fields to the corresponding register-file indices. Supply the register-file read values and the current instruction to `integer_alu`. For supported OP and OP-IMM instructions, write the ALU result to `rd` at the committing edge. The ALU forms the applicable I-immediate internally.
+- The dependencies’ interfaces and selector interpretations are their own contracts. The register-file indices are the instruction’s five-bit register numbers; the ALU receives the instruction fields directly. No shared private selector encoding is required.
+- There are 32 architectural 32-bit registers x0–x31. x0 always reads zero; writes to it are ignored. Source operands are their pre-edge values, including when a destination equals a source.
+- Instruction fields are `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`. Register fields are unsigned indices.
+- Arithmetic results and addresses are reduced modulo 2³². Signed interpretation is two’s complement. Boolean register results are exactly zero or one.
+- Immediate values are:
+  - `I = sext32(instr[31:20])`
+  - `S = sext32(instr[31:25] || instr[11:7])`
+  - `B = sext32(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)`
+  - `U = instr[31:12] || 12'b0`
+  - `J = sext32(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)`
+- The next PC is the jump target for JAL or JALR; otherwise it is the branch target for a taken branch; otherwise it is `pc + 4`.
+- For a load, `data_addr = rs1 + I`. For a store, `data_addr = rs1 + S`. These are byte addresses, including their low bits.
+- For loads and stores, `data_width` is `"00"` for a byte, `"01"` for a halfword, and `"10"` for a word. A load consumes the aligned 32-bit little-endian word at `data_addr & 0xFFFFFFFC` presented on `data_read_data`.
+- For a store outside reset, `data_write = '1'` and `data_write_data` is the complete, unshifted 32-bit value of `rs2`. External memory uses its low 8, 16, or 32 bits according to `data_width`. For every non-store and throughout reset, `data_write = '0'`.
+- `data_addr`, `data_width`, and `data_write_data` have no required value when their respective meanings above do not apply. No exception, trap, interrupt, CSR, FENCE, ECALL, or EBREAK behavior is required.
+- The contract applies to binary-valued inputs and supported, aligned program execution. Behavior for non-binary inputs, unsupported instruction encodings, and misaligned accesses or instruction targets is unspecified.
+
+## Operations
+
+Hexadecimal selector values denote instruction-field values. `a` and `b` are the pre-edge values of `rs1` and `rs2`; `n` is an unsigned five-bit amount. `—` means the field does not select the operation.
+
+### Control flow and upper immediates
+
+| Opcode | Selector | Operation | Effect |
+|---:|---|---|---|
+| `0x37` | — | LUI | `rd = U` |
+| `0x17` | — | AUIPC | `rd = pc + U` |
+| `0x6F` | — | JAL | `rd = pc + 4`; next PC `= pc + J` |
+| `0x67` | `funct3=0x0` | JALR | `rd = pc + 4`; next PC `= (a + I) & 0xFFFFFFFE` |
+| `0x63` | `funct3=0x0` | BEQ | Branch if `a = b` |
+| `0x63` | `funct3=0x1` | BNE | Branch if `a ≠ b` |
+| `0x63` | `funct3=0x4` | BLT | Branch if signed `a < b` |
+| `0x63` | `funct3=0x5` | BGE | Branch if signed `a ≥ b` |
+| `0x63` | `funct3=0x6` | BLTU | Branch if unsigned `a < b` |
+| `0x63` | `funct3=0x7` | BGEU | Branch if unsigned `a ≥ b` |
+
+All taken branches target `pc + B`; untaken branches continue at `pc + 4`. Branches do not write a register.
+
+### Loads and stores
+
+| Opcode | `funct3` | Operation | Effect |
+|---:|---:|---|---|
+| `0x03` | `0x0` | LB | Select addressed byte and sign-extend it to 32 bits |
+| `0x03` | `0x1` | LH | Select addressed halfword and sign-extend it to 32 bits |
+| `0x03` | `0x2` | LW | Write the complete input word to `rd` |
+| `0x03` | `0x4` | LBU | Select addressed byte and zero-extend it to 32 bits |
+| `0x03` | `0x5` | LHU | Select addressed halfword and zero-extend it to 32 bits |
+| `0x23` | `0x0` | SB | Store low 8 bits of `b` |
+| `0x23` | `0x1` | SH | Store low 16 bits of `b` |
+| `0x23` | `0x2` | SW | Store all 32 bits of `b` |
+
+Byte offsets 0, 1, 2, and 3 select bits 7:0, 15:8, 23:16, and 31:24 respectively. Aligned halfword offsets 0 and 2 select bits 15:0 and 31:16 respectively. Stores do not write a register.
+
+### OP: opcode `0x33`
+
+`instr[24:20]` names `rs2`, except that ZEXT.H requires this field to be zero.
+
+| `funct7` | `funct3` | Operation | Result written to `rd` |
+|---:|---:|---|---|
+| `0x00` | `0x0` | ADD | `a + b` |
+| `0x00` | `0x1` | SLL | `a` logically left by `b[4:0]` |
+| `0x00` | `0x2` | SLT | signed `a < b` |
+| `0x00` | `0x3` | SLTU | unsigned `a < b` |
+| `0x00` | `0x4` | XOR | `a XOR b` |
+| `0x00` | `0x5` | SRL | `a` logically right by `b[4:0]` |
+| `0x00` | `0x6` | OR | `a OR b` |
+| `0x00` | `0x7` | AND | `a AND b` |
+| `0x20` | `0x0` | SUB | `a - b` |
+| `0x20` | `0x4` | XNOR | `NOT (a XOR b)` |
+| `0x20` | `0x5` | SRA | `a` arithmetically right by `b[4:0]` |
+| `0x20` | `0x6` | ORN | `a OR NOT b` |
+| `0x20` | `0x7` | ANDN | `a AND NOT b` |
+| `0x01` | `0x0` | MUL | Low 32 bits of `a × b` |
+| `0x01` | `0x1` | MULH | Bits 63:32 of signed `a ×` signed `b` |
+| `0x01` | `0x2` | MULHSU | Bits 63:32 of signed `a ×` unsigned `b` |
+| `0x01` | `0x3` | MULHU | Bits 63:32 of unsigned `a ×` unsigned `b` |
+| `0x01` | `0x4` | DIV | Signed quotient, truncated toward zero |
+| `0x01` | `0x5` | DIVU | Unsigned quotient |
+| `0x01` | `0x6` | REM | Signed remainder, with the dividend’s sign when nonzero |
+| `0x01` | `0x7` | REMU | Unsigned remainder |
+| `0x10` | `0x2` | SH1ADD | `(a << 1) + b` |
+| `0x10` | `0x4` | SH2ADD | `(a << 2) + b` |
+| `0x10` | `0x6` | SH3ADD | `(a << 3) + b` |
+| `0x05` | `0x4` | MIN | Signed minimum of `a`, `b` |
+| `0x05` | `0x5` | MINU | Unsigned minimum |
+| `0x05` | `0x6` | MAX | Signed maximum |
+| `0x05` | `0x7` | MAXU | Unsigned maximum |
+| `0x04` | `0x4` | ZEXT.H | Zero-extend `a[15:0]`; `rs2` field must be zero |
+| `0x30` | `0x1` | ROL | Rotate `a` left by `b[4:0]` |
+| `0x30` | `0x5` | ROR | Rotate `a` right by `b[4:0]` |
+| `0x24` | `0x1` | BCLR | Clear bit `b[4:0]` of `a` |
+| `0x24` | `0x5` | BEXT | Put bit `b[4:0]` of `a` in bit 0; clear other bits |
+| `0x34` | `0x1` | BINV | Invert bit `b[4:0]` of `a` |
+| `0x14` | `0x1` | BSET | Set bit `b[4:0]` of `a` |
+| `0x07` | `0x5` | CZERO.EQZ | Zero if `b = 0`, otherwise `a` |
+| `0x07` | `0x7` | CZERO.NEZ | Zero if `b ≠ 0`, otherwise `a` |
+
+### OP-IMM: opcode `0x13`
+
+For the first six rows, all 12 immediate bits form `I`; `funct7` does not select the operation. In the remaining rows, `n = instr[24:20]`.
+
+| `funct3` | `funct7` | `instr[24:20]` | Operation | Result written to `rd` |
+|---:|---:|---:|---|---|
+| `0x0` | — | — | ADDI | `a + I` |
+| `0x2` | — | — | SLTI | signed `a < I` |
+| `0x3` | — | — | SLTIU | unsigned `a <` unsigned bit pattern of `I` |
+| `0x4` | — | — | XORI | `a XOR I` |
+| `0x6` | — | — | ORI | `a OR I` |
+| `0x7` | — | — | ANDI | `a AND I` |
+| `0x1` | `0x00` | `n` | SLLI | `a` logically left by `n` |
+| `0x5` | `0x00` | `n` | SRLI | `a` logically right by `n` |
+| `0x5` | `0x20` | `n` | SRAI | `a` arithmetically right by `n` |
+| `0x1` | `0x30` | `0x00` | CLZ | Count leading zero bits |
+| `0x1` | `0x30` | `0x01` | CTZ | Count trailing zero bits |
+| `0x1` | `0x30` | `0x02` | CPOP | Count one bits |
+| `0x1` | `0x30` | `0x04` | SEXT.B | Sign-extend `a[7:0]` |
+| `0x1` | `0x30` | `0x05` | SEXT.H | Sign-extend `a[15:0]` |
+| `0x5` | `0x30` | `n` | RORI | Rotate `a` right by `n` |
+| `0x5` | `0x14` | `0x07` | ORC.B | Each output byte is `0xFF` if its input byte is nonzero, else `0x00` |
+| `0x5` | `0x34` | `0x18` | REV8 | Reverse the order of the four bytes |
+| `0x1` | `0x24` | `n` | BCLRI | Clear bit `n` of `a` |
+| `0x5` | `0x24` | `n` | BEXTI | Put bit `n` of `a` in bit 0; clear other bits |
+| `0x1` | `0x34` | `n` | BINVI | Invert bit `n` of `a` |
+| `0x1` | `0x14` | `n` | BSETI | Set bit `n` of `a` |
+
+## Edge cases
+
+- `JAL x0, 0` leaves the PC unchanged on successive rising edges.
+- JALR clears target bit 0 after addition. Jump link values are the original `pc + 4`, even when `rd` equals a source.
+- Register shifts, rotations, and indexed-bit operations use only `b[4:0]`. A shift or rotation by zero returns `a`; shifted-out bits are discarded. Arithmetic right shift fills with the sign bit.
+- CLZ and CTZ return 32 for zero; CPOP returns 0–32.
+- DIV and DIVU by zero return `0xFFFFFFFF`; REM and REMU by zero return `a`. Signed `0x80000000 / 0xFFFFFFFF` returns `0x80000000`, and the corresponding remainder is zero.
+- Signed and unsigned comparisons interpret the same 32-bit patterns differently. CZERO tests all 32 bits of `b`.
+- Loads to x0 still have the specified load bus address and width, but do not change x0. Stores use pre-edge source values.
+- Address arithmetic wraps modulo 2³². The low address bits are not cleared on the bus.
+
+## Test strategy
+
+This is a required executable evidence plan. Drive binary inputs, allow asynchronous settling, and sample buses before each committing rising edge. Supply ROM from `instr_addr` and RAM’s aligned word from `data_addr & 0xFFFFFFFC`; apply stores at the rising edge using the specified width and low source bits. Compare each step with an independent software ISA and memory oracle. Observe register results through subsequent stores to reserved output locations. Public-port tests observe architectural effects and buses, **not internal selectors**.
+
+Use representative cases and semantically distinct edges. Do not enumerate all registers, all 4096 immediate patterns, or all bit indices, and do not construct Cartesian products of operations, indices, registers, and operand patterns. Use distinguishable values for competing sources and vary one semantic factor at a time where practical. Record deterministic random seeds.
+
+1. **Reset and timing:** Populate representative registers with distinct nonzero values, then assert reset between edges. Before another edge require PC zero and `data_write = 0`, including with a store instruction supplied. Hold reset across an edge and check again; also check reset coincident with a store edge causes no memory change. Deassert between edges and verify PC remains zero until the next rising edge. Store representative previously populated registers and x0 to verify reset values. Change instruction and read-data inputs without an edge, check settled bus responses, and verify falling edges do not advance execution.
+
+2. **Register selection and writeback:** Use x0 and representative nonzero indices such as x1, x15, and x31 with distinct values. Exercise both source ports and destinations, source/destination collisions, preservation of other sampled registers, and attempted writes to x0. For each writeback class—ALU, load, LUI, AUIPC, JAL, and JALR—choose distinguishable candidate values and verify the full-width architectural result.
+
+3. **Instruction and immediate decoding:** Exercise each listed operation with representative legal instructions. Use zero, positive, negative, and boundary I-immediates, including patterns that distinguish sign extension and signed from unsigned comparison. For S, B, U, and J, use representative offsets covering sign, split-field boundaries, zero, and wraparound; choose aligned targets. Check the effective address, result, or target against the oracle.
+
+4. **Control flow:** For each branch, exercise taken and untaken conditions using representative equal and ordered operands, including a signed-versus-unsigned contrast. Place distinct store signatures on sequential and target paths. Test forward and backward offsets. For JAL and JALR, check target and link independently, including `rd = x0` and a JALR source/destination collision. Check JALR’s cleared target bit 0. Hold `JAL x0, 0` for several edges and require constant `instr_addr`.
+
+5. **Load routing and extension:** Check the four distinct byte offsets and both aligned halfword offsets using words with distinct bytes. Cover signed and unsigned extension with selected values whose sign bits are clear and set; vary unselected lanes in representative cases. Check LW full-width data and change `data_read_data` before an edge to verify the settled current word is sampled. Include a load to x0.
+
+6. **Store routing and packing:** For SB, SH, and SW, use patterned source data and a distinct base. Check the unmasked address, width, complete unshifted write data, and write enable before the edge; compare the surrounding memory word afterward, including unchanged lanes. Cover the distinct valid offsets, representative positive and negative S offsets, and address wraparound. Check `data_write = 0` for non-store instruction classes.
+
+7. **Arithmetic and logic:** Exercise each OP and OP-IMM operation with representative vectors chosen for its semantics, rather than every operand combination. Cover modular carry and borrow, asymmetric logic patterns, exact Boolean outputs, and signed versus unsigned ordering. For the eight M operations, use independent full-precision product and truncation-toward-zero division calculations; include mixed signs, inexact division, zero divisors, and signed overflow.
+
+8. **Bit manipulation and conditional operations:** For shifts, rotates, and indexed-bit forms, use representative amounts including 0, an interior position, and 31; use patterns that reveal direction, sign fill, rotation, and bit selection. In representative register forms vary upper `rs2` bits while holding the low five fixed. Cover shifted-out bits and wraparound for SH1ADD/SH2ADD/SH3ADD; signed and unsigned extrema for MIN/MAX; zero and representative one-hot values for CLZ/CTZ; and zero, all ones, and mixed values for CPOP. Check extension sign boundaries, ORC.B byte independence, REV8 with distinct bytes, and both CZERO condition outcomes including `b = 0x80000000`.
+
+9. **Whole-program evidence:** Run official RISC-V programs through the same ROM/RAM interface, including applicable `spec-riscv-test` and ACT4 programs for the required ISA profile. Compare their signatures with expected signatures and detect termination at repeated `JAL x0, 0`.

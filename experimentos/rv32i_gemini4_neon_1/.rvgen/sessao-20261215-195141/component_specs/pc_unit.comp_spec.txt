@@ -1,0 +1,157 @@
+# Component semantic contract: pc_unit
+
+## Public interface
+```vhdl
+entity pc_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        branch_taken : in std_logic;
+        imm : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0);
+        pc_plus4 : out std_logic_vector(31 downto 0)
+    );
+end pc_unit;
+```
+
+## Responsibility
+Maintains the 32-bit program counter register with asynchronous active-high reset to 0x00000000, computes pc_plus4, and selects the next PC with priority JAL/JALR > taken branch > pc + 4 (clearing bit 0 for JALR and preserving PC on JAL x0, 0).
+
+## Timing
+
+- `pc` is a synchronous 32-bit state output that updates only on the rising edge of `clk` when `rst = '0'`, or asynchronously when `rst = '1'`.
+- When `rst = '0'`, changes to `is_jal`, `is_jalr`, `branch_taken`, `imm`, or `rs1_data` between rising edges of `clk` do not affect `pc` or `pc_plus4`.
+- On each rising edge of `clk` while `rst = '0'`, the values of `is_jal`, `is_jalr`, `branch_taken`, `imm`, `rs1_data`, and the current `pc` determine the next value of `pc`, which becomes visible on `pc` after the rising edge.
+- `pc_plus4` is a purely combinational output determined solely by the current value of `pc`: `pc_plus4 = (pc + 0x00000004) mod 2^32`. It updates whenever `pc` changes (after a rising edge of `clk` or upon asynchronous reset) and is independent of `is_jal`, `is_jalr`, `branch_taken`, `imm`, and `rs1_data`.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`rst = '1'`).
+- Whenever `rst = '1'`, `pc` immediately becomes `0x00000000` and `pc_plus4` immediately becomes `0x00000004`, without waiting for a rising edge of `clk`.
+- While `rst = '1'`, rising edges of `clk` and any values on `is_jal`, `is_jalr`, `branch_taken`, `imm`, and `rs1_data` have no effect; `pc` remains `0x00000000` and `pc_plus4` remains `0x00000004`.
+- When `rst` transitions from `'1'` to `'0'`, `pc` remains `0x00000000` and `pc_plus4` remains `0x00000004` until the next rising edge of `clk`.
+
+## Behavior
+
+### Port semantics
+
+- `clk` (`in std_logic`): Clock input. State updates occur on rising edges when `rst = '0'`.
+- `rst` (`in std_logic`): Asynchronous active-high reset.
+- `is_jal` (`in std_logic`): Active-high selector indicating a `JAL` jump target (`'1'` = active, `'0'` = inactive).
+- `is_jalr` (`in std_logic`): Active-high selector indicating a `JALR` jump target (`'1'` = active, `'0'` = inactive).
+- `branch_taken` (`in std_logic`): Active-high selector indicating a taken conditional branch (`'1'` = taken, `'0'` = not taken).
+- `imm` (`in std_logic_vector(31 downto 0)`): 32-bit two's-complement byte offset used as the displacement for `JAL`, `JALR`, and taken branches.
+- `rs1_data` (`in std_logic_vector(31 downto 0)`): 32-bit base address operand used exclusively for `JALR` target computation.
+- `pc` (`out std_logic_vector(31 downto 0)`): Current 32-bit program counter value.
+- `pc_plus4` (`out std_logic_vector(31 downto 0)`): Sequential next address `(pc + 0x00000004) mod 2^32`.
+
+### Arithmetic and target rules
+
+- All 32-bit additions wrap modulo `2^32` (standard 32-bit unsigned / two's-complement modular addition without overflow saturation or exception).
+- Sequential next address: `(pc + 0x00000004) mod 2^32`.
+- `JAL` target: `(pc + imm) mod 2^32`.
+- `JALR` target: `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE`. The addition is performed across all 32 bits first (including any carry out of bit 0 into bit 1), and then bit 0 of the 32-bit sum is cleared to `'0'`.
+- Taken-branch target: `(pc + imm) mod 2^32`.
+- Next-PC selection priority is strictly: `is_jal` > `is_jalr` > `branch_taken` > sequential `pc + 4`. In standard RV32I decoding, `is_jal` and `is_jalr` are mutually exclusive; giving `is_jal` precedence over `is_jalr` defines a deterministic total function for all 8 control combinations.
+
+## Operations
+
+The control tuple `(is_jal, is_jalr, branch_taken)` selects the next value loaded into `pc` on a rising edge of `clk` when `rst = '0'`:
+
+| `is_jal` | `is_jalr` | `branch_taken` | Mode | Next `pc` |
+|---:|---:|---:|---|---|
+| `'0'` | `'0'` | `'0'` | Sequential | `(pc + 0x00000004) mod 2^32` |
+| `'0'` | `'0'` | `'1'` | Taken branch | `(pc + imm) mod 2^32` |
+| `'0'` | `'1'` | `'0'` | `JALR` | `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE` |
+| `'0'` | `'1'` | `'1'` | `JALR` (overrides taken branch) | `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE` |
+| `'1'` | `'0'` | `'0'` | `JAL` | `(pc + imm) mod 2^32` |
+| `'1'` | `'0'` | `'1'` | `JAL` (overrides taken branch) | `(pc + imm) mod 2^32` |
+| `'1'` | `'1'` | `'0'` | `JAL` (deterministic tie-break over `JALR`) | `(pc + imm) mod 2^32` |
+| `'1'` | `'1'` | `'1'` | `JAL` (deterministic tie-break over `JALR` and branch) | `(pc + imm) mod 2^32` |
+
+`pc_plus4` is always `(pc + 0x00000004) mod 2^32` for every mode.
+
+## Edge cases
+
+- **`JAL x0, 0` halt loop**: When `is_jal = '1'`, `is_jalr = '0'`, and `imm = 0x00000000`, the next `pc` equals the current `pc`. Across any number of consecutive rising edges of `clk`, `pc` remains constant and `pc_plus4` remains `(pc + 4) mod 2^32`.
+- **Zero-offset taken branch**: When `is_jal = '0'`, `is_jalr = '0'`, `branch_taken = '1'`, and `imm = 0x00000000`, `pc` holds its current value.
+- **Negative two's-complement offsets**: When `imm(31) = '1'`, `pc + imm` and `rs1_data + imm` step backward modulo `2^32` (for example, `pc = 0x00000010` with `imm = 0xFFFFFFFC` produces `0x0000000C`; `pc = 0x00000000` with `imm = 0xFFFFFFFC` wraps to `0xFFFFFFFC`).
+- **32-bit wrap-around on `pc_plus4` and sequential advance**: When `pc = 0xFFFFFFFC`, `pc_plus4 = 0x00000000` and a sequential rising clock edge sets `pc = 0x00000000` (with `pc_plus4 = 0x00000004`). When `pc = 0xFFFFFFFE`, `pc_plus4 = 0x00000002`.
+- **32-bit wrap-around on jump/branch sums**: `pc + imm` wraps modulo `2^32` (e.g., `0xFFFFFFF0 + 0x00000020 = 0x00000010`), and `rs1_data + imm` wraps modulo `2^32` before bit 0 is cleared (e.g., `0xFFFFFFFF + 0x00000002 = 0x00000001`, masked to `0x00000000`).
+- **`JALR` LSB clearing and bit-0 carry**:
+  - Odd `rs1_data` + even `imm` yields an odd sum whose bit 0 is cleared (e.g., `0x00001001 + 0x00000004 = 0x00001005` -> `0x00001004`).
+  - Even `rs1_data` + odd `imm` yields an odd sum whose bit 0 is cleared (e.g., `0x00001000 + 0x00000005 = 0x00001005` -> `0x00001004`).
+  - Odd `rs1_data` + odd `imm` propagates the carry from bit 0 into bit 1 before bit 0 is cleared (e.g., `0x00001001 + 0x00000001 = 0x00001002` -> `0x00001002`, not `0x00001000`; `0x00001001 + 0xFFFFFFFF = 0x00001000` -> `0x00001000`).
+- **Bit-0 preservation outside `JALR`**: `JAL` and taken-branch targets do not mask bit 0 of `(pc + imm) mod 2^32`.
+- **`JALR` base independence**: `JALR` uses `rs1_data` (not `pc`) as its base address; changing `pc` does not alter the `JALR` target.
+- **Asynchronous reset during non-zero state**: Asserting `rst = '1'` while `clk = '0'` (without a clock edge) immediately forces `pc = 0x00000000` and `pc_plus4 = 0x00000004`. Holding `rst = '1'` across a rising clock edge with active jump/branch controls still holds `pc = 0x00000000` and `pc_plus4 = 0x00000004`.
+
+## Test strategy
+
+Every test below verifies both `pc` and `pc_plus4 == (pc + 4) mod 2^32` after every state transition and reset event. For all target-selection tests, choose non-zero `pc`, `imm`, and `rs1_data` such that the candidate values `pc`, `(pc + 4) mod 2^32`, `(pc + imm) mod 2^32`, `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE`, `rs1_data`, and `imm` are pairwise distinct so that any misrouted source or wrong control priority produces an observable mismatch.
+
+### 1. Asynchronous reset and reset release
+
+- **Control classes**: Reset active without clock edge; reset active across rising clock edge with non-default jump controls; reset deassertion before clock edge.
+- **Causal relations and steps**:
+  1. Advance `pc` to a non-zero value (e.g., `0x00000008`).
+  2. With `clk = '0'`, assert `rst = '1'` and verify without clocking that `pc == 0x00000000` and `pc_plus4 == 0x00000004`.
+  3. While keeping `rst = '1'`, drive `is_jal = '1'`, `is_jalr = '0'`, `branch_taken = '1'`, `imm = 0x00000020`, `rs1_data = 0x00000040`, apply a rising edge of `clk`, and verify `pc == 0x00000000` and `pc_plus4 == 0x00000004`.
+  4. Deassert `rst = '0'` while `clk = '0'` with `is_jal = '0'`, `is_jalr = '0'`, `branch_taken = '0'`, and verify `pc` remains `0x00000000` and `pc_plus4` remains `0x00000004` prior to the next rising edge of `clk`.
+
+### 2. Inter-edge stability and combinational isolation
+
+- **Control classes**: Control/data input mutations while `rst = '0'` without a rising edge of `clk`.
+- **Causal relations and steps**:
+  1. Establish a known non-zero `pc` (e.g., `0x0000000C`, `pc_plus4 == 0x00000010`).
+  2. While holding `clk` steady (no rising edge), cycle `(is_jal, is_jalr, branch_taken)` through multiple combinations and change `imm` and `rs1_data` to distinct non-zero values.
+  3. Verify `pc` remains `0x0000000C` and `pc_plus4` remains `0x00000010` after every input change.
+
+### 3. Single-factor mode selection across all 8 control combinations
+
+- **Control classes**: All 8 combinations of `(is_jal, is_jalr, branch_taken)` in `{0, 1}^3`.
+- **Causal relations and steps**:
+  - From a known non-zero `pc` (re-established or tracked with distinct operands on each step, e.g., `pc = 0x00000100`, `imm = 0x00000024`, `rs1_data = 0x00000500`, giving distinct candidates `pc + 4 = 0x00000104`, `pc + imm = 0x00000124`, `(rs1_data + imm) & ~1 = 0x00000524`), vary one control bit at a time to cover all 8 tuples:
+    - `(0, 0, 0)` -> `pc` updates to `(pc + 4) mod 2^32` (ignores `imm` and `rs1_data`).
+    - `(0, 0, 1)` -> `pc` updates to `(pc + imm) mod 2^32` (toggling only `branch_taken` switches from `pc + 4` to `pc + imm`).
+    - `(0, 1, 0)` -> `pc` updates to `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE` (toggling only `is_jalr` from `(0, 0, 0)` switches to `rs1_data`-based target).
+    - `(0, 1, 1)` -> `pc` updates to `((rs1_data + imm) mod 2^32) AND 0xFFFFFFFE` (proves `is_jalr` overrides `branch_taken`).
+    - `(1, 0, 0)` -> `pc` updates to `(pc + imm) mod 2^32` (toggling only `is_jal` from `(0, 0, 0)` switches to `pc + imm`).
+    - `(1, 0, 1)` -> `pc` updates to `(pc + imm) mod 2^32`.
+    - `(1, 1, 0)` -> `pc` updates to `(pc + imm) mod 2^32` (proves `is_jal` overrides `is_jalr`).
+    - `(1, 1, 1)` -> `pc` updates to `(pc + imm) mod 2^32` (proves `is_jal` overrides both `is_jalr` and `branch_taken`).
+  - Additionally verify sequential multi-cycle stepping: with `(0, 0, 0)` over 4 consecutive rising edges from reset, `pc` progresses `0x00000000 -> 0x00000004 -> 0x00000008 -> 0x0000000C -> 0x00000010` while `pc_plus4` tracks `pc + 4` at each step.
+
+### 4. `JALR` LSB masking and pre-mask carry propagation
+
+- **Control classes**: Parity combinations of `(rs1_data(0), imm(0))` under `(is_jal, is_jalr, branch_taken) = (0, 1, 0)`, plus non-`JALR` parity check.
+- **Causal relations and steps** (keeping `pc` distinct from every expected `JALR` target):
+  1. Even + even: `rs1_data = 0x00002004`, `imm = 0x00000008` -> `pc == 0x0000200C` (higher bits unaffected).
+  2. Odd + even: `rs1_data = 0x00002005`, `imm = 0x00000008` -> `pc == 0x0000200C` (bit 0 cleared).
+  3. Even + odd: `rs1_data = 0x00002004`, `imm = 0x00000009` -> `pc == 0x0000200C` (bit 0 cleared when oddness comes from `imm`).
+  4. Odd + odd (positive): `rs1_data = 0x00002005`, `imm = 0x00000001` -> `pc == 0x00002006` (proves carry from bit 0 to bit 1 occurs before clearing bit 0; pre-masking operands would falsely yield `0x00002004`).
+  5. Odd + odd (negative): `rs1_data = 0x00002005`, `imm = 0xFFFFFFFF` -> `pc == 0x00002004`.
+  6. Non-`JALR` control check: with `pc = 0x00002004`, `imm = 0x00000003`, verify `is_jal = '1'` produces `0x00002007` and `branch_taken = '1'` produces `pc + 3` without clearing bit 0, proving bit-0 masking is scoped strictly to `JALR`.
+
+### 5. Halt loop (`JAL x0, 0`) and zero-offset branch
+
+- **Control classes**: Zero-displacement `JAL` and zero-displacement taken branch from a non-zero `pc`.
+- **Causal relations and steps**:
+  1. Move `pc` to a non-zero value (e.g., `0x00000040`).
+  2. Drive `(is_jal, is_jalr, branch_taken) = (1, 0, 0)`, `imm = 0x00000000`, `rs1_data = 0x00000120` (distinct from `pc`), apply 3 consecutive rising edges of `clk`, and verify `pc == 0x00000040` and `pc_plus4 == 0x00000044` after every edge.
+  3. Repeat for 2 consecutive rising edges with `(is_jal, is_jalr, branch_taken) = (0, 0, 1)` and `imm = 0x00000000`, verifying `pc == 0x00000040` and `pc_plus4 == 0x00000044`.
+
+### 6. Signed backward offsets and 32-bit modular wrap-around
+
+- **Control classes**: Negative `imm` displacement (backward jump/branch/JALR); upper-boundary wrap-around of `pc_plus4`, sequential `pc + 4`, `pc + imm`, and `rs1_data + imm`.
+- **Causal relations and steps** (varying one arithmetic boundary at a time):
+  1. Backward `JAL`: from `pc = 0x00000040`, apply `is_jal = '1'`, `imm = 0xFFFFFFF0` (-16) -> `pc == 0x00000030`.
+  2. Backward taken branch: from `pc = 0x00000030`, apply `branch_taken = '1'`, `imm = 0xFFFFFFF8` (-8) -> `pc == 0x00000028`.
+  3. Backward `JALR`: apply `is_jalr = '1'`, `rs1_data = 0x00000050`, `imm = 0xFFFFFFF3` (-13) -> sum `0x00000043` -> `pc == 0x00000042`.
+  4. Underflow wrap below zero: from `pc = 0x00000000` (after reset), apply `branch_taken = '1'`, `imm = 0xFFFFFFFC` (-4) -> `pc == 0xFFFFFFFC` and `pc_plus4 == 0x00000000`.
+  5. Sequential wrap across `0xFFFFFFFF -> 0x00000000`: from `pc = 0xFFFFFFFC`, apply `(0, 0, 0)` -> `pc == 0x00000000` and `pc_plus4 == 0x00000004`.
+  6. Positive overflow wrap on `JAL`: load `pc = 0xFFFFFFF0` (via `JALR` with `rs1_data = 0xFFFFFFF0`, `imm = 0x00000000`), then apply `is_jal = '1'`, `imm = 0x00000020` -> `pc == 0x00000010` and `pc_plus4 == 0x00000014`.
+  7. Positive overflow wrap + LSB clear on `JALR`: apply `is_jalr = '1'`, `rs1_data = 0xFFFFFFFF`, `imm = 0x00000002` -> wrapped sum `0x00000001` -> `pc == 0x00000000` and `pc_plus4 == 0x00000004`.

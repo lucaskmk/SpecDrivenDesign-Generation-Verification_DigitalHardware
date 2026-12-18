@@ -1,0 +1,77 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk, rst : in std_logic;
+        rs1_index, rs2_index, rd_index : in std_logic_vector(4 downto 0);
+        write_enable : in std_logic;
+        write_data : in std_logic_vector(31 downto 0);
+        rs1_data, rs2_data : out std_logic_vector(31 downto 0)
+    );
+end register_file;
+```
+
+## Responsibility
+Provide the asynchronously reset integer register file with two asynchronous read ports, one synchronous write port and hardwired x0. WB-to-ID bypass remains external.
+
+## Timing
+
+- Both read ports are asynchronous. After an index or its selected stored value changes, the corresponding output reflects that value after combinational settling, without a clock edge.
+- An enabled write takes effect on the rising edge of `clk`, using the write inputs present at that edge. A falling edge does not write.
+- Before the rising edge, reads return stored values, not pending write data. After the edge and settling, ports selecting the written register return its new value.
+- WB-to-ID bypass is external to this component. The CPU must provide it independently for both integer ID sources.
+
+## Reset
+
+- `rst` is asynchronous and active high. While asserted, all integer registers read as `0x00000000` without waiting for a clock edge.
+- Reset clears stored registers and takes priority over writes, including at a coincident rising edge. Writes during reset have no effect.
+- Deasserting reset does not itself write a register; registers remain zero until subsequently written.
+- Before the first reset, register contents other than x0 are unspecified.
+- The external bypass must not override the architectural zero reads during reset.
+
+## Behavior
+
+- The component provides integer registers x0 through x31, each 32 bits wide, with two independent read ports and one write port.
+- `rs1_index` and `rs2_index` select the complete values returned by `rs1_data` and `rs2_data`, respectively. An enabled write replaces the complete value selected by `rd_index` with `write_data`.
+- x0 always reads as `0x00000000`; writes to x0 are ignored. A write to x1–x31 changes only the selected register. A disabled write changes no register.
+- WB supplies the write inputs. Pipeline validity, stalls, flushes, exception handling, and bypass are controlled externally; the register file does not implicitly suppress writes for them. Integration must suppress writes from faulting or flushed instructions while allowing valid older instructions to complete.
+- This is only the integer register file. The separate FP bank has writable f0 and must not share integer x0 suppression. CSR state and FP state are not stored here.
+- The component has no generated dependencies.
+
+## Operations
+
+For binary-valued inputs:
+
+- Each five-bit index is an unsigned binary register number: `00000` selects x0, `00001` selects x1, through `11111` selecting x31.
+- `write_enable = '1'` enables a write on a rising edge; `write_enable = '0'` disables it. If enabled across multiple rising edges, a write occurs at each edge.
+- `rst = '1'` asserts reset; `rst = '0'` permits normal operation.
+- Compressed three-bit integer register fields are expanded externally as `"01" & field`, mapping `000`–`111` to x8–x15. Full five-bit fields retain their normal mapping. The file does not decode instructions.
+- Integer destinations of FP operations, including `FEQ.S`, `FLT.S`, `FLE.S`, `FCVT.W.S`, `FCVT.WU.S`, `FMV.X.W`, and `FCLASS.S`, use the ordinary integer write path. Integer sources of `FCVT.S.W`, `FCVT.S.WU`, `FMV.W.X`, and FP memory address calculations use the ordinary read path.
+- CSR instructions use the ordinary integer path for applicable register sources and destinations. Their immediate `zimm` forms use the five-bit field as an immediate, not as an integer register read. CSR atomicity and write suppression are external.
+- There is no opcode. Behavior for non-binary index, enable, reset, or clock values is unspecified.
+
+## Edge cases
+
+- Both read ports may select the same register and must then return the same value.
+- If either or both ports select the nonzero destination of an enabled write, they return the old stored value before the rising edge and the new value after it settles. Changing write inputs without a rising edge neither modifies storage nor bypasses data to a read output.
+- Writes to x0 have no effect, including when either or both read ports select x0. All binary indices from 0 through 31 are valid.
+- Values are stored and returned unchanged: no sign extension, truncation, NaN canonicalization, or other transformation occurs.
+- The external WB-to-ID bypass must supply the WB value to each matching ID source independently only for an enabled write to a nonzero integer destination. It must not forward a disabled write or a write to x0.
+- Compressed `C.JAL` and `C.JALR` write their externally calculated `pc + 2` link to x1; 32-bit `JAL` and `JALR` use `pc + 4`. The register file stores the supplied value without calculating it.
+- `FENCE` and architectural HINTs must not change architectural integer state, even when encoded fields are nonzero. Writes targeting x0 remain harmless; any other suppression needed is external.
+- A faulting instruction and younger flushed instructions must not write integer registers. This includes illegal CSR or FP operations, FP operations when `mstatus.FS = "00"`, and other synchronous traps. The register file itself does not detect these conditions.
+- For a CSR operation with `rd = rs1`, integration must use the source value from before that instruction’s destination write and write the old CSR value to `rd`; CSR serialization and atomicity are external.
+
+## Test strategy
+
+Use stable binary inputs around sampled edges and wait for signal settling before checking outputs. At the register-file interface, use x0 and representative nonzero indices such as x1, x15, and x31; do not enumerate all registers or form a Cartesian product of read indices.
+
+1. **Asynchronous reset:** Populate representative registers with distinct nonzero values. Assert reset between edges and check both ports without generating an edge. Hold reset across an enabled write, deassert it between edges, and verify the cleared values persist. Also check reset coincident with a rising write edge.
+2. **Index decoding and independent reads:** Write distinct values to representative indices. Test same-index and different-index combinations, including x0, without clock edges. Change one read index at a time and check that the other output remains unchanged.
+3. **Writes and preservation:** Write a representative nonzero destination and verify that other sampled registers retain their values. Repeat with writing disabled. Hold write enable across multiple rising edges and verify the value sampled at each edge.
+4. **x0 and collisions:** Attempt a nonzero write to x0 and check both ports and representative nonzero registers. For a nonzero destination, test one-port and two-port read collisions: old value before the rising edge, new value after settling. Change each write input without a rising edge and exercise a falling edge; verify no write or internal bypass occurs.
+5. **Full-width data:** Check exact 32-bit readback of `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x00000001`, and alternating-bit patterns on each port.
+6. **Pipeline integration:** Through architectural effects visible on the CPU’s public ports, test external WB-to-ID bypass for either source and both sources matching a nonzero WB destination. Include nonmatches, disabled writes, x0 destinations, reset, stalls, bubbles, and flushed instructions. Verify valid WB writes can complete during a pipeline stall and discarded instructions cause no unintended writes. Do not rely on internal ID values, register-file outputs, or selectors for these integration checks.
+7. **New ISA integration:** Use observable stores to check compressed register expansion at representative x8 and x15 boundaries, x2-based operations, and `C.JAL`/`C.JALR` links versus 32-bit links. Check that FENCE and representative HINTs leave integer state unchanged. Exercise FP-to-integer results and integer-to-FP sources, including independent writable f0 behavior. Test CSR register and immediate forms, including `rd = rs1`, and verify that illegal CSR/FP operations and trapped or flushed younger instructions do not alter integer state.

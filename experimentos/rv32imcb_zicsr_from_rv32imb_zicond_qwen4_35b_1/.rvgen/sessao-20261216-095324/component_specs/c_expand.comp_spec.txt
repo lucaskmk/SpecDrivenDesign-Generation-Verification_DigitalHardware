@@ -1,0 +1,273 @@
+# Component semantic contract: c_expand
+
+## Public interface
+```vhdl
+entity c_expand is
+    port(
+        instr_fetch : in std_logic_vector(31 downto 0);
+        instr32 : out std_logic_vector(31 downto 0);
+        is_compr : out std_logic;
+        illegal : out std_logic
+    );
+end c_expand;
+```
+
+## Responsibility
+Pure combinational decompressor and compressed-encoding classifier. It takes the raw 32-bit fetch word, decides the instruction length from instr_fetch(1:0), and when the word is 16 bits long (instr_fetch(1:0) /= "11") it rebuilds the canonical 32-bit RV32I instruction in instr32 and asserts illegal for reserved encodings; otherwise it passes instr_fetch through unchanged and clears illegal. Quadrant 0: funct3=000 -> addi rd', x2, nzuimm (nzuimm = 0 is illegal); funct3=010 -> lw rd', uimm(rs1'); funct3=110 -> sw rs2', uimm(rs1'); funct3 in {001,011,100,101,111} -> illegal. Quadrant 1: funct3=000 -> addi rd, rd, imm (rd = x0 is a HINT, executed as addi x0,x0,0); 001 -> jal x1, imm; 010 -> addi rd, x0, imm (rd = x0 is a HINT); 011 -> addi x2, x2, imm when rd field = x2 and imm /= 0, otherwise lui rd, imm with ci(12) sign-replicated into bits 31:18 (rd = x0 or x2 with imm = 0 is illegal); 100 -> srli/srai/andi by ci(11:10), or sub/xor/or/and by ci(6:5), ci(11:10)=11 illegal; 101 -> jal x0, imm; 110 -> beq rs1', x0, imm; 111 -> bne rs1', x0, imm. Quadrant 2: funct3=000 -> slli rd, rd, shamt (ci(12)=1 illegal, rd = x0 a HINT); 010 -> lw rd, uimm(x2) (rd = x0 illegal); 100 -> jalr x0, 0(rs1) when ci(12)=0 and rs1 /= 0, jalr x1, 0(rs1) when ci(12)=1 and rs1 /= 0, add rd, x0, rs2 when ci(12)=0 and rd /= 0 and rs2 /= 0, add rd, rd, rs2 when ci(12)=1 and rd /= 0 and rs2 /= 0, ebreak (0x00100073) when ci(12)=1 and rd = x0 and ci(6:2) = 00000, and the remaining ci(12)=1 patterns with rd = x0 and ci(6:2) /= 00000 illegal; 110 -> sw rs2, uimm(x2); funct3 in {001,011,101,111} -> illegal. Every 3-bit register field is prefixed with "01" to map to x8..x15. When illegal is asserted, instr32 is driven with a benign addi x0,x0,0 so the downstream decoder sees a legal NOP and the trap is raised solely by the illegal flag.
+
+## Timing
+
+`c_expand` is a purely combinational block. It has no clock port, no enable, no strobe, and no state-holding element in its contract.
+
+- `instr32`, `is_compr` and `illegal` are continuous functions of the instantaneous value of `instr_fetch`. There is no latency, no pipeline stage, and no sampling edge: at every settled simulation instant the three outputs already reflect the current `instr_fetch`.
+- A change on `instr_fetch` propagates to all three outputs within the same simulation delta. Only the settled value is meaningful; transient values produced while `instr_fetch` is changing are unspecified and must not be sampled.
+- The three outputs are mutually consistent at every settled instant:
+  - `is_compr = '0'` implies `illegal = '0'` and `instr32 = instr_fetch` bit for bit.
+  - `is_compr = '1'` implies `instr32` is either the canonical expansion of `instr_fetch(15 downto 0)` or exactly `0x00000013`.
+  - `illegal = '1'` is reachable only when `is_compr = '1'`.
+- `instr_fetch(31 downto 16)` has no influence on any output when `is_compr = '1'`.
+
+## Reset
+
+none.
+
+`c_expand` has no reset port and no state, so there is no reset value to observe. Outputs are driven from the first instant at which `instr_fetch` is driven. A testbench must drive a fully defined `instr_fetch` (no `'U'`, `'X'` or `'Z'` bit) before sampling; with an undefined `instr_fetch` the outputs are undefined and no behavior is specified.
+
+## Behavior
+
+**Port semantics.**
+
+- `instr_fetch` (in): the raw 32-bit fetch word supplied by the instruction side, little-endian, bit 31 = most significant bit.
+- `instr32` (out): the canonical 32-bit RV32I instruction word for the current instruction, using the same bit numbering as `instr_fetch`. For a 32-bit fetch it is identical to `instr_fetch`; for a 16-bit fetch it is the rebuilt instruction.
+- `is_compr` (out): `'1'` means the current instruction occupies 16 bits, so downstream PC-advance and link-value logic must use `+2`. `'0'` means 32 bits, so `+4`.
+- `illegal` (out): `'1'` means the 16-bit encoding is reserved and the downstream decoder must raise an illegal-instruction trap. `'0'` means the encoding is legal (including HINTs).
+
+**Rules.**
+
+1. **Length classification.** `is_compr = '1'` if and only if `instr_fetch(1 downto 0) /= "11"`. No other input bit participates.
+2. **32-bit path.** When `is_compr = '0'`, `instr32` reproduces `instr_fetch` exactly and `illegal = '0'`. `c_expand` performs no legality check on 32-bit words: a 32-bit word whose opcode is not a defined RV32I opcode is still passed through with `illegal = '0'`.
+3. **16-bit path.** When `is_compr = '1'`, let `ci = instr_fetch(15 downto 0)`. `ci` is classified by quadrant `ci(1 downto 0)` and `funct3 = ci(15 downto 13)`. The canonical 32-bit instruction given in `## Operations` is driven on `instr32`.
+4. **Exhaustive, mutually exclusive classification.** Within each `(quadrant, funct3)` group the rows of `## Operations` are pairwise disjoint and together cover every possible value of the discriminating bits. Exactly one row matches any given `ci`; therefore **no row takes priority over another** and no two rows can match the same encoding. Where a row's condition is written as a conjunction, every conjunct is required; where a row states "any" for a bit, that bit is unconstrained by that row.
+5. **Reserved encodings.** When the classified encoding is reserved, `illegal = '1'` and `instr32 = 0x00000013` (`addi x0, x0, 0`). `is_compr` remains `'1'`, so the instruction still consumes 2 bytes.
+6. **3-bit register fields.** Every 3-bit compressed register field maps to the 5-bit register number `"01" & field`: `000 -> x8`, `001 -> x9`, …, `111 -> x15`. A field of `000` never maps to `x0`.
+7. **5-bit register fields.** Where a form uses the full `ci(11 downto 7)` field, it is emitted unchanged as a 5-bit register number.
+8. **Sign extension.** Every signed compressed immediate is sign-extended from its own most significant source bit, which is `ci(12)` for all of them, to 32 bits. `C.LUI` replicates `ci(12)` into bits 31:17 of the emitted word (bits 16:12 carry `ci(6:2)`).
+9. **S-type field split.** The two store forms emit a 12-bit `uimm` into the 32-bit S-type instruction fields. The split is always `imm[11:5]` (7 bits, emitted at `instr32(30:25)`) and `imm[4:0]` (5 bits, emitted at `instr32(11:7)` and `instr32(31)` for the sign bit). The exact source-bit assignment for each form is given in `## Operations` and must not be re-derived by shifting the `uimm` bit map.
+10. **HINTs.** Encodings marked HINT in `## Operations` are legal: `illegal = '0'`, and `instr32` is the canonical expansion whose write target is `x0`. No architectural effect results. This includes `C.LUI` with `rd = x0` and `C.ADD` with `rd = x0`, which the CPU contract lists among the architectural HINT encodings that must execute as a NOP without trap.
+
+## Operations
+
+Notation: `ci = instr_fetch(15 downto 0)`. `P(x) = "01" & x` for a 3-bit field `x`. `sign(b)` denotes replication of bit `b` across the upper bits of the emitted word.
+
+### Length selector
+
+| `instr_fetch(1 downto 0)` | `is_compr` | `instr32` | `illegal` |
+|---|---|---|---|
+| `00` | `'1'` | expansion of `ci` (quadrant 0 table) | per quadrant 0 table |
+| `01` | `'1'` | expansion of `ci` (quadrant 1 table) | per quadrant 1 table |
+| `10` | `'1'` | expansion of `ci` (quadrant 2 table) | per quadrant 2 table |
+| `11` | `'0'` | `instr_fetch` | `'0'` |
+
+### Quadrant 0 — `ci(1 downto 0) = "00"`
+
+| `funct3` | Form | `instr32` | `illegal` |
+|---|---|---|---|
+| `000` | `C.ADDI4SPN` | `addi P(ci(4:2)), x2, nzuimm`; opcode `0010011`, `rd = P(ci(4:2))`, `funct3 = 000`, `rs1 = 00010`, `imm[11:0] = "00" & ci(10:7) & ci(12:11) & ci(5) & ci(6) & "00"` | `'1'` when `ci(12:5) = "00000000"` (`nzuimm = 0`) |
+| `001` | reserved | `0x00000013` | `'1'` |
+| `010` | `C.LW` | `lw P(ci(4:2)), uimm(P(ci(9:7)))`; opcode `0000011`, `rd = P(ci(4:2))`, `funct3 = 010`, `rs1 = P(ci(9:7))`, `imm[11:0] = "00000" & ci(5) & ci(12:10) & ci(6) & "00"` | `'0'` |
+| `011` | reserved | `0x00000013` | `'1'` |
+| `100` | reserved | `0x00000013` | `'1'` |
+| `101` | reserved | `0x00000013` | `'1'` |
+| `110` | `C.SW` | `sw P(ci(4:2)), uimm(P(ci(9:7)))`; opcode `0100011`, `funct3 = 010`, `rs1 = P(ci(9:7))`, `rs2 = P(ci(4:2))`, `imm[11:5] = "00000" & ci(5) & ci(12)` (7 bits, emitted at `instr32(30:25)`), `imm[4:0] = ci(11) & ci(10) & ci(6) & "00"` (5 bits, emitted at `instr32(11:7)`), `instr32(31) = '0'` | `'0'` |
+| `111` | reserved | `0x00000013` | `'1'` |
+
+### Quadrant 1 — `ci(1 downto 0) = "01"`
+
+| `funct3` | Selector | Form | `instr32` | `illegal` |
+|---|---|---|---|---|
+| `000` | — | `C.ADDI` / `C.NOP` | `addi ci(11:7), ci(11:7), imm6`; opcode `0010011`, `rd = rs1 = ci(11:7)`, `funct3 = 000`, `imm[11:0] = sign(ci(12)) & ci(12) & ci(6:2)` | `'0'` (`ci(11:7) = 00000` is a HINT) |
+| `001` | — | `C.JAL` | `jal x1, jimm12`; opcode `1101111`, `rd = 00001` | `'0'` |
+| `010` | — | `C.LI` | `addi ci(11:7), x0, imm6`; opcode `0010011`, `rd = ci(11:7)`, `rs1 = 00000`, `funct3 = 000`, `imm[11:0] = sign(ci(12)) & ci(12) & ci(6:2)` | `'0'` (`ci(11:7) = 00000` is a HINT) |
+| `011` | `ci(11:7) = 00010` and (`ci(12) = '1'` or `ci(6:2) /= "00000"`) | `C.ADDI16SP` | `addi x2, x2, imm10`; opcode `0010011`, `rd = rs1 = 00010`, `funct3 = 000`, `imm[9:0] = ci(12) & ci(4:3) & ci(5) & ci(2) & ci(6) & "0000"`, sign-extended | `'0'` |
+| `011` | `ci(11:7) = 00010` and `ci(12) = '0'` and `ci(6:2) = "00000"` | reserved (`C.ADDI16SP` with `imm = 0`) | `0x00000013` | `'1'` |
+| `011` | `ci(11:7) = 00000` | HINT (`C.LUI` with `rd = x0`) | `lui x0, uimm17`; opcode `0110111`, `rd = 00000`, `instr32(31:12) = ci(12)` repeated 15 times concatenated with `ci(6:2)` | `'0'` |
+| `011` | `ci(11:7) /= 00000` and `ci(11:7) /= 00010` | `C.LUI` | `lui ci(11:7), uimm17`; opcode `0110111`, `rd = ci(11:7)`, `instr32(31:12) = ci(12)` repeated 15 times concatenated with `ci(6:2)` | `'0'` |
+| `100` | `ci(11:10) = "00"` and `ci(12) = '0'` | `C.SRLI` | `srli P(ci(9:7)), P(ci(9:7)), ci(6:2)`; opcode `0010011`, `rd = rs1 = P(ci(9:7))`, `funct3 = 101`, `instr32(31:25) = "0000000"`, `instr32(24:20) = ci(6:2)` | — |
+| `100` | `ci(11:10) = "00"` and `ci(12) = '1'` | reserved | `0x00000013` | `'1'` |
+| `100` | `ci(11:10) = "01"` and `ci(12) = '0'` | `C.SRAI` | `srai P(ci(9:7)), P(ci(9:7)), ci(6:2)`; as `C.SRLI` with `instr32(31:25) = "0100000"` | — |
+| `100` | `ci(11:10) = "01"` and `ci(12) = '1'` | reserved | `0x00000013` | `'1'` |
+| `100` | `ci(11:10) = "10"` (any `ci(12)`) | `C.ANDI` | `andi P(ci(9:7)), P(ci(9:7)), imm6`; opcode `0010011`, `rd = rs1 = P(ci(9:7))`, `funct3 = 111`, `imm[11:0] = sign(ci(12)) & ci(12) & ci(6:2)` | `'0'` |
+| `100` | `ci(11:10) = "11"` and `ci(12) = '0'` and `ci(6:5) = "00"` | `C.SUB` | `sub P(ci(9:7)), P(ci(9:7)), P(ci(4:2))`; opcode `0110011`, `rd = rs1 = P(ci(9:7))`, `rs2 = P(ci(4:2))`, `funct3 = 000`, `funct7 = 0100000` | — |
+| `100` | `ci(11:10) = "11"` and `ci(12) = '0'` and `ci(6:5) = "01"` | `C.XOR` | `xor P(ci(9:7)), P(ci(9:7)), P(ci(4:2))`; opcode `0110011`, `rd = rs1 = P(ci(9:7))`, `rs2 = P(ci(4:2))`, `funct3 = 100`, `funct7 = 0000000` | — |
+| `100` | `ci(11:10) = "11"` and `ci(12) = '0'` and `ci(6:5) = "10"` | `C.OR` | `or P(ci(9:7)), P(ci(9:7)), P(ci(4:2))`; opcode `0110011`, `rd = rs1 = P(ci(9:7))`, `rs2 = P(ci(4:2))`, `funct3 = 110`, `funct7 = 0000000` | — |
+| `100` | `ci(11:10) = "11"` and `ci(12) = '0'` and `ci(6:5) = "11"` | `C.AND` | `and P(ci(9:7)), P(ci(9:7)), P(ci(4:2))`; opcode `0110011`, `rd = rs1 = P(ci(9:7))`, `rs2 = P(ci(4:2))`, `funct3 = 111`, `funct7 = 0000000` | — |
+| `100` | `ci(11:10) = "11"` and `ci(12) = '1'` | reserved | `0x00000013` | `'1'` |
+| `101` | — | `C.J` | `jal x0, jimm12`; opcode `1101111`, `rd = 00000` | `'0'` |
+| `110` | — | `C.BEQZ` | `beq P(ci(9:7)), x0, bimm9`; opcode `1100011`, `funct3 = 000`, `rs1 = P(ci(9:7))`, `rs2 = 00000` | `'0'` |
+| `111` | — | `C.BNEZ` | `bne P(ci(9:7)), x0, bimm9`; opcode `1100011`, `funct3 = 001`, `rs1 = P(ci(9:7))`, `rs2 = 00000` | `'0'` |
+
+**Note on `funct3 = 011` (quadrant 1).** The `C.ADDI16SP` / `C.LUI` split is decided by `ci(11:7)` first: `ci(11:7) = 00010` selects the `C.ADDI16SP` group, `ci(11:7) = 00000` selects the `C.LUI` HINT (`rd = x0`), and any other `ci(11:7)` selects `C.LUI`. Within the `C.ADDI16SP` group, `imm = 0` is reserved and `imm ≠ 0` is legal. The `imm ≠ 0` test is `ci(12) = '1' or ci(6:2) /= "00000"` and uses **only** the immediate source bits; it must not include the `rd` field bits `ci(11:7)`, because `rd = x2` forces `ci(8) = '1'` and would make a `ci(12:2)`-based test always non-zero (vacuous). A `C.LUI` with `rd = x0` is a HINT and is legal for every immediate value (including `imm = 0`), per the CPU contract's architectural-HINT list; it expands to `lui x0, imm`, which has no architectural effect.
+
+**Note on `funct3 = 100` (quadrant 1).** The reserved set is exactly `{ci(11:10) = "00", "01", "11"} × {ci(12) = '1'}`. `C.ANDI` is selected by `ci(11:10) = "10"` **alone**, with no constraint on `ci(12)`, and is therefore legal for both `ci(12) = '0'` and `ci(12) = '1'`. There is no catch-all "reserved" row for this `funct3`: the rows above are disjoint and exhaustive, so the encoding `ci(12) = '1'` with `ci(11:10) = "10"` is `C.ANDI`, never reserved.
+
+### Quadrant 2 — `ci(1 downto 0) = "10"`
+
+| `funct3` | Selector | Form | `instr32` | `illegal` |
+|---|---|---|---|---|
+| `000` | `ci(12) = '0'` | `C.SLLI` | `slli ci(11:7), ci(11:7), ci(6:2)`; opcode `0010011`, `rd = rs1 = ci(11:7)`, `funct3 = 001`, `instr32(31:25) = "0000000"`, `instr32(24:20) = ci(6:2)` | — (`ci(11:7) = 00000` is a HINT) |
+| `000` | `ci(12) = '1'` | reserved | `0x00000013` | `'1'` |
+| `001` | — | reserved | `0x00000013` | `'1'` |
+| `010` | `ci(11:7) /= 00000` | `C.LWSP` | `lw ci(11:7), uimm8(x2)`; opcode `0000011`, `rd = ci(11:7)`, `funct3 = 010`, `rs1 = 00010`, `imm[11:0] = "0000" & ci(3:2) & ci(12) & ci(6:4) & "00"` | — |
+| `010` | `ci(11:7) = 00000` | reserved | `0x00000013` | `'1'` |
+| `011` | — | reserved | `0x00000013` | `'1'` |
+| `100` | see sub-table below | | | |
+| `101` | — | reserved | `0x00000013` | `'1'` |
+| `110` | — | `C.SWSP` | `sw ci(6:2), uimm8(x2)`; opcode `0100011`, `funct3 = 010`, `rs1 = 00010`, `rs2 = ci(6:2)`, `imm[11:5] = "0000" & ci(8:7) & ci(12)` (7 bits, emitted at `instr32(30:25)`), `imm[4:0] = ci(11:9) & "00"` (5 bits, emitted at `instr32(11:7)`), `instr32(31) = '0'` | `'0'` |
+| `111` | — | reserved | `0x00000013` | `'1'` |
+
+Sub-table for quadrant 2, `funct3 = 100`. The field `ci(11:7)` is the shared `rd`/`rs1` field; `ci(6:2)` is `rs2`. The rows are disjoint and exhaustive over `(ci(12), ci(11:7) = 00000?, ci(6:2) = 00000?)`. For `ci(12) = 0`, the `ci(11:7) = 00000` group is split by `ci(6:2)`: `ci(6:2) = 00000` is reserved because the `C.JR` form requires `rs1 ≠ 0`; `ci(6:2) ≠ 00000` is the `C.MV` HINT path with `rd = x0`. For `ci(12) = 1`, the `ci(11:7) = 00000` group is split by `ci(6:2)`: `ci(6:2) = 00000` is `C.EBREAK`; `ci(6:2) ≠ 00000` is the `C.ADD` HINT path with `rd = x0` (legal, per the CPU contract's architectural-HINT list).
+
+| `ci(12)` | `ci(11:7)` | `ci(6:2)` | Form | `instr32` | `illegal` |
+|---|---|---|---|---|---|
+| `0` | `/= 00000` | `/= 00000` | `C.MV` | `add ci(11:7), x0, ci(6:2)`; opcode `0110011`, `funct3 = 000`, `funct7 = 0000000`, `rd = ci(11:7)`, `rs1 = 00000`, `rs2 = ci(6:2)` | `'0'` |
+| `0` | `/= 00000` | `= 00000` | `C.JR` | `jalr x0, 0(ci(11:7))`; opcode `1100111`, `rd = 00000`, `funct3 = 000`, `rs1 = ci(11:7)`, `imm = 0` | `'0'` |
+| `0` | `= 00000` | `/= 00000` | HINT (`C.MV` rd=x0) | `add x0, x0, ci(6:2)`; opcode `0110011`, `funct3 = 000`, `funct7 = 0000000`, `rd = 00000`, `rs1 = 00000`, `rs2 = ci(6:2)` | `'0'` |
+| `0` | `= 00000` | `= 00000` | reserved | `0x00000013` | `'1'` |
+| `1` | `/= 00000` | `/= 00000` | `C.ADD` | `add ci(11:7), ci(11:7), ci(6:2)`; opcode `0110011`, `funct3 = 000`, `funct7 = 0000000`, `rd = rs1 = ci(11:7)`, `rs2 = ci(6:2)` | `'0'` |
+| `1` | `/= 00000` | `= 00000` | `C.JALR` | `jalr x1, 0(ci(11:7))`; opcode `1100111`, `rd = 00001`, `funct3 = 000`, `rs1 = ci(11:7)`, `imm = 0` | `'0'` |
+| `1` | `= 00000` | `= 00000` | `C.EBREAK` | `0x00100073` | `'0'` |
+| `1` | `= 00000` | `/= 00000` | HINT (`C.ADD` rd=x0) | `add x0, x0, ci(6:2)`; opcode `0110011`, `funct3 = 000`, `funct7 = 0000000`, `rd = 00000`, `rs1 = 00000`, `rs2 = ci(6:2)` | `'0'` |
+
+### Immediate bit maps
+
+`imm6` (`C.ADDI`, `C.LI`, `C.ANDI`): `imm(5) = ci(12)`, `imm(4:0) = ci(6:2)`, `imm(31:6) = ci(12)`.
+
+`imm10` (`C.ADDI16SP`): `imm(9) = ci(12)`, `imm(8:7) = ci(4:3)`, `imm(6) = ci(5)`, `imm(5) = ci(2)`, `imm(4) = ci(6)`, `imm(3:0) = "0000"`, `imm(31:10) = ci(12)`. The `imm ≠ 0` predicate for the `C.ADDI16SP` selector is therefore `ci(12) = '1' or ci(6:2) /= "00000"`, using only these immediate source bits.
+
+`uimm17` (`C.LUI`): `instr32(31:17) = ci(12)` repeated 15 times, `instr32(16:12) = ci(6:2)`, `instr32(11:0) = "000000000000"`.
+
+`nzuimm` (`C.ADDI4SPN`): `imm(9:6) = ci(10:7)`, `imm(5:4) = ci(12:11)`, `imm(3) = ci(5)`, `imm(2) = ci(6)`, `imm(1:0) = "00"`, `imm(11:10) = "00"`.
+
+`uimm` (`C.LW`, `C.SW`): `imm(6) = ci(5)`, `imm(5:3) = ci(12:10)`, `imm(2) = ci(6)`, `imm(1:0) = "00"`, `imm(11:7) = "00000"`.
+
+`uimm8` (`C.LWSP`): `imm(7:6) = ci(3:2)`, `imm(5) = ci(12)`, `imm(4:2) = ci(6:4)`, `imm(1:0) = "00"`, `imm(11:8) = "0000"`.
+
+`uimm8` (`C.SWSP`): `imm(7:6) = ci(8:7)`, `imm(5:2) = ci(12:9)`, `imm(1:0) = "00"`, `imm(11:8) = "0000"`.
+
+**S-type split of the store immediates.** The 12-bit `uimm` above is placed into the 32-bit S-type fields as `imm[11:5] -> instr32(30:25)` (7 bits) and `imm[4:0] -> instr32(11:7)` (5 bits); `instr32(31)` is the sign bit and is `'0'` for both store forms because `uimm(11) = '0'`.
+
+- `C.SW` (`uimm` map): `imm(11:7) = "00000"`, `imm(6) = ci(5)`, `imm(5) = ci(12)`, `imm(4) = ci(11)`, `imm(3) = ci(10)`, `imm(2) = ci(6)`, `imm(1:0) = "00"`. Hence
+  `imm[11:5] = "00000" & ci(5) & ci(12)` (7 bits) and `imm[4:0] = ci(11) & ci(10) & ci(6) & "00"` (5 bits).
+- `C.SWSP` (`uimm8` map): `imm(11:8) = "0000"`, `imm(7:6) = ci(8:7)`, `imm(5) = ci(12)`, `imm(4:2) = ci(11:9)`, `imm(1:0) = "00"`. Hence
+  `imm[11:5] = "0000" & ci(8:7) & ci(12)` (7 bits) and `imm[4:0] = ci(11:9) & "00"` (5 bits).
+
+`shamt` (`C.SRLI`, `C.SRAI`, `C.SLLI`): `ci(6:2)`.
+
+`jimm12` (`C.J`, `C.JAL`), 12-bit signed, `imm(0) = '0'`:
+
+| `imm` bit | source |
+|---|---|
+| 11 | `ci(12)` |
+| 10 | `ci(8)` |
+| 9 | `ci(10)` |
+| 8 | `ci(9)` |
+| 7 | `ci(6)` |
+| 6 | `ci(7)` |
+| 5 | `ci(2)` |
+| 4 | `ci(11)` |
+| 3 | `ci(5)` |
+| 2 | `ci(4)` |
+| 1 | `ci(3)` |
+| 0 | `'0'` |
+| 31:12 | `ci(12)` |
+
+Emitted `jal` fields: `instr32(31) = ci(12)`; `instr32(30:21) = ci(8) & ci(10) & ci(9) & ci(6) & ci(7) & ci(2) & ci(11) & ci(5) & ci(4) & ci(3)`; `instr32(20) = ci(12)`; `instr32(19:12) = ci(12)` repeated 8 times; `instr32(11:7) = rd`; `instr32(6:0) = "1101111"`.
+
+`bimm9` (`C.BEQZ`, `C.BNEZ`), 9-bit signed at `imm(8:1)`, `imm(0) = '0'`:
+
+| `imm` bit | source |
+|---|---|
+| 8 | `ci(12)` |
+| 7 | `ci(6)` |
+| 6 | `ci(5)` |
+| 5 | `ci(2)` |
+| 4 | `ci(11)` |
+| 3 | `ci(10)` |
+| 2 | `ci(4)` |
+| 1 | `ci(3)` |
+| 0 | `'0'` |
+| 31:9 | `ci(12)` |
+
+Emitted branch fields: `instr32(31) = ci(12)`; `instr32(30:25) = ci(12) & ci(12) & ci(12) & ci(6) & ci(5) & ci(2)`; `instr32(11:8) = ci(11) & ci(10) & ci(4) & ci(3)`; `instr32(7) = ci(12)`; `instr32(6:0) = "1100011"`.
+
+## Edge cases
+
+- `instr_fetch = 0x00000000`: `is_compr = '1'`, quadrant 0, `funct3 = 000`, `nzuimm = 0` → `illegal = '1'`, `instr32 = 0x00000013`. All-zero is **not** a NOP.
+- `instr_fetch = 0x00000013`: `is_compr = '0'`, `instr32 = 0x00000013`, `illegal = '0'`.
+- `instr_fetch = 0xFFFFFFFF`: `is_compr = '0'`, `instr32 = 0xFFFFFFFF`, `illegal = '0'`. All-ones is a 32-bit word, not a compressed encoding.
+- `instr_fetch = 0x0000002F`: `is_compr = '0'`, passed through unchanged, `illegal = '0'` even though the opcode is undefined in RV32I.
+- `instr_fetch = 0x0000A001` (`C.J 0`): `instr32 = 0x0000006F` (`jal x0, 0`), `illegal = '0'`.
+- `instr_fetch = 0x00009002` (`C.EBREAK`): `instr32 = 0x00100073`, `illegal = '0'`.
+- `instr_fetch = 0x00008082` (`C.JR x1`): `instr32 = 0x00008067`, `illegal = '0'`.
+- `instr_fetch = 0x00000040` (`C.ADDI4SPN x8, 4(x2)`): `rd = P(000) = x8`, `rs1 = x2`, `imm = 0x004` → `instr32 = 0x00410413`, `illegal = '0'`.
+- `instr_fetch = 0x00000505` (`C.ADDI x10, 1`): `instr32 = 0x00150513`, `illegal = '0'`.
+- `instr_fetch = 0x0000157D` (`C.ADDI x10, -1`): `instr32 = 0xFFF50513`, `illegal = '0'`. Most-negative 6-bit immediate; bits 31:6 are all `'1'`.
+- `instr_fetch = 0x00004505` (`C.LI x10, 1`): `instr32 = 0x00100513`, `illegal = '0'`.
+- `instr_fetch = 0x0000757D` (`C.LUI x10, 0xFFFFF`): `instr32 = 0xFFFFF537`, `illegal = '0'`. Bits 31:17 all `'1'`.
+- `instr_fetch = 0x00006141` (`C.ADDI16SP x2, 16`): `illegal = '0'`, `instr32 = 0x01010113` (`addi x2, x2, 16`).
+- `instr_fetch = 0x00006001` (`C.LUI x0, 0`, `rd = x0`): HINT, `illegal = '0'`, `instr32 = 0x00000037` (`lui x0, 0`). A `C.LUI` with `rd = x0` is a HINT for **any** immediate value, per the CPU contract's architectural-HINT list; it is not reserved.
+- `instr_fetch = 0x00006101` (`rd = x2`, `ci(12) = '0'`, `ci(6:2) = "00000"`, i.e. `C.ADDI16SP` with `imm = 0`): reserved, `illegal = '1'`, `instr32 = 0x00000013`. The `imm ≠ 0` test for `C.ADDI16SP` uses only the immediate source bits (`ci(12)`, `ci(6:2)`), never the `rd` field bits `ci(11:7)`.
+- `instr_fetch = 0x0000B001` (`C.J -2048`): `instr32 = 0x801FF06F`, `illegal = '0'`. Most-negative 12-bit jump immediate.
+- `instr_fetch = 0x0000AFFD` (`C.J +2046`): `instr32 = 0x7FE0006F`, `illegal = '0'`. Most-positive 12-bit jump immediate. `ci(8)` is the source of `imm(10)`, so `ci(8) = '1'` is required for a positive offset of this magnitude. Note that `0x0000AEFD` has `ci(8) = '0'`, so it encodes `C.J +1022` and expands to `0x3FE0006F`, **not** `+2046`.
+- `instr_fetch = 0x0000D001` (`C.BEQZ x8, -256`): `instr32 = 0xF00400E3`, `illegal = '0'`. Most-negative 9-bit branch immediate. `rs1 = P(ci(9:7)) = P(000) = x8 = 01000`, so `instr32(19:15) = 01000`; the value `0xF00000E3` would encode `rs1 = x0` and is **not** the correct expansion of this `ci`.
+- `instr_fetch = 0x00008002`: quadrant 2, `funct3 = 100`, `ci(12) = 0`, `ci(11:7) = 00000`, `ci(6:2) = 00000` → reserved (the `C.JR` form requires `rs1 ≠ 0`) → `illegal = '1'`, `instr32 = 0x00000013`. This is **not** `C.SLLI x0, x0, 0`; the faithful `C.SLLI x0, x0, 0` encoding is `0x0002`.
+- `instr_fetch = 0x00000002`: quadrant 2, `funct3 = 000`, `ci(12) = 0`, `ci(11:7) = 00000`, `ci(6:2) = 00000` → `C.SLLI x0, x0, 0` → HINT (`rd = x0`) → `illegal = '0'`, `instr32 = 0x00001013`.
+- `instr_fetch = 0x00008006`: quadrant 2, `funct3 = 100`, `ci(12) = 0`, `ci(11:7) = 00000`, `ci(6:2) = 00001` → HINT (`C.MV` with `rd = x0`) → `illegal = '0'`, `instr32 = 0x00100033` (`add x0, x0, x1`, opcode `0110011`). This is **not** `0x00100013`, which would be `addi x0, x0, 1` (opcode `0010011`).
+- `instr_fetch = 0x00009006`: quadrant 2, `funct3 = 100`, `ci(12) = 1`, `ci(11:7) = 00000`, `ci(6:2) = 00001` → HINT (`C.ADD` with `rd = x0`) → `illegal = '0'`, `instr32 = 0x00100033` (`add x0, x0, x1`). A `C.ADD` with `rd = x0` is a HINT, per the CPU contract's architectural-HINT list; it is not reserved.
+- `instr_fetch = 0x00004002` (`C.LWSP x0, 0(x2)`): `rd = x0` → `illegal = '1'`, `instr32 = 0x00000013`.
+- `instr_fetch = 0x00002002`, `0x00006002`, `0x0000A002`, `0x0000E002`: quadrant 2 reserved `funct3` → `illegal = '1'`.
+- `is_compr` depends on **both** `instr_fetch(1)` and `instr_fetch(0)`; neither bit alone determines it (`0x00000002` → `'1'`, `0x00000003` → `'0'`).
+- When `is_compr = '1'`, changing any of `instr_fetch(31 downto 16)` must not change any output.
+
+## Test strategy
+
+All evidence is produced by a Cocotb coroutine that drives `instr_fetch` as a single 32-bit value, waits for settling (no clock is required), and samples `instr32`, `is_compr`, `illegal`. A reference oracle `ref(instr_fetch) -> (is_compr, illegal, instr32)` is written directly from the tables in `## Operations` — including the corrected S-type field split for `C.SW` and `C.SWSP`, the `C.LUI`/`C.ADD` `rd = x0` HINT expansions, and the immediate-source-bit `imm ≠ 0` test for `C.ADDI16SP` — and is the sole expected-value source. Every failure is reported as `instr_fetch`, expected triple, observed triple. All observations are made on the `c_expand` ports themselves; no claim is made here about what a CPU-level test can observe.
+
+**E1 — Exhaustive 16-bit sweep (primary evidence).**
+Control classes: all 65536 values of `ci`. For each `ci`, drive three vectors: `instr_fetch = ci`, `instr_fetch = 0xFFFF0000 or ci`, and `instr_fetch = 0xDEAD0000 or ci`. Require all three outputs to equal `ref(...)` for all three vectors, which simultaneously proves the expansion tables and that `instr_fetch(31:16)` is ignored. Pass criterion: zero mismatches over 196608 vectors.
+
+**E2 — Immediate permutation, one source bit at a time.**
+For each immediate-bearing form (`C.ADDI4SPN`, `C.LW`, `C.SW`, `C.ADDI`, `C.LI`, `C.ANDI`, `C.ADDI16SP`, `C.LUI`, `C.SRLI`, `C.SRAI`, `C.J`, `C.JAL`, `C.BEQZ`, `C.BNEZ`, `C.LWSP`, `C.SWSP`), pick a base `ci` with every immediate source bit `'0'` and every register field at a distinguishable value. Then, for each immediate source bit `k` in turn, drive the base `ci` with only bit `k` set. Require that the XOR between the observed `instr32` and the base `instr32` equals exactly the set of output bit positions predicted by the bit map for source bit `k`, and that no other output bit changes. This isolates the permutation: two swapped source bits produce a mismatch at exactly two output positions. For `C.SW` and `C.SWSP` the predicted output-bit set must be computed from the corrected S-type split (`imm[11:5]` at `instr32(30:25)` and `imm[4:0]` at `instr32(11:7)`), so that a mis-split between the two fields — for example dropping `ci(12)` from the upper field or moving `ci(6)`/`ci(12)` into the lower field — is detected as a mismatch at the affected positions.
+
+**E3 — Register-field mapping, one field at a time.**
+For each 3-bit field position used by a form, drive that form with the field set to `000`, `001`, `110`, `111` while holding every other `ci` bit at the base value. Require the corresponding 5-bit field of `instr32` to equal `"01" & field`. In particular, `field = 000` must produce `01000` (`x8`), never `00000` (`x0`). Separately, drive the 5-bit `ci(11:7)` field of the quadrant-1 and quadrant-2 forms with `00000`, `00010`, `11111` and require the emitted `rd`/`rs1` to equal it exactly, with no `"01"` prefix.
+
+**E4 — Sign extension, one factor at a time.**
+For each sign-extended immediate form, drive two vectors that differ only in `ci(12)`, with all other immediate source bits `'0'`. Require `instr32`'s upper range (bits 31:6 for `imm6`, 31:10 for `imm10`, 31:17 for `uimm17`, 31:12 for `jimm12`, 31:9 for `bimm9`) to be all `'1'` when `ci(12) = '1'` and all `'0'` when `ci(12) = '0'`, and require the low immediate bits to be identical between the two vectors.
+
+**E5 — Illegal predicate, one semantic factor at a time.**
+For each illegal class, drive the minimal illegal vector plus legal neighbors obtained by changing exactly one factor:
+- Quadrant 0 `funct3 = 000`: `ci = 0x0000` (illegal) vs `ci = 0x0040` (legal, `nzuimm = 4`); vary only `ci(12:5)`.
+- Quadrant 0 reserved `funct3`: `ci = 0x0001, 0x0003, 0x0004, 0x0005, 0x0007` (illegal) vs `ci = 0x0040` (legal); vary only `funct3`.
+- Quadrant 1 `funct3 = 011`: vary only `ci(11:7)` over `00000`, `00010`, `00001` and only the immediate source bits (`ci(12)` and `ci(6:2)`) over all-zero and one-hot; require the four-way classification: `ci(11:7) = 00000` → HINT (`C.LUI` with `rd = x0`, legal, `instr32 = lui x0, imm`); `ci(11:7) = 00010` with `imm ≠ 0` → `C.ADDI16SP` (legal); `ci(11:7) = 00010` with `imm = 0` → reserved (illegal); `ci(11:7) = 00001` → `C.LUI` (legal). The `imm ≠ 0` predicate must be `ci(12) = '1' or ci(6:2) /= "00000"` — it must never include the `rd` field bits `ci(11:7)`, which would make the test vacuous for `rd = x2` (where `ci(8) = '1'` forces the slice non-zero).
+- Quadrant 1 `funct3 = 100`: the reserved set is exactly `ci(11:10) ∈ {"00", "01", "11"}` with `ci(12) = '1'`. Vary only `ci(12)` for `ci(11:10) = "00"`, `"01"`, `"11"` (illegal when `'1'`); vary only `ci(11:10)` over all four values with `ci(12) = '0'` (SRLI / SRAI / ANDI / register group); with `ci(12) = '1'` and `ci(11:10) = "10"` require **legal** `C.ANDI` with negative immediate, for both `ci(6:2) = 00000` and `ci(6:2) = 11111`. No vector with `ci(11:10) = "10"` may ever be classified reserved.
+- Quadrant 2 `funct3 = 000`: vary only `ci(12)` (illegal when `'1'`).
+- Quadrant 2 reserved `funct3`: `ci = 0x2002, 0x6002, 0xA002, 0xE002` (illegal).
+- Quadrant 2 `funct3 = 010`: vary only `ci(11:7)` between `00000` (illegal) and `00001` (legal).
+- Quadrant 2 `funct3 = 100`: vary `ci(12)`, `ci(11:7)` and `ci(6:2)` one at a time and require the exact 8-way classification of the sub-table. In particular, within the `ci(12) = 0, ci(11:7) = 00000` group, distinguish `ci(6:2) = 00000` (reserved, `illegal = '1'`, `instr32 = 0x00000013`) from `ci(6:2) ≠ 00000` (HINT `C.MV` with `rd = x0`, `illegal = '0'`, `instr32 = add x0, x0, ci(6:2)`). Within the `ci(12) = 1, ci(11:7) = 00000` group, distinguish `ci(6:2) = 00000` (`C.EBREAK`, legal) from `ci(6:2) ≠ 00000` (HINT `C.ADD` with `rd = x0`, legal, `instr32 = add x0, x0, ci(6:2)`). The vector `ci = 0x8002` must be illegal; the vector `ci = 0x8006` must be a legal HINT with `instr32 = 0x00100033`; the vector `ci = 0x9006` must be a legal HINT with `instr32 = 0x00100033`.
+
+For every illegal vector require `illegal = '1'`, `is_compr = '1'`, and `instr32 = 0x00000013` bit-exactly. For every legal neighbor require `illegal = '0'`.
+
+**E6 — Length classification and 32-bit pass-through.**
+Drive the four values of `instr_fetch(1:0)` combined with three distinct upper halves (`0x0000`, `0xFFFF`, `0xDEAD` in bits 31:16) and require `is_compr` to depend only on `instr_fetch(1:0)`. For `is_compr = '0'`, require `instr32 = instr_fetch` exactly for at least these words: `0x00000013`, `0x0000006F`, `0x00000073`, `0x00000063`, `0x00000023`, `0x00000003`, `0x00000067`, `0x00000037`, `0x0000002F`, `0xFFFFFFFF`. The word `0x0000002F` must yield `illegal = '0'`, proving that `illegal` is not a 32-bit legality check.
+
+**E7 — Cross-form distinguishability.**
+Drive vector pairs whose expected `instr32` differ in exactly the field that a wrong selection would corrupt, and require the discriminating field to differ:
+- Quadrant 0 `funct3 = 010` (`C.LW`, `ci = 0x5FFC`) vs quadrant 2 `funct3 = 010` (`C.LWSP`, `ci = 0x5FFA`): require `rs1 = x15` vs `rs1 = x2`.
+- Quadrant 0 `funct3 = 110` (`C.SW`, `ci = 0xDFFC`) vs quadrant 2 `funct3 = 110` (`C.SWSP`, `ci = 0xDFFA`): require `rs1 = x15` vs `rs1 = x2` and different immediate packing.
+- Quadrant 1 `funct3 = 000` (`C.ADDI`, `ci = 0x0085`) vs `funct3 = 010` (`C.LI`, `ci = 0x4085`): require `rs1 = x1` vs `rs1 = x0`.
+- Quadrant 1 `funct3 = 001` (`C.JAL`, `ci = 0x2005`) vs `funct3 = 101` (`C.J`, `ci = 0xA005`): require `rd = x1` vs `rd = x0` with identical immediate fields.
+- Quadrant 2 `funct3 = 100`: `ci = 0x808A` (`C.MV`) vs `ci = 0x908A` (`C.ADD`) require `rs1 = x0` vs `rs1 = x2` (both have `ci(11:7) = 00010 = x2`, so `C.MV` emits the fixed `rs1 = x0` while `C.ADD` emits `rs1 = ci(11:7)`); `ci = 0x8082` (`C.JR`) vs `ci = 0x9082` (`C.JALR`) require `rd = x0` vs `rd = x1`; `ci = 0x8082` (`C.JR`) vs `ci = 0x808A` (`C.MV`) require opcode `1100111` vs `0110011`.
+
+**E8 — Reproducible random differential.**
+Drive a seeded pseudo-random sequence of at least 10^6 values of `instr_fetch` (seed fixed in the test source), with the exhaustive 16-bit sweep of E1 embedded at random positions, and compare all three outputs to `ref(...)`. Additionally assert the invariant `illegal = '1' implies is_compr = '1'` on every vector of E1, E5, E7 and E8.

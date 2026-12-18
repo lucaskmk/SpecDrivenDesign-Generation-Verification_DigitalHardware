@@ -1,0 +1,112 @@
+# Component semantic contract: id_ex_reg
+
+## Public interface
+```vhdl
+entity id_ex_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        hold : in std_logic;
+        bubble : in std_logic;
+        pc_in : in std_logic_vector(31 downto 0);
+        instr_in : in std_logic_vector(31 downto 0);
+        raw_instr_in : in std_logic_vector(31 downto 0);
+        compressed_in : in std_logic;
+        rs1_data_in : in std_logic_vector(31 downto 0);
+        rs2_data_in : in std_logic_vector(31 downto 0);
+        fs1_data_in : in std_logic_vector(31 downto 0);
+        fs2_data_in : in std_logic_vector(31 downto 0);
+        fs3_data_in : in std_logic_vector(31 downto 0);
+        valid_in : in std_logic;
+        pc_out : out std_logic_vector(31 downto 0);
+        instr_out : out std_logic_vector(31 downto 0);
+        raw_instr_out : out std_logic_vector(31 downto 0);
+        compressed_out : out std_logic;
+        rs1_data_out : out std_logic_vector(31 downto 0);
+        rs2_data_out : out std_logic_vector(31 downto 0);
+        fs1_data_out : out std_logic_vector(31 downto 0);
+        fs2_data_out : out std_logic_vector(31 downto 0);
+        fs3_data_out : out std_logic_vector(31 downto 0);
+        valid_out : out std_logic
+    );
+end id_ex_reg;
+```
+
+## Responsibility
+Pipeline instruction and operand state into EX, including integer rs1/rs2 and FP fs1/fs2/fs3 values.
+
+## Timing
+
+Inputs are sampled on each rising edge of `clk`, except that `rst` acts asynchronously as specified under Reset. Outputs represent the currently stored ID/EX values and remain stable between clock edges unless asynchronous reset is asserted.
+
+At a rising edge with `rst = '0'`, controls select the next output values in this order: `hold`, then `bubble`, then normal capture. If both `hold` and `bubble` are asserted, the current values are retained.
+
+## Reset
+
+`rst` is active high and asynchronous. When `rst = '1'`, all outputs become zero without waiting for a clock edge:
+
+- `pc_out`, `instr_out`, `raw_instr_out`, `rs1_data_out`, `rs2_data_out`, `fs1_data_out`, `fs2_data_out`, and `fs3_data_out` are `x"00000000"`.
+- `compressed_out = '0'`.
+- `valid_out = '0'`.
+
+While reset remains asserted, outputs remain at these values. Deasserting reset does not itself change outputs; the next rising edge applies the controls and inputs then present.
+
+## Behavior
+
+With `rst = '0'` at a rising edge:
+
+- If `hold = '1'`, retain every output from before the edge. This takes precedence over `bubble`; inputs have no effect. This preserves the current EX record during an iterative-operation stall.
+- Otherwise, if `bubble = '1'`, clear every output to zero, including `compressed_out` and `valid_out`. Inputs have no effect. This inserts a bubble, such as for a hazard or flush.
+- Otherwise, capture every input exactly:
+  - `pc_out` receives `pc_in`.
+  - `instr_out` receives `instr_in`.
+  - `raw_instr_out` receives `raw_instr_in`.
+  - `compressed_out` receives `compressed_in`.
+  - `rs1_data_out` and `rs2_data_out` receive `rs1_data_in` and `rs2_data_in`.
+  - `fs1_data_out`, `fs2_data_out`, and `fs3_data_out` receive their corresponding inputs.
+  - `valid_out` receives `valid_in`.
+
+Normal capture copies all inputs regardless of `valid_in`; an invalid input does not cause the data outputs to be cleared. The register does not decode or transform instructions or operands. `instr_in` is the instruction representation supplied for EX, while `raw_instr_in` preserves the original instruction bits supplied by the upstream stage. `compressed_in = '1'` marks a compressed 16-bit source instruction; `'0'` marks a standard 32-bit source instruction. Both instruction fields and the marker are captured independently and verbatim.
+
+## Operations
+
+None. This component only registers the ID/EX record; it has no generated dependencies and does not perform instruction decoding, operand selection, forwarding, hazard detection, or execution.
+
+## Edge cases
+
+- If `hold = '1'` and `bubble = '1'` together, retain every output.
+- If `hold = '0'` and `bubble = '1'`, clear every output, even when input fields are nonzero or `valid_in = '1'`.
+- If both controls are `'0'`, capture every input field, including when `valid_in = '0'`.
+- All 32-bit input patterns are copied without modification during normal capture. No fields are decoded, extended, sliced, or transformed.
+- `compressed_in` is copied as supplied; the component does not infer it from either instruction input.
+- Reset assertion takes precedence over both controls and all input values.
+
+## Test strategy
+
+Use a Cocotb test with a controllable clock. Allow the simulator to settle after each relevant clock edge or reset transition before checking outputs.
+
+1. **Asynchronous reset and reset priority**
+   - Capture distinct nonzero patterns in every data input, set `compressed_in = '1'` and `valid_in = '1'`, and verify capture.
+   - Assert `rst` between clock edges while `hold = '1'`, `bubble = '0'`, and inputs are nonzero. Before the next rising edge, verify every output is zero.
+   - Keep reset asserted through a rising edge with `bubble = '1'`; verify outputs remain zero.
+   - Deassert reset between edges and verify outputs remain zero until the next rising edge.
+
+2. **Normal capture and routing**
+   - With reset deasserted and both controls low, drive distinct patterns on `pc_in`, `instr_in`, `raw_instr_in`, all five operand inputs, and set `compressed_in = '1'`, `valid_in = '1'`. After the rising edge, verify every output matches its corresponding input.
+   - Repeat with different patterns, `compressed_in = '0'`, and `valid_in = '0'`. Verify all data and marker outputs still capture exactly and `valid_out = '0'`.
+   - Change one input field at a time across normal-capture edges and verify only its corresponding output changes. Include independent changes to `instr_in` and `raw_instr_in`, and test both compressed-marker values.
+
+3. **Bubble behavior**
+   - With `hold = '0'` and `bubble = '1'`, drive nonzero values on every input and set both marker and valid inputs high. Verify every output clears at the rising edge.
+   - Repeat with `valid_in = '0'`, a different set of nonzero inputs, and either marker value; verify every output still clears.
+   - While bubble is asserted, vary individual inputs across edges and verify no output reflects those values.
+
+4. **Hold behavior**
+   - Capture distinct values in every field, including `compressed_out = '1'` and `valid_out = '1'`. Assert `hold = '1'`, deassert `bubble`, change all inputs, and verify every output retains its captured value across a rising edge.
+   - Repeat with a captured invalid record (`valid_out = '0'`) and verify all fields, including validity and marker, remain unchanged during hold.
+   - While holding, change individual inputs across successive edges and verify no output changes.
+
+5. **Control priority**
+   - Capture a nonzero record, then assert both `hold` and `bubble`, change all inputs, and clock once. Verify every output retains its pre-edge value.
+   - Deassert `hold` while keeping `bubble = '1'`; verify every output clears despite nonzero inputs.
+   - Assert reset while outputs are nonzero and both controls are asserted; verify asynchronous reset clears every output.

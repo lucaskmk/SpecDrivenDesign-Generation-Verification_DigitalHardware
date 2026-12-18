@@ -1,0 +1,190 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        mem_data : in std_logic_vector(31 downto 0);
+        addr_offset : in std_logic_vector(1 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Extracts the little-endian byte (LB/LBU), halfword (LH/LHU), or full word (LW) from the 32-bit aligned data_read_data word using the low two address bits and applies sign-extension or zero-extension according to funct3.
+
+## Timing
+
+`load_unit` is purely combinational and stateless. It has no clock input and introduces zero cycle latency: any change on `mem_data`, `addr_offset`, or `funct3` propagates combinationally to `load_data`. `load_data` is always a deterministic function solely of the current values of its three input ports.
+
+## Reset
+
+none
+
+`load_unit` has no reset port and retains no internal state.
+
+## Behavior
+
+`load_unit` extracts a byte, halfword, or full 32-bit word from a 32-bit aligned little-endian memory word and formats it into a 32-bit register value according to the RV32I load encoding.
+
+### Port semantics
+
+- `mem_data` (`in std_logic_vector(31 downto 0)`): The 32-bit little-endian word read from memory at the word-aligned base address (`data_addr & 0xFFFFFFFC`). Byte 0 occupies `mem_data(7 downto 0)`, byte 1 occupies `mem_data(15 downto 8)`, byte 2 occupies `mem_data(23 downto 16)`, and byte 3 occupies `mem_data(31 downto 24)`.
+- `addr_offset` (`in std_logic_vector(1 downto 0)`): The two least-significant bits of the effective byte address (`data_addr(1 downto 0)`), selecting which byte lane or halfword lane within `mem_data` is extracted.
+- `funct3` (`in std_logic_vector(2 downto 0)`): The RV32I `funct3` field of the load instruction (`instr(14 downto 12)`), selecting the access width (byte, halfword, or word) and the extension mode (sign-extended or zero-extended).
+- `load_data` (`out std_logic_vector(31 downto 0)`): The resulting 32-bit value ready to be written to the destination register.
+
+### Semantic rules
+
+- **Byte extraction (`LB`, `LBU`)**: Selects one 8-bit lane from `mem_data` using `addr_offset` and places it in `load_data(7 downto 0)`. For `LB`, `load_data(31 downto 8)` replicates bit 7 of the selected byte. For `LBU`, `load_data(31 downto 8)` is all `'0'`.
+- **Halfword extraction (`LH`, `LHU`)**: Selects one 16-bit lane from `mem_data` using `addr_offset(1)` (with aligned offsets `"00"` and `"10"` selecting the lower and upper halfwords, respectively) and places it in `load_data(15 downto 0)`. For `LH`, `load_data(31 downto 16)` replicates bit 15 of the selected halfword. For `LHU`, `load_data(31 downto 16)` is all `'0'`.
+- **Word extraction (`LW`)**: Passes all 32 bits of `mem_data` directly to `load_data(31 downto 0)` without modification or extension.
+- **Unselected lane isolation**: Bits of `mem_data` outside the selected byte or halfword lane must have no effect on `load_data`, including its sign-extension bits.
+- **Reserved `funct3` encodings**: Any `funct3` value that does not correspond to a valid RV32I load instruction produces `0x00000000` on `load_data`.
+
+## Operations
+
+### `funct3` encoding
+
+| `funct3` | Instruction | Width | Extension | `load_data(31 downto 0)` |
+|---|---|---|---|---|
+| `"000"` | `LB` | 8 bits | Sign-extended from bit 7 of selected byte `B` | `(31 downto 8 => B(7)) & B(7 downto 0)` |
+| `"001"` | `LH` | 16 bits | Sign-extended from bit 15 of selected halfword `H` | `(31 downto 16 => H(15)) & H(15 downto 0)` |
+| `"010"` | `LW` | 32 bits | None | `mem_data(31 downto 0)` |
+| `"011"` | Reserved | — | — | `0x00000000` |
+| `"100"` | `LBU` | 8 bits | Zero-extended | `0x000000 & B(7 downto 0)` |
+| `"101"` | `LHU` | 16 bits | Zero-extended | `0x0000 & H(15 downto 0)` |
+| `"110"` | Reserved | — | — | `0x00000000` |
+| `"111"` | Reserved | — | — | `0x00000000` |
+
+### `addr_offset` lane selection
+
+#### Byte lane `B(7 downto 0)` (used by `LB` and `LBU`)
+
+| `addr_offset` | Selected slice `B` | Sign bit for `LB` |
+|---|---|---|
+| `"00"` | `mem_data(7 downto 0)` | `mem_data(7)` |
+| `"01"` | `mem_data(15 downto 8)` | `mem_data(15)` |
+| `"10"` | `mem_data(23 downto 16)` | `mem_data(23)` |
+| `"11"` | `mem_data(31 downto 24)` | `mem_data(31)` |
+
+#### Halfword lane `H(15 downto 0)` (used by `LH` and `LHU`)
+
+| `addr_offset` | Alignment | Selected slice `H` | Sign bit for `LH` |
+|---|---|---|---|
+| `"00"` | Aligned | `mem_data(15 downto 0)` | `mem_data(15)` |
+| `"10"` | Aligned | `mem_data(31 downto 16)` | `mem_data(31)` |
+| `"01"` | Misaligned | `mem_data(15 downto 0)` | `mem_data(15)` |
+| `"11"` | Misaligned | `mem_data(31 downto 16)` | `mem_data(31)` |
+
+#### Full word (used by `LW`)
+
+| `addr_offset` | Alignment | `load_data(31 downto 0)` |
+|---|---|---|
+| `"00"` | Aligned | `mem_data(31 downto 0)` |
+| `"01"`, `"10"`, `"11"` | Misaligned | `mem_data(31 downto 0)` |
+
+## Edge cases
+
+- **Byte sign boundaries (`LB` vs. `LBU`)**:
+  - `0x00` produces `0x00000000` for both `LB` and `LBU`.
+  - `0x7F` (maximum positive signed 8-bit value, bit 7 = `'0'`) produces `0x0000007F` for both `LB` and `LBU`.
+  - `0x80` (minimum negative signed 8-bit value, bit 7 = `'1'`) produces `0xFFFFFF80` for `LB` and `0x00000080` for `LBU`.
+  - `0xFF` (`-1` signed / `255` unsigned) produces `0xFFFFFFFF` for `LB` and `0x000000FF` for `LBU`.
+- **Halfword sign boundaries (`LH` vs. `LHU`)**:
+  - `0x0000` produces `0x00000000` for both `LH` and `LHU`.
+  - `0x7FFF` (maximum positive signed 16-bit value, bit 15 = `'0'`) produces `0x00007FFF` for both `LH` and `LHU`.
+  - `0x8000` (minimum negative signed 16-bit value, bit 15 = `'1'`) produces `0xFFFF8000` for `LH` and `0x00008000` for `LHU`.
+  - `0xFFFF` (`-1` signed / `65535` unsigned) produces `0xFFFFFFFF` for `LH` and `0x0000FFFF` for `LHU`.
+- **Halfword bit-7 vs. bit-15 independence**: For `LH`, bit 7 of the selected halfword must never control sign extension; only bit 15 controls `load_data(31 downto 16)` (e.g., `0x0080` extends to `0x00000080`, and `0x8000` extends to `0xFFFF8000`).
+- **Word extremes (`LW`)**: `0x00000000`, `0x7FFFFFFF`, `0x80000000`, and `0xFFFFFFFF` must all pass through unchanged on `load_data`.
+- **Misaligned offsets**: Although the RV32I contract guarantees aligned memory accesses from conforming programs, `load_unit` defines deterministic behavior for all `addr_offset` values: `LH` and `LHU` select the lower halfword for `"01"` and the upper halfword for `"11"` (matching `addr_offset(1)`), and `LW` outputs `mem_data(31 downto 0)` regardless of `addr_offset`.
+- **Reserved `funct3` values (`"011"`, `"110"`, `"111"`)**: Always drive `load_data = 0x00000000` regardless of `mem_data` and `addr_offset`, never passing through `mem_data` or holding a prior value.
+
+## Test strategy
+
+Every test case below must drive explicit inputs on `mem_data`, `addr_offset`, and `funct3`, allow combinational settlement, and assert exact 32-bit equality on `load_data`.
+
+### 1. Byte lane selection and extension (`LB` and `LBU`)
+
+- **Control classes**:
+  - `funct3` in `{"000", "100"}` (`LB`, `LBU`).
+  - `addr_offset` in `{"00", "01", "10", "11"}`.
+- **Causal relation**: For a fixed `mem_data` and `funct3`, each `addr_offset` selects a unique 8-bit little-endian lane into `load_data(7 downto 0)`. For a fixed `mem_data` and `addr_offset`, toggling `funct3` between `"000"` and `"100"` changes `load_data(31 downto 8)` between `0xFFFFFF` and `0x000000` if and only if bit 7 of the selected byte is `'1'`, while leaving `load_data(7 downto 0)` unchanged.
+- **Distinguishable source values**:
+  - Word A: `mem_data = 0xF4738211` (byte 0 = `0x11` positive, byte 1 = `0x82` negative, byte 2 = `0x73` positive, byte 3 = `0xF4` negative — all four bytes distinct with alternating sign bits).
+  - Word B: `mem_data = 0x64E33291` (byte 0 = `0x91` negative, byte 1 = `0x32` positive, byte 2 = `0xE3` negative, byte 3 = `0x64` positive — opposite sign polarity in every lane relative to Word A).
+  - Because every byte in each word is distinct and has neighbors with the opposite sign bit, any lane misindexing, big-endian byte reversal, or sign-bit selection from the wrong lane produces a mismatched output.
+- **Single-factor variation**:
+  1. Hold `mem_data = 0xF4738211` and `funct3 = "000"`, step `addr_offset` across `"00"` (`0x00000011`), `"01"` (`0xFFFFFF82`), `"10"` (`0x00000073`), `"11"` (`0xFFFFFFF4`).
+  2. Hold `mem_data = 0xF4738211` and `funct3 = "100"`, step `addr_offset` across `"00"` (`0x00000011`), `"01"` (`0x00000082`), `"10"` (`0x00000073`), `"11"` (`0x000000F4`).
+  3. Repeat steps 1 and 2 with `mem_data = 0x64E33291` so every byte lane is verified with both bit 7 = `'0'` and bit 7 = `'1'`.
+  4. For each lane with bit 7 = `'1'`, hold `mem_data` and `addr_offset` constant and toggle `funct3` directly `"000"` -> `"100"` -> `"000"` to isolate sign-extension vs. zero-extension.
+
+### 2. Halfword lane selection and extension (`LH` and `LHU`)
+
+- **Control classes**:
+  - `funct3` in `{"001", "101"}` (`LH`, `LHU`).
+  - Aligned `addr_offset` in `{"00", "10"}`.
+- **Causal relation**: For a fixed `mem_data` and `funct3`, `addr_offset = "00"` routes `mem_data(15 downto 0)` to `load_data(15 downto 0)` and `addr_offset = "10"` routes `mem_data(31 downto 16)` to `load_data(15 downto 0)`. For a fixed `mem_data` and `addr_offset`, toggling `funct3` between `"001"` and `"101"` changes `load_data(31 downto 16)` between `0xFFFF` and `0x0000` if and only if bit 15 of the selected halfword is `'1'`, independent of bit 7 of that halfword.
+- **Distinguishable source values**:
+  - Word C: `mem_data = 0x8A757B84` (low halfword `0x7B84`: bit 15 = `'0'`, bit 7 = `'1'`; high halfword `0x8A75`: bit 15 = `'1'`, bit 7 = `'0'`).
+  - Word D: `mem_data = 0x3C92D41E` (low halfword `0xD41E`: bit 15 = `'1'`, bit 7 = `'0'`; high halfword `0x3C92`: bit 15 = `'0'`, bit 7 = `'1'`).
+  - Every byte within each word is distinct (detecting byte-swapping or byte truncation), and bit 7 is always the inverse of bit 15 in every halfword (detecting sign-extension from bit 7 instead of bit 15).
+- **Single-factor variation**:
+  1. Hold `mem_data = 0x8A757B84` and `funct3 = "001"`, toggle `addr_offset` between `"00"` (`0x00007B84`) and `"10"` (`0xFFFF8A75`).
+  2. Hold `mem_data = 0x8A757B84` and `funct3 = "101"`, toggle `addr_offset` between `"00"` (`0x00007B84`) and `"10"` (`0x00008A75`).
+  3. Repeat steps 1 and 2 with `mem_data = 0x3C92D41E` (`"00"` -> `0xFFFFD41E` / `0x0000D41E`; `"10"` -> `0x00003C92` / `0x00003C92`).
+  4. Hold `mem_data` and `addr_offset` fixed on a negative halfword and toggle only `funct3` between `"001"` and `"101"`.
+
+### 3. Full-word passthrough (`LW`)
+
+- **Control classes**:
+  - `funct3 = "010"` (`LW`).
+  - `addr_offset` in `{"00", "01", "10", "11"}`.
+- **Causal relation**: With `funct3 = "010"`, `load_data` equals `mem_data` bit-for-bit across all 32 bits regardless of `addr_offset` and regardless of bit 31, bit 15, or bit 7 polarity.
+- **Distinguishable source values**:
+  - `0xDEADBEEF` (distinct bytes, bit 31 = `'1'`), `0x12345678` (distinct bytes, bit 31 = `'0'`), `0x00000000`, `0x7FFFFFFF`, `0x80000000`, and `0xFFFFFFFF`.
+- **Single-factor variation**:
+  1. Hold `funct3 = "010"` and `mem_data = 0xDEADBEEF`, step `addr_offset` through `"00"`, `"01"`, `"10"`, `"11"`, asserting `load_data = 0xDEADBEEF` at each step.
+  2. Hold `funct3 = "010"` and `addr_offset = "00"`, step `mem_data` through each distinguishable source value above, asserting `load_data = mem_data`.
+
+### 4. Sign-extension and zero-extension boundary values
+
+- **Control classes**:
+  - Signed vs. unsigned byte (`"000"` vs. `"100"`) at byte boundaries `0x00`, `0x7F`, `0x80`, `0xFF`.
+  - Signed vs. unsigned halfword (`"001"` vs. `"101"`) at halfword boundaries `0x0000`, `0x7FFF`, `0x8000`, `0xFFFF`.
+- **Causal relation**: Transitioning a selected lane's value from `0x7F` to `0x80` (byte) or `0x7FFF` to `0x8000` (halfword) flips all upper extension bits from `'0'` to `'1'` for signed loads (`LB`, `LH`) and leaves all upper bits `'0'` for unsigned loads (`LBU`, `LHU`).
+- **Distinguishable source values**:
+  - Byte boundary word: `mem_data = 0xFF807F00` (lane `"00"` = `0x00`, lane `"01"` = `0x7F`, lane `"10"` = `0x80`, lane `"11"` = `0xFF`).
+  - Halfword boundary words: `0x7FFF0000` (`"00"` = `0x0000`, `"10"` = `0x7FFF`), `0xFFFF8000` (`"00"` = `0x8000`, `"10"` = `0xFFFF`), plus lane-swapped `0x00007FFF` and `0x8000FFFF`.
+- **Single-factor variation**:
+  1. Hold `mem_data = 0xFF807F00`; for each `addr_offset` in `{"00", "01", "10", "11"}`, toggle only `funct3` between `"000"` and `"100"` and assert exact signed/unsigned outputs.
+  2. For each halfword boundary word and each aligned `addr_offset` in `{"00", "10"}`, toggle only `funct3` between `"001"` and `"101"` and assert exact signed/unsigned outputs.
+
+### 5. Misaligned halfword offsets and reserved `funct3` encodings
+
+- **Control classes**:
+  - Misaligned halfword offsets: `addr_offset` in `{"01", "11"}` with `funct3` in `{"001", "101"}`.
+  - Reserved `funct3` encodings: `funct3` in `{"011", "110", "111"}` across `addr_offset` in `{"00", "01", "10", "11"}`.
+- **Causal relation**:
+  - For `LH` and `LHU`, `addr_offset = "01"` yields the same `load_data` as `"00"`, and `addr_offset = "11"` yields the same `load_data` as `"10"`.
+  - Switching `funct3` to any reserved encoding (`"011"`, `"110"`, `"111"`) forces `load_data` to `0x00000000` regardless of `mem_data` and `addr_offset`.
+- **Distinguishable source values**:
+  - Use `mem_data = 0x8A757B84` for misaligned halfword checks (confirming `"01"` selects `0x7B84` and `"11"` selects `0x8A75`, not shifted byte slices such as `0x757B`).
+  - Use `mem_data = 0xF1E2D3C4` (all bytes non-zero and distinct, all sign bits mixed) for reserved `funct3` checks so any inadvertent passthrough or stale output is distinguishable from `0x00000000`.
+- **Single-factor variation**:
+  1. Hold `mem_data = 0x8A757B84` and `funct3 = "001"`; drive `addr_offset = "01"` (expect `0x00007B84`) and `addr_offset = "11"` (expect `0xFFFF8A75`). Repeat with `funct3 = "101"` (expect `0x00007B84` and `0x00008A75`).
+  2. Hold `mem_data = 0xF1E2D3C4` and `addr_offset = "00"`; first drive `funct3 = "010"` (assert `load_data = 0xF1E2D3C4`), then change only `funct3` to `"011"`, `"110"`, and `"111"`, asserting `load_data = 0x00000000` after each transition.
+  3. Hold `mem_data = 0xF1E2D3C4` and each reserved `funct3`; sweep `addr_offset` across `"00"`, `"01"`, `"10"`, `"11"`, asserting `load_data = 0x00000000` for all combinations.
+
+### 6. Independent single-port combinational responsiveness
+
+- **Control classes**: Single-port transitions on `mem_data` alone, `addr_offset` alone, and `funct3` alone.
+- **Causal relation**: Every single-port change that alters the selected or formatted value updates `load_data` combinationally without any clock or reset event.
+- **Distinguishable source values**: Start from `(mem_data = 0xA1B2C3D4, addr_offset = "00", funct3 = "000")` (`load_data = 0xFFFFFFD4`):
+  1. Change only `mem_data` to `0x51627344` -> expect `load_data = 0x00000044`.
+  2. Change only `addr_offset` to `"10"` -> expect `load_data = 0x00000062`.
+  3. Change only `funct3` to `"010"` -> expect `load_data = 0x51627344`.

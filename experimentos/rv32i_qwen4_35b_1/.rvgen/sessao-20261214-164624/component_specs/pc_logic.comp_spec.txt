@@ -1,0 +1,158 @@
+# Component semantic contract: pc_logic
+
+## Public interface
+```vhdl
+entity pc_logic is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        pc : out std_logic_vector(31 downto 0);
+        imm_b : in std_logic_vector(31 downto 0);
+        imm_j : in std_logic_vector(31 downto 0);
+        imm_i : in std_logic_vector(31 downto 0);
+        rs1 : in std_logic_vector(31 downto 0);
+        branch_taken : in std_logic;
+        jump : in std_logic
+    );
+end pc_logic;
+```
+
+## Responsibility
+Program counter register and next-PC selection. Holds the current instruction address, drives instr_addr, and applies the fixed priority JAL/JALR > branch taken > pc+4. Computes pc+4, the branch target pc+sext(B) and the JALR target (rs1+sext(I)) with bit 0 cleared. Asynchronous active-high reset forces the PC to 0x00000000 immediately, so a following JAL x0,0 keeps the same PC on successive rising edges.
+
+## Timing
+
+- The component is synchronous to the **rising edge** of `clk`.
+- `pc` is a **registered output**. It holds the address of the instruction currently being executed and changes **only** on a rising edge of `clk`, or asynchronously when `rst='1'`. It never changes between edges.
+- Outside reset, exactly one RV32I instruction completes per rising edge. The value selected at an edge becomes the new `pc` for the whole following cycle; the parent presents that value as `instr_addr` during that cycle.
+- The selector pair (`jump`, `branch_taken`) and all operands (`imm_b`, `imm_j`, `imm_i`, `rs1`) are sampled at the **same** rising edge and must be stable through the setup/hold window of that edge. They are produced by the parent's decode of the instruction at the current `pc`.
+- There is no combinational path from the inputs to `pc` inside a cycle; `pc` is stable for the entire cycle in which the instruction is executed.
+- The component has no enable and no output register other than `pc`: every rising edge outside reset loads a new `pc`.
+- The component performs no memory access, no register write, and raises no fault. Its only observable effect is the value of `pc`.
+
+## Reset
+
+- `rst` is **asynchronous** and **active high**.
+- While `rst='1'`, `pc` = `0x00000000` **immediately**, without waiting for a rising edge of `clk`.
+- Reset dominates every other rule: the selector decode and all target computations are inert while `rst='1'`.
+- A rising edge of `clk` occurring while `rst='1'` leaves `pc` at `0x00000000`.
+- When `rst` returns to `'0'`, `pc` remains `0x00000000` until the first rising edge, which loads the next PC per the selector rule starting from `0x00000000`.
+- **No preload path exists.** `pc` can only take the values produced by the four selection rules below, starting from `0x00000000`. Any non-zero base address used as a test precondition must therefore be established by prior rising edges (see the preamble convention in `## Test strategy`).
+- Required consequence for the validator halt loop: with `pc=0x00000000` and the halt encoding (`jump='1'`, `branch_taken='0'`, `imm_j=0x00000000`), `pc` stays `0x00000000` on every successive rising edge.
+
+## Behavior
+
+The component holds the current instruction address and selects the next address from a **two-bit selector** formed by `jump` and `branch_taken`. All four combinations are defined, distinct, and mutually exclusive.
+
+**Priority (highest first):** the `jump='1'` class (JAL or JALR) > the taken-branch case (`jump='0'`, `branch_taken='1'`) > sequential (`pc + 4`).
+
+**Next-PC selection at a rising edge (outside reset):**
+
+1. `jump='1'` and `branch_taken='0'` → JAL target: `pc + imm_j` (mod 2^32).
+2. `jump='1'` and `branch_taken='1'` → JALR target: `(rs1 + imm_i)` with bit 0 forced to `'0'` (mod 2^32).
+3. `jump='0'` and `branch_taken='1'` → branch target: `pc + imm_b` (mod 2^32).
+4. `jump='0'` and `branch_taken='0'` → sequential: `pc + 4` (mod 2^32).
+
+**Selection is control-only.** The selected source depends exclusively on the pair (`jump`, `branch_taken`). The component never infers the instruction form from operand values, so no legal or illegal operand combination can alias one encoding onto another.
+
+**Arithmetic:** every addition is modulo 2^32 (two's-complement wraparound). `imm_b`, `imm_j`, `imm_i` are already sign-extended 32-bit offsets supplied by the parent; the component adds the 32-bit vectors as-is and does not re-extend, mask, or align them.
+
+**Parent adaptation (explicit, required).** `pc_logic` never sees the instruction and never decodes opcodes. The parent derives the selector pair from the opcode of the instruction at the current `pc` (and from `funct3` for branches) and must drive the ports as follows:
+
+| Instruction at current `pc` | `jump` | `branch_taken` | Operands the parent must drive |
+|---|---|---|---|
+| `JAL` (opcode `1101111`) | `'1'` | `'0'` | `imm_j` = sext(J) |
+| `JALR` (opcode `1100111`) | `'1'` | `'1'` | `rs1` = reg[rs1], `imm_i` = sext(I) |
+| conditional branch taken | `'0'` | `'1'` | `imm_b` = sext(B) |
+| conditional branch not taken, or any other instruction | `'0'` | `'0'` | none |
+
+This table is the adaptation between the parent's decode and this component's private selector encoding. It is the only place where the JAL/JALR form is resolved; the component itself consumes only the two control bits.
+
+**Producer convention for unused operands.** For each encoding, the operands not listed in the table above are **don't-care**. The parent may drive them from unrelated instruction fields — for `JAL`, `instr[19:15]` is part of the J immediate, so the `rs1` port may carry an arbitrary non-zero register value; for `JALR`, `imm_j` is unconstrained; for the branch and sequential encodings, all immediates are unconstrained. `pc_logic`'s output must not depend on any don't-care operand, and a don't-care operand driven to a value equal to a consumed operand must not change the result.
+
+**Output semantics:** `pc` always equals the value loaded at the most recent rising edge, or `0x00000000` while `rst='1'`. The component never modifies, drives, or samples-and-holds `rs1`, the immediates, or the control inputs beyond the sampling edge.
+
+## Operations
+
+**Selector encodings (private contract of this component)**
+
+| `jump` | `branch_taken` | Selected source | Operands consumed | Operands ignored (don't-care) |
+|---|---|---|---|---|
+| `'0'` | `'0'` | sequential `pc + 4` | none | `imm_b`, `imm_j`, `imm_i`, `rs1` |
+| `'0'` | `'1'` | branch target `pc + imm_b` | `imm_b` | `imm_j`, `imm_i`, `rs1` |
+| `'1'` | `'0'` | JAL target `pc + imm_j` | `imm_j` | `imm_b`, `imm_i`, `rs1` |
+| `'1'` | `'1'` | JALR target `(rs1 + imm_i)` with bit 0 cleared | `rs1`, `imm_i` | `imm_b`, `imm_j` |
+
+`branch_taken` has two roles depending on `jump`: when `jump='0'` it is the conditional-branch-taken flag; when `jump='1'` it is the jump-form qualifier (`'0'` = JAL, `'1'` = JALR). This dual role is part of the parent adaptation table in `## Behavior` and is not shared with, or required to match, any other component's encoding.
+
+**Target computation table**
+
+| Condition | Next PC loaded at the rising edge |
+|---|---|
+| `jump='1'`, `branch_taken='0'` (JAL) | `pc + imm_j` (mod 2^32) |
+| `jump='1'`, `branch_taken='1'` (JALR) | `(rs1 + imm_i)` with bit 0 forced to `'0'` (mod 2^32) |
+| `jump='0'`, `branch_taken='1'` | `pc + imm_b` (mod 2^32) |
+| `jump='0'`, `branch_taken='0'` | `pc + 4` (mod 2^32) |
+
+**Bit-0 rule:** only the JALR target forces bit 0 to `'0'`. For well-formed RV32I operands the JAL target is already even (`pc` is even after reset and every rule preserves evenness, and the J immediate always has bit 0 = `0`), so no clearing is observable for JAL; the component nevertheless does not clear bit 0 for the JAL, branch, or sequential targets. The component does not verify immediate parity and does not mask `pc`.
+
+**No opcode decoding:** the component consumes the pre-decoded selector pair and the pre-extended immediates. It does not read `instr_data`, does not look at `funct3`/`funct7`, and does not distinguish JAL from JALR by any operand pattern.
+
+## Edge cases
+
+- **Selector aliasing is impossible:** with `jump='1'`, `branch_taken='1'`, the JALR target is loaded even if `imm_j` holds a value that would produce a different result under the JAL encoding, and even if `imm_b` holds a value that would produce a different result under the branch encoding. Conversely, with `jump='1'`, `branch_taken='0'`, the JAL target is loaded even if `rs1`/`imm_i` would produce a different JALR result.
+- **`jump='1'` with `branch_taken='1'` is not a priority tie:** it is the JALR encoding. The branch target is never selected while `jump='1'`, regardless of the immediate values.
+- **Wraparound:** `pc = 0xFFFFFFFC` with `jump='0'`, `branch_taken='0'` loads `0x00000000`. Branch and JAL targets wrap identically (e.g. `pc = 0xFFFFFFF8`, `imm_b = 0x00000008` loads `0x00000000`).
+- **Negative offsets:** an immediate with bit 31 set (e.g. `0xFFFFFFF8` = −8) subtracts from the base: `pc = 0x00001000`, `imm_b = 0xFFFFFFF8` loads `0x00000FF8`.
+- **JALR bit-0 clearing:** `rs1 = 0x20000001`, `imm_i = 0x00000000` loads `0x20000000`; `rs1 = 0x20000000`, `imm_i = 0x00000003` loads `0x20000002`.
+- **JALR with negative offset:** `rs1 = 0x00000000`, `imm_i = 0xFFFFFFF8` loads `0xFFFFFFF8` (bit 0 already `'0'`).
+- **JALR wraparound with clearing:** `rs1 = 0x00000000`, `imm_i = 0xFFFFFFFF` gives sum `0xFFFFFFFF`, loads `0xFFFFFFFE`.
+- **Zero-offset taken branch:** `jump='0'`, `branch_taken='1'`, `imm_b = 0x00000000` loads `pc` unchanged (self-loop at the same address).
+- **Halt loop:** `jump='1'`, `branch_taken='0'`, `imm_j = 0x00000000` loads `pc` unchanged on every edge.
+- **JALR self-loop at the reset address:** `jump='1'`, `branch_taken='1'`, `rs1 = 0x00000000`, `imm_i = 0x00000000` loads `0x00000000` on every edge.
+- **Reset mid-cycle:** asserting `rst='1'` at any time forces `pc` to `0x00000000` immediately, overriding any pending edge selection.
+- **No alignment enforcement:** apart from the JALR bit-0 rule, the component does not mask or align `pc`; a loaded value such as `0x20000002` is held and presented as-is. An odd `pc` is unreachable from `0x00000000` through the four rules with well-formed immediates, and the component neither detects nor corrects it.
+- **Out-of-range addresses:** the component never faults, traps, or clamps; every 32-bit result is valid.
+
+## Test strategy
+
+Executable evidence plan. **Harness:** instantiate `pc_logic` directly; drive `rst`, `clk`, `imm_b`, `imm_j`, `imm_i`, `rs1`, `branch_taken`, `jump`; observe `pc`. These are unit-level obligations on this component's own ports. They are **not** claims about what the CPU's public ports (`instr_addr`, `data_*`) can observe: CPU-level conformance runs exercise the same rules only indirectly, through the instruction stream, and never observe the selector pair directly.
+
+**Preamble convention (required for every non-zero base address).** Because reset forces `pc=0x00000000` and there is no preload path, each obligation that needs a base address `T` begins with preamble **P(T)**, executed as:
+
+1. Assert `rst='1'` with `clk` idle; observe `pc='00000000'` (precondition check 0).
+2. Deassert `rst='0'`.
+3. Apply one rising edge (the *preamble edge*) with `jump='1'`, `branch_taken='0'`, `imm_j=T`, and every other input driven to a value distinct from `T` and `T+4` (`imm_b=0xDEADBEEF`, `imm_i=0x55555555`, `rs1=0x0F0F0F0F`).
+4. Observe `pc = T` (precondition check 1). If this observation fails, the obligation is not executable and must not be reported as a pass.
+
+All `T` used below are even and representable as a J immediate: `0x00001000`, `0x00000FF8`, `0x00002000`, `0xFFFFFFF8`, `0xFFFFFFFC`. After the measured edge, `pc` must hold until the next edge; the harness may apply further edges to confirm stability.
+
+**Class A — asynchronous reset (control: `rst`)**
+
+- A1: Assert `rst='1'` at a moment with no rising edge pending; observe `pc='00000000'` before any edge. Proves reset is asynchronous, not synchronous. Factor varied: presence of a clock edge.
+- A2: Hold `rst='1'` and toggle `clk` through several rising edges; `pc` stays `0x00000000`. Factor varied: number of edges while reset is asserted.
+- A3: Deassert `rst`; drive the halt encoding `jump='1'`, `branch_taken='0'`, `imm_j=0x00000000` with don't-care operands set to distinguishable values (`imm_b=0x2468ACE0`, `imm_i=0x12345678`, `rs1=0xDEADBEEF`); apply one rising edge and observe `pc=0x00000000`; repeat for three more edges. Proves the halt loop, that reset release starts from `0x00000000`, and that the JAL encoding ignores its don't-care operands. Factor varied: edge count after release.
+
+**Class B — selector decode (controls: `jump`, `branch_taken`)**
+
+- B1 (sequential): P(`0x00001000`); `jump='0'`, `branch_taken='0'`, with `imm_b=0xDEADBEEF`, `imm_j=0x12345678`, `imm_i=0x55555555`, `rs1=0x0F0F0F0F` (all distinct from `4` and from `0x00001004`); after one edge `pc=0x00001004`. Proves the sequential default and that no immediate is accidentally selected. Factor varied: none (baseline).
+- B2 (branch): P(`0x00001000`); `jump='0'`, `branch_taken='1'`, `imm_b=0x00000008` (distinct from `4`, `imm_j`, `imm_i`); after one edge `pc=0x00001008`. Proves branch routing and that `imm_b≠4` distinguishes it from the sequential target. Factor varied: `branch_taken` only.
+- B3 (JAL): P(`0x00001000`); `jump='1'`, `branch_taken='0'`, `imm_j=0x0000000C`, with `rs1=0x20000000` and `imm_i=0x00000010` driven so that the JALR formula would give `0x20000010`, and `imm_b=0x00000020` so the branch formula would give `0x00001020`; after one edge `pc=0x0000100C`. Proves JAL routing and that `rs1`/`imm_i`/`imm_b` are not consumed. Factor varied: `jump` only.
+- B4 (JALR): P(`0x00001000`); `jump='1'`, `branch_taken='1'`, `rs1=0x20000000`, `imm_i=0x00000010`, with `imm_j=0x00000004` (would give `0x00001004`) and `imm_b=0x00000020` (would give `0x00001020`); after one edge `pc=0x20000010`. Proves that the JALR form is selectable through the ports, that `jump='1'` with `branch_taken='1'` does not select the branch target, and that `imm_j` is not consumed. Factor varied: `branch_taken` only, within the `jump='1'` class.
+
+**Class C — target computation (controls: `imm_b`, `imm_j`, `rs1`, `imm_i`)**
+
+- C1: P(`0x00001000`); `jump='0'`, `branch_taken='1'`, `imm_b=0x00000008` → `0x00001008`; re-run P(`0x00001000`) and vary only `imm_b` to `0xFFFFFFF8` → `0x00000FF8`. Proves signed branch offset addition and wraparound. Factor varied: sign of `imm_b`.
+- C2: P(`0x00001000`); `jump='1'`, `branch_taken='0'`, `imm_j=0x0000000C` → `0x0000100C`; re-run P(`0x00001000`) and vary only `imm_j` to `0xFFFFFFF4` (−12) → `0x00000FF4`. Proves signed JAL offset addition. Factor varied: sign of `imm_j`.
+- C3: P(`0x00001000`); `jump='1'`, `branch_taken='1'`, `rs1=0x20000000`, `imm_i=0x00000010`, with `imm_j=0x00000004` and `imm_b=0x00000008` set to wrong-if-selected values → `0x20000010`; re-run P(`0x00001000`) and vary only `rs1` to `0x20000004` → `0x20000014`. Proves the JALR base/offset path and that a wrong immediate selection is observable. Factor varied: base register value.
+- C4: P(`0x00001000`); `jump='1'`, `branch_taken='1'`, `rs1=0x20000001`, `imm_i=0x00000000` → `0x20000000`; re-run P(`0x00001000`) and vary only the sum parity with `rs1=0x20000000`, `imm_i=0x00000003` → `0x20000002`. Proves bit-0 clearing with odd sums. Factor varied: parity of the sum.
+- C5: P(`0x00001000`); `jump='1'`, `branch_taken='1'`, `rs1=0x00000000`, `imm_i=0xFFFFFFFF` → `0xFFFFFFFE`. Proves clearing after 32-bit wraparound of the sum. Factor varied: sum overflow.
+
+**Class D — boundary / wraparound (control: `pc`)**
+
+- D1: P(`0xFFFFFFFC`) (established by the preamble edge with `imm_j=0xFFFFFFFC`); `jump='0'`, `branch_taken='0'` → `0x00000000`. Factor varied: proximity of `pc` to the 32-bit limit.
+- D2: P(`0xFFFFFFF8`); `jump='0'`, `branch_taken='1'`, `imm_b=0x00000008` → `0x00000000`. Factor varied: branch target overflow.
+- D3: P(`0xFFFFFFF8`); `jump='1'`, `branch_taken='0'`, `imm_j=0x00000008` → `0x00000000`. Factor varied: JAL target overflow.
+- D4: No preamble (reset state, `pc=0x00000000`); `jump='1'`, `branch_taken='1'`, `rs1=0x00000000`, `imm_i=0x00000000` → `0x00000000` across successive edges. Factor varied: JALR self-loop at the reset address.
+
+Every obligation uses source values that are pairwise distinguishable (`pc`, `imm_b`, `imm_j`, `imm_i`, `rs1` all differ from the values that would result from a wrong selection or from a consumed-operand substitution), each non-zero base address is established by an explicit preamble edge rather than assumed, and each pair of obligations varies exactly one semantic factor so a regression is attributable to a single rule.

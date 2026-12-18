@@ -1,0 +1,39 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top-level single-cycle RV32I core; instantiates decoder, regfile, alu, immgen; implements PC, next-PC logic, load/store alignment and sign-extension, and drives the exact contract bus ports
+
+## Timing
+All outputs are driven combinationally from the current instruction word fetched at `instr_addr` (via `instr_data`) and from asynchronous `data_read_data`, except that the PC register, register file writes, and memory write strobes update on the rising edge of `clk`. One complete RV32I instruction executes per rising edge of `clk` when `rst = '0'`. `instr_addr` always reflects the current PC with zero latency. `data_addr`, `data_write`, `data_width`, and `data_write_data` are stable for the entire cycle of a load or store. All combinational paths from `instr_data` and `data_read_data` to outputs settle after decoder/immgen/alu/regfile propagation delay.
+
+## Reset
+`rst` is asynchronous and active-high. While `rst = '1'`, `instr_addr` is forced to `0x00000000`, every architectural register reads as zero, `data_write = '0'`, and all other outputs are driven to their quiescent values. On the first rising edge of `clk` after `rst` deasserts, execution begins at address 0 with all registers still zero.
+
+## Behavior
+The component executes the RV32I instruction present on `instr_data` at the address driven on `instr_addr`. It computes the next PC (pc+4, branch target, JAL target, or JALR target) and updates the PC register on the rising edge of `clk`. For loads it drives `data_addr = rs1 + I`, selects and sign- or zero-extends the appropriate byte/half/word from `data_read_data`, and writes the result to `rd`. For stores it drives `data_addr = rs1 + S`, places the appropriate slice of `rs2` on `data_write_data`, asserts `data_write = '1'` for one cycle, and sets `data_width` accordingly. All other instructions update only the register file or PC. The component instantiates exactly one each of decoder, regfile, alu, and immgen and routes their ports without reimplementing their defined behavior.
+
+## Operations
+`none`
+
+## Edge cases
+`JAL x0, 0` produces `instr_addr` unchanged on successive rising edges of `clk`. Any write to `rd = 0` is ignored. All memory addresses are presented unmasked; the caller guarantees alignment. `data_read_data` is interpreted little-endian; the CPU extracts the correct byte or half-word using the two LSBs of the effective address. Undefined opcodes produce unspecified but stable outputs that do not alter architectural state beyond the PC advancing by 4.
+
+## Test strategy
+Control classes are PC update selection, register write selection, load data selection/sign-extension, store data/width/addr generation, and bus signal generation. For PC update: causal relation maps JAL/JALR taken-branch vs. sequential to distinct next `instr_addr` values; drive distinguishable immediate offsets (0, +4, -4, +8) on JAL, JALR, BEQ-taken, and non-taken BEQ while holding `instr_data` otherwise identical and verify exact `instr_addr` after each rising edge. For register write: causal relation asserts write to `rd` exactly for OP/OP-IMM/LUI/AUIPC/JAL/JALR/loads; execute one instruction from each class plus one store with identical `rd` fields, varying only opcode bits, and confirm the written value appears on subsequent reads while stores leave `rd` unchanged. For load selection/sign-extension: causal relation maps `funct3` and address LSBs to the correct byte/half/word extracted and extended from `data_read_data`; supply distinguishable patterns at each byte offset for LB/LH/LW/LBU/LHU with identical base address, changing only `funct3` and verifying exact 32-bit result. For store generation: causal relation maps `funct3` and `rs2` to `data_write_data`, `data_width`, and `data_addr`; write distinguishable byte/half/word values at each alignment offset using SB/SH/SW, varying only `funct3` while holding address and data constant, and require exact bus signals. For bus signals: causal relation drives `data_write = '1'` and correct `data_width` solely on stores; test every load and ALU instruction with identical operands and confirm `data_write = '0'` while stores assert it. Vary one semantic factor (opcode, funct3, immediate bit, address LSB, or rs2 value) per vector; require distinguishable mismatch on any incorrect selection.

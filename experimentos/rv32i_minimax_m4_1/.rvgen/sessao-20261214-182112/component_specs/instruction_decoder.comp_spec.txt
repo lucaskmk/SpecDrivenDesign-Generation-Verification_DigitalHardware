@@ -1,0 +1,776 @@
+# Component semantic contract: instruction_decoder
+
+## Public interface
+```vhdl
+entity instruction_decoder is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        rs1_addr : out std_logic_vector(4 downto 0);
+        rs2_addr : out std_logic_vector(4 downto 0);
+        reg_write : out std_logic;
+        imm_sel : out std_logic_vector(2 downto 0);
+        alu_a_pc : out std_logic;
+        alu_src_imm : out std_logic;
+        alu_op : out std_logic_vector(3 downto 0);
+        wb_sel : out std_logic_vector(1 downto 0);
+        branch_enable : out std_logic;
+        branch_cond : out std_logic_vector(2 downto 0);
+        jump : out std_logic;
+        jalr : out std_logic;
+        mem_valid : out std_logic;
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_unsigned : out std_logic
+    );
+end instruction_decoder;
+```
+
+## Responsibility
+Decode instr fields and generate controls for lui, auipc, jal, jalr, beq, bne, blt, bge, bltu, bgeu, lb, lh, lw, lbu, lhu, sb, sh, sw, all OP-IMM instructions, and all required OP instructions. It selects the immediate format, ALU operation and operands, register writeback source, branch condition, jump type, and memory access attributes. Branches and stores never assert reg_write.
+
+## Timing
+
+`instruction_decoder` is a purely combinational component. Every one of its 17 outputs is a function only of the current value of `instr`.
+
+- There is no clock, latency, retained state, or initialization sequence.
+- After `instr` changes, outputs may update through VHDL delta cycles but must settle without advancing simulation time.
+- Stable `instr` must produce stable outputs.
+- No output may retain a value derived from a previous instruction.
+- Every output must have a deterministic value for every binary input, including unsupported encodings. Combinational implementations must therefore assign defaults to all outputs and must not infer latches.
+- The normative input domain is a 32-bit vector containing only `'0'` and `'1'`.
+- Inputs containing `'U'`, `'X'`, `'Z'`, `'W'`, `'-'`, or any other non-binary `std_logic` value are outside the contract. No output value or sequential behavior is specified for them.
+
+## Reset
+
+None. The component has no reset input and no state to initialize.
+
+The decoder does not observe the CPU reset signal. It neither holds nor initializes its outputs during CPU reset; its outputs continue to depend only on the current `instr` value.
+
+## Behavior
+
+### Dependency and encoding boundary
+
+`instruction_decoder` has no generated dependencies. The fixed entity and ports remain unchanged.
+
+The selector values emitted by this component are its private control contract. They do not define or require identical numeric encodings in any other entity.
+
+If a parent connects a consumer whose private selector encoding differs, the parent must do one of the following without changing either interface:
+
+- explicitly adapt the decoder output to the consumer input; or
+- derive the consumer selector independently from the instruction fields.
+
+Names such as `alu_op`, `imm_sel`, `mem_width`, or `branch_cond` do not imply that another component uses the same numeric encoding. In particular, the decoder's `mem_width` contract is separate from the CPU's public `data_width` contract, even if a particular parent uses an identity mapping between them.
+
+### Register fields and write intent
+
+The register-field outputs are unconditional slices of the instruction, even when those bits belong to an immediate in the current format:
+
+| Output | Semantics |
+|---|---|
+| `rd_addr` | `instr(11 downto 7)` |
+| `rs1_addr` | `instr(19 downto 15)` |
+| `rs2_addr` | `instr(24 downto 20)` |
+
+These outputs are not qualified by opcode:
+
+- `rd_addr` remains visible for branches and stores even though those instructions do not write a register.
+- Immediate bits overlapping `rs1_addr` or `rs2_addr` remain visible for I-type, U-type, J-type, and other formats.
+- Invalid instructions still expose the same raw slices.
+
+`reg_write` represents instruction-class write intent. It is asserted for every valid instruction that has an `rd` result, including when `rd_addr = "00000"`. It is not gated by `rd_addr`; suppressing writes to x0 is a downstream register-file rule.
+
+Branches, stores, and invalid instructions always deassert `reg_write`.
+
+### Immediate selection
+
+The decoder-private `imm_sel` encoding is:
+
+| `imm_sel` | Name | Selected 32-bit immediate |
+|---|---|---|
+| `"000"` | I | Sign-extended 12-bit `instr(31 downto 20)` |
+| `"001"` | S | Sign-extended 12-bit `instr(31 downto 25) & instr(11 downto 7)` |
+| `"010"` | B | Sign-extended 13-bit `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` |
+| `"011"` | U | `instr(31 downto 12) & "000000000000"` |
+| `"100"` | J | Sign-extended 21-bit `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` |
+| `"101"` | Reserved | Never emitted |
+| `"110"` | Reserved | Never emitted |
+| `"111"` | NONE | No immediate is selected |
+
+The exact immediate construction rules are:
+
+- I: form the 12-bit field `instr(31 downto 20)` and sign-extend it with `resize(signed(...), 32)`.
+- S: form the 12-bit field `instr(31 downto 25) & instr(11 downto 7)` and sign-extend it with `resize(signed(...), 32)`.
+- B: form the 13-bit field `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` and sign-extend it with `resize(signed(...), 32)`.
+- U: concatenate `instr(31 downto 12)` with twelve zero bits. U is not sign-extended.
+- J: form the 21-bit field `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` and sign-extend it with `resize(signed(...), 32)`.
+
+For B and J, `instr(31)` is the encoded sign bit and appears once in the unscaled immediate field. Sign extension to 32 bits must be performed by `resize`, not by manually concatenating repeated sign bits.
+
+B and J always have immediate bit 0 equal to zero. `NONE` is not a zero immediate and must not be interpreted as another immediate format.
+
+The decoder does not output the selected immediate itself. An immediate consumer must construct the value from the current instruction and the observed `imm_sel`. A decoder-only test can verify the selector and the other decoder outputs, but not the selected immediate data.
+
+### ALU source controls
+
+| Control | `'0'` | `'1'` |
+|---|---|---|
+| `alu_a_pc` | Operand A is the register selected by `rs1_addr` | Operand A is the current PC |
+| `alu_src_imm` | Operand B is the register selected by `rs2_addr` | Operand B is the immediate selected by `imm_sel` |
+
+These controls select sources in a downstream datapath; the decoder has no register-value, immediate-value, or PC inputs.
+
+### ALU operation encoding
+
+| `alu_op` | Operation | Result |
+|---|---|---|
+| `"0000"` | ADD | `A + B`, modulo \(2^{32}\) |
+| `"0001"` | SUB | `A - B`, modulo \(2^{32}\) |
+| `"0010"` | SLL | `A << B(4 downto 0)` |
+| `"0011"` | SLT | `1` when signed `A < B`, otherwise `0` |
+| `"0100"` | SLTU | `1` when unsigned `A < B`, otherwise `0` |
+| `"0101"` | XOR | `A xor B` |
+| `"0110"` | SRL | Logical `A >> B(4 downto 0)` |
+| `"0111"` | SRA | Arithmetic `A >>> B(4 downto 0)` |
+| `"1000"` | OR | `A or B` |
+| `"1001"` | AND | `A and B` |
+| `"1010"` | PASS_B | `B`; operand A is ignored |
+| `"1011"`–`"1111"` | Reserved | Never emitted |
+
+Comparison results are 32-bit values with bit 0 carrying the comparison result and all upper bits zero. Shift amounts use only the low five bits of operand B. Arithmetic does not raise overflow exceptions.
+
+`PASS_B` is used for LUI so that the selected U immediate is returned independently of the raw `rs1_addr` bits. LUI deterministically emits `alu_a_pc = '0'`, but the selected operand A is ignored by `PASS_B`.
+
+### Downstream datapath interpretation
+
+The following interpretations are not additional decoder outputs and are not calculated by the decoder:
+
+| Instruction class | ALU A | ALU B | Operation | Downstream interpretation |
+|---|---|---|---|---|
+| Branch | PC | B immediate | ADD | Branch target is `PC + B` |
+| JAL | PC | J immediate | ADD | Jump target is `PC + J` |
+| JALR | `rs1` value | I immediate | ADD | Raw target is `rs1 + I`; next-PC logic clears target bit 0 |
+| Load | `rs1` value | I immediate | ADD | Full 32-bit effective byte address |
+| Store | `rs1` value | S immediate | ADD | Full 32-bit effective byte address |
+| AUIPC | PC | U immediate | ADD | Result is `PC + U` |
+| LUI | `rs1` route, ignored by `PASS_B` | U immediate | PASS_B | Result is the U immediate |
+
+All additions and subtractions are reduced to 32 bits. For loads and stores, downstream address calculation must not mask the low address bits. The CPU must expose the full effective byte address on `data_addr`.
+
+The decoder has neither register values nor an address output, so it cannot detect alignment, calculate an address, or mask an address.
+
+### Writeback-source encoding
+
+| `wb_sel` | Name | Selected value |
+|---|---|---|
+| `"00"` | ALU | ALU result |
+| `"01"` | LOAD | Formatted load value |
+| `"10"` | PC4 | `PC + 4` |
+| `"11"` | Reserved | Never emitted |
+
+`wb_sel` is meaningful for register writing only when `reg_write = '1'`. Its value remains deterministic for no-write instructions and is `"00"` for branches, stores, and invalid instructions.
+
+### Branch and jump controls
+
+The branch-condition encoding is:
+
+| `branch_cond` | Condition on `rs1` and `rs2` |
+|---|---|
+| `"000"` | Equal |
+| `"001"` | Not equal |
+| `"010"` | Reserved; never emitted |
+| `"011"` | Reserved; never emitted |
+| `"100"` | Signed less than |
+| `"101"` | Signed greater than or equal |
+| `"110"` | Unsigned less than |
+| `"111"` | Unsigned greater than or equal |
+
+`branch_enable = '1'` requests evaluation of `branch_cond` using the registers selected by `rs1_addr` and `rs2_addr`. The branch target is the downstream ALU result `PC + B-immediate`.
+
+When `branch_enable = '0'`, `branch_cond` must be `"000"`.
+
+The jump controls have these meanings:
+
+- `jump = '1'`, `jalr = '0'`: unconditional PC-relative JAL target.
+- `jump = '1'`, `jalr = '1'`: unconditional register-indirect JALR target, with target bit 0 cleared by next-PC logic.
+- `jump = '0'`, `jalr = '0'`: no unconditional redirection.
+- `jump = '0'`, `jalr = '1'` is never emitted.
+- `jalr = '1'` is emitted only together with `jump = '1'`.
+- No valid instruction asserts both `jump` and `branch_enable`.
+
+The decoder does not generate the next PC. Downstream next-PC logic must give JAL/JALR priority over branch evaluation and sequential `PC + 4`, although no valid decoder output simultaneously requests a jump and a branch.
+
+### Memory controls
+
+| Output | Semantics |
+|---|---|
+| `mem_valid` | `'1'` for every valid load or store; `'0'` otherwise |
+| `mem_write` | `'1'` for stores; `'0'` for loads and all non-memory instructions |
+| `mem_width` | `"00"` byte, `"01"` halfword, `"10"` word; `"11"` is reserved and never emitted |
+| `load_unsigned` | `'1'` for LBU and LHU; `'0'` otherwise |
+
+For every non-memory instruction:
+
+- `mem_valid = '0'`
+- `mem_write = '0'`
+- `mem_width = "00"`
+- `load_unsigned = '0'`
+
+For a load, the downstream effective byte address is the full ALU result. The externally supplied read word is little-endian and corresponds to `data_addr & 0xFFFFFFFC`:
+
+- A byte is selected by effective-address bits `1:0`.
+- A halfword is selected by effective-address bit `1`; offset 0 selects bits `15:0`, and offset 2 selects bits `31:16`.
+- A word uses all 32 bits.
+- LB and LH sign-extend the selected value.
+- LBU and LHU zero-extend the selected value.
+- LW returns the complete word.
+
+The decoder supplies width and signedness controls but receives neither the read word nor the effective address, so it does not perform load formatting.
+
+The decoder has no store-data output. For a store, it exposes:
+
+- `rs2_addr`
+- `mem_valid = '1'`
+- `mem_write = '1'`
+- the required `mem_width`
+
+The downstream CPU must read the full register selected by `rs2_addr` and place the complete 32-bit `rs2` value on `data_write_data` for SB, SH, and SW. It must not pre-mask the bus value to `0x00000044` for SB or `0x00003344` for SH. The memory environment consumes the low 8 or 16 bits according to the width for SB or SH; SW consumes all 32 bits.
+
+### Invalid and unsupported encodings
+
+Every unsupported opcode or unsupported `funct3`/`funct7` combination produces the following inert control set, while the three address outputs still expose their raw instruction slices:
+
+| Output | Inert value |
+|---|---|
+| `reg_write` | `'0'` |
+| `imm_sel` | `"111"` |
+| `alu_a_pc` | `'0'` |
+| `alu_src_imm` | `'0'` |
+| `alu_op` | `"0000"` |
+| `wb_sel` | `"00"` |
+| `branch_enable` | `'0'` |
+| `branch_cond` | `"000"` |
+| `jump` | `'0'` |
+| `jalr` | `'0'` |
+| `mem_valid` | `'0'` |
+| `mem_write` | `'0'` |
+| `mem_width` | `"00"` |
+| `load_unsigned` | `'0'` |
+
+## Operations
+
+### Supported opcode classes
+
+| Instruction class | Opcode binary | Opcode hex | Immediate format |
+|---|---:|---:|---|
+| LUI | `0110111` | `0x37` | U |
+| AUIPC | `0010111` | `0x17` | U |
+| JAL | `1101111` | `0x6F` | J |
+| JALR | `1100111` | `0x67` | I |
+| Branch | `1100011` | `0x63` | B |
+| Load | `0000011` | `0x03` | I |
+| Store | `0100011` | `0x23` | S |
+| OP-IMM | `0010011` | `0x13` | I |
+| OP | `0110011` | `0x33` | NONE |
+
+LUI, AUIPC, and JAL are qualified only by their opcodes; their remaining fields have the meanings defined by their instruction formats.
+
+### Control-transfer and memory validity
+
+| Instruction | Opcode | `funct3` | Additional validity |
+|---|---|---:|---|
+| JALR | `1100111` | `000` | No other `funct3` is valid |
+| BEQ | `1100011` | `000` | — |
+| BNE | `1100011` | `001` | — |
+| BLT | `1100011` | `100` | — |
+| BGE | `1100011` | `101` | — |
+| BLTU | `1100011` | `110` | — |
+| BGEU | `1100011` | `111` | — |
+| LB | `0000011` | `000` | — |
+| LH | `0000011` | `001` | — |
+| LW | `0000011` | `010` | — |
+| LBU | `0000011` | `100` | — |
+| LHU | `0000011` | `101` | — |
+| SB | `0100011` | `000` | — |
+| SH | `0100011` | `001` | — |
+| SW | `0100011` | `010` | — |
+
+Branch `funct3` values `"010"` and `"011"`, load `funct3` values `"011"`, `"110"`, and `"111"`, store `funct3` values `"011"` through `"111"`, and every nonzero JALR `funct3` are invalid.
+
+### OP-IMM encodings
+
+| Instruction | `funct3` | `instr(31 downto 25)` | Rule |
+|---|---:|---:|---|
+| ADDI | `000` | Any | Bits are part of the I immediate |
+| SLLI | `001` | `0000000` | `shamt = instr(24 downto 20)` |
+| SLTI | `010` | Any | Bits are part of the I immediate |
+| SLTIU | `011` | Any | Bits are part of the I immediate |
+| XORI | `100` | Any | Bits are part of the I immediate |
+| SRLI | `101` | `0000000` | Logical shift |
+| SRAI | `101` | `0100000` | Arithmetic shift |
+| ORI | `110` | Any | Bits are part of the I immediate |
+| ANDI | `111` | Any | Bits are part of the I immediate |
+
+For SLLI, SRLI, and SRAI, `imm_sel` remains I and the downstream ALU uses the low five selected immediate bits as the shift amount.
+
+Any `instr(31 downto 25)` value not listed for `funct3 = "001"` or `"101"` is invalid. Upper immediate bits do not qualify ADDI, SLTI, SLTIU, XORI, ORI, or ANDI.
+
+### OP encodings
+
+| Instruction | `funct3` | `funct7` |
+|---|---:|---:|
+| ADD | `000` | `0000000` |
+| SUB | `000` | `0100000` |
+| SLL | `001` | `0000000` |
+| SLT | `010` | `0000000` |
+| SLTU | `011` | `0000000` |
+| XOR | `100` | `0000000` |
+| SRL | `101` | `0000000` |
+| SRA | `101` | `0100000` |
+| OR | `110` | `0000000` |
+| AND | `111` | `0000000` |
+
+Every other OP `funct3`/`funct7` combination is invalid. In particular:
+
+- `funct7 = "0000001"` is not an alias for any RV32I operation and rejects RV32M encodings.
+- `funct7 = "0100000"` is valid only for SUB with `funct3 = "000"` and SRA with `funct3 = "101"`.
+
+### Unsupported opcode spaces
+
+All opcodes not listed are unsupported and produce the inert control set. In particular:
+
+- FENCE uses opcode `0001111` (`0x0F`) and is unsupported.
+- SYSTEM uses opcode `1110011` (`0x73`) and is unsupported. CSR instructions, ECALL, and EBREAK belong to this encoding space.
+- RV32M does not use a separate opcode. Its multiply/divide operations use OP opcode `0110011` (`0x33`) with `funct7 = "0000001"` and are rejected by strict RV32I OP decoding.
+
+### Complete valid-instruction controls
+
+The tuple definitions are:
+
+- `BR = (branch_enable, branch_cond)`
+- `JMP = (jump, jalr)`
+- `MEM = (mem_valid, mem_write, mem_width, load_unsigned)`
+
+`RS1` and `PC` in the ALU A column correspond to `alu_a_pc = '0'` and `'1'`, respectively. `RS2` and `IMM` in the ALU B column correspond to `alu_src_imm = '0'` and `'1'`, respectively.
+
+For every row, `rd_addr`, `rs1_addr`, and `rs2_addr` remain the raw instruction slices.
+
+| Instruction | `reg_write` | `imm_sel` | ALU A | ALU B | `alu_op` | `wb_sel` | `BR` | `JMP` | `MEM` |
+|---|---:|---|---|---|---|---|---|---|---|
+| LUI | `1` | `"011"` | RS1 | IMM | `"1010"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| AUIPC | `1` | `"011"` | PC | IMM | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| JAL | `1` | `"100"` | PC | IMM | `"0000"` | `"10"` | `(0,"000")` | `(1,0)` | `(0,0,"00",0)` |
+| JALR | `1` | `"000"` | RS1 | IMM | `"0000"` | `"10"` | `(0,"000")` | `(1,1)` | `(0,0,"00",0)` |
+| BEQ | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| BNE | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"001")` | `(0,0)` | `(0,0,"00",0)` |
+| BLT | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"100")` | `(0,0)` | `(0,0,"00",0)` |
+| BGE | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"101")` | `(0,0)` | `(0,0,"00",0)` |
+| BLTU | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"110")` | `(0,0)` | `(0,0,"00",0)` |
+| BGEU | `0` | `"010"` | PC | IMM | `"0000"` | `"00"` | `(1,"111")` | `(0,0)` | `(0,0,"00",0)` |
+| LB | `1` | `"000"` | RS1 | IMM | `"0000"` | `"01"` | `(0,"000")` | `(0,0)` | `(1,0,"00",0)` |
+| LH | `1` | `"000"` | RS1 | IMM | `"0000"` | `"01"` | `(0,"000")` | `(0,0)` | `(1,0,"01",0)` |
+| LW | `1` | `"000"` | RS1 | IMM | `"0000"` | `"01"` | `(0,"000")` | `(0,0)` | `(1,0,"10",0)` |
+| LBU | `1` | `"000"` | RS1 | IMM | `"0000"` | `"01"` | `(0,"000")` | `(0,0)` | `(1,0,"00",1)` |
+| LHU | `1` | `"000"` | RS1 | IMM | `"0000"` | `"01"` | `(0,"000")` | `(0,0)` | `(1,0,"01",1)` |
+| SB | `0` | `"001"` | RS1 | IMM | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(1,1,"00",0)` |
+| SH | `0` | `"001"` | RS1 | IMM | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(1,1,"01",0)` |
+| SW | `0` | `"001"` | RS1 | IMM | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(1,1,"10",0)` |
+| ADDI | `1` | `"000"` | RS1 | IMM | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLTI | `1` | `"000"` | RS1 | IMM | `"0011"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLTIU | `1` | `"000"` | RS1 | IMM | `"0100"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| XORI | `1` | `"000"` | RS1 | IMM | `"0101"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| ORI | `1` | `"000"` | RS1 | IMM | `"1000"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| ANDI | `1` | `"000"` | RS1 | IMM | `"1001"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLLI | `1` | `"000"` | RS1 | IMM | `"0010"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SRLI | `1` | `"000"` | RS1 | IMM | `"0110"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SRAI | `1` | `"000"` | RS1 | IMM | `"0111"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| ADD | `1` | `"111"` | RS1 | RS2 | `"0000"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SUB | `1` | `"111"` | RS1 | RS2 | `"0001"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLL | `1` | `"111"` | RS1 | RS2 | `"0010"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLT | `1` | `"111"` | RS1 | RS2 | `"0011"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SLTU | `1` | `"111"` | RS1 | RS2 | `"0100"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| XOR | `1` | `"111"` | RS1 | RS2 | `"0101"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SRL | `1` | `"111"` | RS1 | RS2 | `"0110"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| SRA | `1` | `"111"` | RS1 | RS2 | `"0111"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| OR | `1` | `"111"` | RS1 | RS2 | `"1000"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+| AND | `1` | `"111"` | RS1 | RS2 | `"1001"` | `"00"` | `(0,"000")` | `(0,0)` | `(0,0,"00",0)` |
+
+For LUI, the table's RS1 route means `alu_a_pc = '0'`; `PASS_B` ignores that route.
+
+## Edge cases
+
+- `instr = 0x00000000` is unsupported and produces the inert control set with all three address outputs zero.
+- `instr = 0xFFFFFFFF` is unsupported and produces the inert control set, while `rd_addr`, `rs1_addr`, and `rs2_addr` are all `"11111"`.
+- Unsupported opcodes and supported opcodes with reserved `funct3` or `funct7` values must not assert register-write, branch, jump, or memory controls.
+- FENCE and SYSTEM encodings are unsupported. CSR instructions do not have a separate opcode; they use the unsupported SYSTEM opcode.
+- RV32M encodings use OP with `funct7 = "0000001"` and are inert under strict RV32I OP decoding.
+- Reserved selector values must never appear:
+  - `imm_sel = "101"` or `"110"`
+  - `alu_op = "1011"` through `"1111"`
+  - `wb_sel = "11"`
+  - `branch_cond = "010"` or `"011"`
+  - `mem_width = "11"`
+- The combination `jump = '0'`, `jalr = '1'` is never emitted.
+- `reg_write` remains asserted for a valid rd-writing instruction when `rd_addr = "00000"`. The decoder does not special-case x0.
+- `JAL x0, 0`, encoded as `0x0000006F`, asserts `reg_write`, `jump`, J immediate selection, PC as ALU operand A, ADD, and PC4 writeback. The decoder does not itself generate the next PC; downstream x0 suppression makes the link write ineffective, and downstream next-PC logic keeps the PC unchanged.
+- Branch and store encodings never assert `reg_write`, regardless of the raw value of `instr(11 downto 7)`.
+- JALR with `funct3 /= "000"` is inert. A valid JALR always asserts both `jump` and `jalr`; clearing target bit 0 is a downstream next-PC rule.
+- Branch `funct3 = "010"` or `"011"` is inert and does not select a branch condition.
+- SLLI accepts only `instr(31 downto 25) = "0000000"`.
+- SRLI accepts only `instr(31 downto 25) = "0000000"`; SRAI accepts only `"0100000"`. Other values are inert.
+- For non-shift OP-IMM instructions, `instr(31 downto 25)` is ordinary immediate data and never invalidates the instruction.
+- OP decoding is strict. A `funct7` value other than the canonical value for the selected `funct3` is inert, including RV32M `funct7 = "0000001"`.
+- Immediate shift instructions encode a five-bit `shamt` in `instr(24 downto 20)`. Register-shift instructions may have a full 32-bit `rs2` value, but the downstream ALU uses only `rs2(4 downto 0)`.
+- The decoder cannot detect an unaligned effective address because register values and the effective address are not inputs or outputs. It still emits the instruction's normal memory controls. Alignment is a downstream memory-access assumption.
+- Loads and stores require a full, unmasked effective byte address from the downstream datapath. This cannot be established by a decoder-only test.
+- The decoder cannot mask or observe store data. At CPU level, `data_write_data` must carry the full `rs2` value for SB, SH, and SW. Only the memory environment consumes the low 8 or 16 bits for SB or SH.
+- Immediate sign boundaries are exact:
+  - I and S use bit 11 as the sign bit.
+  - B uses bit 12 as the sign bit.
+  - J uses bit 20 as the sign bit.
+  - U has no sign extension.
+- `mem_write` is never asserted when `mem_valid = '0'`.
+- `load_unsigned` is asserted only for LBU and LHU.
+- No valid instruction simultaneously asserts memory access and a jump or branch.
+- `imm_sel = "111"` means no immediate is selected for OP and invalid instructions; it is not an encoding for a zero immediate.
+- Inputs containing non-binary `std_logic` values are outside the normative input domain. No output value is specified for such inputs, and no sequential behavior may be inferred from them.
+
+## Test strategy
+
+### Scope and execution rules
+
+The test strategy uses representative semantic classes and behavior-changing boundaries. It does not require input-domain enumeration or Cartesian sweeps. Decoder tests shall not require:
+
+- exhaustive `0..31` sweeps of `rd`, `rs1`, `rs2`, or shift amounts;
+- all 128 opcode values;
+- all 128 values of `instr(31 downto 25)`;
+- the full OP `funct3` × `funct7` Cartesian product;
+- walking-one or walking-zero enumeration of register fields.
+
+These restrictions change only the required test selection; they do not change any decoder encoding or semantic rule. Representative tests do not claim exhaustive coverage of every 32-bit instruction word.
+
+Decoder-only tests shall instantiate only the fixed public `instruction_decoder` interface. They may directly compare its 17 outputs. Separate consumer tests may connect those outputs to explicit behavioral models; such models are test-only consumers, not generated dependencies of the decoder.
+
+A CPU-level test observes only CPU public ports and architectural effects. It does not directly observe `imm_sel`, `alu_op`, `alu_a_pc`, `alu_src_imm`, `wb_sel`, `branch_cond`, `jalr`, `load_unsigned`, or any other internal decoder output. For example, CPU `data_width` is checked as bus behavior, not described as direct visibility of an internal `mem_width` signal.
+
+For every directed decoder vector:
+
+1. Drive `instr` with a binary 32-bit value.
+2. Wait using the cocotb-2-compatible form `await Timer(1, unit="ns")`.
+3. Compare all 17 outputs exactly.
+4. Derive expected address outputs directly from `instr(11 downto 7)`, `instr(19 downto 15)`, and `instr(24 downto 20)`.
+5. Derive expected controls from the operation tables or from the inert vector for invalid encodings.
+6. Fail on any mismatch, including mismatches on outputs that are semantically unused for that instruction.
+
+The singular `unit` argument is normative. No clock shall be generated. When testing field sensitivity, vary one semantic field while holding every other field fixed.
+
+### Deterministic encoding helpers
+
+The testbench shall construct R, I, S, B, U, and J words using the normative field positions:
+
+- R: `funct7, rs2, rs1, funct3, rd, opcode`
+- I: `imm(11 downto 0), rs1, funct3, rd, opcode`
+- S: `imm(11 downto 5), rs2, rs1, funct3, imm(4 downto 0), opcode`
+- B: `imm(12), imm(10 downto 5), rs2, rs1, funct3, imm(4 downto 1), imm(11), opcode`
+- U: `imm(31 downto 12), rd, opcode`
+- J: `imm(20), imm(10 downto 1), imm(11), imm(19 downto 12), rd, opcode`
+
+Use distinguishable baseline values where the format contains the corresponding field:
+
+- `rd = 5`
+- `rs1 = 9`
+- `rs2 = 18`
+- I and S immediate `0xA55`
+- B immediate `0x15A4`
+- U immediate `0xA5B3C`
+- J immediate `0x1A5B3C`
+- SLLI and SRLI immediate `0x015`
+- SRAI immediate `0x415`
+
+These values make raw address slices distinct in representative formats and help detect field swaps.
+
+In S and B formats, `rd_addr` contains immediate bits rather than a baseline `rd`; the oracle must still compare it with `instr(11 downto 7)`. In I, U, and J formats, immediate bits can overlap `rs1_addr` or `rs2_addr`, and those outputs must remain raw slices.
+
+### Register-field slicing
+
+Use a valid ADD instruction with `funct7 = 0` and `funct3 = 0`.
+
+- With `rs1 = 9` and `rs2 = 18`, apply representative `rd` values `0`, `5`, and `31`. Expect only `rd_addr` to follow the field; all ADD controls and the other address outputs remain unchanged.
+- With `rd = 5` and `rs2 = 18`, apply representative `rs1` values `0`, `9`, and `31`. Expect only `rs1_addr` to change.
+- With `rd = 5` and `rs1 = 9`, apply representative `rs2` values `0`, `18`, and `31`. Expect only `rs2_addr` to change.
+- Include one all-zero register-field ADD vector and one vector with all three fields at `"11111"` to check slice endpoints.
+- For one representative instruction of each immediate format, independently assert that all three address outputs remain raw instruction slices, including immediate-overlap cases.
+
+These representative values are sufficient to detect field swaps, truncation, and endpoint errors without an exhaustive `0..31` sweep.
+
+### Valid-operation representatives
+
+Provide at least one vector for every distinct row of the valid-instruction control table, using the baseline values above. Compare the complete output set for each vector.
+
+The semantic operation coverage shall include:
+
+- LUI and AUIPC;
+- JAL and JALR;
+- BEQ, BNE, BLT, BGE, BLTU, and BGEU;
+- LB, LH, LW, LBU, and LHU;
+- SB, SH, and SW;
+- ADDI, SLTI, SLTIU, XORI, ORI, ANDI, SLLI, SRLI, and SRAI;
+- ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, and AND.
+
+Each operation is a distinct semantic class because it changes at least one emitted operation, condition, width, signedness, or instruction-class control. This is not an OP `funct3` × `funct7` Cartesian sweep.
+
+A test must not compare only operation-specific controls. For example, a JAL vector must also verify `reg_write`, `imm_sel`, both ALU source controls, `alu_op`, `wb_sel`, both jump controls, and all memory and branch outputs.
+
+### Opcode classification representatives
+
+Use one valid vector for each supported opcode class. The valid-operation representatives already cover opcodes `0x03`, `0x13`, `0x17`, `0x23`, `0x33`, `0x37`, `0x63`, `0x67`, and `0x6F`.
+
+Add representative unsupported opcodes from distinct encoding regions, including:
+
+- `0x00` for the all-zero opcode;
+- `0x0F` for FENCE;
+- `0x73` for SYSTEM;
+- `0x7F` for the all-one opcode.
+
+Each unsupported representative must produce the inert vector while preserving raw address slices. An exhaustive 128-value opcode sweep is not required.
+
+### `funct3` validity representatives
+
+Use the valid-operation vectors to cover every supported branch, load, store, JALR, OP-IMM, and OP `funct3` semantic class.
+
+Add representative reserved or invalid encodings:
+
+- Branch: `funct3 = "010"` and `"011"`.
+- Load: `funct3 = "011"` and `"111"`.
+- Store: `funct3 = "011"` and `"111"`.
+- JALR: `funct3 = "001"` and `"111"`.
+
+For every invalid vector, compare all outputs. Invalid `funct3` values must not leave stale branch, memory, jump, or register-write controls asserted. These vectors cover lower and upper invalid boundaries without requiring an exhaustive `funct3` domain sweep.
+
+### `funct7` and shift-encoding representatives
+
+For OP, use the canonical valid rows from the encoding table. Add representative invalid combinations:
+
+- `funct3 = "000"`, `funct7 = "0000001"` as a representative RV32M MUL encoding.
+- `funct3 = "101"`, `funct7 = "0000001"` as a representative RV32M divide encoding.
+- `funct3 = "001"`, `funct7 = "0100000"` to verify that `0100000` is not accepted as SLL.
+- `funct3 = "010"`, `funct7 = "0100000"` to verify that `0100000` is not accepted as SLT.
+- `funct3 = "111"`, `funct7 = "1111111"` as an all-one invalid combination.
+
+These vectors verify strict canonical decoding without requiring the full `funct3` × `funct7` Cartesian product.
+
+For OP-IMM:
+
+- SLLI shall be tested with valid upper-seven-bit value `"0000000"` and representative invalid values `"0000001"`, `"0100000"`, and `"1111111"`.
+- SRLI and SRAI shall be tested with valid values `"0000000"` and `"0100000"`, respectively.
+- `funct3 = "101"` shall also be tested with representative invalid values `"0000001"`, `"0100001"`, and `"1111111"`.
+- For each non-shift OP-IMM semantic class, apply representative upper-seven-bit values `"0000000"`, `"0000001"`, `"0100000"`, and `"1111111"`. The instruction must remain valid with the same `imm_sel`, ALU operation, and write controls because those bits are immediate data.
+- For SLLI, SRLI, and SRAI, use representative `shamt` values `0`, `1`, `21`, and `31`. Expect `rs2_addr = shamt`, `imm_sel = I`, and the corresponding shift operation unchanged.
+- For SLL, SRL, and SRA, use representative `rs2` values `0`, `1`, `18`, and `31`. Expect the corresponding register-shift operation and `rs2_addr = rs2`.
+
+No exhaustive 128-value upper-field sweep or `0..31` shift sweep is required.
+
+### Immediate-selector and immediate-boundary tests
+
+Use one representative instruction for each immediate format:
+
+- I: ADDI.
+- S: SB.
+- B: BEQ.
+- U: LUI.
+- J: JAL.
+
+For each representative, vary only its encoded immediate through these boundary and field-distinguishing values:
+
+| Format | Required immediate values |
+|---|---|
+| I | `0x000`, `0x7FF`, `0x800`, `0xFFF`, `0xA55`, `0x5AA` |
+| S | `0x000`, `0x7FF`, `0x800`, `0xFFF`, `0xA55`, `0x5AA` |
+| B | `0x0000`, `0x0FFE`, `0x1000`, `0x1FFE`, `0x15A4`, `0x0A56` |
+| U | `0x00000`, `0x7FFFF`, `0x80000`, `0xFFFFF`, `0xA5B3C`, `0x5A4C3` |
+| J | `0x000000`, `0x0FFFFE`, `0x100000`, `0x1FFFFE`, `0x1A5B3C`, `0x0A4C3E` |
+
+For each direct decoder vector:
+
+- Assert the exact `imm_sel` code.
+- Assert that all non-address controls remain those of the representative instruction.
+- Assert raw address slices from the final encoded word.
+
+Because the decoder has no immediate-data output, a separate test-only immediate consumer shall use the observed `imm_sel` output to select the immediate. It must not independently choose the format from the opcode.
+
+The immediate-consumer comparison shall include these exact boundary results:
+
+- I/S `0x800` becomes `0xFFFFF800`.
+- I/S `0xFFF` becomes `0xFFFFFFFF`.
+- B `0x1000` becomes `0xFFFFF000`.
+- B `0x1FFE` becomes `0xFFFFFFFE`.
+- U `0x80000` becomes `0x80000000`.
+- U `0xFFFFF` becomes `0xFFFFF000`.
+- J `0x100000` becomes `0xFFF00000`.
+- J `0x1FFFFE` becomes `0xFFFFFFFE`.
+
+The alternating patterns provide distinguishable source fields for every immediate slice and sign bit without enumerating the immediate domain.
+
+### ALU source and operation integration
+
+The direct decoder tests assert the source and operation codes. A separate test-only consumer shall model the source multiplexers and ALU using distinguishable data sources so that a wrong route cannot pass:
+
+- `PC = 0x10000000`
+- `rs1 value = 0x11111111`
+- `rs2 value = 0x22222222`
+- I, S, B, or J immediate `0x00000222`
+- U immediate `0x12345000`
+
+Verify these causal routes:
+
+- OP: operands are `0x11111111` and `0x22222222`.
+- OP-IMM and loads: operands are `0x11111111` and the selected I immediate, not the unrelated `rs2` register value.
+- Stores: operands are `0x11111111` and the selected S immediate.
+- JALR: operands are `0x11111111` and the selected I immediate.
+- Branch and JAL: operands are `0x10000000` and the selected B or J immediate.
+- AUIPC: operands are `0x10000000` and `0x12345000`.
+- LUI with `PASS_B`: result is `0x12345000` even when the raw `rs1_addr` selects a register containing a different value.
+
+Use operation-distinguishing operand pairs:
+
+- ADD versus SUB: `A = 0x00000010`, `B = 0x00000003`.
+- SLL versus SRL versus SRA: `A = 0x80000001`, shift amount `4`.
+- SLT versus SLTU: `A = 0xFFFFFFFF`, `B = 0x00000001`.
+- XOR versus OR versus AND: `A = 0xF0F0AA55`, `B = 0x0FF055AA`.
+- PASS_B: `A = 0xDEADBEEF`, `B = 0x12345000`.
+
+The consumer oracle shall compute the exact 32-bit result from the decoder's `alu_op`, `alu_a_pc`, and `alu_src_imm` outputs. This consumer test verifies the decoder's control contract; it does not claim that the decoder itself contains an ALU or computes a result.
+
+### Branch and jump evidence
+
+Directly test:
+
+- `0x0000006F` for `JAL x0, 0`.
+- A JAL vector with nonzero `rd`.
+- A valid JALR vector.
+- Representative invalid JALR `funct3` values `"001"` and `"111"`.
+- Each valid branch semantic class.
+- Branch reserved values `"010"` and `"011"`.
+- The exact `branch_cond` code for each valid branch.
+
+For a test-only branch-condition consumer, use these operand pairs:
+
+- `rs1 = 0x12345678`, `rs2 = 0x12345678` to distinguish equality and inequality.
+- `rs1 = 0x80000000`, `rs2 = 0x00000000` to distinguish signed and unsigned ordering.
+- `rs1 = 0xFFFFFFFF`, `rs2 = 0x00000001` as a second signed/unsigned boundary.
+
+The consumer shall gate its taken result with `branch_enable`. Decoder vectors with `branch_enable = '0'` must also have `branch_cond = "000"`. A separate consumer self-check may force a nonzero condition with enable low, but that forced condition is not a decoder output vector.
+
+For a test-only next-PC consumer:
+
+- JAL with `PC = 0x00001000` and J immediate `-4` must target `0x00000FFC` and write back `0x00001004`.
+- JALR with `PC = 0x00001000`, `rs1 = 0x00001001`, and I immediate `2` has raw sum `0x00001003`, target `0x00001002`, and link value `0x00001004`.
+- `JAL x0, 0` must repeatedly target its own PC.
+
+These next-PC results are downstream behavior, not decoder-only observations. A CPU-level test may verify them through architectural execution and `instr_addr`, but it does not directly observe the decoder's jump or immediate selectors.
+
+### Memory-attribute and load/store evidence
+
+The valid-operation representatives must verify every required semantic combination of:
+
+- load versus store;
+- byte, halfword, and word;
+- signed versus unsigned load;
+- `mem_valid`, `mem_write`, `mem_width`, `load_unsigned`, and `wb_sel`.
+
+For test-only load-format integration, use the little-endian read word `0xA4B3C2D1`:
+
+- Byte offset 0 is `0xD1`.
+- Byte offset 1 is `0xC2`.
+- Byte offset 2 is `0xB3`.
+- Byte offset 3 is `0xA4`.
+- Halfword offset 0 is `0xC2D1`.
+- Halfword offset 2 is `0xA4B3`.
+- The word is `0xA4B3C2D1`.
+
+Require these formatted values:
+
+- LB offset 0: `0xFFFFFFD1`
+- LBU offset 0: `0x000000D1`
+- LB offset 3: `0xFFFFFFA4`
+- LBU offset 3: `0x000000A4`
+- LH offset 0: `0xFFFFC2D1`
+- LHU offset 0: `0x0000C2D1`
+- LH offset 2: `0xFFFFA4B3`
+- LHU offset 2: `0x0000A4B3`
+- LW: `0xA4B3C2D1`
+
+These values are produced by a downstream load formatter using the effective address, read word, `mem_width`, and `load_unsigned`. The decoder-only test verifies only the controls.
+
+For CPU-level store integration, use `rs2 = 0x11223344`:
+
+- SB must drive `data_write_data = 0x11223344` with byte width; the memory environment consumes low byte `0x44`.
+- SH must drive `data_write_data = 0x11223344` with halfword width; the memory environment consumes low halfword `0x3344`.
+- SW must drive `data_write_data = 0x11223344` with word width.
+
+The CPU bus must never be expected to present only `0x00000044` for SB or `0x00003344` for SH. A decoder-only test cannot verify `data_write_data`; it verifies `rs2_addr` and the store controls. A CPU public-port test verifies the full bus value and width.
+
+Use effective addresses whose low bits select different byte and halfword lanes. Verify in a behavioral consumer or CPU integration test that:
+
+- The load/store address is the full `rs1 + I` or `rs1 + S` result.
+- The CPU exposes that full byte address on `data_addr` without masking its low bits.
+- The memory environment returns the word at `data_addr & 0xFFFFFFFC`.
+- The public `data_width` has the specified bus-width effect.
+- The decoder's `load_unsigned` has the specified formatting effect in the test-only load consumer.
+
+A decoder-only test must not claim to prove that an effective address is unmasked. A CPU public-port test must not claim to observe the internal `mem_width` or `load_unsigned` signals directly.
+
+### Writeback and x0 evidence
+
+Use representative rd-writing instruction classes, such as LUI, ADDI, LW, JAL, and ADD, with `rd` values `0`, `5`, and `31`. Only `rd_addr` may change; `reg_write` and all other controls must remain unchanged.
+
+For representative branch and store instructions, vary the raw `instr(11 downto 7)` field among `0`, `1`, and `31`. In S and B formats this field is part of the encoded immediate, so the oracle must account for the resulting immediate change. The instruction must remain in the same class, `reg_write` must remain `'0'`, and `rd_addr` must equal the raw field.
+
+For a test-only writeback consumer, use mutually distinguishable sources:
+
+- ALU result `0x11111111`
+- Formatted load result `0x22222222`
+- `PC + 4 = 0x33333333`
+
+Verify that `wb_sel` selects exactly the corresponding source and that `reg_write = '0'` suppresses all writes. Verify separately at the register-file or CPU level that writes to x0 are ignored; the decoder itself must continue to assert `reg_write` for valid rd-writing instructions with `rd_addr = "00000"`.
+
+### Invalid and reserved encodings
+
+Use representative invalid vectors including:
+
+- `0x00000000`
+- `0xFFFFFFFF`
+- FENCE opcode `0x0F`
+- SYSTEM opcode `0x73`, including representative CSR, ECALL, and EBREAK encodings
+- representative unsupported opcodes
+- representative reserved branch, load, store, and JALR `funct3` values
+- representative invalid OP `funct3`/`funct7` combinations
+- representative RV32M MUL and divide encodings
+- representative invalid SLLI upper-seven-bit values
+- representative invalid SRLI/SRAI upper-seven-bit values
+- representative non-shift OP-IMM upper-seven-bit values that must remain valid
+
+For every invalid vector:
+
+- Compare all controls with the inert vector.
+- Compare address outputs with the raw instruction slices.
+- Fail if any reserved selector value appears.
+- Fail if `reg_write`, `branch_enable`, `jump`, `jalr`, `mem_valid`, or `mem_write` is asserted.
+- Fail if stale controls from a previous valid instruction remain visible.
+
+The invalid evidence is intentionally representative and does not enumerate all opcodes, all upper-seven-bit values, or the full OP encoding space.
+
+### Combinational and no-state evidence
+
+Without a clock, apply this sequence, using `await Timer(1, unit="ns")` after each assignment:
+
+1. `0x00000013` — ADDI x0, x0, 0
+2. `0x0000006F` — JAL x0, 0
+3. `0x00000003` — LB x0, 0(x0)
+4. `0x00000013` — ADDI x0, x0, 0
+
+The first and fourth samples must be identical.
+
+Also apply an invalid instruction followed by a valid instruction and then the same invalid instruction. The two invalid samples must be identical. This demonstrates that decoding depends only on current `instr` and not on prior inputs.
+
+Inputs containing non-binary `std_logic` values are outside the contract and are not required in the directed evidence set.

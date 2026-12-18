@@ -1,0 +1,252 @@
+# Component semantic contract: control
+
+## Public interface
+```vhdl
+entity control is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        alu_a_src : out std_logic;
+        alu_b_src : out std_logic;
+        alu_ctrl : out std_logic_vector(3 downto 0);
+        imm_sel : out std_logic_vector(2 downto 0);
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_en : out std_logic;
+        load_signed : out std_logic;
+        branch : out std_logic;
+        jump : out std_logic;
+        jalr : out std_logic;
+        wb_src : out std_logic_vector(1 downto 0)
+    );
+end control;
+```
+
+## Responsibility
+Instruction decoder generating all control signals: register write enable, ALU source selects, ALU control, immediate select, memory write/width, load enable/sign, branch/jump/jalr indicators, and writeback source select.
+
+## Timing
+
+- `control` is purely combinational. It has no clock, no state, and no latency of its own.
+- For every `instr` value, all outputs are a total function of `instr` only: same `instr` implies same outputs.
+- Outputs must be stable after `instr` has settled and before the consuming rising clock edge that commits architectural state.
+- There is no pipelining, no stalling, no handshake, and no multi-cycle behavior in `control`.
+- Metavalues (`'X'`, `'Z'`, etc.) are outside the contract; only `'0'` and `'1'` are meaningful for outputs.
+
+## Reset
+
+- `none`.
+- `control` has no reset port and no reset behavior. It does not need to be reset and cannot be reset.
+- During any system-level reset, `control` remains a combinational function of whatever `instr` is present.
+
+## Behavior
+
+- `control` decodes the current 32-bit instruction word `instr` and produces the control outputs listed below.
+- It does not read registers, memory, PC, or any other architectural state. When `alu_a_src = '1'`, the consumer supplies the current PC value as operand A.
+- Field extraction follows RV32I: `opcode = instr(6 downto 0)`, `rd = instr(11 downto 7)`, `funct3 = instr(14 downto 12)`, `rs1 = instr(19 downto 15)`, `rs2 = instr(24 downto 20)`, `funct7 = instr(31 downto 25)`.
+- `reg_write = '1'` means the instruction architecturally writes `rd`. It is not suppressed for `rd = x0` inside `control`; suppression of writes to `x0` is the register-file consumer's responsibility.
+- `branch = '1'` only marks a B-type branch instruction. The taken/not-taken decision is not an output of `control`; it is determined by the consumer from `rs1`, `rs2`, and `instr` `funct3`.
+- `jump = '1'` only for `JAL`; `jalr = '1'` only for `JALR`. Clearing bit 0 of the `JALR` target and forcing bit 0 of branch/jump targets to zero are consumer responsibilities.
+- `control` does not detect misaligned accesses, invalid instructions, traps, exceptions, FENCE, ECALL, EBREAK, CSR access, or RV32M. Unsupported encodings follow the invalid-encoding rule in `## Edge cases`.
+
+## Operations
+
+### Selector encodings
+
+`alu_a_src`:
+
+| Value | Meaning |
+|---|---|
+| `'0'` | operand A is `rs1` |
+| `'1'` | operand A is the current PC supplied by the consumer |
+
+`alu_b_src`:
+
+| Value | Meaning |
+|---|---|
+| `'0'` | operand B is `rs2` |
+| `'1'` | operand B is the immediate selected by `imm_sel` |
+
+`alu_ctrl`:
+
+| Encoding | Operation on selected operands A and B |
+|---|---|
+| `"0000"` | ADD: `A + B` |
+| `"0001"` | SUB: `A - B` |
+| `"0010"` | SLL: `A << B(4 downto 0)` |
+| `"0011"` | SLT: `1` if signed `A < B`, else `0` |
+| `"0100"` | SLTU: `1` if unsigned `A < B`, else `0` |
+| `"0101"` | XOR: `A xor B` |
+| `"0110"` | SRL: logical right shift of `A` by `B(4 downto 0)` |
+| `"0111"` | SRA: arithmetic right shift of `A` by `B(4 downto 0)` |
+| `"1000"` | OR: `A or B` |
+| `"1001"` | AND: `A and B` |
+| `"1010"` | PASS_B: result is `B`; operand A is ignored |
+| `"1011"` to `"1111"` | reserved, never emitted |
+
+`imm_sel`:
+
+| Encoding | Immediate format extracted from `instr` |
+|---|---|
+| `"000"` | I: `sext(instr(31 downto 20))` |
+| `"001"` | S: `sext(instr(31 downto 25) & instr(11 downto 7))` |
+| `"010"` | B: `sext(instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0')` |
+| `"011"` | U: `instr(31 downto 12) & "000000000000"` |
+| `"100"` | J: `sext(instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0')` |
+| `"101"` to `"111"` | reserved, never emitted |
+
+`mem_width`:
+
+| Encoding | Access size |
+|---|---|
+| `"00"` | byte |
+| `"01"` | halfword |
+| `"10"` | word |
+| `"11"` | reserved, never emitted |
+
+`wb_src`:
+
+| Encoding | Writeback source |
+|---|---|
+| `"00"` | ALU result |
+| `"01"` | loaded data after load alignment/extension |
+| `"10"` | `PC + 4` |
+| `"11"` | reserved, never emitted |
+
+### Default output vector for invalid/reserved encodings
+
+For any `instr` not listed as valid below:
+
+| Output | Value |
+|---|---|
+| `reg_write` | `'0'` |
+| `alu_a_src` | `'0'` |
+| `alu_b_src` | `'0'` |
+| `alu_ctrl` | `"0000"` |
+| `imm_sel` | `"000"` |
+| `mem_write` | `'0'` |
+| `mem_width` | `"10"` |
+| `load_en` | `'0'` |
+| `load_signed` | `'0'` |
+| `branch` | `'0'` |
+| `jump` | `'0'` |
+| `jalr` | `'0'` |
+| `wb_src` | `"00"` |
+
+### Valid opcode classes
+
+| Opcode | Class | `reg_write` | `alu_a_src` | `alu_b_src` | `alu_ctrl` | `imm_sel` | `mem_write` | `mem_width` | `load_en` | `load_signed` | `branch` | `jump` | `jalr` | `wb_src` |
+|---|---:|---:|---:|---:|---|---|---:|---|---:|---:|---:|---:|---:|---|
+| `0110111` | LUI | `'1'` | `'0'` | `'1'` | `"1010"` PASS_B | `"011"` U | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` |
+| `0010111` | AUIPC | `'1'` | `'1'` | `'1'` | `"0000"` ADD | `"011"` U | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` |
+| `1101111` | JAL | `'1'` | `'1'` | `'1'` | `"0000"` ADD | `"100"` J | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'1'` | `'0'` | `"10"` |
+| `1100111`, `funct3 = 000` | JALR | `'1'` | `'0'` | `'1'` | `"0000"` ADD | `"000"` I | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'0'` | `'1'` | `"10"` |
+| `1100011` | BRANCH | `'0'` | `'0'` | `'0'` | `"0000"` ADD | `"010"` B | `'0'` | `"10"` | `'0'` | `'0'` | `'1'` | `'0'` | `'0'` | `"00"` |
+| `0000011` | LOAD | `'1'` | `'0'` | `'1'` | `"0000"` ADD | `"000"` I | `'0'` | see below | `'1'` | see below | `'0'` | `'0'` | `'0'` | `"01"` |
+| `0100011` | STORE | `'0'` | `'0'` | `'1'` | `"0000"` ADD | `"001"` S | `'1'` | see below | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` |
+| `0010011` | OP-IMM | `'1'` | `'0'` | `'1'` | see below | `"000"` I | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` |
+| `0110011` | OP | `'1'` | `'0'` | `'0'` | see below | `"000"` I | `'0'` | `"10"` | `'0'` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` |
+
+### LOAD `funct3` decode, opcode `0000011`
+
+| `funct3` | Instruction | `mem_width` | `load_signed` |
+|---|---|---|---|
+| `000` | LB | `"00"` | `'1'` |
+| `001` | LH | `"01"` | `'1'` |
+| `010` | LW | `"10"` | `'0'` |
+| `100` | LBU | `"00"` | `'0'` |
+| `101` | LHU | `"01"` | `'0'` |
+| `011`, `110`, `111` | reserved | invalid default | invalid default |
+
+### STORE `funct3` decode, opcode `0100011`
+
+| `funct3` | Instruction | `mem_width` |
+|---|---|---|
+| `000` | SB | `"00"` |
+| `001` | SH | `"01"` |
+| `010` | SW | `"10"` |
+| `011` to `111` | reserved | invalid default |
+
+### BRANCH `funct3` decode, opcode `1100011`
+
+`branch = '1'` for all valid `funct3`; the condition is selected by the consumer from `funct3`:
+
+| `funct3` | Instruction |
+|---|---|
+| `000` | BEQ |
+| `001` | BNE |
+| `100` | BLT |
+| `101` | BGE |
+| `110` | BLTU |
+| `111` | BGEU |
+| `010`, `011` | reserved, invalid default |
+
+### OP-IMM `funct3` decode, opcode `0010011`
+
+For non-shift operations, `instr(31 downto 25)` is part of the I immediate and must not change `alu_ctrl`.
+
+| `funct3` | Instruction | `alu_ctrl` | Shift rule |
+|---|---|---|---|
+| `000` | ADDI | `"0000"` ADD | not a shift |
+| `001` | SLLI | `"0010"` SLL | valid only if `instr(31 downto 25) = "0000000"` |
+| `010` | SLTI | `"0011"` SLT | not a shift |
+| `011` | SLTIU | `"0100"` SLTU | not a shift |
+| `100` | XORI | `"0101"` XOR | not a shift |
+| `101` | SRLI/SRAI | `"0110"` if `instr(30) = '0'`, `"0111"` if `instr(30) = '1'` | valid only if `instr(31 downto 25) = "0000000"` for SRLI or `"0100000"` for SRAI |
+| `110` | ORI | `"1000"` OR | not a shift |
+| `111` | ANDI | `"1001"` AND | not a shift |
+
+### OP `funct3`/`funct7` decode, opcode `0110011`
+
+| `funct3` | `funct7` | Instruction | `alu_ctrl` |
+|---|---|---|---|
+| `000` | `0000000` | ADD | `"0000"` |
+| `000` | `0100000` | SUB | `"0001"` |
+| `001` | `0000000` | SLL | `"0010"` |
+| `010` | `0000000` | SLT | `"0011"` |
+| `011` | `0000000` | SLTU | `"0100"` |
+| `100` | `0000000` | XOR | `"0101"` |
+| `101` | `0000000` | SRL | `"0110"` |
+| `101` | `0100000` | SRA | `"0111"` |
+| `110` | `0000000` | OR | `"1000"` |
+| `111` | `0000000` | AND | `"1001"` |
+
+Any other `funct7` for OP, including RV32M `0000001`, is invalid and uses the default vector.
+
+## Edge cases
+
+- `instr = 32x"00000000"` and `instr = 32x"FFFFFFFF"` are invalid and produce the default vector.
+- FENCE (`opcode 0001111`), ECALL/EBREAK/CSR (`opcode 1110011`), and all RV32M encodings are invalid and produce the default vector.
+- JALR with `funct3 /= 000` is invalid.
+- LOAD with `funct3` in `011`, `110`, `111` is invalid.
+- STORE with `funct3` in `011` through `111` is invalid.
+- BRANCH with `funct3` in `010` or `011` is invalid.
+- OP-IMM shift with an illegal `instr(31 downto 25)` pattern is invalid.
+- OP with any `funct7` other than the two listed for its `funct3` is invalid.
+- `rd = x0` does not change any `control` output. In particular, `reg_write` remains `'1'` for LUI, AUIPC, JAL, JALR, OP, OP-IMM, and LOAD even when `rd = "00000"`.
+- `rs1`, `rs2`, `rd`, and the numeric value of an immediate do not affect `control` outputs; only `opcode`, `funct3`, `funct7`, and `instr(30)` for immediate shifts affect decoding.
+- `mem_write` and `load_en` are never both `'1'`.
+- `branch`, `jump`, and `jalr` are mutually exclusive: at most one is `'1'`.
+- `reg_write` may be `'1'` together with `load_en` for LOAD, or together with `jump`/`jalr` for JAL/JALR, but never together with `mem_write` or `branch`.
+- Reserved selector encodings are never emitted: `imm_sel` never `"101"`-`"111"`, `mem_width` never `"11"`, `wb_src` never `"11"`, `alu_ctrl` never `"1011"`-`"1111"`.
+- No misalignment, exception, trap, or memory-access permission check is performed by `control`.
+
+## Test strategy
+
+1. Build instruction words with an independent encoder helper in the testbench, using distinguishable field values: `rd = "10101"`, `rs1 = "01010"`, `rs2 = "11110"`, and immediate bit patterns with many bits set, e.g. I `0x7A5`, S `0x7A5`, B/J/U patterns with distinct bits in every immediate source position. For every valid instruction, also run it with `rd = "00000"` and with `rd = "11111"`, different `rs1`/`rs2`, and a different immediate magnitude, and assert that all `control` outputs are identical. This proves `control` does not depend on `rd`/`rs1`/`rs2`/immediate magnitude and does not special-case `x0`.
+
+2. Drive `control` combinationally in cocotb: set `instr`, then `await ReadOnly()`, then sample all outputs. Repeat for each directed case and for constrained-random cases. Compare against an independent Python reference model built only from the tables in `## Operations`, not from the VHDL.
+
+3. Opcode-class routing: for each of the nine valid opcodes, assert the full output vector from the opcode table. Vary only `opcode` between cases while holding `funct3`, `funct7`, `rd`, `rs1`, `rs2`, and immediate bits fixed where possible, so a wrong opcode decode cannot pass. Assert `imm_sel` is U for LUI/AUIPC, J for JAL, I for JALR/LOAD/OP-IMM, S for STORE, and B for BRANCH.
+
+4. ALU decode for OP: iterate all ten valid `funct3`/`funct7` pairs with `rs1` and `rs2` distinct; assert `alu_b_src = '0'`, `reg_write = '1'`, `wb_src = "00"`, and the exact `alu_ctrl`. Then flip one semantic bit at a time: `funct7(5)` (`instr(30)`) must change ADD to SUB for `funct3=000` and SRL to SRA for `funct3=101`; changing `funct7` to `0000001` must produce the invalid default. Flip each `funct3` bit and assert the corresponding `alu_ctrl` changes to the expected distinct encoding.
+
+5. ALU decode for OP-IMM: iterate `funct3 = 000` through `111` with `instr(31 downto 25) = "0000000"` for non-shifts and assert `alu_b_src = '1'`, `imm_sel = "000"`, and the exact `alu_ctrl`. For `funct3 = 101`, set `instr(30) = '0'` and assert SRL `"0110"`, then set `instr(30) = '1'` with `instr(31 downto 25) = "0100000"` and assert SRA `"0111"`. Set `instr(31 downto 25)` to an illegal shift pattern and assert the invalid default.
+
+6. Memory decode: for LOAD, iterate `funct3 = 000, 001, 010, 100, 101` and assert `load_en = '1'`, `reg_write = '1'`, `mem_write = '0'`, `wb_src = "01"`, `imm_sel = "000"`, `alu_ctrl = "0000"`, plus the exact `mem_width` and `load_signed` from the LOAD table. Then set `funct3 = 011, 110, 111` and assert the invalid default. For STORE, iterate `funct3 = 000, 001, 010` and assert `mem_write = '1'`, `load_en = '0'`, `reg_write = '0'`, `imm_sel = "001"`, `alu_ctrl = "0000"`, and the exact `mem_width`; set reserved `funct3` values and assert the invalid default. Vary one `funct3` bit at a time so SB/SH/SW and LB/LBU/LH/LHU/LW cannot be confused.
+
+7. Control-flow decode: assert JAL gives `jump='1'`, `jalr='0'`, `branch='0'`, `reg_write='1'`, `wb_src="10"`, `imm_sel="100"`. Assert JALR with `funct3=000` gives `jalr='1'`, `jump='0'`, `branch='0'`, `reg_write='1'`, `wb_src="10"`, `imm_sel="000"`, `alu_ctrl="0000"`; assert JALR with any other `funct3` gives the invalid default. Assert every valid BRANCH `funct3` gives `branch='1'`, `jump='0'`, `jalr='0'`, `reg_write='0'`, `imm_sel="010"`; assert reserved BRANCH `funct3` values give the invalid default. Assert `branch`, `jump`, and `jalr` are never more than one `'1'` across all directed and random cases.
+
+8. Invalid/reserved sweep: drive `0x00000000`, `0xFFFFFFFF`, FENCE, ECALL, EBREAK, CSR opcodes, OP with `funct7=0000001`, OP with each unlisted `funct7`, JALR with `funct3/=000`, reserved LOAD/STORE/BRANCH `funct3`, and illegal OP-IMM shift patterns. For each, assert the complete default vector from `## Operations`.
+
+9. Constrained-random equivalence: generate at least 100,000 random `instr` words with `opcode` covering all 128 values, `funct3` all 8 values, `funct7` all 128 values, `instr(30)` both values, and random `rd`/`rs1`/`rs2`/immediate bits. After each `await ReadOnly()`, compare every output against the independent reference model. Any mismatch fails. Include directed seeds for every row of every table in `## Operations` so the random sweep cannot miss a valid encoding.

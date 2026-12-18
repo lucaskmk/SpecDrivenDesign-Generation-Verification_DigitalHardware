@@ -89,3 +89,27 @@ manifesto `cpu.toml`.
 ```bash
 spec-riscv-test --cpu entregas/minha_cpu --riscv-tests riscv-tests --out out
 ```
+
+## Camada ACT4 (`--act` e `--act-blind`)
+
+Para validar extensões além de `I+M` com o `riscv-arch-test` (ACT4), use
+`--act-elfs DIR` (ou `--act` com `RVGEN_ACT_ELFS`) e `--act-extensoes ...`.
+Por padrão, falhas do ACT4 são realimentadas no laço de correção (preservando o
+placar *blind* da rodada 0 em `placar_blind` / `resultado_blind.json`); para rodar
+o ACT4 apenas como camada cega ao final, passe `--act-blind`. Detalhes em
+[`docs/act4-realimentacao-no-loop.md`](../docs/act4-realimentacao-no-loop.md).
+
+## Camada Quartus FPGA (`--quartus`)
+
+Para validar síntese física, Fitter, Fmax e potência no Quartus Prime Lite nativo
+(Cyclone V `5CEBA4F23C7`) com laço de correção automático após `spec-riscv-test`
+e ACT4, passe `--quartus` (ou `--quartus-blind` para apenas auditar sem corrigir).
+Detalhes em [`docs/quartus-realimentacao-no-loop.md`](../docs/quartus-realimentacao-no-loop.md).
+
+## Otimização PPA (`rvgen otimizar`)
+
+Sobre uma CPU já aprovada, `rvgen otimizar` extrai automaticamente os Top-8
+caminhos críticos do `quartus_sta`, ALMs por entidade, alertas de latches e
+`CoreMark @ Fmax`, e executa um laço *hill-climbing* com rollback automático
+para maximizar `coremark`, `fmax`, `area` ou `eficiencia`. Detalhes em
+[`docs/otimizacao-ppa-quartus.md`](../docs/otimizacao-ppa-quartus.md).

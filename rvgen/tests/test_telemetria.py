@@ -154,6 +154,78 @@ class TestTelemetria(unittest.TestCase):
         self.assertTrue(fases)
         self.assertEqual(fases - set(tel.FASE_PARA_GRUPO), set())
 
+    def test_fases_pos_juiz_contam_no_grupo_juiz(self):
+        """Depois da primeira execucao do juiz, regressoes e hipoteses contam em `juiz`."""
+        eventos = [
+            llm("caso_publico_isolado"),
+            {"evento": "spec-riscv-test", "rotulo": "suite", "placar": "1/48 casos", "segundos": 10.0},
+            llm("caso_publico_isolado", tokens_raciocinio=42),
+            llm("hipotese_exploratoria", tokens_raciocinio=100),
+            llm("revisao_hipotese"),
+            llm("correcao_testbench"),
+            llm("fase_desconhecida"),
+        ]
+        t = tel.telemetria_de(sessao(self.raiz, "pos", eventos))
+        self.assertEqual(t.grupos["testes"].chamadas, 1)
+        self.assertEqual(t.grupos["juiz"].chamadas, 4)
+        self.assertEqual(t.grupos["juiz"].tokens_raciocinio, 142)
+        self.assertEqual(t.grupos["outros"].chamadas, 1)
+        self.assertTrue(t.raciocinio_registrado)
+
+    def test_decisoes_nativas_sobrescritas_e_exportacao_json(self):
+        eventos = [
+            {"evento": "inicio", "modelo": "openai/gpt-6-luna", "provedor": "openrouter"},
+            {"evento": "etapa", "etapa": "planejamento", "acao": "inicio"},
+            llm("instrucoes"),
+            {"evento": "etapa", "etapa": "planejamento", "acao": "fim"},
+            {"evento": "decisao", "decisor": "triagem_componente", "resultado": "testbench",
+             "origem": "override_deterministico", "decisao_llm": "vhdl",
+             "sobrescrita": "cocotb_int_base", "bloco": "alu"},
+            {"evento": "decisao", "decisor": "acao_falha_componente",
+             "resultado": "corrigir_testbench", "origem": "fluxo", "bloco": "alu"},
+            {"evento": "fim", "placar": "48/48 casos"},
+        ]
+        t = tel.telemetria_de(sessao(self.raiz, "inst", eventos))
+        self.assertTrue(t.decisoes_instrumentadas)
+        self.assertEqual(t.decisoes[("triagem_componente", "testbench", "override_deterministico")], 1)
+        self.assertEqual(t.sobrescritas[("triagem_componente", "cocotb_int_base")], 1)
+        self.assertEqual(len(t.transicoes), 4)
+        txt = tel.tabela_texto([t], precos_ok=False, decisoes=True)
+        self.assertIn("Decisoes (nativas)", txt)
+        self.assertIn("cocotb_int_base=1", txt)
+        dados = tel.como_json([t])
+        self.assertEqual(dados[0]["sobrescritas"],
+                         [{"decisor": "triagem_componente", "regra": "cocotb_int_base", "vezes": 1}])
+        self.assertEqual(len(dados[0]["transicoes"]), 4)
+
+    def test_cli_decisoes_e_json(self):
+        sessao(self.raiz, "a", EVENTOS)
+        destino = self.raiz / "t.json"
+        with redirect_stdout(io.StringIO()) as out:
+            codigo = main(["telemetria", str(self.raiz / "a"), "--sem-rede",
+                           "--decisoes", "--json", str(destino)])
+        self.assertEqual(codigo, 0)
+        self.assertIn("Decisoes (inferidas do log legado)", out.getvalue())
+        carregado = json.loads(destino.read_text(encoding="utf-8"))
+        self.assertEqual(carregado[0]["experimento"], "a")
+        self.assertFalse(carregado[0]["decisoes_instrumentadas"])
+        self.assertTrue(carregado[0]["decisoes"])
+
+    def test_telemetria_conta_camada_act4(self):
+        eventos = [
+            {"evento": "inicio", "modelo": "openai/gpt-6-luna", "provedor": "openrouter"},
+            llm("escrita"),
+            {"evento": "spec-riscv-test", "rotulo": "suite", "placar": "40/40 casos", "segundos": 12.0},
+            {"evento": "spec-riscv-act", "rotulo": "act4", "placar": "9/10 casos",
+             "veredito": "reprovado", "segundos": 30.0},
+            {"evento": "decisao", "decisor": "portao_act4", "resultado": "reprovado", "origem": "act4"},
+            {"evento": "fim", "placar": "40/40 casos"},
+        ]
+        t = tel.telemetria_de(sessao(self.raiz, "act", eventos))
+        self.assertAlmostEqual(t.grupos["act4"].segundos_simulacao, 30.0)
+        self.assertEqual(t.grupos["act4"].falhas, 1)
+        self.assertEqual(t.decisoes[("portao_act4", "reprovado", "act4")], 1)
+
 
 class TestExperimentoVersionado(unittest.TestCase):
     """Âncora: os totais da sessão aprovada `luna6_prof_3` (artigo, seção 4.2)."""

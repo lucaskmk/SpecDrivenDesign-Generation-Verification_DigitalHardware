@@ -1,0 +1,126 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_read_data : out std_logic_vector(31 downto 0);
+        csr_exists : out std_logic;
+        csr_read_only : out std_logic;
+        csr_write_enable : in std_logic;
+        csr_write_data : in std_logic_vector(31 downto 0);
+        trap_enter : in std_logic;
+        trap_pc : in std_logic_vector(31 downto 0);
+        trap_cause : in std_logic_vector(31 downto 0);
+        trap_value : in std_logic_vector(31 downto 0);
+        mret : in std_logic;
+        retire : in std_logic;
+        mtvec_value : out std_logic_vector(31 downto 0);
+        mepc_value : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+Provide combinational CSR reads and existence/read-only classification for the complete required CSR map. On a rising edge, perform permitted CSR writes, trap entry or MRET updates as directed by the CPU. Implement mstatus WARL fields, fixed misa extension reporting, mtvec, mscratch, mepc with bit 1 preserved and bit 0 cleared, mcause, mtval, mhartid, and the 64-bit cycle and retirement counters and their read-only aliases. Increment mcycle on every rising edge outside reset; increment minstret only when retire is asserted. An explicit write to either half of a counter suppresses that counter's increment for the edge and preserves its other half. Reset all state asynchronously as required.
+
+## Timing
+
+- `csr_read_data`, `csr_exists`, `csr_read_only`, `mtvec_value` and `mepc_value` are combinational outputs. They reflect input or CSR state changes after combinational settling.
+- Outside reset, state updates occur on rising edges of `clk`; inputs are sampled at the edge.
+- Reads return current state before an edge and updated state after the edge and settling.
+- Simultaneous requests have this priority:
+  1. `trap_enter` takes precedence over `mret` and suppresses CSR writes.
+  2. Otherwise, `mret` suppresses CSR writes.
+  3. Otherwise, an enabled, permitted CSR write takes effect.
+- Counter increments are independent of trap and MRET updates. `retire` controls retirement counting even during trap entry; the CPU must deassert it for a trapping instruction.
+
+## Reset
+
+`rst` is asynchronous and active high. While asserted, it takes precedence over edge-triggered updates.
+
+- `mstatus` resets to `0x00001800`: MPP is `11`, and MIE and MPIE are zero.
+- `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle` and `minstret` reset to zero.
+- `misa` and `mhartid` retain their fixed values specified below.
+- Combinational reads and classification remain active during reset and reflect reset state. `mtvec_value` and `mepc_value` are zero.
+- Deasserting reset alone causes no state update. Updates resume at the next rising edge.
+
+## Behavior
+
+### Addressed reads and classification
+
+`csr_addr` selects the CSR for reads, classification and writes. `csr_read_data` returns its current value, or zero for an unimplemented address. `csr_exists` is one exactly for the addresses in the table.
+
+`csr_read_only` is one exactly when `csr_addr(11 downto 10) = "11"`, independently of `csr_exists`. Classification does not itself raise a trap.
+
+| Address | CSR | Read value |
+|---|---|---|
+| `0x300` | `mstatus` | MPP in bits 12:11, MPIE in bit 7, MIE in bit 3; other bits zero |
+| `0x301` | `misa` | `0x40001106`: RV32, with B, C, I and M reported |
+| `0x305` | `mtvec` | Full stored 32-bit value, including bits 1:0 |
+| `0x340` | `mscratch` | Stored value |
+| `0x341` | `mepc` | Stored value, with bit 0 zero |
+| `0x342` | `mcause` | Stored cause in bits 30:0; bit 31 always zero |
+| `0x343` | `mtval` | Stored value |
+| `0xB00`, `0xB80` | `mcycle`, `mcycleh` | Low and high halves of the cycle counter |
+| `0xB02`, `0xB82` | `minstret`, `minstreth` | Low and high halves of the retirement counter |
+| `0xC00`, `0xC80` | `cycle`, `cycleh` | Read-only aliases of the corresponding `mcycle` halves |
+| `0xC02`, `0xC82` | `instret`, `instreth` | Read-only aliases of the corresponding `minstret` halves |
+| `0xF14` | `mhartid` | `0x00000000` |
+
+`mtvec_value` and `mepc_value` continuously expose the same full values as reads of those CSRs, regardless of `csr_addr`. The CPU forms the synchronous trap target by clearing `mtvec_value(1 downto 0)`.
+
+### Writes and state transitions
+
+A permitted write requires `csr_write_enable = '1'`, an implemented address, `csr_read_only = '0'`, and no higher-priority trap or MRET request. `csr_write_data` is the complete replacement value; CSR instruction decoding and read-modify-write operations belong to the CPU.
+
+- `mstatus`: accept only bits 3 and 7; MPP remains `11` and other bits read zero.
+- `misa`: writes are permitted but ignored.
+- `mtvec`, `mscratch` and `mtval`: store all 32 input bits.
+- `mepc`: store bits 31:1 and force bit 0 to zero.
+- **`mcause`: store `csr_write_data(30 downto 0)` and force bit 31 to zero.** This applies to explicit CSR writes as well as trap entry; bit 31 cannot read as one in this synchronous-exception-only implementation.
+- Counter-half writes are specified under **Operations**.
+- Writes to nonexistent or read-only addresses have no effect. This component does not autonomously generate an illegal-instruction trap; the CPU uses classification to decide whether to assert `trap_enter`.
+
+On trap entry, set `mepc` to `trap_pc` with bit 0 cleared, set `mcause(30 downto 0)` to `trap_cause(30 downto 0)` and clear `mcause(31)`, and set `mtval` to `trap_value`. Copy pre-edge MIE into MPIE and clear MIE; MPP remains `11`.
+
+On MRET, copy pre-edge MPIE into MIE and set MPIE to one; MPP remains `11`. MRET does not itself change `mepc` or produce a PC output.
+
+Inputs are specified for binary values (`'0'` and `'1'`); behavior for other logic values is undefined.
+
+## Operations
+
+`csr_addr` is the encoded selector. The table above gives the complete implemented encoding and read routing; all other 12-bit encodings are unimplemented.
+
+On every rising edge outside reset:
+
+- Increment `mcycle` modulo 2⁶⁴ unless the edge performs a permitted write to `0xB00` or `0xB80`.
+- Increment `minstret` modulo 2⁶⁴ exactly when `retire = '1'`, unless the edge performs a permitted write to `0xB02` or `0xB82`.
+- A permitted low-half counter write replaces bits 31:0 and preserves the pre-edge high half. A permitted high-half write replaces bits 63:32 and preserves the pre-edge low half. Either suppresses the **entire corresponding counter’s** increment for that edge, without suppressing the other counter’s increment.
+- Writes to read-only aliases do not write or suppress increments.
+
+## Edge cases
+
+- `mepc(1)` is preserved for both writes and trap entry; only bit 0 is cleared.
+- `mcause(31)` remains zero after reset, explicit writes and trap entry, regardless of the corresponding input bit. Bits 30:0 retain the supplied value.
+- Trap entry saves current MIE, not a value from a simultaneous suppressed CSR write. MRET similarly uses current MPIE.
+- Trap entry wins when both `trap_enter` and `mret` are asserted. Counter increments still follow their independent rules.
+- A counter write suppressed by trap or MRET is not performed and therefore does not suppress the counter increment.
+- Counter overflow wraps from `0xFFFFFFFFFFFFFFFF` to zero. A low-half carry increments the high half.
+- A read-only or nonexistent address may receive `csr_write_enable`; its attempted write is ignored here. The CPU is responsible for any associated trap.
+- `mtvec` retains bits 1:0 on reads and writes even though synchronous trap routing uses its aligned base.
+- No instruction opcode is decoded by this interface, and no CSR operation is implicitly performed by a read.
+
+## Test strategy
+
+Use a clocked Cocotb scoreboard implementing the relations above. Sample combinational outputs after settling and state changes after rising edges and settling. Vary one semantic factor at a time except when testing simultaneous requests.
+
+1. **Reset and timing:** Populate each writable CSR and both counter halves with nonzero, distinguishable values. Assert reset between edges and verify immediate reset reads and direct outputs. Hold reset across edges with writes, trap, MRET and retire asserted; verify reset values persist. Deassert reset between edges and verify no update until the next rising edge. Change `csr_addr` between edges and verify combinational reads and classification.
+2. **Decode and read routing:** Sweep all 4096 addresses. Check `csr_exists` against the table, `csr_read_only` against address bits 11:10, and zero data for nonexistent addresses. Give writable CSRs and counter halves distinct values and check each implemented address and alias against its designated source. Change `csr_addr` while verifying that the direct outputs remain tied to their respective CSRs.
+3. **Writable values and WARL:** Write distinct patterns to writable addresses and read them back. Vary MIE, MPIE, MPP and other `mstatus` bits independently; verify only MIE and MPIE vary and MPP stays `11`. Verify fixed `misa` and `mhartid`. Vary `mepc` bits 1 and 0 independently and exercise all four `mtvec` low-bit combinations. For `mcause`, explicitly write patterns with bit 31 both zero and one and varied bits 30:0; verify bit 31 always reads zero and bits 30:0 are preserved.
+4. **Rejected and ignored writes:** Attempt writes to every read-only address and representative nonexistent addresses in both read-only address classes. Verify no CSR changes except independently advancing counters, and verify attempted alias writes do not suppress counting.
+5. **Trap and MRET:** Independently vary `trap_pc` low bits, `trap_cause` bit 31 and bits 30:0, and `trap_value`; verify their mappings, including a zero `mcause(31)`. Test trap entry from both MIE values and MRET from both MPIE values. Use conflicting simultaneous trap, MRET and write requests to verify precedence and pre-edge status. Verify unrelated CSRs and direct outputs.
+6. **Counters:** Test both `retire` values, low-half carry and full-width overflow. For each writable half, verify replacement, preservation of the other half, suppression of that counter’s increment and independent behavior of the other counter. Repeat with the write suppressed by trap and MRET. Test simultaneous `trap_enter` and `retire` to confirm that the supplied `retire` controls counting.

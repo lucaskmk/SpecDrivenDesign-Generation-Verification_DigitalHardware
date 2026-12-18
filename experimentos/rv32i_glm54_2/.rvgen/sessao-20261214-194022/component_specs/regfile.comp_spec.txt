@@ -1,0 +1,100 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        wr_en : in std_logic;
+        wr_addr : in std_logic_vector(4 downto 0);
+        wr_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end regfile;
+```
+
+## Responsibility
+32 x 32-bit register file with two asynchronous read ports, synchronous write, x0 hardwired to zero, and asynchronous active-high reset that forces all registers to read zero without a clock edge.
+
+## Timing
+
+- `clk` rising edge is the only commit point for writes. A write is sampled and committed at a rising edge of `clk` when `rst = '0'`, `wr_en = '1'`, and `wr_addr /= "00000"`. Values of `wr_en`, `wr_addr`, or `wr_data` at any other time have no effect on register state.
+- Both read ports are fully asynchronous and level-sensitive: `rs1_data` and `rs2_data` are valid at all times as a pure function of the current `rs1_addr` / `rs2_addr` and the committed register contents. No clock edge is required to read.
+- After a rising edge commits a write, both read ports asynchronously reflect the new value whenever their address selects the written register (propagation delay only).
+- `rst` is asynchronous: its effect does not wait for any clock edge.
+
+## Reset
+
+- `rst` is active-high, asynchronous, and level-sensitive.
+- While `rst = '1'`: `rs1_data = x"00000000"` and `rs2_data = x"00000000"` for every address value on both ports, with no clock edge required.
+- While `rst = '1'`, rising edges of `clk` do not commit writes; register contents remain zero.
+- When `rst` falls to `'0'`, all registers read as zero until subsequently written; the first rising edge with `wr_en = '1'` may commit a write.
+- Asserting `rst` at any time immediately clears all register contents and forces both read ports to zero, without a clock edge.
+
+## Behavior
+
+- The register file holds 32 registers, `x0` through `x31`, each 32 bits wide.
+- `rs1_data` continuously equals the register selected by `rs1_addr`; `rs2_data` continuously equals the register selected by `rs2_addr`. If either address is `"00000"`, that port outputs `x"00000000"`.
+- The two read ports are independent: they may select the same register or different registers simultaneously without affecting each other or register contents.
+- `x0` always reads as zero on both ports, regardless of any write attempt targeting it.
+- On a rising edge of `clk` with `rst = '0'`, `wr_en = '1'`, and `wr_addr /= "00000"`, the register selected by `wr_addr` takes the value of `wr_data`; all other registers are unchanged.
+- A write with `wr_addr = "00000"` changes no register, even with `wr_en = '1'`.
+- With `wr_en = '0'`, no register changes regardless of `wr_addr` or `wr_data`.
+- Read-during-write: before the committing edge, reads of the address being written return the previously committed value; after the edge, they return `wr_data`.
+
+## Operations
+
+Address selector encoding (identical for `rs1_addr`, `rs2_addr`, and `wr_addr`):
+
+| Encoding | Selected register | Read result | Write effect |
+|---|---|---|---|
+| `"00000"` | `x0` | always `x"00000000"` | ignored |
+| `"00001"` | `x1` | committed value | commits on rising edge when enabled |
+| … | … | committed value | commits on rising edge when enabled |
+| `"11111"` | `x31` | committed value | commits on rising edge when enabled |
+
+`wr_en` encoding:
+
+| Encoding | Effect |
+|---|---|
+| `'1'` | write committed at the next rising edge of `clk` (subject to `rst = '0'` and `wr_addr /= "00000"`) |
+| `'0'` | no write |
+
+## Edge cases
+
+- Reading address `"00000"` on either port returns zero at all times, including immediately after an attempted write to `x0`; other registers are unaffected by that attempt.
+- `rs1_addr = rs2_addr`: both outputs are equal.
+- Reading the address currently being written: old value before the committing edge, new value after it.
+- `rst = '1'` dominates everything: outputs are zero even if `wr_en = '1'` and clock edges occur; writes presented during reset are not committed.
+- Boundary addresses `"00001"` (`x1`) and `"11111"` (`x31`) behave as ordinary readable/writable registers.
+- `wr_data` values `x"00000000"` and `x"FFFFFFFF"` are stored and read back exactly; no data value is special-cased.
+- Changing only `rs1_addr` changes only `rs1_data` while `rs2_data` remains constant (and symmetrically for `rs2_addr`).
+- Two ports reading different registers with distinct stored values each return their own register's value with no crosstalk.
+
+## Test strategy
+
+Executable evidence plan (cocotb + GHDL). All checks are equality assertions at defined settle points; no check relies on coverage counts alone.
+
+Conventions:
+- Distinguishable-value rule: register `xN` (N in 1..31) is written with `V(N) = x"C0DE0000" + N`, unique per register, nonzero, and bit-varied enough that a wrong-index commit or read produces a mismatched assertion.
+- One-factor rule: each step varies exactly one semantic factor (one address, `wr_en`, a clock edge, `rst` level, or a data pattern) while all others are held fixed.
+
+Tests:
+
+- **T1 — reset without clock:** Drive `rst = '1'` with no clock edges. For each address in `{"00000", "00001", "10000", "11111"}` drive `rs1_addr` and `rs2_addr` and assert both outputs equal `x"00000000"` after each change (asynchronous read under reset).
+- **T2 — post-reset zero:** Deassert `rst` with no clock edges. For the same address set, assert both ports read `x"00000000"`.
+- **T3 — write/readback, all registers:** For each N in 1..31: drive `wr_en = '1'`, `wr_addr = N`, `wr_data = V(N)`; apply one rising edge; set `wr_en = '0'`. Then, per port separately, drive `rs1_addr = N` and assert `rs1_data = V(N)`; drive `rs2_addr = N` and assert `rs2_data = V(N)`. Unique `V(N)` makes any wrong-index commit or read detectable. After all writes, re-read every register to confirm each still holds `V(N)` (no clobbering).
+- **T4 — port independence:** With `x5 = V(5)` and `x6 = V(6)` committed: (a) `rs1_addr=5`, `rs2_addr=6` → assert `(V(5), V(6))`; (b) change only `rs2_addr` to 5 → assert `(V(5), V(5))`; (c) change only `rs1_addr` to 6 → assert `(V(6), V(5))`. The untouched output must remain constant at each step.
+- **T5 — x0 semantics:** Drive `wr_en='1'`, `wr_addr="00000"`, `wr_data=x"FFFFFFFF"`; one rising edge; set `wr_en='0'`. Assert both ports read `x"00000000"` at address `"00000"`, and spot-check that `x1` still holds `V(1)`.
+- **T6 — write-enable gating:** With `x7 = V(7)` committed, drive `wr_en='0'`, `wr_addr=7`, `wr_data=x"12345678"`; one rising edge; assert `x7` still reads `V(7)`.
+- **T7 — synchronous commit timing:** With `x9 = V(9)`, drive `wr_en='1'`, `wr_addr=9`, `wr_data=x"0BADF00D"`. Before any edge, assert `rs1_data` at address 9 still equals `V(9)`. Apply one rising edge (the only factor varied), then assert the same read equals `x"0BADF00D"`.
+- **T8 — same address on both ports:** Drive `rs1_addr = rs2_addr = 11`; assert both outputs equal `V(11)`.
+- **T9 — reset dominance and mid-run clear:** With several registers holding nonzero values, assert `rst='1'` with no clock edge; immediately read several addresses and assert zero. While `rst='1'`, drive `wr_en='1'`, `wr_addr=3`, `wr_data=x"FFFFFFFF"` and apply two rising edges; deassert `rst`; assert `x3` reads `x"00000000"` (write during reset not committed) and `x1` reads zero (state cleared).
+- **T10 — data-pattern integrity:** Write to `x15`, one at a time, each of `x"00000000"`, `x"FFFFFFFF"`, `x"80000000"`, `x"00000001"`, `x"55555555"`, `x"AAAAAAAA"`, reading back after each committing edge; each readback must match exactly (detects stuck or swapped bit lanes).
+- **T11 — boundary addresses:** Write `"11111"` then `"00001"` with distinct values and assert both retain their values (adjacent-index aliasing check), in addition to their coverage in T3.
+
+Every selection test uses per-register distinguishable values so an incorrect index, crosstalk, or clobbering yields a failing assertion, and each test isolates one semantic factor so a failure localizes to a single contract clause.

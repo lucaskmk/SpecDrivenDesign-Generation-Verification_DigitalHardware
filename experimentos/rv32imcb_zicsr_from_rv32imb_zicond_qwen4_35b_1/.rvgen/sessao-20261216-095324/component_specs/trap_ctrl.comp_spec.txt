@@ -1,0 +1,119 @@
+# Component semantic contract: trap_ctrl
+
+## Public interface
+```vhdl
+entity trap_ctrl is
+    port(
+        illegal : in std_logic;
+        ecall : in std_logic;
+        ebreak : in std_logic;
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        instr_fetch : in std_logic_vector(31 downto 0);
+        data_addr : in std_logic_vector(31 downto 0);
+        trap : out std_logic;
+        cause : out std_logic_vector(31 downto 0);
+        mtval : out std_logic_vector(31 downto 0)
+    );
+end trap_ctrl;
+```
+
+## Responsibility
+Pure combinational exception aggregator. It ORs the illegal-instruction sources (the compressed-encoding illegal flag from c_expand and the decode illegal flag from ctrl) and adds the three synchronous causes that are not decode failures: ECALL (sys_op = 0111, cause 11, mtval = 0), EBREAK (sys_op = 1000, cause 3, mtval = pc), and address misalignment computed from the canonical opcode/funct3 together with the effective address: a load is misaligned when opcode = 0x03 and (funct3 = 001 with data_addr(0) = '1', or funct3 = 010 with data_addr(1:0) /= "00") giving cause 4; a store is misaligned when opcode = 0x23 and the same test on data_addr gives cause 6. Cause priority is fixed: ECALL, then EBREAK, then illegal instruction (cause 2, mtval = the raw fetch word), then load misaligned, then store misaligned. trap is '1' iff any cause is active; cause is the 32-bit code with bit 31 = '0'; mtval is the auxiliary value of the selected cause. It emits no side effects of its own.
+
+## Timing
+
+Purely combinational. The component has no clock port, no enable, and no sampling edge: `trap`, `cause`, and `mtval` reflect the instantaneous input vector with zero-cycle latency. In simulation the outputs are stable once the inputs settle; there is no registered or pipelined stage. The component never samples `clk` and produces no strobe.
+
+## Reset
+
+None. The component contains no storage elements and has no reset port. It does not force its outputs independently of its inputs; while external reset is asserted elsewhere, its outputs simply follow whatever values the surrounding logic drives on its inputs.
+
+## Behavior
+
+`trap_ctrl` is a pure combinational aggregator that selects at most one synchronous exception cause by fixed priority and reports it. It performs no decoding of instruction length, no memory access, no register/CSR write, and emits no side effects of its own; its only observable effect is the triple (`trap`, `cause`, `mtval`).
+
+Input semantics:
+
+- `illegal`: active-high illegal-instruction cause. Asserted when the fetched instruction is illegal, covering both illegal compressed encodings and unrecognized/undecodable opcodes. It is treated as a single cause; this component does not re-derive it from `instr_fetch`.
+- `ecall`: active-high environment-call event. Denotes the canonical ECALL SYSTEM instruction (`opcode = "1110011"` (0x73), `funct12 = 0x000`, base encoding `0x00000073`). The input is a semantic boolean asserted by the upstream decoder; `trap_ctrl` defines and consumes **no** internal system-operation selector encoding, and the mapping from instruction bits to this boolean is the parent decoder's responsibility. The input is independent of `opcode`/`funct3`/`data_addr`.
+- `ebreak`: active-high breakpoint event. Denotes the canonical EBREAK SYSTEM instruction (`opcode = "1110011"` (0x73), `funct12 = 0x001`, base encoding `0x00100073`). Same treatment as `ecall`: a semantic boolean, not an instruction-field encoding, independent of `opcode`/`funct3`/`data_addr`.
+- `opcode`, `funct3`, `data_addr`: canonical opcode/funct3 of the current instruction and the effective byte address; used only to evaluate the misalignment predicates below.
+- `pc`: address of the current instruction; used only as `mtval` for EBREAK.
+- `instr_fetch`: the raw 32-bit fetch word; used only as `mtval` for illegal instruction. Its bit pattern (including whether it appears compressed) does not affect cause selection.
+
+Misalignment predicates (evaluated only against the canonical opcode/funct3). **The unsigned halfword load (`LHU`, `opcode = "0000011"`, `funct3 = "101"`) is explicitly included in load misalignment detection**: cause 4 is defined generally as *Load address misaligned*, and RV32 semantics trap any load whose effective address is not naturally aligned; no exemption exists for unsigned halfword loads.
+
+- `load_mis = (opcode = "0000011") AND ( ( (funct3 = "001" OR funct3 = "101") AND data_addr(0) = '1' ) OR ( funct3 = "010" AND data_addr(1 DOWNTO 0) /= "00" ) )`
+- `store_mis = (opcode = "0100011") AND ( (funct3 = "001" AND data_addr(0) = '1') OR (funct3 = "010" AND data_addr(1 DOWNTO 0) /= "00") )`
+
+Selection (strict priority, highest first): ECALL, then EBREAK, then illegal instruction, then load misaligned, then store misaligned. The selected cause sets `cause` to its code (bit 31 always `'0'`) and `mtval` to that cause's auxiliary value. `trap = '1'` iff at least one of `{ecall, ebreak, illegal, load_mis, store_mis}` is active. When no cause is active, `trap = '0'` and the defined defaults `cause = x"00000000"`, `mtval = x"00000000"` apply; consumers must observe `cause`/`mtval` only when `trap = '1'`.
+
+## Operations
+
+Encoded selectors and their mappings (the selector conditions are the component's own input predicates; no instruction-internal selector encoding is referenced or assumed):
+
+| Priority | Selector condition | `cause` (hex) | `mtval` source |
+|---:|---|---|---|
+| 1 | `ecall = '1'` | `0x0000000B` | constant `0` |
+| 2 | `ebreak = '1'` | `0x00000003` | `pc` |
+| 3 | `illegal = '1'` | `0x00000002` | `instr_fetch` |
+| 4 | `load_mis` | `0x00000004` | `data_addr` |
+| 5 | `store_mis` | `0x00000006` | `data_addr` |
+
+Opcode/funct3 decode used by the misalignment selectors:
+
+| `opcode` | Meaning | Participating `funct3` | Instruction | Address test |
+|---|---|---|---|---|
+| `"0000011"` (`0x03`) | load | `"001"` | `LH` | `data_addr(0) = '1'` |
+| `"0000011"` (`0x03`) | load | `"010"` | `LW` | `data_addr(1 DOWNTO 0) /= "00"` |
+| `"0000011"` (`0x03`) | load | `"101"` | `LHU` | `data_addr(0) = '1'` |
+| `"0100011"` (`0x23`) | store | `"001"` | `SH` | `data_addr(0) = '1'` |
+| `"0100011"` (`0x23`) | store | `"010"` | `SW` | `data_addr(1 DOWNTO 0) /= "00"` |
+
+Any other `opcode`, or any `funct3` other than the participating values above under a load/store opcode, produces no misalignment cause. Only `data_addr(0)` is examined for halfword-class accesses (`"001"` and `"101"`); only `data_addr(1 DOWNTO 0)` is examined for word accesses (`"010"`); higher address bits are never consulted. Byte accesses (load `funct3 = "000"` (`LB`) and `"100"` (`LBU`), store `funct3 = "000"` (`SB`)) are always naturally aligned and raise nothing. Reserved `funct3` values under load/store opcodes likewise raise nothing. Every emitted `cause` has bit 31 = `'0'`.
+
+## Edge cases
+
+- Multiple simultaneous causes resolve strictly by the priority table. Representative collisions: `ecall`+`ebreak` → `0x0B`; `ebreak`+`illegal` → `0x03` with `mtval = pc`; `illegal`+`load_mis` → `0x02` with `mtval = instr_fetch` (misalignment suppressed); `illegal`+`store_mis` → `0x02`.
+- `ecall` and `ebreak` both `'1'` is architecturally unreachable from a single instruction word but is defined as ECALL winning.
+- `load_mis` and `store_mis` are mutually exclusive because `opcode` holds a single value (`0x03` vs `0x23`); the priority order nonetheless places load above store.
+- Halfword boundary: with `funct3 = "001"` or `"101"`, `data_addr(1)` is irrelevant. `data_addr = ...X2` (bit0=0, bit1=1) is **not** misaligned for a halfword-class access.
+- Unsigned halfword scope: `LHU` (`opcode = "0000011"`, `funct3 = "101"`) at an odd `data_addr` **does** raise cause `0x04` with `mtval = data_addr`, exactly like `LH`. By contrast, `LBU` (`funct3 = "100"`) and `LB` (`funct3 = "000"`) are byte accesses and never misalign, even at an odd `data_addr`.
+- `instr_fetch` affects only the `mtval` of the illegal cause; `pc` affects only the `mtval` of EBREAK. Changing either must not change cause selection.
+- `cause` bit 31 is `'0'` for every cause; no cause ever sets the high bit.
+- Inputs are assumed resolved `'0'`/`'1'`; behavior with `'X'`/`'U'`/`'Z'` on any input is not specified and must not be exercised by conformance tests.
+- The component has no write/enable outputs; it cannot corrupt RAM, the register file, or CSRs by itself.
+
+## Test strategy
+
+Normative evidence plan. Use pairwise-distinct sentinels so a wrong source or wrong selection cannot pass: `pc = 0x0000001C`, `instr_fetch = 0xDEADBEEF`, `data_addr` base `0x80000000` (vary low bits per vector). Control classes: `{idle, ecall, ebreak, illegal, load_mis, store_mis}` plus priority-collision classes. Each vector varies exactly one semantic factor from its baseline and compares the full 32-bit `cause` and `mtval` plus `trap`. The `ecall`/`ebreak` stimuli drive this component's semantic inputs directly; no test should assert or inspect any instruction-internal selector encoding, because none exists at this interface.
+
+| ID | Driving inputs (beyond sentinels) | Expected | Factor isolated |
+|---|---|---|---|
+| V0 | all causes `'0'`, `opcode=0x33` | `trap=0`, `cause=0`, `mtval=0` | sentinels not routed when idle |
+| V1 | `ecall=1`, `opcode=0x33` | `trap=1`, `cause=0x0B`, `mtval=0` | ECALL select; `mtval≠pc,≠instr_fetch` |
+| V2 | `ebreak=1` | `trap=1`, `cause=0x03`, `mtval=0x0000001C` | EBREAK select; `mtval=pc` (≠`instr_fetch`) |
+| V3 | `illegal=1`, `opcode=0x33` | `trap=1`, `cause=0x02`, `mtval=0xDEADBEEF` | illegal select; `mtval=instr_fetch` |
+| V4 | `illegal=1`, `opcode=0x03`, `funct3=010`, `data_addr=0x80000002` | `cause=0x02`, `mtval=0xDEADBEEF` | illegal beats load-mis; `mtval≠data_addr` |
+| V5 | `illegal=1`, `opcode=0x23`, `funct3=010`, `data_addr=0x80000002` | `cause=0x02`, `mtval=0xDEADBEEF` | illegal beats store-mis |
+| V6 | `opcode=0x03`, `funct3=001`, `data_addr=0x80000001` | `cause=0x04`, `mtval=0x80000001` | load halfword (LH) misalign |
+| V7 | `opcode=0x03`, `funct3=001`, `data_addr=0x80000002` | `trap=0` | halfword tests only `data_addr(0)` |
+| V8 | `opcode=0x03`, `funct3=010`, `data_addr∈{0x80000001,0x80000002,0x80000003}` | `cause=0x04`, `mtval=data_addr` | load word misalign (each low-bit pattern) |
+| V9 | `opcode=0x03`, `funct3=010`, `data_addr=0x80000000` | `trap=0` | load word aligned |
+| V10 | `opcode=0x23`, `funct3=001`, `data_addr=0x80000001` | `cause=0x06`, `mtval=0x80000001` | store halfword misalign |
+| V11 | `opcode=0x23`, `funct3=001`, `data_addr=0x80000002` | `trap=0` | store halfword aligned |
+| V12 | `opcode=0x23`, `funct3=010`, `data_addr=0x80000003` | `cause=0x06`, `mtval=0x80000003` | store word misalign |
+| V13 | `opcode=0x23`, `funct3=010`, `data_addr=0x80000000` | `trap=0` | store word aligned |
+| V14 | `opcode∈{0x03,0x23}`, `funct3=000`, `data_addr=0x80000001` | `trap=0` | byte ops (LB/SB) never misalign |
+| V15 | `opcode=0x03`, `funct3=101`, `data_addr=0x80000001` | `trap=1`, `cause=0x04`, `mtval=0x80000001` | LHU odd address **traps** (unsigned halfword is in misalign scope) |
+| V16 | `ecall=1`, `ebreak=1` | `cause=0x0B`, `mtval=0` | ECALL > EBREAK |
+| V17 | `ebreak=1`, `illegal=1` | `cause=0x03`, `mtval=0x0000001C` | EBREAK > illegal |
+| V18 | `ecall=1`,`ebreak=1`,`illegal=1`,`opcode=0x03`,`funct3=010`,`data_addr=0x80000002` | `cause=0x0B`, `mtval=0` | full priority chain |
+| V19 | `ecall=1` with `opcode∈{0x03,0x23,0x33}`, `funct3∈{000,001,010,101}`, `data_addr∈{0x80000000,0x80000001,0x80000002}` | always `cause=0x0B`, `mtval=0` | ECALL invariant to address fields |
+| V20 | `illegal=1` with same `opcode`/`funct3`/`data_addr` sweep as V19 | always `cause=0x02`, `mtval=0xDEADBEEF` | illegal invariant to address fields |
+| V21 | `opcode=0x03`, `funct3=101`, `data_addr=0x80000000` | `trap=0` | LHU aligned: no misalign cause |
+| V22 | `opcode=0x03`, `funct3=100`, `data_addr=0x80000001` | `trap=0` | LBU (byte) never misaligns — contrast with V15 |
+
+Execution rules: run V0–V15 and V21–V22 as single-cause/isolation vectors (one factor flipped from the idle baseline); run V16–V18 as the descending priority cascade, removing one asserted cause at a time so each step exposes the next rank; run V19–V20 as invariance sweeps proving non-participating inputs cannot alter the result. V15/V21/V22 together pin the unsigned halfword rule: `LHU` at an odd address traps with cause `0x04` and `mtval = data_addr`, at an even address it does not, while byte-class `LBU` never traps. For every vector asserting `trap=1`, additionally check `cause(31)='0'` and exact 32-bit equality of `cause` and `mtval` against the table; for every `trap=0` vector, check `cause=0` and `mtval=0`.

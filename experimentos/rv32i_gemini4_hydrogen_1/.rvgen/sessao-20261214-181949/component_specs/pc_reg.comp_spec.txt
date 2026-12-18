@@ -1,0 +1,73 @@
+# Component semantic contract: pc_reg
+
+## Public interface
+```vhdl
+entity pc_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        next_pc : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0)
+    );
+end pc_reg;
+```
+
+## Responsibility
+Holds the 32-bit program counter, asynchronously resetting to 0x00000000 when rst is high and updating synchronously to next_pc on the rising edge of clk.
+
+## Timing
+
+- `rst` acts asynchronously on `pc`: asserting `rst = '1'` immediately forces `pc` to `0x00000000` without waiting for any transition on `clk`.
+- Outside reset (`rst = '0'`), `pc` updates synchronously strictly on the rising edge of `clk` (`'0' -> '1'`), capturing the value present on `next_pc` at that rising edge.
+- Between rising edges of `clk` (while `clk` is steady `'0'`, steady `'1'`, or undergoing a falling edge `'1' -> '0'`) with `rst = '0'`, `pc` retains its previously captured value regardless of changes on `next_pc`.
+
+## Reset
+
+- Reset is asynchronous and active-high (`rst = '1'`).
+- While `rst = '1'`, `pc` is unconditionally `0x00000000`, overriding both `next_pc` and any edges on `clk`.
+- When `rst` transitions from `'1'` to `'0'` without a concurrent rising edge on `clk`, `pc` remains `0x00000000` until the first subsequent rising edge of `clk` with `rst = '0'`.
+
+## Behavior
+
+- **Inputs**:
+  - `clk` (`std_logic`): Clock signal whose rising edges trigger synchronous update of `pc` when `rst = '0'`.
+  - `rst` (`std_logic`): Active-high asynchronous reset signal.
+  - `next_pc` (`std_logic_vector(31 downto 0)`): 32-bit next program counter value presented for capture on the rising edge of `clk`.
+- **Output**:
+  - `pc` (`std_logic_vector(31 downto 0)`): Current 32-bit program counter value.
+- **State transition**:
+  - If `rst = '1'`, `pc = 0x00000000`.
+  - If `rst = '0'` and `clk` has a rising edge, `pc` transitions to the exact 32-bit value of `next_pc` sampled at that edge, preserving all 32 bits (`31 downto 0`) unmodified.
+  - If `rst = '0'` and `clk` does not have a rising edge, `pc` maintains its current 32-bit value.
+
+## Operations
+
+none
+
+## Edge cases
+
+- **Reset during active clock and non-zero input**: If `rst = '1'` when a rising edge of `clk` occurs and `next_pc` is non-zero, reset takes precedence and `pc` remains `0x00000000`.
+- **Reset release prior to first clock edge**: Deasserting `rst` from `'1'` to `'0'` while `next_pc` is non-zero does not alter `pc` until a rising edge of `clk` arrives.
+- **Bit-exact 32-bit storage**: Values with bit `31` set (e.g., `0x80000000`), low bits non-zero (e.g., `0x00000001`, `0x00000003`), all-zeros (`0x00000000`), and all-ones (`0xFFFFFFFF`) on `next_pc` are captured and driven onto `pc` without masking, alignment forcing, truncation, or sign manipulation.
+- **Constant PC retention (halt loop)**: Applying `next_pc` equal to the current `pc` across consecutive rising edges of `clk` with `rst = '0'` keeps `pc` unchanged.
+- **Input glitches and falling edges**: Changes on `next_pc` between rising edges or during falling edges of `clk` while `rst = '0'` do not disturb `pc`.
+
+## Test strategy
+
+Each test varies one semantic factor at a time using distinguishable 32-bit source values so wrong routing, masking, or edge sensitivity cannot pass:
+
+1. **Asynchronous reset from zero and non-zero states (`rst = '1'`)**:
+   - *No-clock reset*: Hold `clk = '0'`, drive `next_pc = 0x12345678`, assert `rst = '1'`; verify `pc == 0x00000000` with no clock edges.
+   - *Asynchronous clear of captured state*: With `rst = '0'`, capture `next_pc = 0xABCD1234` on a rising `clk` edge and verify `pc == 0xABCD1234`. Holding `next_pc = 0xABCD1234` and keeping `clk` steady (`'1'`, and in a separate check `'0'`), assert `rst = '1'`; verify `pc` immediately becomes `0x00000000` before any rising `clk` edge.
+   - *Reset priority over rising clock edge*: With `rst = '1'` and `next_pc = 0xDEADBEEF`, drive a rising edge on `clk`; verify `pc == 0x00000000`.
+
+2. **Reset deassertion stability (`rst`: `'1' -> '0'`)**:
+   - Starting from `pc == 0x00000000` with `rst = '1'` and `next_pc = 0x00000004`, transition `rst` to `'0'` while keeping `clk = '0'`; verify `pc` stays `0x00000000`. Apply a rising `clk` edge with `rst = '0'` and `next_pc = 0x00000004`; verify `pc` updates to `0x00000004`.
+
+3. **Synchronous capture and bit-exact 32-bit routing (`rst = '0'`)**:
+   - Across consecutive rising `clk` edges with `rst = '0'`, vary only `next_pc` through distinguishable bit-patterns: `0x00000004`, `0x00000008`, `0xAAAAAAAA`, `0x55555555`, `0x80000000`, `0x00000003`, `0xFFFFFFFF`, and `0x00000000`. Verify after each rising edge that `pc` equals the exact 32-bit `next_pc` applied at that edge, proving every bit `[31:0]` is routed without bit swaps, stuck bits, or low-bit masking.
+
+4. **Clock-edge selectivity and hold behavior (`rst = '0'`)**:
+   - *Inter-edge `next_pc` change*: Capture `0x00000100` on a rising `clk` edge. While `clk` remains `'1'`, change `next_pc` to `0x00000200`; verify `pc` remains `0x00000100`.
+   - *Falling-edge immunity*: With `pc == 0x00000100` and `next_pc = 0x00000200`, drive a falling edge on `clk` (`'1' -> '0'`); verify `pc` remains `0x00000100`. While `clk` remains `'0'`, change `next_pc` to `0x00000300`; verify `pc` remains `0x00000100` until the next rising edge of `clk`, at which point `pc` becomes `0x00000300`.
+   - *Self-hold across cycles*: With `pc == 0x00000300` and `next_pc = 0x00000300`, drive multiple rising `clk` edges with `rst = '0'`; verify `pc` remains `0x00000300` on every cycle.

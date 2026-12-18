@@ -1,0 +1,121 @@
+# Component semantic contract: ex_mem_reg
+
+## Public interface
+```vhdl
+entity ex_mem_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        bubble : in std_logic;
+        valid_in : in std_logic;
+        rd_addr_in : in std_logic_vector(4 downto 0);
+        result_in : in std_logic_vector(31 downto 0);
+        reg_write_in : in std_logic;
+        is_load_in : in std_logic;
+        mem_write_in : in std_logic;
+        mem_width_in : in std_logic_vector(1 downto 0);
+        mem_addr_in : in std_logic_vector(31 downto 0);
+        store_data_in : in std_logic_vector(31 downto 0);
+        valid_out : out std_logic;
+        rd_addr_out : out std_logic_vector(4 downto 0);
+        result_out : out std_logic_vector(31 downto 0);
+        reg_write_out : out std_logic;
+        is_load_out : out std_logic;
+        mem_write_out : out std_logic;
+        mem_width_out : out std_logic_vector(1 downto 0);
+        mem_addr_out : out std_logic_vector(31 downto 0);
+        store_data_out : out std_logic_vector(31 downto 0)
+    );
+end ex_mem_reg;
+```
+
+## Responsibility
+Capture a completed EX instruction’s destination, result, register-write control, load/store controls, effective byte address, width, and raw store data. Capture a bubble while EX is occupied by an unfinished division.
+
+## Timing
+
+- Inputs are sampled on the rising edge of `clk`.
+- When `rst` is not asserted, a rising edge updates the outputs according to `bubble` and `valid_in`. The updated values are visible after that edge and remain stable until the next rising edge or asynchronous reset.
+- `bubble` has priority over `valid_in`. If both are asserted at a rising edge, the output is a bubble.
+- No input changes output state between rising edges, except assertion of `rst`.
+
+## Reset
+
+- `rst` is active-high and asynchronous.
+- When `rst = '1'`, all outputs are immediately cleared, without waiting for a clock edge:
+  - `valid_out`, `reg_write_out`, `is_load_out`, and `mem_write_out` become `'0'`.
+  - `rd_addr_out`, `result_out`, `mem_width_out`, `mem_addr_out`, and `store_data_out` become all zero.
+- Reset takes precedence over all other inputs. While reset is asserted, outputs remain cleared.
+- After reset is deasserted, outputs remain cleared until the next rising edge.
+
+## Behavior
+
+- On a rising edge with `rst = '0'`, `bubble = '0'`, and `valid_in = '1'`, the component captures the input transaction:
+  - `valid_out = '1'`.
+  - Each other output equals its corresponding input: `rd_addr_out = rd_addr_in`, `result_out = result_in`, `reg_write_out = reg_write_in`, `is_load_out = is_load_in`, `mem_write_out = mem_write_in`, `mem_width_out = mem_width_in`, `mem_addr_out = mem_addr_in`, and `store_data_out = store_data_in`.
+- On a rising edge with `rst = '0'` and either `bubble = '1'` or `valid_in = '0'`, the component produces a bubble:
+  - `valid_out`, `reg_write_out`, `is_load_out`, and `mem_write_out` become `'0'`.
+  - `rd_addr_out`, `result_out`, `mem_width_out`, `mem_addr_out`, and `store_data_out` become all zero.
+- A bubble discards the input transaction, even if `valid_in = '1'`. This behavior supports an unfinished division occupying EX.
+- No field is transformed, sign-extended, masked, or otherwise interpreted during capture. In particular, addresses retain all byte-address bits, and store data is captured unchanged.
+
+## Operations
+
+`mem_width_in` is a two-bit size encoding and is passed through unchanged for a valid captured transaction:
+
+| `mem_width_in` | Meaning |
+|---|---|
+| `"00"` | Byte |
+| `"01"` | Halfword |
+| `"10"` | Word |
+| `"11"` | Reserved; captured unchanged, with no additional interpretation by this component |
+
+There is no opcode selector.
+
+## Edge cases
+
+- A valid transaction may have any combination of `reg_write_in`, `is_load_in`, and `mem_write_in`; each control is captured independently and unchanged.
+- `rd_addr_in = "00000"` is captured like any other destination address; this component does not apply register-file semantics.
+- `mem_addr_in` is a byte address. Its low two bits are preserved for every width encoding.
+- `store_data_in` is captured unchanged for every width encoding; this component does not select or truncate its bytes.
+- If `bubble` and `valid_in` are both `'1'`, the outputs are a bubble.
+- If `valid_in = '0'` and `bubble = '0'`, the outputs are a bubble, regardless of the values of the other inputs.
+- A bubble clears every output field, so no prior transaction’s payload or controls remain observable.
+- The contract defines behavior for binary `std_logic` inputs; values such as `'X'` or `'Z'` are outside the contract.
+
+## Test strategy
+
+Use a Cocotb test that drives inputs away from the rising edge, checks outputs after the rising edge has settled, and checks that outputs hold between edges. Use distinct, nonzero values for payload fields unless a test explicitly targets zero. For each transaction below, check every output, including fields not being varied.
+
+1. **Asynchronous reset**
+   - First capture a valid transaction with nonzero, distinct values, for example `rd_addr_in = 5`, `result_in = 0x13579BDF`, `mem_width_in = "10"`, `mem_addr_in = 0x2468ACE3`, and `store_data_in = 0x89ABCDEF`; set all three controls to `'1'`.
+   - Assert `rst` between rising edges. Without advancing the clock, require all outputs to become zero as specified in Reset.
+   - Keep `rst` asserted across a rising edge and require outputs to remain zero. Deassert it between edges and require outputs to remain zero until the next rising edge.
+
+2. **Valid capture and field routing**
+   - With `rst = '0'`, `bubble = '0'`, and `valid_in = '1'`, capture a baseline transaction using distinct values, for example `rd_addr_in = 5`, `result_in = 0x13579BDF`, controls `reg_write_in = '1'`, `is_load_in = '0'`, `mem_write_in = '1'`, `mem_width_in = "01"`, `mem_addr_in = 0x2468ACE3`, and `store_data_in = 0x89ABCDEF`. Require every output to equal its specified input.
+   - Repeat from the same baseline, changing exactly one input field per rising edge. For each change, require only its corresponding output to change; all other outputs, including `valid_out`, must retain their baseline values. Use distinguishable replacements, for example:
+     - `rd_addr_in`: change `5` to `9`.
+     - `result_in`: change `0x13579BDF` to `0xECA86420`.
+     - Each of `reg_write_in`, `is_load_in`, and `mem_write_in`: change only that control from `'0'` to `'1'` or from `'1'` to `'0'`.
+     - `mem_width_in`: change `"01"` to `"10"`.
+     - `mem_addr_in`: change `0x2468ACE3` to `0x10203041`, so the low address bits are distinguishable.
+     - `store_data_in`: change `0x89ABCDEF` to `0x76543210`.
+   - Between two rising edges after a valid capture, change input values without asserting reset. Require every output to remain equal to the captured transaction.
+
+3. **`valid_in` gating**
+   - With `bubble = '0'`, set `valid_in = '0'` and drive nonzero, distinguishable values on every payload and control input. After the rising edge, require all outputs to be zero.
+   - Change those inputs again while keeping `valid_in = '0'`; after another rising edge, require the same all-zero bubble outputs.
+
+4. **Bubble priority and division-stall behavior**
+   - Set `valid_in = '1'`, `bubble = '1'`, and drive nonzero, distinguishable payload values with all controls asserted. After the rising edge, require all outputs to be zero.
+   - Repeat with `bubble = '1'` and `valid_in = '0'`, using different nonzero inputs. Require all outputs to remain zero. These cases establish that a bubble discards an otherwise valid transaction and clears prior output contents.
+
+5. **Width encoding and byte-address preservation**
+   - Starting from the same valid baseline and changing only `mem_width_in` per transaction, test `"00"`, `"01"`, `"10"`, and `"11"`. Require `mem_width_out` to equal the exact two-bit input in every case and require every other output to remain equal to the baseline.
+   - For each width, separately vary only `mem_addr_in` among values with distinct low bits, such as `0x00000000`, `0x00000001`, `0x00000002`, and `0x00000003`. Require all 32 address bits to be preserved exactly and all other outputs to remain unchanged.
+
+6. **Bubble clearing after a valid transaction**
+   - Capture a valid transaction with every payload field nonzero and every control asserted.
+   - On the next rising edge, assert `bubble = '1'` and provide different nonzero input values. Require all outputs to be zero, demonstrating that no field or control from the preceding transaction or current inputs is retained.
+   - Deassert `bubble`, set `valid_in = '1'`, and capture a new transaction. Require all outputs to equal the new inputs, demonstrating that capture resumes after a bubble.

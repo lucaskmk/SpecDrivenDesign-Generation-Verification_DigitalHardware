@@ -1,0 +1,305 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        addr : in std_logic_vector(31 downto 0);
+        store_data_in : in std_logic_vector(31 downto 0);
+        read_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_load : in std_logic;
+        is_store : in std_logic;
+        load_data : out std_logic_vector(31 downto 0);
+        store_data_out : out std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Format load results from the little-endian data word using address low bits, apply sign or zero extension, and format store data and byte/half/word width.
+
+## Timing
+
+`load_store_unit` is a purely combinational component. It has no clock, no state, and no sequential elements.
+
+- Every output (`load_data`, `store_data_out`, `data_width`) is a pure function of the current input values (`addr`, `store_data_in`, `read_data`, `funct3`, `is_load`, `is_store`).
+- Outputs settle after the propagation delay of the input change (delta cycles in simulation). No output is registered, latched, or held.
+- Inputs may change in any order and at any time; the outputs must always correspond to the *current* input tuple, never to a previously presented one.
+- There is no handshake, no valid/ready, no enable, and no acknowledge. A consumer samples the outputs at a clock edge of the enclosing CPU; this component imposes no setup/hold requirement of its own.
+- Consecutive, independent input tuples may be presented back-to-back with zero intervening time and each must produce its own correct output tuple (no history dependence).
+- For every legal input tuple, all three outputs must be fully defined (`'0'`/`'1'` on every bit); no output bit may be left undriven or dependent on an unspecified path.
+
+## Reset
+
+None. The component has no `rst` port and no internal state, therefore it has no reset behavior. Its outputs are determined exclusively by its inputs at all times, including during and immediately after any reset of the enclosing CPU.
+
+## Behavior
+
+### Control qualification
+
+Two control inputs classify the operation:
+
+- `is_load = '1'`, `is_store = '0'` → load operation.
+- `is_store = '1'`, `is_load = '0'` → store operation.
+- Any other combination (`is_load = '0'` and `is_store = '0'`, or `is_load = '1'` and `is_store = '1'`) → **inactive**: the component produces the inactive output tuple defined below, regardless of `addr`, `read_data`, `store_data_in`, and `funct3`.
+
+A load operation is **valid** only when `funct3` is one of `"000"`, `"001"`, `"010"`, `"100"`, `"101"`.
+A store operation is **valid** only when `funct3` is one of `"000"`, `"001"`, `"010"`.
+A valid load/store operation is called an **active** operation. Any other (`control`, `funct3`) pair is inactive.
+
+### Inactive output tuple
+
+When the operation is inactive, the component must output:
+
+- `load_data = 0x00000000`
+- `store_data_out = 0x00000000`
+- `data_width = "00"`
+
+This tuple must be produced identically for all inactive causes (no control asserted, both controls asserted, reserved `funct3` for the asserted control), and must not depend on `addr`, `read_data`, or `store_data_in`.
+
+### `read_data` interpretation
+
+`read_data` is the 32-bit little-endian word whose base address is `addr & 0xFFFFFFFC`, i.e. `read_data` already contains the four bytes covering the effective address. Byte offsets within that word are selected by `addr(1 downto 0)`:
+
+| `addr(1 downto 0)` | byte lane | halfword lane |
+|---|---|---|
+| `00` | `read_data(7 downto 0)` | `read_data(15 downto 0)` |
+| `01` | `read_data(15 downto 0)`→bits `15:8` | `read_data(15 downto 0)` |
+| `10` | `read_data(23 downto 16)` | `read_data(31 downto 16)` |
+| `11` | `read_data(31 downto 24)` | `read_data(31 downto 16)` |
+
+Byte selection uses both of `addr(1 downto 0)`. Halfword selection uses only `addr(1)`; `addr(0)` is ignored for halfword selection.
+
+### Output independence (required invariants)
+
+- `load_data` must not depend on `store_data_in`.
+- `store_data_out` must not depend on `addr` or `read_data`.
+- `data_width` must not depend on `addr`, `read_data`, or `store_data_in`; it depends only on `is_load`, `is_store`, and `funct3`.
+- Changing only `read_data` may change `load_data` only; changing only `store_data_in` may change `store_data_out` only; changing only `addr` may change `load_data` only (when it selects a different lane).
+
+### Store data
+
+For a valid store operation, `store_data_out` is the full 32-bit `store_data_in`, bit-for-bit identical, with no shifting, masking, replication, or byte placement. The byte/halfword/word distinction of a store is conveyed solely by `data_width`; the consumer uses `store_data_out(7 downto 0)`, `store_data_out(15 downto 0)`, or `store_data_out(31 downto 0)` accordingly.
+
+## Operations
+
+### `funct3` encoding
+
+| `funct3` | Load meaning | Store meaning | `data_width` |
+|---|---|---|---|
+| `"000"` | `LB` (sign-extend byte) | `SB` | `"00"` |
+| `"001"` | `LH` (sign-extend halfword) | `SH` | `"01"` |
+| `"010"` | `LW` (word) | `SW` | `"10"` |
+| `"100"` | `LBU` (zero-extend byte) | inactive | `"00"` |
+| `"101"` | `LHU` (zero-extend halfword) | inactive | `"01"` |
+| `"011"`, `"110"`, `"111"` | inactive | inactive | `"00"` |
+
+`data_width` encoding: `"00"` = byte, `"01"` = halfword, `"10"` = word. `"11"` is never produced.
+
+### `load_data` for valid loads
+
+Let `k = unsigned(addr(1 downto 0))` and `byte = read_data(8*k+7 downto 8*k)`.
+
+- `LB` (`funct3 = "000"`): `load_data(7 downto 0) = byte`; `load_data(31 downto 8)` = eight copies of `byte(7)` (sign extension of an 8-bit signed value to 32 bits). Equivalently `load_data = std_logic_vector(resize(signed(byte), 32))`.
+- `LBU` (`funct3 = "100"`): `load_data(7 downto 0) = byte`; `load_data(31 downto 8) = "000000000000000000000000"` (zero extension).
+- `LH` (`funct3 = "001"`): with `half = read_data(15 downto 0)` when `addr(1) = '0'` and `half = read_data(31 downto 16)` when `addr(1) = '1'`, `load_data(15 downto 0) = half`; `load_data(31 downto 16)` = sixteen copies of `half(15)`.
+- `LHU` (`funct3 = "101"`): same `half` selection as `LH`; `load_data(15 downto 0) = half`; `load_data(31 downto 16) = "0000000000000000"`.
+- `LW` (`funct3 = "010"`): `load_data = read_data`, all 32 bits, for every value of `addr(1 downto 0)`.
+
+### `store_data_out` for valid stores
+
+- `SB`, `SH`, `SW`: `store_data_out = store_data_in` (all 32 bits, unchanged).
+
+### Concrete load results (reference table for the byte lane selection)
+
+For `read_data = 0x807F01FE` (`byte` lanes `0xFE`, `0x01`, `0x7F`, `0x80`):
+
+| `addr(1 downto 0)` | `LB` result | `LBU` result |
+|---|---|---|
+| `00` | `0xFFFFFFFE` | `0x000000FE` |
+| `01` | `0x00000001` | `0x00000001` |
+| `10` | `0x0000007F` | `0x0000007F` |
+| `11` | `0xFFFFFF80` | `0x00000080` |
+
+For `read_data = 0x80017FFF` (halfword lanes `0x7FFF`, `0x8001`):
+
+| `addr(1)` | `LH` result | `LHU` result |
+|---|---|---|
+| `0` | `0x00007FFF` | `0x00007FFF` |
+| `1` | `0xFFFF8001` | `0x00008001` |
+
+## Edge cases
+
+1. **`addr(1 downto 0)` extremes.** All four byte lanes must be reachable: `addr(1 downto 0) = "00"` selects `read_data(7 downto 0)` and `"11"` selects `read_data(31 downto 24)`. A component that only implements `"00"` must fail.
+2. **Zero vs sign extension borderline byte values.** `0x00` and `0x7F` extend identically under both `LB` and `LBU`; `0x80` and `0xFF` differ. Test vectors for extension must therefore include a byte with bit 7 set (`>= 0x80`).
+3. **Halfword selection ignores `addr(0)`.** For `addr(1 downto 0) = "01"` the selected halfword is the low halfword (`read_data(15 downto 0)`); for `"11"` it is the high halfword. Misaligned halfword addresses are not rejected; the contract defines their result.
+4. **Word loads ignore `addr(1 downto 0)` entirely.** `LW` from `addr = 0x3000`, `0x3001`, `0x3002`, `0x3003` all return `read_data` verbatim.
+5. **`addr(31 downto 2)`.** The upper address bits must not influence lane selection, extension, `data_width`, or `store_data_out`. Only `addr(1 downto 0)` (byte) and `addr(1)` (halfword) carry selection meaning.
+6. **Reserved `funct3` (`"011"`, `"110"`, `"111"`).** With either control asserted, the operation is inactive: inactive output tuple, `data_width = "00"`. These encodings are never produced by a correct decoder, but the result must still be deterministic.
+7. **`funct3 = "100"` / `"101"` with `is_store = '1'`.** Not a valid store: inactive output tuple, `data_width = "00"`.
+8. **Both controls asserted.** `is_load = '1'` and `is_store = '1'` simultaneously is inactive: `load_data = 0`, `store_data_out = 0`, `data_width = "00"`. Neither the load nor the store path is taken.
+9. **Neither control asserted.** Inactive output tuple, independent of `funct3`, `addr`, `read_data`, and `store_data_in`.
+10. **Store to a byte/halfword address offset.** `SB`/`SH` do not shift `store_data_in`; the offset lives in `addr` and in `data_width` only. `store_data_out` is identical for `addr(1 downto 0) = "00"` and `"11"`.
+11. **All-zero and all-ones data words.** `read_data = 0x00000000` and `0xFFFFFFFF` must produce correct results in every lane and under both extension modes (`LB` of `0xFF` is `0xFFFFFFFF`, `LBU` of `0xFF` is `0x000000FF`).
+12. **Independence.** No output may depend on an input it is not specified to depend on (see Behavior §"Output independence"). In particular, an arbitrary change on `store_data_in` during a load must leave `load_data` and `data_width` unchanged, and an arbitrary change on `read_data` during a store must leave `store_data_out` and `data_width` unchanged.
+
+## Test strategy
+
+All tests are combinational: drive the input tuple, allow settling, and compare the output tuple. Every row below changes **exactly one semantic factor** relative to its reference row (control class, `funct3`, `addr(1 downto 0)`, `read_data`, or `store_data_in`) so that each observed difference has a single candidate cause.
+
+### Class definitions (control classes)
+
+- `C_load` : `is_load = '1'`, `is_store = '0'`.
+- `C_store` : `is_load = '0'`, `is_store = '1'`.
+- `C_idle` : `is_load = '0'`, `is_store = '0'`.
+- `C_both` : `is_load = '1'`, `is_store = '1'`.
+
+Every test case listed below must exist as an executable case; the expected column is the normative pass criterion.
+
+### Data vectors (chosen so that wrong selections cannot pass)
+
+- `READ_A = 0x807F01FE` — four distinct byte lanes `FE`, `01`, `7F`, `80`; two lanes with bit 7 set, two without; low halfword `0x01FE`, high halfword `0x807F`; the two halfwords differ.
+- `READ_B = 0x80017FFF` — low halfword `0x7FFF` (bit 15 clear), high halfword `0x8001` (bit 15 set): sign and zero extension of the two halfword lanes are mutually distinguishable.
+- `READ_C = 0xDEADBEEF` — word pass-through.
+- `READ_Z = 0x00000000`, `READ_O = 0xFFFFFFFF` — extremes.
+- `STORE_A = 0xA5C31E0F`, `STORE_B = 0x12345678` — mutually distinguishable, all four bytes distinct, none equal to `0x00` or `0xFF`.
+
+Rationale: with these vectors, (a) selecting the wrong byte lane changes the result in every case, (b) sign vs zero extension differ in at least two lanes, (c) selecting the wrong halfword differs, and (d) an unmodified `read_data` leaking into a store output, or `store_data_in` leaking into a load output, is visible.
+
+### T1 — Byte lane selection with sign extension (`C_load`, `funct3 = "000"`, `read_data = READ_A`)
+
+Reference row: `addr = 0x1000` → `load_data = 0xFFFFFFFE`, `store_data_out = 0x00000000`, `data_width = "00"`.
+Then vary only `addr`:
+
+| `addr` | expected `load_data` |
+|---|---|
+| `0x1000` | `0xFFFFFFFE` |
+| `0x1001` | `0x00000001` |
+| `0x1002` | `0x0000007F` |
+| `0x1003` | `0xFFFFFF80` |
+| `0x2003` | `0xFFFFFF80` (upper address bits irrelevant) |
+| `0xFFFFFF03` | `0xFFFFFF80` (upper address bits irrelevant) |
+
+Evidence: any wrong lane or missing sign extension changes at least one row (`0x01`/`0x7F` without extension would still pass in two rows, which is why `0xFE` and `0x80` rows are mandatory).
+
+### T2 — Byte lane selection with zero extension (`C_load`, `funct3 = "100"`, `read_data = READ_A`)
+
+Same `addr` sequence as T1 (the only factor changed versus T1 is `funct3` bit 2).
+
+| `addr` | expected `load_data` |
+|---|---|
+| `0x1000` | `0x000000FE` |
+| `0x1001` | `0x00000001` |
+| `0x1002` | `0x0000007F` |
+| `0x1003` | `0x00000080` |
+
+Evidence: T1 row `0x1000` (`0xFFFFFFFE`) versus T2 row `0x1000` (`0x000000FE`) isolates sign/zero extension from lane selection.
+
+### T3 — Halfword lane selection with sign extension (`C_load`, `funct3 = "001"`, `read_data = READ_B`)
+
+Reference row: `addr = 0x2000` → `load_data = 0x00007FFF`.
+
+| `addr` | expected `load_data` | factor isolated |
+|---|---|---|
+| `0x2000` | `0x00007FFF` | reference (`addr(1) = 0`) |
+| `0x2002` | `0xFFFF8001` | `addr(1)` only |
+| `0x2001` | `0x00007FFF` | `addr(0)` alone must not change the result |
+| `0x2003` | `0xFFFF8001` | `addr(0)` alone must not change the result |
+
+Evidence: `0x2002` proves the high halfword is used; `0x2001`/`0x2003` prove `addr(0)` is ignored for halfword selection.
+
+### T4 — Halfword zero extension (`C_load`, `funct3 = "101"`, `read_data = READ_B`)
+
+Same `addr` sequence as T3; the only factor changed versus T3 is `funct3` bit 2.
+
+| `addr` | expected `load_data` |
+|---|---|
+| `0x2000` | `0x00007FFF` |
+| `0x2002` | `0x00008001` |
+
+### T5 — Word pass-through (`C_load`, `funct3 = "010"`)
+
+| `read_data` | `addr` | expected `load_data` |
+|---|---|---|
+| `READ_C` | `0x3000` | `0xDEADBEEF` |
+| `READ_C` | `0x3001` | `0xDEADBEEF` |
+| `READ_C` | `0x3002` | `0xDEADBEEF` |
+| `READ_C` | `0x3003` | `0xDEADBEEF` |
+| `READ_Z` | `0x3000` | `0x00000000` |
+| `READ_O` | `0x3002` | `0xFFFFFFFF` |
+
+Evidence: the four `addr` rows vary only `addr(1 downto 0)`; the last two rows vary only `read_data` (extremes).
+
+### T6 — Extension-mode boundary bytes/halfwords
+
+`C_load`, `addr = 0x1000`, `read_data = 0x00000080` → `LB`: `0xFFFFFF80`, `LBU`: `0x00000080`.
+`C_load`, `addr = 0x1003`, `read_data = 0xFF000000` → `LB`: `0xFFFFFFFF`, `LBU`: `0x000000FF`.
+`C_load`, `addr = 0x2000`, `read_data = 0x00008000` → `LH`: `0xFFFF8000`, `LHU`: `0x00008000`.
+`C_load`, `addr = 0x2002`, `read_data = 0x80000000` → `LH`: `0xFFFF8000`, `LHU`: `0x00008000`.
+
+Evidence: each pair differs only in `funct3`; each result is the exact sign/zero extension of the selected field.
+
+### T7 — `data_width` function (depends only on control + `funct3`)
+
+| control | `funct3` | expected `data_width` |
+|---|---|---|
+| `C_load` | `"000"` | `"00"` |
+| `C_load` | `"100"` | `"00"` |
+| `C_load` | `"001"` | `"01"` |
+| `C_load` | `"101"` | `"01"` |
+| `C_load` | `"010"` | `"10"` |
+| `C_store` | `"000"` | `"00"` |
+| `C_store` | `"001"` | `"01"` |
+| `C_store` | `"010"` | `"10"` |
+
+Independence evidence: repeat the `C_load`/`"001"` row with `addr` = `0x2000`, `0x2001`, `0x2002`, `0x2003` and with `read_data` = `READ_A`, `READ_B`, `READ_C`, `READ_Z`, `READ_O` (8 additional runs). `data_width` must remain `"01"` in all of them. Similarly repeat the `C_store`/`"010"` row with `store_data_in` = `STORE_A`, `STORE_B`: `data_width` must remain `"10"`.
+
+### T8 — Store data pass-through (`C_store`)
+
+| `funct3` | `addr` | `store_data_in` | expected `store_data_out` | expected `data_width` |
+|---|---|---|---|---|
+| `"000"` | `0x4000` | `STORE_A` | `0xA5C31E0F` | `"00"` |
+| `"000"` | `0x4003` | `STORE_A` | `0xA5C31E0F` | `"00"` |
+| `"001"` | `0x4000` | `STORE_A` | `0xA5C31E0F` | `"01"` |
+| `"001"` | `0x4002` | `STORE_B` | `0x12345678` | `"01"` |
+| `"010"` | `0x4000` | `STORE_A` | `0xA5C31E0F` | `"10"` |
+| `"010"` | `0x4001` | `STORE_B` | `0x12345678` | `"10"` |
+
+Evidence: rows 1 vs 2 vary only `addr` (result must not change — proves no shifting or masking by address); rows 1 vs 3 vs 5 vary only `funct3` (result must not change — proves width is carried by `data_width`, not by repositioning the data).
+
+### T9 — Store independence from `read_data`
+
+`C_store`, `funct3 = "010"`, `addr = 0x4000`, `store_data_in = STORE_A`, and `read_data` swept over `READ_A`, `READ_B`, `READ_C`, `READ_Z`, `READ_O`. Every run must yield `store_data_out = 0xA5C31E0F`, `data_width = "10"`, `load_data = 0x00000000`.
+
+### T10 — Load independence from `store_data_in`
+
+`C_load`, `funct3 = "000"`, `addr = 0x1003`, `read_data = READ_A`, and `store_data_in` swept over `0x00000000`, `STORE_A`, `STORE_B`, `0xFFFFFFFF`. Every run must yield `load_data = 0xFFFFFF80`, `data_width = "00"`, and `store_data_out = 0x00000000`.
+
+### T11 — Inactive tuple for `C_idle`
+
+For each `funct3` in `"000"`, `"001"`, `"010"`, `"100"`, `"101"`, `"011"`, `"110"`, `"111"`, with `addr = 0x1003`, `read_data = READ_A`, `store_data_in = STORE_A`:
+expected `load_data = 0x00000000`, `store_data_out = 0x00000000`, `data_width = "00"`.
+
+### T12 — Inactive tuple for `C_both`
+
+`is_load = '1'`, `is_store = '1'`, `funct3` swept over all eight encodings, `addr = 0x2002`, `read_data = READ_B`, `store_data_in = STORE_B`:
+expected `load_data = 0x00000000`, `store_data_out = 0x00000000`, `data_width = "00"` in every row.
+
+### T13 — Reserved `funct3` under a single active control
+
+- `C_load` with `funct3` in `"011"`, `"110"`, `"111"`, `addr = 0x1000`, `read_data = READ_A`: `load_data = 0x00000000`, `store_data_out = 0x00000000`, `data_width = "00"`.
+- `C_store` with `funct3` in `"100"`, `"101"`, `"011"`, `"110"`, `"111"`, `addr = 0x4000`, `store_data_in = STORE_A`: `store_data_out = 0x00000000`, `load_data = 0x00000000`, `data_width = "00"`.
+
+### T14 — Upper address bits and byte-lane causality
+
+`C_load`, `funct3 = "000"`, `read_data = READ_A`, `addr` swept over `0x00000000`, `0x00000001`, `0x00000002`, `0x00000003`, `0xFFFFFF00`, `0xFFFFFF01`, `0xFFFFFF02`, `0xFFFFFF03`. Expected: `0xFFFFFFFE`, `0x00000001`, `0x0000007F`, `0xFFFFFF80`, `0xFFFFFFFE`, `0x00000001`, `0x0000007F`, `0xFFFFFF80`. Evidence: pairs differing only in `addr(31 downto 2)` must produce identical results.
+
+### T15 — Exhaustive single-factor sweep of `read_data` for one fixed lane
+
+`C_load`, `funct3 = "100"`, `addr = 0x1001`, `read_data` swept over `0x00000000`, `0x00000100`, `0x0000FF00`, `0x0000ABCD`, `0xFFFFFFFF`. Expected `load_data`: `0x00000000`, `0x00000001`, `0x000000FF`, `0x000000AB`, `0x000000FF`. Evidence: only bits `15:8` of `read_data` may influence the result; every other bit changing leaves the expected value determined solely by that field.
+
+### Coverage summary (normative minimum)
+
+The test suite must contain, at minimum, all rows above — that is: 4 control classes × the valid `funct3` set for each class × the lane/offset sweeps for `LB`, `LBU`, `LH`, `LHU`, `LW`, and × the identity checks for `SB`, `SH`, `SW` — plus the four independence sweeps (T9, T10, T14, T15) and the three inactive-tuple groups (T11, T12, T13). Any implementation that mis-selects a lane, mis-extends a value, misreports `data_width`, or leaks an unrelated input into an output must fail at least one listed row.

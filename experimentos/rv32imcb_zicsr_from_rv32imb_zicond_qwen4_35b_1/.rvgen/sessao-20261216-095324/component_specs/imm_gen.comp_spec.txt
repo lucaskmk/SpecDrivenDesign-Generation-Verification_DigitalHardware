@@ -1,0 +1,144 @@
+# Component semantic contract: imm_gen
+
+## Public interface
+```vhdl
+entity imm_gen is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm_i : out std_logic_vector(31 downto 0);
+        imm_s : out std_logic_vector(31 downto 0);
+        imm_b : out std_logic_vector(31 downto 0);
+        imm_u : out std_logic_vector(31 downto 0);
+        imm_j : out std_logic_vector(31 downto 0)
+    );
+end imm_gen;
+```
+
+## Responsibility
+Pure combinational immediate extractor. From the raw 32-bit instruction word it produces all five immediate forms in parallel, each already sign-extended to 32 bits using resize(signed(...)): imm_i from instr(31 downto 20); imm_s from instr(31 downto 25) & instr(11 downto 7); imm_b from instr(31), instr(7), instr(30 downto 25), instr(11 downto 8) with implicit bit 0 = '0'; imm_u from instr(31 downto 12) & 12 zeros (no sign extension); imm_j from instr(31), instr(19 downto 12), instr(20), instr(30 downto 21) with implicit bit 0 = '0'.
+
+## Timing
+
+`imm_gen` is purely combinational. It declares no clock, no clock-enable, no strobe and no reset, and it contains no storage element of any kind (no signal or variable is assigned from itself or from a clocked process). For any stable value present on `instr`, all five outputs (`imm_i`, `imm_s`, `imm_b`, `imm_u`, `imm_j`) reflect the mappings defined in `## Operations` combinationally and concurrently.
+
+In simulation the outputs settle within the same delta cycle as the `instr` change; there is no multi-cycle latency, no pipelining, and no ordering or relative-validity requirement between the five outputs — once `instr` has stabilized, all five are valid together and may be sampled in a single observation. Because the block is memoryless, its outputs never depend on prior values of `instr`, on the order in which values were applied, or on how many values were applied in between.
+
+## Reset
+
+None. The entity declares no reset port and holds no state, so there is no power-on value, no reset value, and no initialization step distinct from the combinational result. The outputs are wholly determined by the present value of `instr` at every observation point, including at time zero: if `instr` is unknown at time zero, the outputs are the mapping of that unknown value. There is no defaulting, no pull behavior, no "hold" mode, and no defined value that `imm_gen` drives independently of `instr`.
+
+## Behavior
+
+The single input `instr : std_logic_vector(31 downto 0)` is the raw 32-bit instruction word. There is no selector, no opcode decode, no enable and no mode pin: the unit does **not** choose one immediate form over another. Instead it derives **all five** immediate forms in parallel, at every observation, directly from bit positions of `instr`. Each output is a 32-bit `std_logic_vector`.
+
+`imm_gen` has no generated dependencies and consumes only `instr`. It neither exports nor consumes any selector encoding, so no inter-component selector adaptation exists or is required; the decomposition is fixed at this single component. Any parent that needs "the immediate of this instruction" selects among the five outputs itself, from the instruction's own opcode/funct fields; that selection is the parent's concern and is invisible here.
+
+Three normative rules govern every output:
+
+1. **Sign convention.** `imm_i`, `imm_s`, `imm_b` and `imm_j` are sign-extended to 32 bits from their designated sign bit, which for all four originates from `instr(31)`. `imm_u` is **not** sign-extended: its upper 20 bits pass through unchanged and its lower 12 bits are forced to `'0'`.
+2. **Extension fills only above the field.** Sign extension fills only the bits **above** each form's designated field. It never overwrites the constant-`'0'` bits: `imm_b(0)`, `imm_j(0)` and `imm_u(11:0)` are `'0'` for every `instr`, regardless of the sign bit or of any other input bit. This rule is what resolves the all-ones case described in `## Edge cases`.
+3. **Bit-field copy semantics (positional, not numeric).** Each mapping entry `imm_x(hi downto lo) = instr(a downto b)` copies bit-for-bit at equal relative positions: instruction bit `b+k` drives output bit `lo+k`. When the destination range is offset from the source range, the *numeric* contribution of the source field to the output is scaled accordingly. Two consequences are load-bearing and are the usual source of mistakes:
+   - `imm_b(4:1) = instr(11 downto 8)` contributes `2 × value(instr(11:8))` to `imm_b` (a source value of `0xF` yields `0x1E`, never `0x0F`), and `imm_b(11) = instr(7)` contributes `0x800`.
+   - `imm_j(10:1) = instr(30 downto 21)` contributes `2 × value(instr(30:21))` to `imm_j`.
+   
+   Equivalently and without arithmetic: `imm_b` and `imm_j` are formed by concatenation, `imm_b = sext(instr(31) & instr(7) & instr(30:25) & instr(11:8) & '0')` and `imm_j = sext(instr(31) & instr(19:12) & instr(20) & instr(30:21) & '0')`, where the trailing `'0'` is the implicit LSB of the branch/jump target.
+
+Bits of `instr` not named in a given mapping below have no influence on that output. The five derivations are independent functions of `instr`; sharing of source bits (notably `instr(31)` and the `instr(30 downto 25)` / `instr(30 downto 21)` overlaps) is permitted and does not create any coupling beyond the stated bit mappings.
+
+## Operations
+
+No opcode or selector input exists, so the unit performs no selection among forms; the following five transformations are always active simultaneously. Each sign-extended form is produced by sign-extending its designated field to 32 bits (for example with `resize(signed(...))`); the forced-zero bits listed below are applied after, and are never overwritten by, that extension.
+
+- **`imm_i`** (I-type, 12-bit signed → 32): `imm_i(11:0) = instr(31 downto 20)`; `imm_i(31:12)` = replication of `instr(31)`. Sign bit = `instr(31)`. Range `[-2048, +2047]`, any integer. Source positions: `instr(31 downto 20)`.
+- **`imm_s`** (S-type, 12-bit signed → 32): `imm_s(4:0) = instr(11 downto 7)`; `imm_s(11:5) = instr(31 downto 25)`; `imm_s(31:12)` = replication of `instr(31)`. Sign bit = `instr(31)`. Range `[-2048, +2047]`, any integer. Source positions: `instr(31 downto 25)` and `instr(11 downto 7)`.
+- **`imm_b`** (B-type, 13-bit signed → 32, implicit LSB): `imm_b(0) = '0'`; `imm_b(4:1) = instr(11 downto 8)`; `imm_b(10:5) = instr(30 downto 25)`; `imm_b(11) = instr(7)`; `imm_b(12) = instr(31)`; `imm_b(31:13)` = replication of `instr(31)`. Sign bit = `instr(31)`. Range `[-4096, +4094]`, **even values only**. Source positions: `instr(31)`, `instr(30 downto 25)`, `instr(11 downto 8)`, `instr(7)`.
+- **`imm_u`** (U-type, no sign extension): `imm_u(31:12) = instr(31 downto 12)`; `imm_u(11:0) = "000000000000"`. Range: all 32-bit patterns whose low 12 bits are zero (multiples of 4096); therefore always even. Source positions: `instr(31 downto 12)`.
+- **`imm_j`** (J-type, 21-bit signed → 32, implicit LSB): `imm_j(0) = '0'`; `imm_j(10:1) = instr(30 downto 21)`; `imm_j(11) = instr(20)`; `imm_j(19:12) = instr(19 downto 12)`; `imm_j(20) = instr(31)`; `imm_j(31:21)` = replication of `instr(31)`. Sign bit = `instr(31)`. Range `[-1048576, +1048574]`, **even values only**. Source positions: `instr(31)`, `instr(30 downto 21)`, `instr(20)`, `instr(19 downto 12)`.
+
+### Source-position map (normative; drives the per-bit sweep)
+
+| `instr` bit position | Sourced by |
+|---|---|
+| `0 downto 6` | **no output** (the only positions with no fan-out) |
+| `7 downto 11` | `imm_s`, `imm_b` |
+| `12 downto 19` | `imm_u`, `imm_j` |
+| `20 downto 24` | `imm_i`, `imm_u`, `imm_j` |
+| `25 downto 31` | `imm_i`, `imm_s`, `imm_b`, `imm_u`, `imm_j` (all five) |
+
+Bits ignored per output (must not affect it): `imm_i` ignores `instr(19:0)`; `imm_s` ignores `instr(24:12)` and `instr(6:0)`; `imm_b` ignores `instr(24:12)` and `instr(6:0)`; `imm_u` ignores `instr(11:0)`; `imm_j` ignores `instr(11:0)`.
+
+### Single-bit-set values (for the per-bit sweep)
+
+With `instr` holding only bit `p` set (all other bits `'0'`), the expected value of each output is:
+
+| Output | `p ≤ 6` | `7 ≤ p ≤ 11` | `12 ≤ p ≤ 19` | `20` | `21 ≤ p ≤ 24` | `25 ≤ p ≤ 30` | `p = 31` |
+|---|---|---|---|---|---|---|---|
+| `imm_i` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000001` | `1 << (p-20)` | `1 << (p-20)` | `0xFFFFF800` |
+| `imm_s` | `0x00000000` | `1 << (p-7)` | `0x00000000` | `0x00000000` | `0x00000000` | `1 << (p-20)` | `0xFFFFFFE0` |
+| `imm_b` | `0x00000000` | `p=7: 0x00000800`, else `1 << (p-7)` | `0x00000000` | `0x00000000` | `0x00000000` | `1 << (p-20)` | `0xFFFFF000` |
+| `imm_u` | `0x00000000` | `0x00000000` | `1 << p` | `1 << p` | `1 << p` | `1 << p` | `0x80000000` |
+| `imm_j` | `0x00000000` | `0x00000000` | `1 << p` | `0x00000800` | `1 << (p-20)` | `1 << (p-20)` | `0xFFF00000` |
+
+(`1 << k` denotes a 32-bit vector with bit `k` set. For `p = 31` the mapped bit plus the full sign-fill region are shown, because `instr(31)` is the sign bit of four outputs and a pass-through bit of `imm_u`.)
+
+## Edge cases
+
+- **All-ones instruction (resolved):** for `instr = 0xFFFFFFFF` the five outputs are `imm_i = 0xFFFFFFFF`, `imm_s = 0xFFFFFFFF`, `imm_b = 0xFFFFFFFE`, `imm_j = 0xFFFFFFFE`, `imm_u = 0xFFFFF000`. `imm_b` and `imm_j` **are** sign-extended forms, but they are **not** `0xFFFFFFFF`: their bit 0 is forced to `'0'` by the normative mapping (`imm_b(0) = '0'`, `imm_j(0) = '0'`), so they yield `0xFFFFFFFE`. The claim that "every sign-extended form yields `0xFFFFFFFF`" for this input is false and must not be used as a pass criterion. The correct discriminator for `imm_u` on this vector is that it differs from `imm_i`/`imm_s` (`0xFFFFFFFF`) **and** from `imm_b`/`imm_j` (`0xFFFFFFFE`). Note also that on this single vector `imm_i = imm_s` and `imm_b = imm_j`; that coincidence is expected and is not a failure — distinguishability for those pairs must come from other vectors (see rule (1) in `## Test strategy`).
+- **B-type / J-type field shift (normative; resolves a disputed value):** for `instr = 0x00000F80`, `instr(11:8) = 0b1111` and `instr(7) = 1`, so `imm_b = 0x00000800 | (0xF << 1) = 0x0000081E`. `0x0000081E` is the sole correct expectation and is anchored directly in `## Test strategy`, not merely cited as a rival. The value `0x0000080F` is wrong: it would require `imm_b(1) = instr(8) = '0'`, which `0x00000F80` contradicts (`instr(8) = 1`). The same one-position shift applies to `imm_j(10:1) = instr(30 downto 21)`.
+- **Sign-bit boundary:** for `imm_i`/`imm_s`/`imm_b`/`imm_j`, flipping `instr(31)` alone flips the fill region (`imm_i(31:12)`, `imm_s(31:12)`, `imm_b(31:13)`, `imm_j(31:21)`) and the field sign bit (`imm_b(12)`, `imm_j(20)`). `instr(31)=0` ⇒ fill bits `'0'`; `instr(31)=1` ⇒ fill bits `'1'`. `imm_u` is unaffected by any sign logic: `imm_u(31)` simply follows `instr(31)` as a pass-through bit with no fill.
+- **`imm_u` is the sole non-sign-extended form.** With `instr = 0xFFFFFFFF`, `imm_u = 0xFFFFF000` while the four sign-extended forms produce `0xFFFFFFFF` (`imm_i`, `imm_s`) or `0xFFFFFFFE` (`imm_b`, `imm_j`). This is the canonical discriminator against accidental sign-extension of `imm_u`.
+- **Even-only invariant:** `imm_b(0)` and `imm_j(0)` are constant `'0'` for every `instr`, including when `instr(0)='1'`. `imm_i` and `imm_s` may be odd. `imm_u` is never odd: its low 12 bits are always `'0'`, so it is always a multiple of 4096.
+- **Extremes:** `imm_b` reaches `-4096` (`0xFFFFF000`, at `instr = 0x80000000`) and `+4094` (`0x00000FFE`, at `instr = 0x7FFFFF80`); `imm_j` reaches `-1048576` (`0xFFF00000`, at `instr = 0x80000000`) and `+1048574` (`0x000FFFFE`, at `instr = 0x7FFFF000`); `imm_i`/`imm_s` reach `-2048`/`+2047`.
+- **Ignored-field invariance:** altering any ignored bit (opcode/register/funct fields) with the mapped source bits held fixed leaves the corresponding output unchanged. In particular `instr(6:0)` affects no output at all.
+- **Memorylessness:** re-applying a previously seen `instr` after arbitrary intervening values reproduces the identical five outputs; there is no history dependence.
+- **Unknown propagation:** if `instr` carries `'X'`/`'Z'`, each output bit sourced by that position is `'X'`/`'Z'`; bits sourced by defined positions remain defined. The constant-`'0'` bits (`imm_u(11:0)`, `imm_b(0)`, `imm_j(0)`) are never unknown, because they are not sourced from `instr` at all. No defaulting or pull behavior exists.
+
+## Test strategy
+
+Evidence is collected per output (five control classes) plus cross-cutting checks. Every check samples all five outputs in the same observation after driving `instr`. All evidence is gathered at the `imm_gen` boundary by driving `instr` directly and sampling the five outputs; these are unit-level observations of this component only. Nothing in this contract claims that CPU-level tests over the public ports observe `imm_gen` internals, and `imm_gen` exposes no selector encoding to observe — the parent's immediate selection is exercised only through the CPU's own public-port behavior, not here.
+
+Two rules govern all vectors: (1) **distinguishability** — each output must own at least one vector whose value differs from the other four outputs on that same vector, so a mis-route or form-swap cannot pass; (2) **one-factor variation** — beyond the anchors, vary a single source bit (or the sign bit, or the ignored-field content) at a time and require that only the mapped output bit(s) change.
+
+Anchor vectors (input → expected output; the noted rival proves non-confusion). Values are recomputed from the normative mappings in `## Operations`, including the one-position field shift for `imm_b` and `imm_j`:
+
+| Output | `instr` | Expected | Disproves |
+|---|---|---|---|
+| `imm_i` | `0x00000000` | `0x00000000` | nonzero baseline |
+| `imm_i` | `0x7FF00000` | `0x000007FF` | positive 12-bit max; unique vs all four |
+| `imm_i` | `0x80000000` | `0xFFFFF800` | sign fill from `instr(31)` |
+| `imm_s` | `0x000000F8` | `0x00000001` | `imm_s(4:0)` from `instr(11:7)`; ≠ `imm_b` (`0x00000800`), `imm_i` (`0x00000000`) |
+| `imm_s` | `0x00000F80` | `0x0000001F` | all five bits of `instr(11:7)` mapped; ≠ `imm_b` (`0x0000081E`) |
+| `imm_s` | `0xFE000000` | `0xFFFFFFE0` | `imm_s(11:5)` from `instr(31:25)`, negative |
+| `imm_b` | `0x00000080` | `0x00000800` | `imm_b(11)` from `instr(7)`; ≠ `imm_s` (`0x00000001`) |
+| `imm_b` | `0x00000180` | `0x00000802` | `instr(8)→imm_b(1)` (one-position shift) and `instr(7)→imm_b(11)`; ≠ `imm_s` (`0x00000003`) |
+| `imm_b` | `0x00000F80` | `0x0000081E` | `imm_b(4:1)=instr(11:8)=0xF` contributes `0x1E`, `imm_b(11)=instr(7)=1` contributes `0x800`; ≠ `imm_s` (`0x0000001F`), ≠ `imm_i`/`imm_u`/`imm_j` (`0x00000000`) |
+| `imm_b` | `0x80000000` | `0xFFFFF000` | `imm_b` min; ≠ `imm_i` (`0xFFFFF800`), `imm_s` (`0xFFFFFFE0`), `imm_j` (`0xFFF00000`), `imm_u` (`0x80000000`) |
+| `imm_b` | `0x00000001` | `0x00000000` | `instr(0)` ignored; LSB stays `'0'` |
+| `imm_b` | `0xFFFFFFFF` | `0xFFFFFFFE` | forced LSB under all-ones; ≠ `imm_i`/`imm_s` (`0xFFFFFFFF`) |
+| `imm_u` | `0xFFFFFFFF` | `0xFFFFF000` | no sign extension; ≠ `imm_i`/`imm_s` (`0xFFFFFFFF`) and ≠ `imm_b`/`imm_j` (`0xFFFFFFFE`) |
+| `imm_u` | `0x00000FFF` | `0x00000000` | low 12 bits forced zero |
+| `imm_u` | `0x12345678` | `0x12345000` | high 20 bits pass through |
+| `imm_j` | `0x00100000` | `0x00000800` | `imm_j(11)` from `instr(20)`; ≠ `imm_i` (`0x00000001`) |
+| `imm_j` | `0x80000000` | `0xFFF00000` | `imm_j` min; unique vs all others |
+| `imm_j` | `0x7FFFF000` | `0x000FFFFE` | `imm_j` positive max; even |
+| `imm_j` | `0xFFFFFFFF` | `0xFFFFFFFE` | forced LSB under all-ones; ≠ `imm_i`/`imm_s` (`0xFFFFFFFF`) |
+
+Full five-output vectors (sampled in one observation; these pin simultaneity and cross-output independence):
+
+| `instr` | `imm_i` | `imm_s` | `imm_b` | `imm_u` | `imm_j` |
+|---|---|---|---|---|---|
+| `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` |
+| `0x00000F80` | `0x00000000` | `0x0000001F` | `0x0000081E` | `0x00000000` | `0x00000000` |
+| `0x80000000` | `0xFFFFF800` | `0xFFFFFFE0` | `0xFFFFF000` | `0x80000000` | `0xFFF00000` |
+| `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFE` | `0xFFFFF000` | `0xFFFFFFFE` |
+
+Systematic sweeps (run after anchors):
+
+- **Per-bit positional sweep (per output):** for each output `O` and each source bit position `p` named in `O`'s mapping (use the source-position map), drive `instr` with only bit `p` set (all other bits `'0'`). Require every output that does **not** source from `p` to equal its all-zero value, and require every output that **does** source from `p` to equal the value given by the single-bit-set table above. This pins every bit-to-position relation in `## Operations`, including the positions shared by several outputs (`instr(31)` by all five, `instr(25 downto 30)` by all five, `instr(20)` by `imm_i`/`imm_u`/`imm_j`, `instr(19:12)` by `imm_u`/`imm_j`, `instr(11:7)` by `imm_s`/`imm_b`).
+- **Sign-factor sweep:** hold all mapped source bits at a fixed nonzero pattern and record the five outputs; then toggle only `instr(31)`. Require `imm_i(31:12)`, `imm_s(31:12)`, `imm_b(31:13)` and `imm_j(31:21)` to become the replication of the new `instr(31)`, and `imm_b(12)`/`imm_j(20)` to follow `instr(31)`. Require `imm_u(31:12)` to equal `instr(31:12)` bit-for-bit in both observations (including bit 31, which follows `instr(31)` as a pass-through with no sign-fill logic), and require `imm_u(11:0)`, `imm_b(0)` and `imm_j(0)` to remain `'0'`. All other mapped bits of the four sign-extended forms must be unchanged.
+- **Ignored-field sweep:** for each output `O`, hold `O`'s source bits at a fixed pattern and randomize the bits ignored by `O`; require `O` invariant (other outputs may legitimately change). Additionally, randomize `instr(6:0)` — the only positions no output sources from — and require all five outputs invariant.
+- **Even-invariant sweep:** drive `instr` with `instr(0)='1'` across several patterns; require `imm_b` and `imm_j` to remain even (LSB `'0'`) and `imm_u` to remain a multiple of 4096.
+- **Memorylessness check:** drive a sequence of distinct words, then re-drive an earlier word; require the five outputs to match the first observation exactly.
+- **Simultaneity check:** on each input change, sample all five outputs in one observation; no output may be stale relative to another (purely combinational, no inter-output latency).
+
+Pass criterion: every anchor matches its expected value, every full five-output vector matches, every sweep assertion holds, and each output retains at least one distinguishing vector. Any mismatch in a single mapped bit, any sign-fill error, any sign-extension applied to `imm_u`, any odd `imm_b`/`imm_j`, any `imm_b`/`imm_j` value of `0xFFFFFFFF` for `instr = 0xFFFFFFFF`, or any `imm_b` value that does not apply the one-position shift of `instr(11:8)` into bits `4:1` (e.g. expecting `0x0000080F` instead of `0x0000081E` for `instr = 0x00000F80`) constitutes failure.

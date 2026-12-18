@@ -1,0 +1,92 @@
+# Component semantic contract: alu_m
+
+## Public interface
+```vhdl
+entity alu_m is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu_m;
+```
+
+## Responsibility
+RV32M multiply/divide unit, fully combinational. funct3 = 000 MUL (low 32 bits of the 32x32 product), 001 MULH (bits 63:32 of signed(a) * signed(b)), 010 MULHSU (a sign-extended, b zero-extended, bits 63:32), 011 MULHU (bits 63:32 of unsigned * unsigned), 100 DIV, 101 DIVU, 110 REM, 111 REMU. Division and remainder special cases are resolved BEFORE any arithmetic: divisor = 0 gives DIV/DIVU = 0xFFFFFFFF and REM/REMU = a; the overflow case a = 0x80000000 with b = 0xFFFFFFFF gives DIV = 0x80000000 and REM = 0x00000000. Truncation is toward zero with the remainder taking the sign of the dividend.
+
+## Timing
+
+`alu_m` is **fully combinational**. It has no clock, no enable, no latch, and no state. The `result` output is continuously driven by the present values of `a`, `b`, and `funct3`; there is no notion of a valid cycle, no sampling edge, and no latency beyond combinational settling. Dependent components must consume `result` only after the inputs have settled combinationally. The contract defines behavior for defined 32‑bit input patterns (`a`, `b`) and a defined 3‑bit selector (`funct3`).
+
+## Reset
+
+**none.** There is no reset port and no architectural or internal state whose value could depend on reset. Because `result` is always combinationally driven from the inputs, no power‑up value is specified or required.
+
+## Behavior
+
+`alu_m` implements the eight RV32M operations selected by `funct3`. For every input combination the unit:
+
+1. Decodes `funct3` into one of eight operations (see `## Operations`). All eight encodings are defined; none is reserved from this component's viewpoint. The component carries no enable: it unconditionally produces the selected operation's result for the given `a`, `b`.
+2. For the multiply family, forms the appropriate 64‑bit product with the declared operand extensions and returns either the low half (`MUL`) or the high half `[63:32]` (`MULH`, `MULHSU`, `MULHU`).
+3. For the divide/remainder family, resolves the mandatory special cases **before** any division or remainder arithmetic, in the fixed order below, then otherwise computes a quotient truncated toward zero and a remainder whose sign follows the dividend.
+
+Normative special‑case resolution for `funct3 ∈ {100, 101, 110, 111}`, evaluated in this exact order:
+
+1. **Divisor zero** — if `b = 0x00000000`:
+   - `funct3 = 100` (DIV) or `101` (DIVU): `result = 0xFFFFFFFF`.
+   - `funct3 = 110` (REM) or `111` (REMU): `result = a`.
+2. **Signed overflow** — else if `funct3 ∈ {100, 110}` **and** `a = 0x80000000` **and** `b = 0xFFFFFFFF`:
+   - DIV: `result = 0x80000000`.
+   - REM: `result = 0x00000000`.
+   - This branch never applies to DIVU/REMU.
+3. **Normal path** — otherwise compute the quotient/remainder per `## Operations`.
+
+Because step 2 requires `b = 0xFFFFFFFF`, it is mutually exclusive with step 1; the two special cases cannot both fire. No exception, trap, sticky flag, or extra state is produced by any input.
+
+## Operations
+
+Selector = `funct3`. Let `sa`/`sb` denote `a`/`b` interpreted as signed 32‑bit, and `ua`/`ub` as unsigned 32‑bit. Products are formed at 64 bits with the stated extensions; `[63:32]` denotes the high 32 bits of that 64‑bit product.
+
+| `funct3` | Operation | Operand interpretation | Result (`result`, 32 bits) |
+|---|---|---|---|
+| `000` | MUL | both as 32‑bit patterns | Low 32 bits of the 64‑bit product `(a × b) mod 2^32`. Identical for signed and unsigned reading. |
+| `001` | MULH | `sa`, `sb` signed | High 32 bits `[63:32]` of the 64‑bit **signed** product `sa × sb`. |
+| `010` | MULHSU | `a` sign‑extended, `b` zero‑extended | High 32 bits `[63:32]` of the 64‑bit signed product of `sext32(a)` and `zext32(b)`. |
+| `011` | MULHU | `ua`, `ub` unsigned | High 32 bits `[63:32]` of the 64‑bit **unsigned** product `ua × ub`. |
+| `100` | DIV | `sa`, `sb` signed | Signed quotient `trunc_toward_zero(sa / sb)`, subject to the ordered special cases. |
+| `101` | DIVU | `ua`, `ub` unsigned | Unsigned quotient `floor(ua / ub)` (non‑negative, hence equal to truncation toward zero), subject to the divisor‑zero case. |
+| `110` | REM | `sa`, `sb` signed | Signed remainder `sa − sb × q` with `q` as DIV; sign of remainder equals sign of `sa` (or zero); `|r| < |sb|`. Subject to the ordered special cases. |
+| `111` | REMU | `ua`, `ub` unsigned | Unsigned remainder `ua − ub × q` with `q` as DIVU; `0 ≤ r < ub`. Subject to the divisor‑zero case. |
+
+Truncation is **toward zero** for the signed family (e.g. `−7 / 2 = −3`, `−7 rem 2 = −1`); the remainder never takes the sign of the divisor.
+
+## Edge cases
+
+- **Divisor zero (`b = 0x00000000`)**: DIV and DIVU both yield `0xFFFFFFFF`; REM and REMU both yield `a`. This holds for `a = 0x00000000` (then REM/REMU = `0x00000000`) and for any nonzero `a` (then REM/REMU = that nonzero `a`, distinguishable from both `0x00000000` and `0xFFFFFFFF`).
+- **Signed overflow (`a = 0x80000000`, `b = 0xFFFFFFFF`)**: DIV = `0x80000000`, REM = `0x00000000`. Resolved before arithmetic. The same operand pair under DIVU/REMU is **not** special: DIVU = `0x00000000`, REMU = `0x80000000`.
+- **Overflow gating is narrow**: with `b = 0xFFFFFFFF` held fixed, only `a = 0x80000000` enters the overflow branch; e.g. `a = 0x00000005` takes the normal path (DIV = `0xFFFFFFFB`, REM = `0x00000000`).
+- **Truncation vs. floor (mixed signs)**: `a = 0x00000007`, `b = 0xFFFFFFFD` (−3) gives DIV = `0xFFFFFFFE` (−2) and REM = `0x00000001` (+1). A floor‑based model would instead give DIV = `0xFFFFFFFD` and REM = `0xFFFFFFFE`; the two are observably different.
+- **Remainder sign follows the dividend**, never the divisor, and `|r| < |divisor|` on the normal path.
+- **Multiply slice selection**: the full 64‑bit product's halves must not be confused. E.g. `a = 0x00000007`, `b = 0xFFFFFFFD` has full product `0xFFFFFFFFFFFFFFEB`; MUL must return the low half `0xFFFFFFEB`, not the high half `0xFFFFFFFF`.
+- **Operand‑extension polarity (MULHSU)**: `a` is sign‑extended and `b` is zero‑extended. Swapping either extension changes the result and is detectable (see test vectors TS‑4).
+- **Sign interpretation (MULH vs MULHU)**: equal operands with the top bit set separate the signed and unsigned high products, e.g. `a = b = 0xC0000000` → MULH = `0x10000000`, MULHU = `0x90000000`.
+- **Extremes**: `a = b = 0x80000000` → MUL = `0x00000000`, MULH = `0x40000000`, MULHU = `0x40000000`, MULHSU = `0xC0000000`. `a = b = 0xFFFFFFFF` → MUL = `0x00000001`, MULH = `0x00000000`, MULHSU = `0xFFFFFFFF`, MULHU = `0xFFFFFFFE` (all four multiply results distinct).
+- **No reserved selector**: every `funct3` value `000`…`111` maps to a defined operation; there is no illegal‑encoding response from this component.
+
+## Test strategy
+
+Executable evidence plan. Each test states the causal input→output relation, uses source values that are pairwise distinguishable so a wrong selection/extension/slice cannot pass, and varies **one** semantic factor at a time. Expected values are normative and derived solely from this contract. An independent oracle implementing the same rules may be used for the randomized sweep; the oracle lives outside `alu_m`.
+
+- **TS‑1 — Selector routing, multiply group.** Hold `a = b = 0xFFFFFFFF`; sweep `funct3 = 000, 001, 010, 011`. Expect `result = 0x00000001, 0x00000000, 0xFFFFFFFF, 0xFFFFFFFE` respectively. Assert all four are distinct and match. Causal relation: changing only `funct3` switches the product slice/extension; a mis‑selection yields a different observable word.
+- **TS‑2 — Selector routing, divide group.** Hold `a = 0xFFFFFFF9`, `b = 0x00000002`; sweep `funct3 = 100, 101, 110, 111`. Expect `0xFFFFFFFD, 0x7FFFFFFC, 0xFFFFFFFF, 0x00000001`. Assert distinct and matching.
+- **TS‑3 — MUL low‑half slice.** `a = 0x00000007`, `b = 0xFFFFFFFD`. Compare `funct3 = 000` → `0xFFFFFFEB` against `funct3 = 001` on the same inputs → `0xFFFFFFFF`. The difference proves low‑vs‑high slicing.
+- **TS‑4 — MULHSU extension polarity (two isolated vectors).**
+  - `b`‑extension: `a = 0x00000002`, `b = 0x80000000`, `funct3 = 010` → `0x00000001`. (If `b` were sign‑extended the result would be `0xFFFFFFFF`.)
+  - `a`‑extension: `a = 0x80000000`, `b = 0x00000002`, `funct3 = 010` → `0xFFFFFFFF`. (If `a` were zero‑extended the result would be `0x00000001`.)
+- **TS‑5 — MULH vs MULHU sign handling.** `a = b = 0xC0000000`. `funct3 = 001` → `0x10000000`; `funct3 = 011` → `0x90000000`. Operands held equal; only the signed/unsigned reading differs.
+- **TS‑6 — Truncation direction and remainder sign.** `a = 0x00000007`, `b = 0xFFFFFFFD`. `funct3 = 100` → `0xFFFFFFFE`; `funct3 = 110` → `0x00000001`. Differs from a floor model (`0xFFFFFFFD`, `0xFFFFFFFE`) in both outputs.
+- **TS‑7 — Divisor‑zero (vary `a`).** `b = 0x00000000`. With `a = 0x00000005`: DIV = DIVU = `0xFFFFFFFF`, REM = REMU = `0x00000005`. Repeat with `a = 0x00000000`: REM = REMU = `0x00000000`, DIV/DIVU unchanged. Only `a` varies.
+- **TS‑8 — Overflow gating (vary `a`, hold `b = 0xFFFFFFFF`).** `a = 0x80000000`: DIV = `0x80000000`, REM = `0x00000000`. `a = 0x00000005`: DIV = `0xFFFFFFFB`, REM = `0x00000000`. Additionally `a = 0x80000000` with `funct3 = 101/111`: DIVU = `0x00000000`, REMU = `0x80000000`, proving the unsigned family has no overflow branch.
+- **TS‑9 — Boundary extremes.** `a = b = 0x80000000`: MUL = `0x00000000`, MULH = `0x40000000`, MULHSU = `0xC0000000`, MULHU = `0x40000000`. Pins the 64‑bit product extremes and the MULHSU sign asymmetry.
+- **TS‑10 — Differential sweep.** Drive constrained‑random `(a, b, funct3)` over the full 32×32×8 space (including heavy weighting on `b ∈ {0x00000000, 0x00000001, 0xFFFFFFFF}` and `a ∈ {0x00000000, 0x00000001, 0x7FFFFFFF, 0x80000000}`) and compare every `result` against the independent oracle. Report the first mismatching `(a, b, funct3, expected, got)`. This complements the directed vectors by exercising combinations they do not enumerate.

@@ -1,0 +1,81 @@
+# Component semantic contract: mem_wb_reg
+
+## Public interface
+```vhdl
+entity mem_wb_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        valid_in : in std_logic;
+        rd_addr_in : in std_logic_vector(4 downto 0);
+        reg_write_in : in std_logic;
+        write_data_in : in std_logic_vector(31 downto 0);
+        valid_out : out std_logic;
+        rd_addr_out : out std_logic_vector(4 downto 0);
+        reg_write_out : out std_logic;
+        write_data_out : out std_logic_vector(31 downto 0)
+    );
+end mem_wb_reg;
+```
+
+## Responsibility
+Capture either the EX/MEM non-load result or the MEM-stage selected load result together with destination, write enable, and validity for the WB stage.
+
+## Timing
+
+- `mem_wb_reg` is a rising-edge pipeline register.
+- When `rst = '0'`, each rising edge captures the input values according to **Behavior**. Outputs reflect the captured values after that edge and remain stable until the next rising edge or reset.
+- Input changes between rising edges do not change outputs.
+- Reset assertion takes effect asynchronously, without waiting for a clock edge.
+
+## Reset
+
+- `rst` is active high and asynchronous.
+- While `rst = '1'`, outputs are:
+  - `valid_out = '0'`
+  - `rd_addr_out = "00000"`
+  - `reg_write_out = '0'`
+  - `write_data_out = x"00000000"`
+- If reset is asserted at a rising edge, reset behavior takes priority over capture.
+- After reset is deasserted, normal capture resumes at the next rising edge.
+
+## Behavior
+
+- The inputs represent one instruction’s WB-stage information:
+  - `valid_in` indicates whether the information belongs to a valid instruction.
+  - `rd_addr_in` is its 5-bit destination register index.
+  - `reg_write_in` indicates whether that instruction requests a register write.
+  - `write_data_in` is the 32-bit value to write, already selected by the upstream stage.
+- At each rising edge with reset inactive:
+  - `valid_out` captures `valid_in`.
+  - `rd_addr_out` captures `rd_addr_in`.
+  - `write_data_out` captures `write_data_in`.
+  - `reg_write_out` captures `reg_write_in AND valid_in`.
+- `valid_out` reports validity independently of the write request. An invalid input therefore produces `valid_out = '0'` and `reg_write_out = '0'`.
+- Destination address and write data are captured even when `valid_in = '0'` or `reg_write_in = '0'`; consumers must use `valid_out` and `reg_write_out` to determine whether a write occurs.
+- `rd_addr_out = "00000"` is preserved as a destination value. This component does not suppress writes to register zero; any such suppression belongs to the consuming register-file behavior.
+- The component receives an already selected result. It does not select between load and non-load results.
+
+## Operations
+
+none
+
+## Edge cases
+
+- `valid_in = '0'` with `reg_write_in = '1'` captures the address and data, asserts `valid_out = '0'`, and deasserts `reg_write_out`.
+- `valid_in = '1'` with `reg_write_in = '0'` captures the address and data, asserts `valid_out = '1'`, and deasserts `reg_write_out`.
+- `valid_in = '1'` with `reg_write_in = '1'` captures all fields and asserts both `valid_out` and `reg_write_out`.
+- All 5-bit destination values, including `"00000"` and `"11111"`, are preserved exactly.
+- All 32-bit data values, including zero, all ones, and values with only the most-significant or least-significant bit set, are preserved exactly.
+- Reset clears outputs immediately, including when asserted between clock edges. Reset deassertion alone does not capture inputs.
+
+## Test strategy
+
+Use a clocked Cocotb test with a controllable `rst`. Before each rising edge, drive inputs while the clock is low; verify outputs remain unchanged before the edge, then verify the specified outputs after the edge settles. Use distinct address and data values on consecutive transactions so stale or misrouted fields cannot pass.
+
+1. **Validity qualification of write enable:** Hold `rd_addr_in` and `write_data_in` fixed at nonzero, distinguishable values. In separate transactions, test `(valid_in, reg_write_in)` as `(0,0)`, `(0,1)`, `(1,0)`, and `(1,1)`. Check `valid_out = valid_in` and `reg_write_out = valid_in AND reg_write_in` for each pair. Change only these two control inputs between these transactions.
+2. **Address routing:** Hold `valid_in = '1'`, `reg_write_in = '1'`, and `write_data_in` fixed. In separate transactions, set `rd_addr_in` to `"00000"`, `"00001"`, `"10101"`, and `"11111"`. Check that `rd_addr_out` equals the input exactly. Change only the address between these transactions.
+3. **Data routing:** Hold `valid_in = '1'`, `reg_write_in = '1'`, and `rd_addr_in` fixed at a nonzero value. In separate transactions, drive `write_data_in` with `x"00000000"`, `x"FFFFFFFF"`, `x"80000000"`, `x"00000001"`, and `x"A5963C7E"`. Check exact equality at `write_data_out`. Change only the data between these transactions.
+4. **Capture independent of validity and write request:** Set a distinctive nonzero address and data. Test `valid_in = '0'` with `reg_write_in = '1'`, then `valid_in = '1'` with `reg_write_in = '0'`. Check that address and data are captured in both cases while the controls match **Behavior**. Change only the control pair between the transactions.
+5. **Between-edge stability:** After capturing a transaction, change all four inputs while the clock remains low. Check that all outputs retain their captured values until the next rising edge; then check that outputs reflect the newly driven inputs.
+6. **Asynchronous reset and reset priority:** First capture nonzero outputs. Assert `rst` between clock edges and check immediately, without a clock edge, that all outputs equal their reset values. While reset remains asserted, drive nonzero inputs and apply a rising edge; verify outputs remain reset. Deassert reset without an edge and verify outputs remain reset until the next rising edge, then verify normal capture. Change one factor at a time in the post-reset transaction.

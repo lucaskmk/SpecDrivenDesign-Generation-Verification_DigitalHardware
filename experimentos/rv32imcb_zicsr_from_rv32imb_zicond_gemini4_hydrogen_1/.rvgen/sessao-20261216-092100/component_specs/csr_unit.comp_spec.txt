@@ -1,0 +1,205 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_op : in std_logic_vector(2 downto 0);
+        is_csr : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        trap_enter : in std_logic;
+        trap_cause : in std_logic_vector(31 downto 0);
+        trap_pc : in std_logic_vector(31 downto 0);
+        trap_val : in std_logic_vector(31 downto 0);
+        is_mret : in std_logic;
+        instret_inc : in std_logic;
+        csr_rdata : out std_logic_vector(31 downto 0);
+        csr_illegal : out std_logic;
+        mtvec_out : out std_logic_vector(31 downto 0);
+        mepc_out : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+Maintains all minimal M-mode CSRs (mstatus, misa, mtvec, mscratch, mepc with bit 0=0 and bit 1 preserved, mcause, mtval, 64-bit mcycle/mcycleh, 64-bit minstret/minstreth, RO mirrors cycle/cycleh/instret/instreth, mhartid), performs combinational CSR readback and csr_illegal detection (honoring write suppression when rs1=x0 or zimm=0), and updates CSR state on rising clock edges for CSR writes, trap entry, MRET, and counters with asynchronous active-high reset.
+
+## Timing
+
+- **Combinational outputs**:
+  - `csr_rdata` is a combinational function of `csr_addr` and the current CSR state; any change to `csr_addr` updates `csr_rdata` immediately in the same cycle, and any synchronous CSR update or asynchronous reset becomes visible on `csr_rdata` immediately upon the active edge or reset assertion.
+  - `csr_illegal` is a combinational function of `is_csr`, `csr_op`, `csr_addr`, and `rs1_addr`.
+  - `mtvec_out` is a combinational output continuously reflecting the 4-byte-aligned trap base address derived from `mtvec`.
+  - `mepc_out` is a combinational output continuously reflecting `mepc`.
+- **Synchronous state transitions**:
+  - All writable architectural CSRs (`mstatus`, `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, 64-bit `mcycle`/`mcycleh`, and 64-bit `minstret`/`minstreth`) update strictly on the rising edge of `clk` when `rst = '0'`.
+  - During a CSR instruction cycle, `csr_rdata` presents the pre-edge CSR value (read-before-write atomicity) while the rising edge of `clk` commits the post-operation value.
+- **Asynchronous control**:
+  - `rst` is active-high (`'1'`) and acts asynchronously on all stateful CSRs and combinational outputs without waiting for a rising edge of `clk`.
+
+## Reset
+
+While `rst = '1'`, all CSRs immediately hold their reset values and clock edges have no effect on CSR state or counters:
+
+- `mstatus` (`0x300`) = `0x00001800` (`MIE = '0'`, `MPIE = '0'`, `MPP = "11"`, all other bits `'0'`)
+- `misa` (`0x301`) = `0x40001104` (`MXL = "01"`, `M = '1'`, `I = '1'`, `C = '1'`, all other bits `'0'`)
+- `mtvec` (`0x305`) = `0x00000000` (`mtvec_out` = `0x00000000`)
+- `mscratch` (`0x340`) = `0x00000000`
+- `mepc` (`0x341`) = `0x00000000` (`mepc_out` = `0x00000000`)
+- `mcause` (`0x342`) = `0x00000000`
+- `mtval` (`0x343`) = `0x00000000`
+- `mcycle` / `mcycleh` (`0xB00` / `0xB80`) = `0x00000000` / `0x00000000` (64-bit cycle counter = `0`)
+- `minstret` / `minstreth` (`0xB02` / `0xB82`) = `0x00000000` / `0x00000000` (64-bit retired-instruction counter = `0`)
+- `mhartid` (`0xF14`) = `0x00000000`
+
+## Behavior
+
+### Port Semantics
+
+- `clk`: Clock input; all synchronous CSR updates and counter increments occur on its rising edge when `rst = '0'`.
+- `rst`: Active-high asynchronous reset.
+- `csr_addr`: 12-bit CSR address selecting the CSR for combinational readback (`csr_rdata`), legality validation (`csr_illegal`), and synchronous CSR write.
+- `csr_op`: 3-bit Zicsr operation selector (`funct3`).
+- `is_csr`: Active-high qualifier indicating that the current instruction is a Zicsr instruction. Enables `csr_illegal` reporting and permits a synchronous CSR write when legal.
+- `rs1_addr`: 5-bit source register index; also supplies the 5-bit unsigned immediate `zimm = 27'b0 & rs1_addr` for immediate Zicsr operations and controls write suppression (`rs1_addr = "00000"`) for set/clear operations.
+- `rs1_data`: 32-bit source register operand used by register-based Zicsr operations (`CSRRW`, `CSRRS`, `CSRRC`).
+- `trap_enter`: Active-high synchronous exception entry trigger.
+- `trap_cause`: 32-bit exception cause code latched into `mcause` (with bit `31` forced to `'0'`) when `trap_enter = '1'`.
+- `trap_pc`: 32-bit faulting instruction address latched into `mepc` (with bit `0` forced to `'0'`) when `trap_enter = '1'`.
+- `trap_val`: 32-bit auxiliary trap value latched into `mtval` when `trap_enter = '1'`.
+- `is_mret`: Active-high `MRET` instruction qualifier.
+- `instret_inc`: Active-high retired-instruction qualifier; increments the 64-bit `minstret` counter by `1` on the rising edge of `clk` when `rst = '0'` and `trap_enter = '0'`.
+- `csr_rdata`: 32-bit combinational read value of the CSR addressed by `csr_addr`, or `0x00000000` if `csr_addr` is unimplemented.
+- `csr_illegal`: Combinational illegal-CSR indicator; `'1'` if and only if `is_csr = '1'` and any of the following holds:
+  1. `csr_op` is an unencoded Zicsr operation (`"000"` or `"100"`),
+  2. `csr_addr` is not in the implemented CSR map, or
+  3. an effective write is requested to a read-only CSR (`csr_addr(11 downto 10) = "11"`).
+- `mtvec_out`: 32-bit combinational trap target base address, always equal to `mtvec(31 downto 2) & "00"`.
+- `mepc_out`: 32-bit combinational trap return address, always equal to `mepc` (with bit `0` always `'0'`).
+
+### CSR Semantics and Field Constraints
+
+- `mstatus` (`0x300`, MRW): Only `MIE` (bit `3`) and `MPIE` (bit `7`) are writable; `MPP` (bits `12:11`) is fixed to `"11"` (WARL, M-only); all other bits always read as `'0'` (WARL).
+- `misa` (`0x301`, MRW WARL): Read-only constant `0x40001104` (`MXL = "01"`, `M = '1'`, `I = '1'`, `C = '1'`); explicit writes are legal (`csr_illegal = '0'`) and ignored.
+- `mtvec` (`0x305`, MRW): Stores all 32 written bits (readable via `csr_rdata`); `mtvec_out` forces bits `1:0` to `"00"` for synchronous trap entry.
+- `mscratch` (`0x340`, MRW): 32-bit general-purpose M-mode scratch register.
+- `mepc` (`0x341`, MRW): 32-bit exception PC with `IALIGN = 16` WARL constraint: bit `0` is always `'0'` and bit `1` is writable/preserved on both explicit CSR writes and `trap_enter`.
+- `mcause` (`0x342`, MRW): 32-bit writable via CSR write; on `trap_enter = '1'`, bit `31` is forced to `'0'` (synchronous exception) and bits `30:0` take `trap_cause(30 downto 0)`.
+- `mtval` (`0x343`, MRW): 32-bit writable via CSR write; on `trap_enter = '1'`, takes `trap_val`.
+- `mcycle` (`0xB00`, MRW) / `mcycleh` (`0xB80`, MRW) and `cycle` (`0xC00`, RO) / `cycleh` (`0xC80`, RO): 64-bit unsigned cycle counter; low 32 bits are exposed at `0xB00`/`0xC00` and high 32 bits at `0xB80`/`0xC80`. Increments by `1` on every rising edge of `clk` when `rst = '0'`. Explicit writes to `0xB00` or `0xB80` override the increment on the written 32-bit half in that cycle.
+- `minstret` (`0xB02`, MRW) / `minstreth` (`0xB82`, MRW) and `instret` (`0xC02`, RO) / `instreth` (`0xC82`, RO): 64-bit unsigned retired-instruction counter; low 32 bits are exposed at `0xB02`/`0xC02` and high 32 bits at `0xB82`/`0xC82`. Increments by `1` on a rising edge of `clk` when `rst = '0'`, `instret_inc = '1'`, and `trap_enter = '0'`. Explicit writes to `0xB02` or `0xB82` override the increment on the written 32-bit half in that cycle.
+- `mhartid` (`0xF14`, MRO): Read-only constant `0x00000000`.
+
+### Synchronous Update Priority (`rst = '0'`)
+
+1. **Trap entry (`trap_enter = '1'`)**:
+   - `mepc` <- `trap_pc(31 downto 1) & '0'`
+   - `mcause` <- `'0' & trap_cause(30 downto 0)`
+   - `mtval` <- `trap_val`
+   - `mstatus.MPIE` <- `mstatus.MIE`, `mstatus.MIE` <- `'0'`, `mstatus.MPP` <- `"11"`
+   - Any Zicsr write (`is_csr`) and `minstret` increment (`instret_inc`) are suppressed; `is_mret` is overridden; `mcycle` still increments by `1`.
+2. **Trap return (`trap_enter = '0'` and `is_mret = '1'`)**:
+   - `mstatus.MIE` <- `mstatus.MPIE`, `mstatus.MPIE` <- `'1'`, `mstatus.MPP` <- `"11"`
+   - Any Zicsr write (`is_csr`) is suppressed.
+3. **Legal effective CSR write (`trap_enter = '0'`, `is_mret = '0'`, `is_csr = '1'`, `csr_illegal = '0'`, effective write active)**:
+   - Updates the addressed MRW CSR according to its field constraints.
+
+## Operations
+
+### `csr_op` Encoding (Zicsr Operations)
+
+| `csr_op` | Instruction | Write Data (`wdata`) | Effective Write Condition | Illegal When `is_csr = '1'` |
+|---|---|---|---|---|
+| `"000"` | — | None | Never (`'0'`) | Always (`csr_illegal = '1'`) |
+| `"001"` | `CSRRW` | `rs1_data` | Always (`'1'`) | Unimplemented or RO CSR |
+| `"010"` | `CSRRS` | `csr_rdata OR rs1_data` | `rs1_addr /= "00000"` | Unimplemented CSR, or RO CSR with `rs1_addr /= "00000"` |
+| `"011"` | `CSRRC` | `csr_rdata AND (NOT rs1_data)` | `rs1_addr /= "00000"` | Unimplemented CSR, or RO CSR with `rs1_addr /= "00000"` |
+| `"100"` | — | None | Never (`'0'`) | Always (`csr_illegal = '1'`) |
+| `"101"` | `CSRRWI` | `27'b0 & rs1_addr` | Always (`'1'`) | Unimplemented or RO CSR |
+| `"110"` | `CSRRSI` | `csr_rdata OR (27'b0 & rs1_addr)` | `rs1_addr /= "00000"` | Unimplemented CSR, or RO CSR with `rs1_addr /= "00000"` |
+| `"111"` | `CSRRCI` | `csr_rdata AND (NOT (27'b0 & rs1_addr))` | `rs1_addr /= "00000"` | Unimplemented CSR, or RO CSR with `rs1_addr /= "00000"` |
+
+### `csr_addr` Encoding (Implemented CSR Map)
+
+| `csr_addr` | Name | Access | `csr_rdata` |
+|---|---|---|---|
+| `0x300` | `mstatus` | MRW | `0x00001800 OR (MPIE << 7) OR (MIE << 3)` |
+| `0x301` | `misa` | MRW (WARL) | `0x40001104` |
+| `0x305` | `mtvec` | MRW | `mtvec` |
+| `0x340` | `mscratch` | MRW | `mscratch` |
+| `0x341` | `mepc` | MRW | `mepc(31 downto 1) & '0'` |
+| `0x342` | `mcause` | MRW | `mcause` |
+| `0x343` | `mtval` | MRW | `mtval` |
+| `0xB00` | `mcycle` | MRW | `mcycle(31 downto 0)` |
+| `0xB80` | `mcycleh` | MRW | `mcycle(63 downto 32)` |
+| `0xB02` | `minstret` | MRW | `minstret(31 downto 0)` |
+| `0xB82` | `minstreth` | MRW | `minstret(63 downto 32)` |
+| `0xC00` | `cycle` | RO | `mcycle(31 downto 0)` |
+| `0xC80` | `cycleh` | RO | `mcycle(63 downto 32)` |
+| `0xC02` | `instret` | RO | `minstret(31 downto 0)` |
+| `0xC82` | `instreth` | RO | `minstret(63 downto 32)` |
+| `0xF14` | `mhartid` | MRO | `0x00000000` |
+| All other `0x000`..`0xFFF` | Unimplemented | — | `0x00000000` (triggers `csr_illegal = '1'` when `is_csr = '1'`) |
+
+## Edge cases
+
+- **Write suppression on read-only CSRs**: For `0xC00`, `0xC80`, `0xC02`, `0xC82`, and `0xF14`, `CSRRS`, `CSRRC`, `CSRRSI`, and `CSRRCI` with `rs1_addr = "00000"` suppress the write and must keep `csr_illegal = '0'`. Conversely, `CSRRW` and `CSRRWI` always perform an effective write (even when `rs1_addr = "00000"` or `rs1_data = 0x00000000`) and must assert `csr_illegal = '1'` on any read-only CSR.
+- **`CSRRW`/`CSRRWI` with `rs1_addr = "00000"` on MRW CSRs**: `rs1_addr = "00000"` does not suppress writes for `"001"` or `"101"`; `CSRRW` writes `rs1_data` and `CSRRWI` writes `0x00000000`.
+- **Gating by `is_csr = '0'`**: Whenever `is_csr = '0'`, `csr_illegal` must be `'0'` regardless of `csr_addr`, `csr_op`, or `rs1_addr`, and no Zicsr write occurs.
+- **`mepc` bit-1 preservation (`IALIGN = 16`)**: Writing `0x...3` or trapping at `trap_pc = 0x...3` clears bit `0` and preserves bit `1`, yielding `0x...2` on both `mepc` (`csr_rdata`) and `mepc_out`.
+- **`mtvec` vs `mtvec_out` low-bit handling**: Writing non-zero bits `1:0` into `mtvec` preserves those bits in `mtvec` readback while `mtvec_out` masks bits `1:0` to `"00"`.
+- **`mstatus` WARL masking**: Writing `0xFFFFFFFF` or `0x00000000` to `0x300` modifies only bits `3` and `7`, leaves `MPP` (`12:11`) equal to `"11"`, and keeps all other bits `'0'`.
+- **`mcause` bit `31`**: Explicit CSR writes to `0x342` may set bit `31`; `trap_enter = '1'` always forces bit `31` of `mcause` to `'0'` even if `trap_cause(31) = '1'`.
+- **64-bit counter carry and explicit-write precedence**:
+  - When `mcycle = 0xFFFFFFFF` without an explicit write to `0xB00`, the next rising edge wraps `mcycle` to `0x00000000` and increments `mcycleh` by `1`.
+  - When `mcycle = 0xFFFFFFFF` and an explicit write targets `0xB00` on that rising edge, `mcycle` receives the written value and `mcycleh` does not receive a carry increment.
+  - When `minstret = 0xFFFFFFFF` and `instret_inc = '1'` (`trap_enter = '0'`) with an explicit write to `0xB02` on that rising edge, `minstret` receives the written value and `minstreth` does not receive a carry increment.
+  - When an explicit write targets `0xB80` (or `0xB82`), the written high 32-bit value wins over any carry from the low half.
+- **Simultaneous control inputs**: `rst = '1'` overrides all activity asynchronously; `trap_enter = '1'` overrides `is_mret`, `is_csr` writes, and `instret_inc`; `is_mret = '1'` (with `trap_enter = '0'`) overrides `is_csr` writes.
+
+## Test strategy
+
+1. **Asynchronous Reset (`rst`)**:
+   - **Control classes**: `rst = '0'` -> `rst = '1'` asynchronous transition; rising `clk` edge while `rst = '1'`.
+   - **Causal relation**: Pre-load all writable CSRs (`mstatus.MIE/MPIE`, `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval`, `mcycle`, `mcycleh`, `minstret`, `minstreth`) with distinct non-reset values. Assert `rst = '1'` between clock edges and verify immediately (before any `clk` edge) that `mtvec_out = 0x00000000`, `mepc_out = 0x00000000`, `csr_rdata` for `0x300` = `0x00001800`, `0x301` = `0x40001104`, and `0x305`, `0x340`..`0x343`, `0xB00`/`0xB80`, `0xB02`/`0xB82`, `0xC00`/`0xC80`, `0xC02`/`0xC82`, `0xF14` all read `0x00000000`. Apply rising `clk` edges while `rst = '1'` (even with `instret_inc = '1'`, `trap_enter = '1'`, `is_csr = '1'`) and confirm all CSRs remain at their reset values.
+
+2. **CSR Address Decoding and Readback (`csr_addr` -> `csr_rdata`)**:
+   - **Control classes**: All 16 implemented `csr_addr` values plus representative unimplemented addresses (`0x000`, `0x302`, `0x304`, `0x344`, `0xB01`, `0xC01`, `0xF11`, `0xFFF`).
+   - **Distinguishable source values**: Write unique non-zero patterns simultaneously into every writable CSR (`mstatus = 0x00001888`, `mtvec = 0x11110004`, `mscratch = 0x22220008`, `mepc = 0x33330012`, `mcause = 0x84440020`, `mtval = 0x55550040`, `mcycleh = 0x66660080`, `mcycle = 0x77770100`, `minstreth = 0x88880200`, `minstret = 0x99990400`) before sweeping `csr_addr` with `is_csr = '0'` and `clk` stationary.
+   - **Causal relation**: Each implemented address returns its unique value, `cycle`/`cycleh`/`instret`/`instreth` mirror `mcycle`/`mcycleh`/`minstret`/`minstreth` identically, `misa` returns `0x40001104`, `mhartid` returns `0x00000000`, and every unimplemented address returns `0x00000000`.
+
+3. **Zicsr Operations, Immediate Packing, Write Suppression, and `csr_illegal` (`csr_op`, `rs1_addr`, `rs1_data`, `is_csr`)**:
+   - **Control classes**: All 8 `csr_op` values (`"000"`..`"111"`), `is_csr` in `{'0', '1'}`, `rs1_addr` in `{"00000", "10101"}`, and target CSR access class (MRW `0x340`, RO `0xC00`/`0xF14`, unimplemented `0x304`).
+   - **Single-factor variation**:
+     - Hold `csr_addr = 0x340` (`mscratch` initialized to `0x55AA00FF`), `is_csr = '1'`, `rs1_addr = "00001"`, `rs1_data = 0x0F0FF0F0`, and test `csr_op = "001"` (`0x0F0FF0F0`), `"010"` (`0x5FAFF0FF`), and `"011"` (`0x50A0000F`). Verify pre-edge `csr_rdata = 0x55AA00FF`, `csr_illegal = '0'`, and post-edge `csr_rdata` matches each expected result.
+     - Repeat on `0x340` (`0x55AA00FF`) with `rs1_addr = "10101"` (`zimm = 0x00000015`) and distinguishable `rs1_data = 0xFFFFFFFF` for `csr_op = "101"` (`0x00000015`), `"110"` (`0x55AA00FF`), and `"111"` (`0x55AA00EA`) to prove `zimm` zero-extension and `rs1_data` isolation.
+     - Toggle only `rs1_addr` to `"00000"` while keeping `rs1_data = 0x12345678` and `mscratch = 0xA5A5A5A5`: verify `"001"` writes `0x12345678`, `"101"` writes `0x00000000`, while `"010"`, `"011"`, `"110"`, `"111"` leave `mscratch` unchanged at `0xA5A5A5A5`.
+     - On RO CSRs (`0xC00`, `0xC80`, `0xC02`, `0xC82`, `0xF14`), vary `csr_op` and `rs1_addr`: verify `csr_illegal = '0'` iff `csr_op` is in `{"010", "011", "110", "111"}` and `rs1_addr = "00000"`, and `csr_illegal = '1'` for `"001"`, `"101"`, or set/clear with `rs1_addr /= "00000"`.
+     - Toggle `csr_op` to `"000"` and `"100"`, and `csr_addr` to unimplemented addresses: verify `csr_illegal = '1'` when `is_csr = '1'` (with no CSR state change across a clock edge) and `csr_illegal = '0'` when `is_csr = '0'`.
+
+4. **Field Packing, WARL Rules, and Alignment Outputs (`mstatus`, `misa`, `mtvec`, `mepc`)**:
+   - **Control classes**: WARL masking on `0x300` and `0x301`; low-bit alignment on `0x305` (`mtvec_out`) and `0x341` (`mepc`, `mepc_out`).
+   - **Causal relation**:
+     - Write `0xFFFFFFFF` then `0x00000000` to `0x300`; verify readbacks are `0x00001888` and `0x00001800`.
+     - Write `0x00000000` and `0xFFFFFFFF` to `0x301`; verify `csr_illegal = '0'` and readback stays `0x40001104`.
+     - Write `0x1234567B` to `0x305`; verify `csr_rdata = 0x1234567B` and `mtvec_out = 0x12345678`.
+     - Write `0xABCD1237` and `0xABCD1232` to `0x341`; verify both `csr_rdata` and `mepc_out` equal `0xABCD1236` and `0xABCD1232` respectively.
+
+5. **Trap Entry, `MRET`, and Control Priority (`trap_enter`, `is_mret`, `is_csr`, `instret_inc`)**:
+   - **Control classes**: `trap_enter = '1'` with prior `MIE = '1'` and `MIE = '0'`; `is_mret = '1'` with prior `MPIE = '1'` and `MPIE = '0'`; simultaneous assertion conflicts (`trap_enter` + `is_mret` + `is_csr` + `instret_inc`, and `is_mret` + `is_csr` on `0x300`).
+   - **Causal relation**:
+     - With `trap_pc = 0x00004003`, `trap_cause = 0x8000000B`, `trap_val = 0xCAFEBABE`, assert `trap_enter = '1'` for one rising edge; verify `mepc = 0x00004002`, `mepc_out = 0x00004002`, `mcause = 0x0000000B`, `mtval = 0xCAFEBABE`, `mstatus.MPIE` equals previous `mstatus.MIE`, `mstatus.MIE = '0'`, and `mstatus.MPP = "11"`.
+     - With `trap_enter = '0'`, assert `is_mret = '1'` for both `MPIE = '0'` and `MPIE = '1'` (and opposite `MIE`); verify `mstatus.MIE` loads old `MPIE`, `mstatus.MPIE = '1'`, `mstatus.MPP = "11"`, and `mepc`/`mcause`/`mtval` are unchanged.
+     - Assert `trap_enter = '1'`, `is_mret = '1'`, `instret_inc = '1'`, and a legal CSR write to `0x340` (`0x11223344`) simultaneously; verify trap state updates, `mscratch` is unchanged, `minstret` does not increment, and `mcycle` increments by `1`.
+     - Assert `trap_enter = '0'`, `is_mret = '1'`, and a legal CSR write of `0x00000000` to `0x300` (while `mstatus.MPIE = '1'`); verify `MRET` wins (`mstatus = 0x00001888`).
+
+6. **64-bit Counters (`mcycle`/`mcycleh` and `minstret`/`minstreth`)**:
+   - **Control classes**: Free-running vs `instret_inc` gating (`'0'`/`'1'`); 32-bit wraparound carry (`0xFFFFFFFF` -> `0x00000000`); explicit write to low half (`0xB00`/`0xB02`) vs high half (`0xB80`/`0xB82`) at wrap boundary.
+   - **Causal relation**:
+     - Verify `mcycle` increments every cycle (`rst = '0'`) while `minstret` increments only on cycles with `instret_inc = '1'` and `trap_enter = '0'`.
+     - Initialize `mcycleh = 0x0000000A`, `mcycle = 0xFFFFFFFE`; advance two cycles and verify `mcycle` transitions `0xFFFFFFFF` -> `0x00000000` and `mcycleh` transitions to `0x0000000B` (mirrored on `0xC00`/`0xC80`). Repeat for `minstret`/`minstreth` (`0xB02`/`0xB82`, mirrored on `0xC02`/`0xC82`) with `instret_inc = '1'`.
+     - With `mcycle = 0xFFFFFFFF` and `mcycleh = 0x00000005`, execute a legal CSR write of `0x13572468` to `0xB00`; verify post-edge `mcycle = 0x13572468` and `mcycleh = 0x00000005` (no carry). Repeat for `minstret` (`0xB02`) with `instret_inc = '1'`. Then with `mcycle = 0xFFFFFFFF` and `mcycleh = 0x00000005`, execute a legal CSR write of `0x24681357` to `0xB80` and verify post-edge `mcycleh = 0x24681357`. Repeat for `minstreth` (`0xB82`) with `instret_inc = '1'`.

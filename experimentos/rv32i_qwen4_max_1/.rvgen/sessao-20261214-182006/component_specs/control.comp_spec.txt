@@ -1,0 +1,336 @@
+# Component semantic contract: control
+
+## Public interface
+```vhdl
+entity control is
+    port(
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        imm_sel : out std_logic_vector(2 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_src_a : out std_logic;
+        alu_src_b : out std_logic;
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        mem_write : out std_logic;
+        branch : out std_logic;
+        jump : out std_logic;
+        jalr : out std_logic
+    );
+end control;
+```
+
+## Responsibility
+Pure combinational decoder: map opcode/funct3/funct7 to datapath control. Produces imm_sel, alu_op (4-bit encoded operation), alu_src_a (rs1 vs pc), alu_src_b (rs2 vs immediate), reg_write, wb_sel (00=ALU, 01=load data, 10=pc+4), mem_write, branch, jump (JAL) and jalr. Covers LUI, AUIPC, JAL, JALR, all six branches, all five loads, all three stores, all OP-IMM and all OP instructions; unknown opcodes default to a harmless no-write, no-store state.
+
+## Timing
+
+- Purely combinational. Zero clock cycles of latency; there is no clock port and no edge-sensitive behavior.
+- At any observation point after inputs have been stable for one settlement interval, every output equals the total function of the *current* input triple defined in `## Operations`.
+- Outputs are history-free: the same input triple always produces the same output values, regardless of previously applied triples, of how long inputs were held, or of how many transitions preceded them.
+- No output retains a previous value: every output is driven for every one of the 2^17 possible binary input combinations (no latches, no storage, no high-impedance or unresolved value on any output for binary inputs).
+- The entity has exactly **three inputs** (`opcode`, `funct3`, `funct7`) and **ten outputs** (`imm_sel`, `alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_write`, `branch`, `jump`, `jalr`). All ten outputs are mutually concurrent; no output is defined as valid earlier or later than another. There is no eleventh output port.
+
+## Reset
+
+`none`. There is no reset port and no internal state to initialize. The input→output mapping of `## Operations` holds at all times, including while the surrounding system is held in reset. No reset sequence is required before, between, or after any stimulus. In particular, no test of this component may require a "per-case re-initialization" of any state: there is no state, register file, PC or RAM visible at this boundary.
+
+## Behavior
+
+**Inputs**
+
+| Port | Width | Meaning |
+|---|---|---|
+| `opcode` | 7 | Instruction bits `instr[6:0]`. Sole selector of the instruction class. |
+| `funct3` | 3 | Instruction bits `instr[14:12]`. Refines the operation only for classes `OP` and `OP-IMM`; ignored by every other class. |
+| `funct7` | 7 | Instruction bits `instr[31:25]`. Only bit `funct7(5)` (= `instr[30]`) is ever examined, and only for the **three** funct7-sensitive slots listed in `## Operations`. Bits `funct7(6)`, `funct7(4 downto 0)` are ignored for **all** inputs. |
+
+**Observability scope (normative).** The component never sees `rd`, `rs1`, `rs2`, the PC, the full instruction word, operand *values*, or memory. Only `instr[6:0]`, `instr[14:12]` and `instr[31:25]` reach its ports; `instr[11:7]` and `instr[24:15]` do not exist at this boundary. Consequently:
+
+- No output may be conditioned on a register index; `reg_write` is a class-level enable, **not** an `x0`-suppressed enable.
+- No output may be conditioned on operand values, on whether two operands are equal or distinct, or on any arithmetic result. Branch *direction* (including the equal-operand cases of BEQ/BGE/BGEU) is not decided here: `branch` is a class flag only.
+- No memory content, byte lane, or collateral-byte preservation is observable here; `mem_write` is a class flag only.
+- **Decode-level invariance is not architectural result invariance.** A statement "toggling `instr[30]` changes no output" is a property of these ten ports only. For OP-IMM slots other than the two shift slots, `instr[30]` is simultaneously `imm[10]` of the I immediate (`imm[11:0] = instr[31:20]`), so the *datapath result* of e.g. ADDI necessarily changes by `0x400` (mod 2^32) even though every `control` output is unchanged. See `## Edge cases`.
+
+Any requirement phrased in terms of register indices, operand-value pairs, architectural results, or RAM byte collateral belongs to `regfile`, the ALU/comparison logic, the datapath, or CPU public-port tests, and is explicitly **out of scope** for this contract.
+
+**Outputs — exactly ten ports**
+
+| Port | Width | Meaning |
+|---|---|---|
+| `imm_sel` | 3 | Selects which immediate layout is extracted from the instruction word: I, S, B, U or J (encoding below). |
+| `alu_op` | 4 | Encoded arithmetic/logic operation requested of the ALU (encoding below). |
+| `alu_src_a` | 1 | Operand-A selector: `'0'` = value of `rs1`; `'1'` = current PC. |
+| `alu_src_b` | 1 | Operand-B selector: `'0'` = value of `rs2`; `'1'` = the immediate selected by `imm_sel`. |
+| `reg_write` | 1 | Register-file write enable for this instruction. `'1'` only for classes that write `rd`. |
+| `wb_sel` | 2 | Write-back source: `"00"` = ALU result, `"01"` = load data (already width-selected and extended), `"10"` = PC+4. `"11"` is never produced. |
+| `mem_write` | 1 | Data-memory write enable. `'1'` only for the store class. |
+| `branch` | 1 | `'1'` iff the instruction is a conditional branch. The branch *condition* is not decoded here; it is derived from `funct3` by the comparison logic. |
+| `jump` | 1 | `'1'` iff the instruction is `JAL`. |
+| `jalr` | 1 | `'1'` iff the instruction is `JALR`. |
+
+**Port-set terminology used normatively below.** "All outputs" / "the full output vector" means these ten ports. "The non-`alu_op` outputs" means exactly the **nine** ports `imm_sel`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_write`, `branch`, `jump`, `jalr`. No statement in this contract refers to any port outside this set.
+
+**Global invariants (hold for every input combination)**
+
+1. `reg_write` and `mem_write` are never both `'1'`.
+2. At most one of `branch`, `jump`, `jalr` is `'1'`; all three are `'0'` for every non-control-transfer class.
+3. `reg_write = '1'` exactly for classes LUI, AUIPC, JAL, JALR, LOAD, OP-IMM, OP.
+4. `mem_write = '1'` exactly for class STORE.
+5. `branch = '1'` exactly for opcode `1100011`; `jump = '1'` exactly for opcode `1101111`; `jalr = '1'` exactly for opcode `1100111`.
+6. `wb_sel = "10"` exactly for JAL and JALR; `"01"` exactly for LOAD; `"00"` for every other input; `"11"` never.
+7. `alu_src_a = '1'` exactly for AUIPC and JAL; otherwise `'0'`.
+8. `alu_src_b = '0'` exactly for OP, BRANCH and all unrecognized opcodes; `'1'` otherwise.
+9. `imm_sel` only ever takes one of the five defined codes; `alu_op` only ever takes one of the eleven defined operation codes (`"0000"`…`"1010"`).
+10. Every one of the ten outputs is a binary `'0'`/`'1'` whenever all inputs are binary.
+
+**Normative caution — `alu_op="0000"` is not a class marker.** The unrecognized-opcode default vector uses `alu_op="0000"`, which is also the legitimate ADD code emitted by AUIPC, JAL, JALR, LOAD, STORE, OP/`funct3=000`,`funct7(5)=0` and OP-IMM/`funct3=000`. Consequently "which outputs differ from the default vector" is **not** a valid test for class recognition, and it is **not** invariant under changes of `funct3`/`funct7`. Class membership is defined solely by `opcode` (invariants 3–8) and must be judged from the nine non-`alu_op` outputs. Any statement in this contract about class stability across field contexts explicitly excludes `alu_op`. In particular, the recognized/unrecognized pair JAL (`1101111`) vs `1101011` has `alu_op="0000"` on **both** sides; its boundary evidence must come from `reg_write`, `wb_sel`, `jump`, `imm_sel`, `alu_src_a`, `alu_src_b`.
+
+**Normative caution — recognized-class adjacency.** Two recognized opcodes may differ in a single bit. The complete bit-**2** adjacency map of the nine recognized opcodes is given in `## Edge cases`; three of its six pairs are recognized-vs-recognized: BRANCH (`1100011`) ↔ JALR (`1100111`), LUI (`0110111`) ↔ OP (`0110011`), and AUIPC (`0010111`) ↔ OP-IMM (`0010011`). In each of those pairs **both** sides are recognized and neither ever emits the unrecognized-opcode default vector. A single-bit opcode difference is therefore evidence of *discrimination*, and only counts as recognized/unrecognized boundary evidence when the neighbor opcode is actually outside the nine recognized values.
+
+**Encoding — `imm_sel`**
+
+| Code | Layout |
+|---|---|
+| `"000"` | I |
+| `"001"` | S |
+| `"010"` | B |
+| `"011"` | U |
+| `"100"` | J |
+| `"101"`, `"110"`, `"111"` | reserved — never produced |
+
+**Encoding — `alu_op`** (semantics on 32-bit operands A and B; all arithmetic modulo 2^32)
+
+| Code | Operation | Result |
+|---|---|---|
+| `"0000"` | ADD | `A + B` |
+| `"0001"` | SUB | `A - B` |
+| `"0010"` | SLL | `A << B[4:0]`, zero fill |
+| `"0011"` | SLT | `1` if signed(A) < signed(B), else `0` |
+| `"0100"` | SLTU | `1` if unsigned(A) < unsigned(B), else `0` |
+| `"0101"` | XOR | bitwise `A xor B` |
+| `"0110"` | SRL | `A >> B[4:0]`, zero fill |
+| `"0111"` | SRA | `A >> B[4:0]`, sign fill |
+| `"1000"` | OR | bitwise `A or B` |
+| `"1001"` | AND | bitwise `A and B` |
+| `"1010"` | PASS_B | `B` (operand A is irrelevant) |
+| `"1011"`–`"1111"` | reserved | never produced |
+
+The operand semantics in this table describe what the *consumer* must compute for each code; they are not observable at `control`'s ports and are not exercised by this component's tests.
+
+**Private encodings and mandatory parent-side adaptation (normative).** `alu_op`, `imm_sel` and `wb_sel` are **private encodings of `control`**. No other entity is required to share these numeric codes, and this entity's interface must not change to accommodate another entity's codes. The integrating parent (`cpu`, which wires `regfile`/`imm_gen`/`control`/`alu`/`branch_unit`/`load_store_unit` into the single-cycle datapath) **must** perform an explicit adaptation, or derive the consumer's selector directly from the instruction fields. A direct wire of `control.alu_op` into `alu.alu_op` is **non-conforming**: the two encodings disagree on nine of the eleven codes.
+
+The required remap from this component's `alu_op` to the `alu` component's `alu_op` encoding (`0000`=ADD, `0001`=SLL, `0010`=SLT, `0011`=SLTU, `0100`=XOR, `0101`=SRL, `0110`=OR, `0111`=AND, `1000`=SUB, `1001`=SRA) is:
+
+| `control.alu_op` | Operation | `alu.alu_op` after parent remap |
+|---|---|---|
+| `0000` | ADD | `0000` |
+| `0001` | SUB | `1000` |
+| `0010` | SLL | `0001` |
+| `0011` | SLT | `0010` |
+| `0100` | SLTU | `0011` |
+| `0101` | XOR | `0100` |
+| `0110` | SRL | `0101` |
+| `0111` | SRA | `1001` |
+| `1000` | OR | `0110` |
+| `1001` | AND | `0111` |
+| `1010` | PASS_B (LUI only) | no pass-through code is defined by `alu`; the parent must realize `B` either by using `alu`'s own pass-through code if that entity defines one, or by forcing ALU operand A to `0x00000000` and selecting `alu` ADD (`0000`), since `0 + U = U` |
+
+Notes on this adaptation:
+
+- The remap is a pure combinational function in the parent (a lookup or an equivalent re-derivation from `opcode`/`funct3`/`funct7(5)`); it adds no state and no cycle.
+- For BRANCH, `control` emits SUB (`0001` → `alu` `1000`), but the branch decision comes from `branch_unit` and the ALU result is not written back; the parent may remap it identically or ignore the ALU result for that class.
+- For LUI the parent's forcing of operand A to zero overrides `alu_src_a='0'`; `control`'s outputs remain exactly as tabulated in `## Operations`. This override lives in the parent, never in `control`.
+- The same rule applies to `imm_sel` and `wb_sel`: if `imm_gen` or the write-back/load path uses different numeric codes, the parent adapts explicitly or derives those selectors from the instruction fields.
+- **Observability disclaimer:** this remap is a parent-level obligation. It is *not* observable at `control`'s ports, is *not* tested by this component's tests, and no claim is made that CPU public-port tests directly observe `control.alu_op`, `imm_sel`, `wb_sel` or any other internal selector. CPU-level tests observe only the CPU's public ports.
+
+## Operations
+
+**Class table.** All ten outputs are fully specified per class; `funct3`/`funct7` refine only where stated. Columns: `imm_sel`, `alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_write`, `branch`, `jump`, `jalr` (ten columns, one per output port).
+
+| Class | `opcode` | imm_sel | alu_op | a | b | reg_write | wb_sel | mem_write | branch | jump | jalr |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `0110111` | `011` | `1010` | 0 | 1 | 1 | `00` | 0 | 0 | 0 | 0 |
+| AUIPC | `0010111` | `011` | `0000` | 1 | 1 | 1 | `00` | 0 | 0 | 0 | 0 |
+| JAL | `1101111` | `100` | `0000` | 1 | 1 | 1 | `10` | 0 | 0 | 1 | 0 |
+| JALR | `1100111` | `000` | `0000` | 0 | 1 | 1 | `10` | 0 | 0 | 0 | 1 |
+| BRANCH | `1100011` | `010` | `0001` | 0 | 0 | 0 | `00` | 0 | 1 | 0 | 0 |
+| LOAD | `0000011` | `000` | `0000` | 0 | 1 | 1 | `01` | 0 | 0 | 0 | 0 |
+| STORE | `0100011` | `001` | `0000` | 0 | 1 | 0 | `00` | 1 | 0 | 0 | 0 |
+| OP-IMM | `0010011` | `000` | see below | 0 | 1 | 1 | `00` | 0 | 0 | 0 | 0 |
+| OP | `0110011` | `000` | see below | 0 | 0 | 1 | `00` | 0 | 0 | 0 | 0 |
+| unrecognized | any other | `000` | `0000` | 0 | 0 | 0 | `00` | 0 | 0 | 0 | 0 |
+
+- LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE: `funct3` and `funct7` are **ignored entirely**; all 8 × 128 combinations of those fields yield exactly the row above. For BRANCH the emitted `alu_op` is SUB for all six legal `funct3` values (and for the two reserved ones); the ALU result is not the branch decision and is not written back.
+- OP and OP-IMM: `imm_sel` is `"000"` even though no immediate is used by OP; this value is normative, not don't-care.
+
+**`alu_op` for OP (`opcode = 0110011`)**
+
+| `funct3` | `funct7(5)` | `alu_op` | Instruction |
+|---|---|---|---|
+| `000` | **0/1 sensitive** | `0000` ADD when 0, `0001` SUB when 1 | ADD / SUB |
+| `001` | ignored | `0010` SLL | SLL |
+| `010` | ignored | `0011` SLT | SLT |
+| `011` | ignored | `0100` SLTU | SLTU |
+| `100` | ignored | `0101` XOR | XOR |
+| `101` | **0/1 sensitive** | `0110` SRL when 0, `0111` SRA when 1 | SRL / SRA |
+| `110` | ignored | `1000` OR | OR |
+| `111` | ignored | `1001` AND | AND |
+
+**`alu_op` for OP-IMM (`opcode = 0010011`)**
+
+| `funct3` | `funct7(5)` | `alu_op` | Instruction |
+|---|---|---|---|
+| `000` | ignored | `0000` ADD | ADDI |
+| `001` | ignored | `0010` SLL | SLLI |
+| `010` | ignored | `0011` SLT | SLTI |
+| `011` | ignored | `0100` SLTU | SLTIU |
+| `100` | ignored | `0101` XOR | XORI |
+| `101` | **0/1 sensitive** | `0110` SRL when 0, `0111` SRA when 1 | SRLI / SRAI |
+| `110` | ignored | `1000` OR | ORI |
+| `111` | ignored | `1001` AND | ANDI |
+
+**Normative funct7-sensitivity set — exactly three slots (the count is three, never four):**
+
+1. OP (`0110011`), `funct3="000"` — `funct7(5)='0'`→ADD, `'1'`→SUB.
+2. OP (`0110011`), `funct3="101"` — `funct7(5)='0'`→SRL, `'1'`→SRA.
+3. OP-IMM (`0010011`), `funct3="101"` — `funct7(5)='0'`→SRL, `'1'`→SRA.
+
+The three table rows marked "0/1 sensitive" above are exactly this set; there is no fourth sensitive slot. `funct7(5)` (= `instr[30]`) is examined **only** in these three slots. In every other (class, `funct3`) slot — including OP-IMM/`000` (ADDI is never SUB) and OP-IMM/`001` — and for every other class, all seven `funct7` bits have no effect on any output. `funct7(6)` and `funct7(4 downto 0)` never affect any output in any slot.
+
+**Scope of the insensitivity claim (normative).** "No effect on any output" refers strictly to the ten `control` ports. It does **not** assert that the executed instruction's architectural result is unchanged when `instr[30]` toggles: for OP-IMM slots `000`, `010`, `011`, `100`, `110`, `111` the bit `instr[30]` is `imm[10]`, so the I immediate and therefore the write-back value change by `0x400`. Architectural-result invariance under an `instr[30]`-only toggle holds only where that bit is not an operand bit: all OP register slots except the two sensitive ones, and OP-IMM/`001` (SLLI, whose shift amount is `instr[24:20]`).
+
+**Unrecognized opcodes.** The nine opcodes listed above are the only recognized ones. All other 119 opcode values — including `0000000`, `1111111`, `0001111` (MISC-MEM/FENCE), `1110011` (SYSTEM), `0000111`, `0100111`, `0101111`, `0011011`, `0111011`, `1101011`, and any value whose low two bits are not `11` — produce the constant default vector `imm_sel="000"`, `alu_op="0000"`, `alu_src_a='0'`, `alu_src_b='0'`, `reg_write='0'`, `wb_sel="00"`, `mem_write='0'`, `branch='0'`, `jump='0'`, `jalr='0'` (all ten outputs), independent of `funct3` and `funct7`. This state writes no register and no memory and transfers no control. Note that `1101011` is the single-bit neighbor of **two** recognized opcodes: it is BRANCH's bit-**3** neighbor and JAL's bit-**2** neighbor; it is unrecognized in both roles.
+
+## Edge cases
+
+- **Single-bit opcode neighbors must not alias** (bit indices are positions in `instr[6:0]`, i.e. in `opcode(6 downto 0)`). Two distinct kinds of pair exist and must not be conflated:
+
+  *(a) Legal row vs legal row — class-vs-class discriminators. Both opcodes are recognized; neither emits the default vector.*
+  - `0110011` (OP) vs `0010011` (OP-IMM): differ only in bit **5**; must differ in `alu_src_b`.
+  - `0000011` (LOAD) vs `0100011` (STORE): differ only in bit **5**; must swap `reg_write`/`mem_write`, `imm_sel` and `wb_sel`.
+  - `1100111` (JALR) vs `1101111` (JAL): differ only in bit **3**; must differ in `imm_sel`, `alu_src_a`, `jump`, `jalr`.
+  - `0010111` (AUIPC) vs `0110111` (LUI): differ only in bit **5**; must differ in `alu_src_a` and `alu_op`.
+  - `1100011` (BRANCH) vs `1100111` (JALR): differ only in bit **2**; must differ in `reg_write`, `wb_sel`, `imm_sel`, `alu_op`, `alu_src_b`, `branch`, `jalr`. **Both are recognized classes** (invariants 3–5). This pair is a class-vs-class discriminator only — it is **not** a recognized/unrecognized boundary pair, and neither side may produce the default vector.
+  - `0110111` (LUI) vs `0110011` (OP): differ only in bit **2**; with `funct3="000"`, `funct7="0000000"` they must differ in `imm_sel` (`011` vs `000`), `alu_op` (`1010` vs `0000`) and `alu_src_b` (`1` vs `0`). **Both are recognized classes**; neither side may produce the default vector, so this pair is class-vs-class evidence only.
+  - `0010111` (AUIPC) vs `0010011` (OP-IMM): differ only in bit **2**; with `funct3="000"`, `funct7="0000000"` they must differ in `imm_sel` (`011` vs `000`) and `alu_src_a` (`1` vs `0`). **Both are recognized classes**; neither side may produce the default vector, so this pair is class-vs-class evidence only.
+
+  *(b) Legal row vs full default vector — recognized/unrecognized boundary pairs. The neighbor opcode is outside the nine recognized values.*
+  - `0110011` (OP) vs `0111011` (unrecognized): differ only in bit **3**; legal row vs full default vector (`reg_write` 1→0 is decisive).
+  - `0000011` (LOAD) vs `0000111` (unrecognized): differ only in bit **2**; legal row vs full default vector.
+  - `0100011` (STORE) vs `0100111` (unrecognized): differ only in bit **2**; legal row vs full default vector.
+  - `0010011` (OP-IMM) vs `0011011` (unrecognized): differ only in bit **3**; legal row vs full default vector.
+  - `1100011` (BRANCH) vs `1101011` (unrecognized): differ only in bit **3**; legal row vs full default vector (`branch` 1→0 is decisive).
+  - `1101111` (JAL) vs `1101011` (unrecognized): differ only in bit **2**; legal row vs full default vector (`reg_write` 1→0, `wb_sel` `10`→`00`, `jump` 1→0 are decisive; `alu_op` is `0000` on **both** sides and is not evidence here).
+
+  **Complete bit-2 neighbor map (normative — this replaces the previous, incorrect exhaustive claim).** The earlier statement "only `0000011`/`0000111` and `0100011`/`0100111` are bit-2 boundary pairs" was **wrong** and is withdrawn. XOR-ing bit 2 of each of the nine recognized opcodes yields exactly six disjoint pairs, which partition all nine recognized values:
+
+  | Recognized opcode | Bit-2 neighbor (`opcode xor 0000100`) | Kind |
+  |---|---|---|
+  | `0000011` LOAD | `0000111` — unrecognized | boundary pair |
+  | `0100011` STORE | `0100111` — unrecognized | boundary pair |
+  | `1101111` JAL | `1101011` — unrecognized | boundary pair |
+  | `1100011` BRANCH | `1100111` JALR — recognized | class-vs-class pair |
+  | `1100111` JALR | `1100011` BRANCH — recognized | class-vs-class pair (same pair as above) |
+  | `0110111` LUI | `0110011` OP — recognized | class-vs-class pair |
+  | `0110011` OP | `0110111` LUI — recognized | class-vs-class pair (same pair as above) |
+  | `0010111` AUIPC | `0010011` OP-IMM — recognized | class-vs-class pair |
+  | `0010011` OP-IMM | `0010111` AUIPC — recognized | class-vs-class pair (same pair as above) |
+
+  Therefore there are exactly **three** bit-2 recognized/unrecognized boundary pairs (LOAD/`0000111`, STORE/`0100111`, JAL/`1101011`) and exactly **three** bit-2 recognized/recognized pairs (BRANCH/JALR, LUI/OP, AUIPC/OP-IMM). BRANCH's bit-2 neighbor is JALR and JALR's bit-2 neighbor is BRANCH, so neither of those two classes has an unrecognized bit-2 neighbor; BRANCH's boundary evidence uses bit **3** (`1101011`). JAL, by contrast, *does* have an unrecognized bit-2 neighbor, `1101011`, which is simultaneously BRANCH's bit-3 neighbor. The same unrecognized opcode may therefore appear in two different boundary pairs; each pair remains an isolated two-drive comparison with matched `funct3`/`funct7`.
+
+  **Non-exhaustiveness of lists (a) and (b) elsewhere.** Apart from the bit-2 map above, lists (a) and (b) are representative, not exhaustive. For example, every recognized opcode has `opcode(1 downto 0)="11"`, so flipping bit **0** or bit **1** of any recognized opcode always yields an unrecognized value (18 further boundary pairs), and bit-4/bit-6 flips produce additional pairs of both kinds (e.g. LOAD↔OP-IMM at bit 4, STORE↔BRANCH at bit 6). No claim of exhaustiveness is made for those bits.
+
+- **Two-bit opcode neighbor:** `1101111` (JAL) vs `1100011` (BRANCH) differ in bits **3 and 2** (bit 4 is `0` in both). They must differ in `reg_write`, `wb_sel`, `jump`, `branch`, `imm_sel`, `alu_src_b`, `alu_op`, and `alu_src_a` (1 vs 0). This pair is *not* a single-bit discriminator; use BRANCH vs JALR (bit 2) for one-bit class-vs-class evidence, and JAL vs `1101011` (bit 2) for one-bit JAL boundary evidence.
+- **`funct7` over-decoding is forbidden:** OP `funct3=000` with `funct7="1111111"` is SUB; with `funct7="0100001"` is SUB; with `funct7="0000001"` is ADD. OP-IMM `funct3=000` with `funct7="0100000"` is still ADD (ADDI does not become SUB). OP-IMM `funct3=001` with `funct7(5)='1'` is still SLL. OP `funct3` ∈ {`010`,`011`,`100`,`110`,`111`} with `funct7(5)='1'` are unchanged SLT/SLTU/XOR/OR/AND.
+- **`instr[30]` is an immediate bit for non-shift OP-IMM (decode-invariant, result-variant).** With `opcode=0010011` and `funct3` ∈ {`000`,`010`,`011`,`100`,`110`,`111`}, toggling only `instr[30]` leaves all ten `control` outputs bit-identical, but changes `imm[10]` and hence the I immediate by `±0x400`:
+  - `addi x3, x1, 4` has `instr[31:20]=0x004`; toggling `instr[30]` 0→1 gives `0x404` (= 1028). If `x1 = V`, the write-back value changes from `V+4` to `V+1028`, i.e. **expected changed value = baseline + 0x400** (mod 2^32).
+  - `addi x3, x1, -4` has `instr[31:20]=0xFFC`; toggling `instr[30]` 1→0 gives `0xBFC` (= −1028). The write-back value changes from `V−4` to `V−1028`, i.e. **baseline − 0x400**. A vector such as `addi x3, x1, -4 → 0x7FFFFFFD` is an immediate-dependent result and must never be compared as "unchanged" against a `+4` baseline.
+  - The same `+0x400` immediate delta applies to SLTI/SLTIU/XORI/ORI/ANDI; their *result* may or may not change depending on operand values, which is an ALU/datapath property, not a `control` property.
+  - Result invariance under an `instr[30]`-only toggle may be claimed **only** for OP register slots other than `000`/`101`, and for OP-IMM/`001` (SLLI: `shamt = instr[24:20]`, so `instr[30]` is not an operand bit; `instr[30]='1'` is a reserved SLLI encoding whose decode is still SLL). OP-IMM/`101` is a sensitive slot and its result changes (SRLI↔SRAI).
+- **Non-participating instruction bits — scope and required preconditions.** `instr[11:7]` (`rd`) and `instr[24:15]` (`rs2`/`rs1`) are not ports of `control`; no sweep of them is possible or required here. A CPU-level "non-participating bit" sweep built on an `addi x5, x0, imm` template must not assume `x5 == 0` when arbitrary bits of `instr[19:0]` are set: `instr[19:15]` is the `rs1` field of that same template, so setting those bits selects a different source register. Such a sweep is only well-defined if **either** (a) it is restricted to `instr[14:0]` with the `rs1` field (`instr[19:15]`) and `funct3` (`instr[14:12]`) pinned to the template values and the observation taken on the actually-encoded `rd`, **or** (b) it explicitly states the precondition that all 32 registers read as zero at that point, so any `rs1` selection still yields 0. This clarification is recorded here for the integrator; it imposes no stimulus on `control`.
+- **Reserved `funct3` inside a recognized class is still that class:** LOAD with `funct3` ∈ {`011`,`110`,`111`}, STORE with `funct3` ∈ {`011`,`111`}, BRANCH with `funct3` ∈ {`010`,`011`}, JALR with `funct3` ≠ `000` all produce the class row unchanged. No unrecognized-opcode default is emitted for them.
+- **Reserved output codes are unreachable:** no input produces `imm_sel` ∈ {`101`,`110`,`111`}, `alu_op` ≥ `1011`, or `wb_sel="11"`.
+- **PASS_B is reachable only from LUI**; `alu_op="1010"` must appear for LUI and for no other opcode. Its realization in the ALU is the parent's adaptation problem (see `## Behavior`), not a change to this entity.
+- **`alu_op="0000"` alone proves nothing:** it is emitted by the default vector and by seven recognized contexts (see the caution in `## Behavior`). Class identity must always be evidenced by the nine non-`alu_op` outputs. The JAL/`1101011` boundary pair is a concrete case where `alu_op` is identical on both sides.
+- **Don't-care-looking slots are pinned:** OP emits `imm_sel="000"`; BRANCH/STORE/unknown emit `wb_sel="00"`; these exact values are required, not merely "any".
+- **No history dependence:** returning to a previously applied triple after any number of intervening triples reproduces the earlier ten-output vector bit-for-bit; a triple applied for a long time and then re-applied briefly gives the same result.
+- **Non-observable edge classes (explicitly excluded here).** Equal-vs-distinct operand pairs (e.g. `0`/`0`, `FFFFFFFF`/`FFFFFFFF`, `80000000`/`80000000`), register-index selection (including `x0` write suppression), architectural write-back values, and store collateral-byte preservation are *not* edge cases of `control`: none of those quantities reaches its ports. They must be specified and tested in the components that observe them, and no requirement about them may be imposed on this entity.
+- Inputs are assumed binary (`'0'`/`'1'`); behavior for metavalued inputs is outside this contract and is not exercised.
+
+## Test strategy
+
+All stimulus is applied directly to `opcode`, `funct3`, `funct7`; **no clock is toggled anywhere** (the interface has none) and **no reset sequence is applied**. After each drive, the test waits a fixed settlement interval and samples all ten outputs (`imm_sel`, `alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_write`, `branch`, `jump`, `jalr`) at the same observation point. Every comparison is bit-exact against the expected vector; a mismatch fails immediately and reports the input triple plus expected/actual per port. Every sampled output must resolve to `'0'` or `'1'`; any `'X'`, `'U'`, `'Z'`, `'L'`, `'H'`, `'W'`, `'-'` is a failure. These are component-level observations on `control`'s own ports only; no claim is made that CPU public-port tests observe these internal selectors, and the parent-side `alu_op` remap of `## Behavior` is not checked here.
+
+**Scope rules for every group below (normative).**
+
+- The only varied quantities are the three instruction fields. Each group varies **one field at a time** unless it is explicitly labelled as a full-input-space enumeration (T1) or a two-bit opcode pair (T8, last group).
+- **No register-index stimulus of any kind**: no sweep of `rd`/`rs1`/`rs2`, no index enumeration `1..31`, and no ordered pair or cartesian product of register indices. Those ports do not exist here.
+- **No operand-value stimulus**: no boundary-value operand sets, no operand pairs (equal or distinct), and no product of two operand domains. Branch-equality and arithmetic-boundary evidence belongs to the comparison/ALU components.
+- **No architectural-result assertions**: every "unchanged"/"bit-identical" claim below is about the ten `control` outputs, never about a register write-back value. In particular no group may require an ADDI result to be invariant under an `instr[30]` toggle (see `## Edge cases`).
+- **No memory stimulus or collateral-byte assertions**: there is no RAM at this boundary, so no per-case word re-initialization is needed or permitted as a requirement.
+- The exhaustive enumeration of T1 is a product of *instruction fields of one instruction word* (the complete 2^17 input domain of a pure decoder), not a product of operands or register indices; it is the one place where more than one field varies simultaneously.
+
+**T0 — Independent reference model.** The test builds its expected-value function directly from the class table and the two `alu_op` tables of `## Operations`, expressed as data tables (opcode→row, funct3→code, and the explicit **three-element** funct7-bit5 override set), not by re-deriving the DUT's structure. The model is a total function over all 2^17 triples, returning a ten-field vector. It uses `control`'s own `alu_op` codes; the `alu` encoding plays no part in it.
+
+**T1 — Exhaustive input-space enumeration (routing + decoding evidence).** For `opcode` in 0…127, `funct3` in 0…7, `funct7` in 0…127 (131072 vectors), drive, settle, compare all ten outputs to T0. Additionally accumulate the observed value sets and assert at the end:
+- observed `imm_sel` set == {`000`,`001`,`010`,`011`,`100`};
+- observed `alu_op` set == {`0000`…`1010`} (all eleven operation codes, each at least once);
+- observed `wb_sel` set == {`00`,`01`,`10`};
+- the invariant list of `## Behavior` (items 1–8) holds on every vector;
+- the number of (opcode, funct3) slots in which flipping `funct7(5)` changes any output is exactly **3**, and they are the three slots of `## Operations`;
+- the bit-2 neighbor map of `## Edge cases` holds: for each of the nine recognized opcodes, `opcode xor "0000100"` is recognized exactly for BRANCH↔JALR, LUI↔OP and AUIPC↔OP-IMM, and unrecognized exactly for LOAD→`0000111`, STORE→`0100111`, JAL→`1101011` (three boundary pairs, three class-vs-class pairs).
+
+This is the normative evidence that no reserved code, no aliased class and no illegal control combination is reachable.
+
+**T2 — Opcode isolation (class routing). Factor varied: `opcode` only.** Fix `funct3="000"`, `funct7="0000000"`; sweep all 128 opcodes. Expected: exactly the nine recognized values produce their class rows and the other 119 produce the identical default vector. Assert the default vector is bit-identical across all 119 and differs from every legal class row in at least one of `reg_write`, `mem_write`, `branch`, `jump`, `jalr`.
+
+Then repeat the whole opcode sweep in a second, separate field context `funct3="111"`, `funct7="1111111"` (a second pass, not a product with the first) and assert:
+- **Recognized-vs-default class membership is unchanged:** the same nine opcodes are recognized and the same 119 emit the default vector, judged by invariants 3–8 (never by "differs from default").
+- **All nine non-`alu_op` outputs are bit-identical to the first pass for every one of the 128 opcodes.**
+- **`alu_op` is explicitly excluded from the stability assertion.** It is expected to change for exactly two opcodes: `0110011` (OP) `0000`→`1001` and `0010011` (OP-IMM) `0000`→`1001`; for the other 126 opcodes `alu_op` must also be unchanged. OP/OP-IMM legitimately move from a default-valued `alu_op` to a non-default one; that is conforming behavior, not a class change.
+
+**T3 — `funct3` isolation for OP (distinct-code evidence). Factor varied: `funct3` only.** `opcode="0110011"`, `funct7="0000000"` held fixed, `funct3` = 0…7 in order. Expected `alu_op` sequence: ADD, SLL, SLT, SLTU, XOR, SRL, OR, AND — eight pairwise-distinct codes, so any stuck bit, swapped pair or collapsed encoding fails. Across all eight, assert the nine non-`alu_op` outputs are constant at `imm_sel="000"`, `alu_src_a='0'`, `alu_src_b='0'`, `reg_write='1'`, `wb_sel="00"`, `mem_write='0'`, `branch=jump=jalr='0'`. No register index and no operand value is driven or varied in this group.
+
+**T4 — `funct3` isolation for OP-IMM, one factor at a time.** `opcode="0010011"`, `funct7="0000000"`, `funct3` = 0…7: expect ADD, SLL, SLT, SLTU, XOR, SRL, OR, AND. Then change **only** `funct7` to `"0100000"` and repeat the `funct3` sweep: exactly one entry (`funct3="101"`) changes, SRL→SRA; the other seven are bit-identical on all ten outputs to the previous pass. Assert `alu_src_b='1'` and `imm_sel="000"` throughout, distinguishing this class from T3. (This is decode-level equality only; the corresponding ADDI/SLTI/… write-back values differ because `instr[30]` is `imm[10]` — not asserted here.)
+
+**T5 — `funct7(5)` causal isolation. Factor varied: `funct7(5)` only.** For each of the **three** sensitive slots of `## Operations` (OP/`000`, OP/`101`, OP-IMM/`101`), hold every other input bit fixed and toggle only `funct7(5)`: expect ADD↔SUB, SRL↔SRA, SRL↔SRA respectively — exactly **three** sensitive toggles, with all nine non-`alu_op` outputs unchanged. For every other (class, `funct3`) pair — including OP-IMM/`000`, OP-IMM/`001`, OP/`010`,`011`,`100`,`110`,`111`, and all seven non-ALU classes plus one unrecognized opcode — toggle only `funct7(5)` and assert **all ten `control` outputs are unchanged**. The sensitive-slot count asserted here is three; a fourth sensitive slot is a failure. No architectural-result claim is made in either direction by this group.
+
+**T6 — `funct7` irrelevant-bit invariance at the decode ports. Factor varied: the six irrelevant `funct7` bits, one context at a time.** For each of the **three** sensitive slots, fix `funct7(5)` at 0 and enumerate all 64 combinations of the remaining six `funct7` bits: `alu_op` and the nine other outputs must be constant; repeat with `funct7(5)` at 1. Additionally, for LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE and one unrecognized opcode, fix `funct3` and enumerate all 128 `funct7` values: all ten outputs constant.
+
+*Explicit limitation of the invariance claim (normative).* T6 asserts invariance of `control`'s ten outputs only. If a companion datapath/CPU-level check accompanies this group, architectural-result invariance under an `instr[30]`-only toggle may be asserted **only** for slots where `instr[30]` is not an operand bit: the OP register slots other than `000`/`101`, and OP-IMM/`001` (SLLI). For OP-IMM/`000` the check must instead expect a **changed** value: baseline `+0x400` when `instr[30]` goes 0→1 (e.g. `addi x3,x1,4` → `V+4` becomes `V+1028`), and baseline `−0x400` when it goes 1→0 (e.g. `addi x3,x1,-4` → `V−4` becomes `V−1028`). OP-IMM/`101` is a sensitive slot (SRLI↔SRAI) and its result changes as well. Such result checks belong to the datapath/CPU-level tests, observe only CPU public ports, and are not evidence about `control`'s selectors.
+
+**T7 — `funct3` invariance for non-ALU classes. Factor varied: `funct3` only.** For each of LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE, sweep `funct3` = 0…7 with `funct7="0000000"`, then repeat as a separate pass with `funct7="0100000"`: all ten outputs must equal the class row for every value, including the reserved `funct3` codes named in `## Edge cases`. This proves the branch condition and the load/store width are *not* folded into these outputs.
+
+**T8 — Opcode pair discrimination. Factor varied: `opcode` only; `funct3` and `funct7` are matched between the two drives of each pair.** Each pair is an isolated two-drive comparison; pairs are **not** crossed with each other, with operand values, or with register indices. Pairs labelled *single-bit* differ in exactly one opcode bit and give one-factor evidence; the two-bit pair is listed separately and is not used as single-bit evidence. Class-vs-class pairs and recognized/unrecognized boundary pairs are kept in separate groups, matching `## Edge cases`. Unless stated otherwise a pair uses `funct3="000"`, `funct7="0000000"` on both drives.
+
+*Single-bit pairs, legal row vs legal row (both opcodes recognized; neither side may emit the default vector) — **7 pairs**:*
+- LUI (`0110111`) vs AUIPC (`0010111`), bit **5**: `alu_src_a` 0→1, `alu_op` PASS_B→ADD; `imm_sel` stays `011`, `wb_sel` stays `00`, `reg_write` stays 1.
+- OP (`0110011`) vs OP-IMM (`0010011`), bit **5**: `alu_src_b` 0→1; `alu_op` stays ADD.
+- LOAD (`0000011`) vs STORE (`0100011`), bit **5**, same `funct3`: `reg_write` 1→0, `mem_write` 0→1, `imm_sel` `000`→`001`, `wb_sel` `01`→`00`; `alu_op` stays ADD, `alu_src_a` stays 0, `alu_src_b` stays 1.
+- JAL (`1101111`) vs JALR (`1100111`), bit **3**: `imm_sel` `100`→`000`, `alu_src_a` 1→0, `jump` 1→0, `jalr` 0→1; `wb_sel` stays `10`, `reg_write` stays 1.
+- BRANCH (`1100011`) vs JALR (`1100111`), bit **2**: `reg_write` 0→1, `wb_sel` `00`→`10`, `branch` 1→0, `jalr` 0→1, `imm_sel` `010`→`000`, `alu_src_b` 0→1, `alu_op` `0001`→`0000`; `alu_src_a` stays 0, `mem_write` stays 0, `jump` stays 0. **Both sides are legal class rows**; this pair is explicitly *not* boundary evidence, and the test must assert that neither drive yields the default vector.
+- LUI (`0110111`) vs OP (`0110011`), bit **2**: `imm_sel` `011`→`000`, `alu_op` `1010`→`0000`, `alu_src_b` 1→0; `alu_src_a` stays 0, `reg_write` stays 1, `wb_sel` stays `00`, `mem_write`/`branch`/`jump`/`jalr` stay 0. **Both sides are legal class rows**; neither drive may yield the default vector, and this pair is *not* boundary evidence.
+- AUIPC (`0010111`) vs OP-IMM (`0010011`), bit **2**: `imm_sel` `011`→`000`, `alu_src_a` 1→0; `alu_op` stays `0000`, `alu_src_b` stays 1, `reg_write` stays 1, `wb_sel` stays `00`, `mem_write`/`branch`/`jump`/`jalr` stay 0. **Both sides are legal class rows**; neither drive may yield the default vector, and this pair is *not* boundary evidence.
+
+*Single-bit pairs, legal row vs full default vector (recognized/unrecognized boundary) — **6 pairs**:*
+- OP (`0110011`) vs unrecognized `0111011`, bit **3**: full legal row → full default vector (`reg_write` 1→0 decisive; `alu_src_b` is 0 on both sides).
+- LOAD (`0000011`) vs unrecognized `0000111`, bit **2**: `reg_write` 1→0, `wb_sel` `01`→`00`, `alu_src_b` 1→0; all other outputs already match the default.
+- STORE (`0100011`) vs unrecognized `0100111`, bit **2**: `mem_write` 1→0, `imm_sel` `001`→`000`, `alu_src_b` 1→0; all other outputs already match the default.
+- OP-IMM (`0010011`) vs unrecognized `0011011`, bit **3**: `reg_write` 1→0, `alu_src_b` 1→0 (with `funct3="000"`, `funct7="0000000"` so `alu_op` is ADD on both sides).
+- BRANCH (`1100011`) vs unrecognized `1101011`, bit **3**: `branch` 1→0, `imm_sel` `010`→`000`, `alu_op` `0001`→`0000`; `reg_write`, `mem_write`, `wb_sel`, `alu_src_a`, `alu_src_b`, `jump`, `jalr` already at default values.
+- JAL (`1101111`) vs unrecognized `1101011`, bit **2**: `reg_write` 1→0, `wb_sel` `10`→`00`, `jump` 1→0, `imm_sel` `100`→`000`, `alu_src_a` 1→0, `alu_src_b` 1→0; `alu_op` is `0000` on **both** sides and must not be used as the discriminator, and `mem_write`, `branch`, `jalr` are 0 on both sides. The unrecognized side must produce the full default vector.
+
+The unrecognized opcode `1101011` legitimately appears in two boundary pairs (BRANCH's bit-3 neighbor and JAL's bit-2 neighbor); the two pairs remain separate two-drive comparisons and are never crossed.
+
+*Two-bit pair (explicitly not single-bit evidence):*
+- JAL (`1101111`) vs BRANCH (`1100011`), bits **3 and 2** (bit 4 is `0` in both): `reg_write` 1→0, `wb_sel` `10`→`00`, `jump` 1→0, `branch` 0→1, `imm_sel` `100`→`010`, `alu_src_b` 1→0, `alu_src_a` 1→0, `alu_op` `0000`→`0001`; `mem_write` stays 0, `jalr` stays 0.
+
+**T9 — Write-back source discrimination. Factor varied: `opcode` only.** With `funct3="000"`, `funct7="0000000"` held fixed, apply OP (`0110011`), LOAD (`0000011`), JAL (`1101111`) and assert `wb_sel` = `00`, `01`, `10` respectively — three distinct codes from three distinct classes, so a stuck or mis-routed `wb_sel` cannot pass. T1 additionally proves `11` is never emitted.
+
+**T10 — History independence / combinational settling. Factor varied: the applied triple, one at a time (no pair product).** Choose one representative triple from each of the ten class-table rows (nine recognized classes plus the unrecognized default) and record its ten-output vector on first application. Then run a single interleaved sequence `R0, D, R1, D, R2, D, …, R9, D`, where `D` is one fixed disturbing triple from a different class, settling and sampling after every drive: each re-application of a representative must reproduce its recorded vector bit-for-bit, and each `D` must reproduce its own recorded vector. Then re-apply `R0` once more after a long hold of `D` and after a brief hold of `D`: both samples must equal `R0`'s recorded vector. Finally apply two different-class triples back-to-back with no intermediate observation and sample only after settlement: the sample must equal the second triple's expected row (no residue of the first). This is a linear revisit sequence, **not** an ordered-pair cartesian product of representatives. No clock edge is generated at any point, evidencing that the outputs are a function of the inputs alone.
+
+**T11 — Non-participating-bit scope check (no additional stimulus).** Assert structurally, not by driving, that the DUT exposes only `opcode`, `funct3`, `funct7`: the test must contain **no** sweep of `instr[19:0]`, no `rd`/`rs1`/`rs2` field sweep, and no `x5 == 0`-style baseline assertion. Coverage of "bits outside the decoded fields do not disturb the decode" is already provided by T6 (irrelevant `funct7` bits) and T7 (`funct3` for non-ALU classes). Any instruction-word-level non-participating-bit sweep is a CPU-level test and must satisfy the precondition stated in `## Edge cases`: either restrict the sweep to `instr[14:0]` with `rs1` (`instr[19:15]`) and `funct3` (`instr[14:12]`) pinned to the template values and observe the encoded `rd`, or state that all 32 registers read zero at that point. This group records the restriction; it drives nothing.
+
+**Pass criteria.** T1–T11 all execute to completion with zero mismatches on all ten outputs, zero non-binary output samples, and the observed-code-set and bit-2-map assertions of T1 satisfied. Reported evidence: 131072 exhaustive input vectors; 128 opcodes in each of 2 separate field contexts with the nine-output (`alu_op`-excluded) stability rule of T2; all 8 `funct3` values for each of the 9 recognized classes; both `funct7(5)` polarities for all slots with **exactly 3 sensitive slots and exactly 3 sensitive toggles** (ADD↔SUB, SRL↔SRA, SRLI↔SRAI); all 128 `funct7` values for the 7 non-ALU classes and all 64 irrelevant-bit combinations for each of the **3** sensitive slots; the **7** single-bit class-vs-class pairs and the **6** single-bit recognized/unrecognized boundary pairs of T8, kept distinct (BRANCH/JALR, LUI/OP and AUIPC/OP-IMM counted only as class-vs-class; LOAD/`0000111`, STORE/`0100111` and JAL/`1101011` are the three bit-2 boundary pairs, and `1101011` additionally serves as BRANCH's bit-3 boundary neighbor), plus the one explicitly-labelled two-bit pair. No register-index sweep, no operand-value pair set, no architectural-result invariance claim for non-shift OP-IMM slots, and no RAM collateral assertion appears in any group; such evidence is reported by other components or by CPU public-port tests, not here.

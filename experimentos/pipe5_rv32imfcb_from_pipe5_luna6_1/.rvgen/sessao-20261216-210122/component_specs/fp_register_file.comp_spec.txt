@@ -1,0 +1,107 @@
+# Component semantic contract: fp_register_file
+
+## Public interface
+```vhdl
+entity fp_register_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        fs1_addr : in std_logic_vector(4 downto 0);
+        fs2_addr : in std_logic_vector(4 downto 0);
+        fs3_addr : in std_logic_vector(4 downto 0);
+        fs1_data : out std_logic_vector(31 downto 0);
+        fs2_data : out std_logic_vector(31 downto 0);
+        fs3_data : out std_logic_vector(31 downto 0);
+        fd_addr : in std_logic_vector(4 downto 0);
+        fd_data : in std_logic_vector(31 downto 0);
+        fd_write : in std_logic;
+        wb_forward_enable : in std_logic;
+        wb_forward_addr : in std_logic_vector(4 downto 0);
+        wb_forward_data : in std_logic_vector(31 downto 0)
+    );
+end fp_register_file;
+```
+
+## Responsibility
+Store f0–f31, clear all registers asynchronously on reset, and provide three independent reads with a matching FP WB bypass.
+
+## Timing
+
+- `fs1_data`, `fs2_data`, and `fs3_data` are combinational outputs. Each reflects its read address and the current WB-forwarding inputs without waiting for a clock edge.
+- A register write takes effect on the rising edge of `clk` when `fd_write = '1'` and `rst = '0'`. It stores the full `fd_data` value in the register selected by `fd_addr`.
+- A write does not provide a separate write-through bypass. After the rising edge, reads reflect the updated register value unless a matching, enabled WB bypass overrides a read port.
+- Reset is asynchronous and has priority over writes. No write takes effect on a rising edge while `rst = '1'`.
+
+## Reset
+
+- `rst` is active high. Assertion clears all registers `f0` through `f31` without waiting for a clock edge.
+- While reset is asserted, all three read outputs are `0x00000000`, regardless of read addresses or WB-forwarding inputs.
+- Writes are suppressed while reset is asserted.
+- After reset is deasserted, registers retain their reset values until written. Reads and WB bypass then follow normal behavior.
+
+## Behavior
+
+- Each 5-bit address selects one register by its unsigned value: `0x00` selects `f0`, `0x01` selects `f1`, through `0x1F` selecting `f31`.
+- Each read port operates independently. Its output is the selected register’s 32-bit value unless WB forwarding is enabled and `wb_forward_addr` matches that port’s address; on a match, the output is `wb_forward_data`.
+- WB bypass matching is evaluated independently for each read port. A match on one port neither requires nor implies a match on another.
+- `wb_forward_enable = '0'` disables bypass for all three ports. When it is `'1'`, matching ports receive `wb_forward_data`, and nonmatching ports continue to receive their selected register values.
+- `fd_write = '1'` writes the selected register at the next rising edge, subject to reset priority. `fd_write = '0'` causes no register update.
+- `f0` is an ordinary writable register. Writes and WB forwarding to address `0x00` are not suppressed.
+- All 32-bit data values are stored and returned unchanged. There is no sign extension, zero extension, masking, or interpretation of floating-point bit patterns.
+
+## Operations
+
+None.
+
+## Edge cases
+
+- Addresses `0x00` and `0x1F` select valid registers `f0` and `f31`, respectively. Every 5-bit address selects a valid register.
+- If a register is written on a rising edge while its address is being read, its new value is visible after that edge unless a matching enabled WB bypass overrides that port.
+- When WB forwarding is enabled and matches a read address, forwarded data takes precedence over the stored value, even if the values differ.
+- When WB forwarding is enabled but does not match a read address, that port returns the selected stored value.
+- If all three read addresses are equal, all three outputs have the same value, subject to the matching bypass rule.
+- If reset is asserted while forwarding inputs are active, reset takes precedence and all three outputs are zero.
+- Inputs are specified as binary `std_logic` values. Behavior for unknown or high-impedance address, control, or data bits is unspecified.
+
+## Test strategy
+
+Use Cocotb tests that drive reset, addresses, write controls and data, and forwarding controls and data explicitly. Represent vector values and address examples in hexadecimal, such as `0x00`, `0x0F`, and `0x1F`. After combinational input changes, allow signal updates to settle before checking outputs. Use a clock with independently controlled rising edges to distinguish asynchronous behavior from edge-triggered writes. Use representative addresses and directed cases; do not enumerate all registers or sweep all 32 addresses.
+
+1. **Asynchronous reset and reset priority**
+   - Hold the clock away from a rising edge, assert `rst`, and wait a short `Timer` before checking that all three outputs are `0x00000000`. Enable forwarding and provide nonzero forwarded data for this check.
+   - While reset remains asserted, attempt a write to a representative address, such as `0x00`, and apply a rising edge. Deassert reset, wait for outputs to settle, and verify that the attempted write did not take effect.
+   - With reset asserted, select different representative nonzero addresses on the read ports, wait a short `Timer`, and verify all outputs remain zero.
+   - Deassert reset without a clock edge, wait for outputs to settle, and verify that reads still return zero until a write occurs.
+
+2. **Synchronous write enable, edge, and full-word data**
+   - With reset deasserted and bypass disabled, write distinct values to representative addresses, including `0x00`, `0x01`, `0x0F`, `0x10`, and `0x1F`.
+   - For a selected write, check that the read still shows the old value before the rising edge, then check the new value after the edge and a short settling delay.
+   - Set `fd_write = '0'`, change `fd_addr` and `fd_data`, apply a rising edge, and verify the previously stored value is unchanged.
+   - Include patterns such as `0x80000001`, `0x01234567`, and `0xFEDCBA98`, and check exact 32-bit values after writing and reading.
+
+3. **Independent read-port selection**
+   - Store distinct values at representative addresses. Set the three read addresses to different stored registers and check all outputs in the same settled observation.
+   - Change only one read address at a time and verify the corresponding output selects the new register while the other outputs continue to reflect their unchanged addresses.
+   - Set all three read addresses equal and check that all outputs match the selected register. Include checks for `0x00` and `0x1F`.
+
+4. **Writable `f0`**
+   - Write a nonzero value to address `0x00` and verify reads from `0x00` on each port return that value.
+   - Write zero to `0x00` and verify the selected outputs return zero.
+   - Use values distinct from those stored in other representative registers to detect hardwiring `f0` to zero or incorrect address selection.
+
+5. **WB bypass enable and matching**
+   - For each read port in turn, select an address whose stored value differs from `wb_forward_data`. Set `wb_forward_addr` to that address, enable forwarding, wait for combinational settling, and verify that port immediately returns `wb_forward_data` without a clock edge.
+   - Keep the other two ports at nonmatching addresses and verify they continue returning their stored values.
+   - Disable forwarding without changing the addresses or data, wait for settling, and verify the matching port returns its stored value.
+   - Exercise representative forwarding addresses, including `0x00`, `0x01`, `0x0F`, `0x10`, and `0x1F`.
+
+6. **Independent WB bypass matching across ports**
+   - Set only one port’s address to `wb_forward_addr` and verify only that port is forwarded. Repeat with each port.
+   - Set all three addresses to the forwarding address and verify all three outputs equal `wb_forward_data`.
+   - Set all three addresses to distinct nonmatching addresses and verify each output equals its distinct stored value.
+   - Use stored values distinct from one another and from `wb_forward_data`.
+
+7. **Write and bypass interaction**
+   - Select a register for reading and writing. With bypass disabled, verify the read shows the old value before the rising edge and the newly written value after the edge and a short settling delay.
+   - Repeat with forwarding enabled and a matching `wb_forward_addr`, using forwarded data distinct from both the old and newly written values. Verify the read shows forwarded data before and after the edge while the match remains enabled; then disable forwarding and verify the newly written value is visible.
+   - Repeat with a nonmatching forwarding address and verify the read follows the stored value across the write edge.

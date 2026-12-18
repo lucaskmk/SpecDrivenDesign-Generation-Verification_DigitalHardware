@@ -1,0 +1,207 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        reg_write : out std_logic;
+        alu_src_a : out std_logic;
+        alu_src_b : out std_logic_vector(1 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        wb_sel : out std_logic_vector(1 downto 0);
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        mem_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        load_unsigned : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Decodes opcode, funct3, and funct7 to drive register write enable, ALU operand multiplexers, ALU operation code, writeback source selection, branch/jump flags, store write enable, data width, and load sign-extension control for all 37 RV32I instructions.
+
+## Timing
+
+`control_unit` is purely combinational. It has no clock input and no internal state; all outputs are pure functions of the current `opcode`, `funct3`, and `funct7` inputs and settle within the same combinational evaluation cycle whenever any input changes.
+
+## Reset
+
+none
+
+## Behavior
+
+`control_unit` decodes the RV32I instruction fields `opcode` (`instr[6:0]`), `funct3` (`instr[14:12]`), and `funct7` (`instr[31:25]`) into control signals for register writeback, ALU operand selection, ALU operation selection, branch/jump control, memory write enable, memory access width, and load sign/zero extension.
+
+### Input Semantics
+
+- `opcode` (7 bits): Primary instruction opcode (`instr[6:0]`).
+- `funct3` (3 bits): Secondary function field (`instr[14:12]`). Significant for `JALR`, `BRANCH`, `LOAD`, `STORE`, `OP-IMM`, and `OP`; ignored for `LUI`, `AUIPC`, and `JAL` (where these bit positions belong to the immediate).
+- `funct7` (7 bits): Tertiary function field (`instr[31:25]`). Significant only for `OP` (`opcode = "0110011"`) and immediate shifts (`opcode = "0010011"` with `funct3 = "001"` or `funct3 = "101"`); ignored for all other instructions, including non-shift `OP-IMM` instructions (`ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`), where these bits form part of the immediate.
+
+### Output Semantics
+
+- `reg_write`: `'1'` when the decoded valid instruction writes a result to destination register `rd` (`LUI`, `AUIPC`, `JAL`, `JALR`, `LOAD`, `OP-IMM`, `OP`); `'0'` otherwise (`BRANCH`, `STORE`, and any unrecognized or illegal encoding).
+- `alu_src_a`: Selects the first ALU operand:
+  - `'0'`: `rs1` (register source 1; also the default inactive value when ALU operand A is unused, as in `LUI` and `JAL`).
+  - `'1'`: current `pc` (used by `AUIPC`).
+- `alu_src_b` (2 bits): Selects the second ALU operand:
+  - `"00"`: `rs2` (register source 2; used by `OP`, `BRANCH`, and as the default inactive value for `JAL` and illegal encodings).
+  - `"01"`: sign-extended 12-bit I-immediate (used by `OP-IMM`, `LOAD`, `JALR`).
+  - `"10"`: sign-extended 12-bit S-immediate (used by `STORE`).
+  - `"11"`: 32-bit U-immediate (`instr[31:12] << 12`; used by `LUI`, `AUIPC`).
+- `alu_op` (4 bits): Selects the ALU operation as defined in `## Operations`.
+- `wb_sel` (2 bits): Selects the value written back to `rd` when `reg_write = '1'`:
+  - `"00"`: ALU result (used by `LUI`, `AUIPC`, `OP-IMM`, `OP`; also the default inactive value when `reg_write = '0'`).
+  - `"01"`: Memory read data after width selection and sign/zero extension (used by `LOAD`).
+  - `"10"`: Sequential return address `pc + 4` (used by `JAL`, `JALR`).
+  - `"11"`: Reserved; never asserted by `control_unit`.
+- `is_branch`: `'1'` for valid conditional branch instructions (`BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU`); `'0'` otherwise.
+- `is_jal`: `'1'` for `JAL`; `'0'` otherwise.
+- `is_jalr`: `'1'` for valid `JALR` (`opcode = "1100111"` and `funct3 = "000"`); `'0'` otherwise.
+- `mem_write`: `'1'` for valid store instructions (`SB`, `SH`, `SW`); `'0'` otherwise.
+- `data_width` (2 bits): Memory transfer width for `LOAD` and `STORE`:
+  - `"00"`: Byte (8-bit access: `LB`, `LBU`, `SB`; also the default inactive value for non-memory and illegal encodings).
+  - `"01"`: Halfword (16-bit access: `LH`, `LHU`, `SH`).
+  - `"10"`: Word (32-bit access: `LW`, `SW`).
+  - `"11"`: Reserved; never asserted by `control_unit`.
+- `load_unsigned`: `'1'` for unsigned sub-word loads (`LBU`, `LHU`) requiring zero-extension; `'0'` for signed loads (`LB`, `LH`), word loads (`LW`), and all non-load or illegal encodings.
+
+## Operations
+
+### Encoded Output Tables
+
+#### `alu_op` Encoding
+
+| `alu_op` | Operation | Semantic Definition |
+|---|---|---|
+| `"0000"` | `ADD` | `A + B` (32-bit wrapping addition; default for illegal encodings) |
+| `"0001"` | `SUB` | `A - B` (32-bit wrapping subtraction) |
+| `"0010"` | `SLL` | Logical left shift `A << B[4:0]` |
+| `"0011"` | `SLT` | `0x00000001` if `signed(A) < signed(B)`, else `0x00000000` |
+| `"0100"` | `SLTU` | `0x00000001` if `unsigned(A) < unsigned(B)`, else `0x00000000` |
+| `"0101"` | `XOR` | Bitwise `A xor B` |
+| `"0110"` | `SRL` | Logical right shift `A >> B[4:0]` |
+| `"0111"` | `SRA` | Arithmetic right shift `A >>> B[4:0]` |
+| `"1000"` | `OR` | Bitwise `A or B` |
+| `"1001"` | `AND` | Bitwise `A and B` |
+| `"1010"` | `PASS_B` | Pass operand `B` unmodified (`result = B`) |
+
+Codes `"1011"` through `"1111"` are unused and never driven by `control_unit`.
+
+#### `alu_src_a`, `alu_src_b`, `wb_sel`, and `data_width` Encodings
+
+| Signal | `"0"` / `"00"` | `"1"` / `"01"` | `"10"` | `"11"` |
+|---|---|---|---|---|
+| `alu_src_a` | `rs1` (or default) | `pc` | — | — |
+| `alu_src_b` | `rs2` (or default) | I-immediate | S-immediate | U-immediate |
+| `wb_sel` | ALU result (or default) | Memory load data | `pc + 4` | Reserved (unused) |
+| `data_width` | Byte (or default) | Halfword | Word | Reserved (unused) |
+
+### Instruction Decoding Table (All 37 RV32I Instructions)
+
+In the table below, `—` indicates that the input field is ignored and may take any value without changing the decoded outputs.
+
+| Instr | `opcode` | `funct3` | `funct7` | `reg_write` | `alu_src_a` | `alu_src_b` | `alu_op` | `wb_sel` | `is_branch` | `is_jal` | `is_jalr` | `mem_write` | `data_width` | `load_unsigned` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `LUI` | `"0110111"` | — | — | `'1'` | `'0'` | `"11"` | `"1010"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `AUIPC` | `"0010111"` | — | — | `'1'` | `'1'` | `"11"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `JAL` | `"1101111"` | — | — | `'1'` | `'0'` | `"00"` | `"0000"` | `"10"` | `'0'` | `'1'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `JALR` | `"1100111"` | `"000"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"10"` | `'0'` | `'0'` | `'1'` | `'0'` | `"00"` | `'0'` |
+| `BEQ` | `"1100011"` | `"000"` | — | `'0'` | `'0'` | `"00"` | `"0001"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `BNE` | `"1100011"` | `"001"` | — | `'0'` | `'0'` | `"00"` | `"0001"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `BLT` | `"1100011"` | `"100"` | — | `'0'` | `'0'` | `"00"` | `"0011"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `BGE` | `"1100011"` | `"101"` | — | `'0'` | `'0'` | `"00"` | `"0011"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `BLTU` | `"1100011"` | `"110"` | — | `'0'` | `'0'` | `"00"` | `"0100"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `BGEU` | `"1100011"` | `"111"` | — | `'0'` | `'0'` | `"00"` | `"0100"` | `"00"` | `'1'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `LB` | `"0000011"` | `"000"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"01"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `LH` | `"0000011"` | `"001"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"01"` | `'0'` | `'0'` | `'0'` | `'0'` | `"01"` | `'0'` |
+| `LW` | `"0000011"` | `"010"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"01"` | `'0'` | `'0'` | `'0'` | `'0'` | `"10"` | `'0'` |
+| `LBU` | `"0000011"` | `"100"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"01"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'1'` |
+| `LHU` | `"0000011"` | `"101"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"01"` | `'0'` | `'0'` | `'0'` | `'0'` | `"01"` | `'1'` |
+| `SB` | `"0100011"` | `"000"` | — | `'0'` | `'0'` | `"10"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'1'` | `"00"` | `'0'` |
+| `SH` | `"0100011"` | `"001"` | — | `'0'` | `'0'` | `"10"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'1'` | `"01"` | `'0'` |
+| `SW` | `"0100011"` | `"010"` | — | `'0'` | `'0'` | `"10"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'1'` | `"10"` | `'0'` |
+| `ADDI` | `"0010011"` | `"000"` | — | `'1'` | `'0'` | `"01"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLLI` | `"0010011"` | `"001"` | `"0000000"` | `'1'` | `'0'` | `"01"` | `"0010"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLTI` | `"0010011"` | `"010"` | — | `'1'` | `'0'` | `"01"` | `"0011"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLTIU` | `"0010011"` | `"011"` | — | `'1'` | `'0'` | `"01"` | `"0100"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `XORI` | `"0010011"` | `"100"` | — | `'1'` | `'0'` | `"01"` | `"0101"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SRLI` | `"0010011"` | `"101"` | `"0000000"` | `'1'` | `'0'` | `"01"` | `"0110"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SRAI` | `"0010011"` | `"101"` | `"0100000"` | `'1'` | `'0'` | `"01"` | `"0111"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `ORI` | `"0010011"` | `"110"` | — | `'1'` | `'0'` | `"01"` | `"1000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `ANDI` | `"0010011"` | `"111"` | — | `'1'` | `'0'` | `"01"` | `"1001"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `ADD` | `"0110011"` | `"000"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SUB` | `"0110011"` | `"000"` | `"0100000"` | `'1'` | `'0'` | `"00"` | `"0001"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLL` | `"0110011"` | `"001"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0010"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLT` | `"0110011"` | `"010"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0011"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SLTU` | `"0110011"` | `"011"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0100"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `XOR` | `"0110011"` | `"100"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0101"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SRL` | `"0110011"` | `"101"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"0110"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `SRA` | `"0110011"` | `"101"` | `"0100000"` | `'1'` | `'0'` | `"00"` | `"0111"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `OR` | `"0110011"` | `"110"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"1000"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+| `AND` | `"0110011"` | `"111"` | `"0000000"` | `'1'` | `'0'` | `"00"` | `"1001"` | `"00"` | `'0'` | `'0'` | `'0'` | `'0'` | `"00"` | `'0'` |
+
+## Edge cases
+
+- **Unrecognized `opcode` values**: Any `opcode` not listed in `## Operations` must drive safe inactive defaults: `reg_write = '0'`, `mem_write = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `alu_src_a = '0'`, `alu_src_b = "00"`, `alu_op = "0000"`, `wb_sel = "00"`, `data_width = "00"`, `load_unsigned = '0'`.
+- **Illegal `funct3` within valid major opcodes**:
+  - `JALR` (`"1100111"`) with `funct3 /= "000"`
+  - `BRANCH` (`"1100011"`) with `funct3` in `{"010", "011"}`
+  - `LOAD` (`"0000011"`) with `funct3` in `{"011", "110", "111"}`
+  - `STORE` (`"0100011"`) with `funct3` in `{"011", "100", "101", "110", "111"}`
+  All such combinations must drive the safe inactive defaults above (`reg_write = '0'`, `mem_write = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `alu_src_a = '0'`, `alu_src_b = "00"`, `alu_op = "0000"`, `wb_sel = "00"`, `data_width = "00"`, `load_unsigned = '0'`).
+- **Illegal `funct7` within `OP` and shift `OP-IMM`**:
+  - `OP` (`"0110011"`) with `funct3` in `{"001", "010", "011", "100", "110", "111"}` and `funct7 /= "0000000"`, or `funct3` in `{"000", "101"}` and `funct7` not in `{"0000000", "0100000"}`
+  - `OP-IMM` (`"0010011"`) with `funct3 = "001"` and `funct7 /= "0000000"`, or `funct3 = "101"` and `funct7` not in `{"0000000", "0100000"}`
+  All such combinations must drive the safe inactive defaults (`reg_write = '0'`, `mem_write = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `alu_src_a = '0'`, `alu_src_b = "00"`, `alu_op = "0000"`, `wb_sel = "00"`, `data_width = "00"`, `load_unsigned = '0'`).
+- **Immediate/register-bit aliasing in `funct3` and `funct7`**:
+  - For `LUI`, `AUIPC`, and `JAL`, `funct3` and `funct7` carry immediate bits and can assume any 3-bit / 7-bit pattern (including `"010"`, `"111"`, `"0100000"`, `"1111111"`); decoding must depend solely on `opcode`.
+  - For `JALR`, `BRANCH`, `LOAD`, `STORE`, and non-shift `OP-IMM` (`ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`), `funct7` carries immediate or `rs2` bits and can assume any 7-bit pattern (including `"0100000"` for negative I-immediates or `rs2` indices); decoding must ignore `funct7`.
+- **Mutual exclusion of state-modifying and control-transfer flags**: For every valid and invalid input combination, at most one of `{is_branch, is_jal, is_jalr, mem_write}` may be `'1'`, and whenever `mem_write = '1'` or `is_branch = '1'`, `reg_write` must be `'0'`.
+
+## Test strategy
+
+Every test case applies `(opcode, funct3, funct7)`, allows combinational settling with zero clock dependency, and asserts all 11 output ports simultaneously against the exact tuple in `## Operations` and `## Edge cases`. Each control class isolates a single semantic factor while holding all non-target fields fixed so that a wrong selection, missing qualifier, or over-constrained qualifier cannot pass.
+
+1. **Major opcode discrimination (vary `opcode`, hold `funct3 = "000"`, `funct7 = "0000000"`)**:
+   - Step `opcode` across `"0110111"` (`LUI`), `"0010111"` (`AUIPC`), `"1101111"` (`JAL`), `"1100111"` (`JALR`), `"1100011"` (`BEQ`), `"0000011"` (`LB`), `"0100011"` (`SB`), `"0010011"` (`ADDI`), and `"0110011"` (`ADD`).
+   - Causal check: each major opcode produces a unique, mutually distinguishable output vector across `(reg_write, alu_src_a, alu_src_b, alu_op, wb_sel, is_branch, is_jal, is_jalr, mem_write)`. In particular, `LUI` vs `AUIPC` must differ on `(alu_src_a, alu_op)`; `JAL` vs `JALR` must differ on `(alu_src_b, is_jal, is_jalr)`; `ADDI` vs `ADD` must differ on `alu_src_b`; `LB` vs `SB` must differ on `(reg_write, alu_src_b, wb_sel, mem_write)`.
+
+2. **Branch condition class decoding (hold `opcode = "1100011"`, `funct7 = "0000000"`, vary `funct3`)**:
+   - Sweep `funct3` across `"000"` (`BEQ`), `"001"` (`BNE`), `"100"` (`BLT`), `"101"` (`BGE`), `"110"` (`BLTU`), `"111"` (`BGEU`).
+   - Causal check: `is_branch = '1'`, `reg_write = '0'`, `mem_write = '0'`, `alu_src_a = '0'`, `alu_src_b = "00"`, and `alu_op` switches cleanly between `"0001"` (`BEQ`/`BNE`), `"0011"` (`BLT`/`BGE`), and `"0100"` (`BLTU`/`BGEU`), verifying signed vs unsigned comparison separation (`"100"`/`"101"` vs `"110"`/`"111"`).
+
+3. **Load width and sign/zero-extension decoding (hold `opcode = "0000011"`, `funct7 = "0000000"`, vary `funct3`)**:
+   - Sweep `funct3` across `"000"` (`LB`), `"001"` (`LH`), `"010"` (`LW`), `"100"` (`LBU`), `"101"` (`LHU`).
+   - Causal check: `reg_write = '1'`, `wb_sel = "01"`, `alu_src_b = "01"`, `alu_op = "0000"`, while `(data_width, load_unsigned)` takes five distinct pairs: `("00",'0')`, `("01",'0')`, `("10",'0')`, `("00",'1')`, `("01",'1')`. Comparing `LB` vs `LBU` and `LH` vs `LHU` isolates `load_unsigned` with `data_width` fixed; comparing `LB` vs `LH` vs `LW` isolates `data_width` with `load_unsigned` fixed.
+
+4. **Store width decoding (hold `opcode = "0100011"`, `funct7 = "0000000"`, vary `funct3`)**:
+   - Sweep `funct3` across `"000"` (`SB`), `"001"` (`SH`), `"010"` (`SW`).
+   - Causal check: `mem_write = '1'`, `reg_write = '0'`, `alu_src_b = "10"`, `alu_op = "0000"`, `load_unsigned = '0'`, and `data_width` switches across `"00"`, `"01"`, and `"10"`.
+
+5. **`OP-IMM` `funct3` decoding and `funct7` sensitivity vs invariance (hold `opcode = "0010011"`)**:
+   - Non-shift `OP-IMM`: hold `funct7 = "0000000"` and vary `funct3` across `"000"` (`ADDI`), `"010"` (`SLTI`), `"011"` (`SLTIU`), `"100"` (`XORI`), `"110"` (`ORI`), `"111"` (`ANDI`), verifying six distinct `alu_op` codes (`"0000"`, `"0011"`, `"0100"`, `"0101"`, `"1000"`, `"1001"`).
+   - `funct7` invariance on non-shift `OP-IMM`: for each `funct3` in `{"000", "010", "011", "100", "110", "111"}`, vary `funct7` across `"0000000"`, `"0100000"`, `"0000001"`, and `"1111111"`, verifying identical outputs (specifically proving `ADDI` with `funct7 = "0100000"` does not switch to `SUB` or become illegal).
+   - Shift `OP-IMM`: hold `funct3 = "001"` with `funct7 = "0000000"` (`SLLI` -> `alu_op = "0010"`); hold `funct3 = "101"` and toggle only `funct7` between `"0000000"` (`SRLI` -> `alu_op = "0110"`) and `"0100000"` (`SRAI` -> `alu_op = "0111"`).
+
+6. **`OP` (R-type) `funct3` and `funct7` decoding (hold `opcode = "0110011"`)**:
+   - Hold `funct7 = "0000000"` and vary `funct3` from `"000"` to `"111"`, verifying all eight distinct `alu_op` outputs (`"0000"`, `"0010"`, `"0011"`, `"0100"`, `"0101"`, `"0110"`, `"1000"`, `"1001"`).
+   - Hold `funct3 = "000"` and toggle only `funct7` between `"0000000"` (`ADD`) and `"0100000"` (`SUB`), verifying `alu_op` switches between `"0000"` and `"0001"`.
+   - Hold `funct3 = "101"` and toggle only `funct7` between `"0000000"` (`SRL`) and `"0100000"` (`SRA`), verifying `alu_op` switches between `"0110"` and `"0111"`.
+
+7. **Immediate/register bit invariance for U, J, `JALR`, `BRANCH`, `LOAD`, and `STORE`**:
+   - Hold `opcode` at `"0110111"` (`LUI`), `"0010111"` (`AUIPC`), and `"1101111"` (`JAL`) and vary `funct3` across `{"000", "010", "101", "111"}` and `funct7` across `{"0000000", "0100000", "1111111"}`, verifying zero change in any output port.
+   - Hold `(opcode, funct3)` at valid `JALR`, `BEQ`, `LW`, and `SW` values and vary `funct7` across `{"0000000", "0100000", "1111111"}`, verifying zero change in any output port.
+
+8. **Illegal and boundary encodings**:
+   - Unrecognized `opcode` values (`"0000000"`, `"0001111"`, `"1110011"`, `"1111111"`) with arbitrary `funct3`/`funct7`: verify safe inactive defaults.
+   - Reserved `funct3` within valid major opcodes: `JALR` (`"1100111"`) with `funct3 = "001"` and `"111"`; `BRANCH` (`"1100011"`) with `funct3 = "010"` and `"011"`; `LOAD` (`"0000011"`) with `funct3` in `{"011", "110", "111"}`; `STORE` (`"0100011"`) with `funct3` in `{"011", "100", "111"}`. Verify safe inactive defaults.
+   - Illegal `funct7` within `OP` and shift `OP-IMM`: `SLLI` (`"0010011"`, `"001"`) with `funct7 = "0100000"`; `SRLI`/`SRAI` (`"0010011"`, `"101"`) with `funct7 = "0000001"` and `"1000000"`; `OP` `SLT` (`"0110011"`, `"010"`) with `funct7 = "0100000"`; `OP` `ADD` (`"0110011"`, `"000"`) with `funct7 = "0000001"` and `"1100000"`. Vary only `funct7` from the valid instruction and verify `reg_write` drops to `'0'` and all outputs match safe inactive defaults.
+
+9. **Combinational back-to-back transitions**:
+   - Drive consecutive transitions across distinct instruction classes (`SUB` -> `SW` -> `LHU` -> `JAL` -> `LUI` -> illegal `opcode` -> `SRAI`) without any clock signal and verify immediate combinational update on every output port.

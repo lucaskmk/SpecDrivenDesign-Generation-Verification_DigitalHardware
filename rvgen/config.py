@@ -6,7 +6,7 @@ que muda de uma maquina para outra entra por variavel de ambiente, e o
 `.env` da raiz (o mesmo da trilha A, ver `.env.example`) so preenche o que
 o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
 
-    RVGEN_PROVEDOR       ollama | openrouter | vllm | google
+    RVGEN_PROVEDOR       ollama | openrouter | vllm | google | azure
                          (padrao: openrouter se OPENROUTER_API_KEY estiver definida, senao ollama)
     RVGEN_MODELO         nome do modelo                  (padrao: perfil pela VRAM)
     OLLAMA_HOST          endereco do servidor Ollama     (padrao: candidatos)
@@ -16,6 +16,8 @@ o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
     RVGEN_VLLM_API_KEY   chave do vLLM                   (opcional; vLLM nao exige)
     RVGEN_VLLM_REASONING_EFFORT  low | medium | high, mandado como `reasoning_effort`
                          ao vLLM (opcional; sem ela, o padrao do modelo)
+    LUNA6_AZURE_ENDPOINT / LUNA6_DEPLOYMENT_NAME / LUNA6_API_VERSION / LUNA6_API_KEY
+                         deployment Azure OpenAI (APIM) da Luna, com --provedor azure
     GEMINI_API_KEY        chave da Gemini API
     RVGEN_GEMINI_MODEL    modelo Gemini (padrao: gemini-2.5-flash)
     RVGEN_NUM_CTX        janela de contexto no Ollama    (padrao: 16384)
@@ -49,7 +51,7 @@ __all__ = [
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-PROVEDORES = ("ollama", "openrouter", "vllm", "google")
+PROVEDORES = ("ollama", "openrouter", "vllm", "google", "azure")
 EXECUTORES = ("auto", "local", "docker")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -117,6 +119,10 @@ class Config:
     executor: str
     imagem_docker: str
     vllm_reasoning_effort: str | None = None
+    azure_endpoint: str | None = None
+    azure_deployment: str | None = None
+    azure_api_version: str = "2024-12-01-preview"
+    azure_key: str | None = None
 
 
 def _int(ambiente: MutableMapping[str, str], nome: str, padrao: int) -> int:
@@ -173,4 +179,8 @@ def ler_config(ambiente: MutableMapping[str, str] | None = None,
         or IMAGEM_DOCKER_PADRAO,
         vllm_reasoning_effort=(amb.get("RVGEN_VLLM_REASONING_EFFORT") or "").strip().lower()
         or None,
+        azure_endpoint=(amb.get("LUNA6_AZURE_ENDPOINT") or "").strip().rstrip("/") or None,
+        azure_deployment=(amb.get("LUNA6_DEPLOYMENT_NAME") or "").strip() or None,
+        azure_api_version=(amb.get("LUNA6_API_VERSION") or "").strip() or "2024-12-01-preview",
+        azure_key=(amb.get("LUNA6_API_KEY") or "").strip() or None,
     )

@@ -1,0 +1,124 @@
+# Component semantic contract: fp_misc
+
+## Public interface
+```vhdl
+entity fp_misc is
+    port(
+        operation : in std_logic_vector(7 downto 0);
+        operand1, operand2 : in std_logic_vector(31 downto 0);
+        rounding_mode : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_misc;
+```
+
+## Responsibility
+Implement FSGNJ variants, FMIN/FMAX, FEQ/FLT/FLE, FCLASS, raw FMV operations and signed/unsigned integer conversions. Return the selected 32-bit result and flags, including exact rounding and saturation for conversions, NaN comparison rules and signed-zero ordering. Raw moves, classification and sign operations preserve payloads and do not change flags.
+
+## Timing
+
+`fp_misc` is combinational. After its inputs change and combinational outputs settle, `result` and `flags` correspond to the current inputs. There is no clock, handshake, or retained transaction state.
+
+This contract defines behavior for inputs containing only `'0'` and `'1'`. Behavior for other `std_logic` values is unspecified.
+
+## Reset
+
+None.
+
+## Behavior
+
+- `operand1` is the primary 32-bit operand. `operand2` is used only by binary operations.
+- Floating-point operands and results use IEEE 754 binary32 encoding. Integer operands and results are 32-bit two’s-complement signed or unsigned, as selected by the operation.
+- `result` is the selected operation’s complete 32-bit result.
+- `flags` is the **per-operation**, non-cumulative exception mask: bit 4 `NV`, bit 3 `DZ`, bit 2 `OF`, bit 1 `UF`, bit 0 `NX`. Unset flags are zero. No operation in this component sets `DZ`, `OF`, or `UF`.
+- `rounding_mode` affects only the four conversion operations. Its encodings are:
+
+  | Encoding | Meaning |
+  |---|---|
+  | `000` | RNE: nearest, ties to even |
+  | `001` | RTZ: toward zero |
+  | `010` | RDN: toward negative infinity |
+  | `011` | RUP: toward positive infinity |
+  | `100` | RMM: nearest, ties to maximum magnitude |
+  | `101`, `110`, `111` | Invalid |
+
+  Dynamic rounding must be resolved before this interface: `111` is not resolved by this component. For a conversion with an invalid mode, both outputs are zero. The caller is responsible for any illegal-instruction trap. Non-conversion operations ignore `rounding_mode`, including invalid encodings.
+
+- For an unassigned `operation`, both outputs are zero.
+- All unused operand inputs are ignored. This component does not maintain `fflags` or generate traps.
+
+## Operations
+
+The following `operation` encodings are normative; all others are unassigned.
+
+| Encoding | Operation | Result and flags |
+|---|---|---|
+| `0x00` | FSGNJ.S | `operand1[30:0]` with sign `operand2[31]`; flags zero. |
+| `0x01` | FSGNJN.S | `operand1[30:0]` with sign `not operand2[31]`; flags zero. |
+| `0x02` | FSGNJX.S | `operand1[30:0]` with sign `operand1[31] xor operand2[31]`; flags zero. |
+| `0x03` | FMIN.S | Minimum of the two floating-point operands, subject to the NaN and zero rules below. |
+| `0x04` | FMAX.S | Maximum of the two floating-point operands, subject to the NaN and zero rules below. |
+| `0x05` | FEQ.S | `0x00000001` if operands compare equal, otherwise zero; NaN rules below. |
+| `0x06` | FLT.S | `0x00000001` if `operand1` is less than `operand2`, otherwise zero; NaN rules below. |
+| `0x07` | FLE.S | `0x00000001` if `operand1` is less than or equal to `operand2`, otherwise zero; NaN rules below. |
+| `0x08` | FCLASS.S | One-hot classification of `operand1` as specified below; flags zero. |
+| `0x09` | FMV.X.W | Raw copy of `operand1` to `result`; flags zero. |
+| `0x0A` | FMV.W.X | Raw copy of `operand1` to `result`; flags zero. |
+| `0x0B` | FCVT.W.S | Convert binary32 `operand1` to signed 32-bit integer using `rounding_mode`. |
+| `0x0C` | FCVT.WU.S | Convert binary32 `operand1` to unsigned 32-bit integer using `rounding_mode`. |
+| `0x0D` | FCVT.S.W | Convert signed 32-bit integer `operand1` to binary32 using `rounding_mode`. |
+| `0x0E` | FCVT.S.WU | Convert unsigned 32-bit integer `operand1` to binary32 using `rounding_mode`. |
+
+FCLASS returns exactly one of these bits set; bits 31:10 are zero:
+
+| Bit | Class |
+|---:|---|
+| 0 | negative infinity |
+| 1 | negative normal |
+| 2 | negative subnormal |
+| 3 | negative zero |
+| 4 | positive zero |
+| 5 | positive subnormal |
+| 6 | positive normal |
+| 7 | positive infinity |
+| 8 | signaling NaN |
+| 9 | quiet NaN |
+
+## Edge cases
+
+### NaNs, comparisons, and zeros
+
+A binary32 NaN has exponent `0xFF` and nonzero fraction. Fraction bit 22 distinguishes quiet NaN (`1`) from signaling NaN (`0`).
+
+- FSGNJ variants preserve all 31 magnitude bits of `operand1`, including any NaN payload. FMV operations preserve all 32 bits. FCLASS reports the class without changing flags.
+- FMIN/FMAX return the numeric operand unchanged if exactly one operand is NaN, or canonical quiet NaN `0x7FC00000` if both are NaNs. They set `NV` exactly when either operand is a signaling NaN.
+- For FMIN/FMAX, `-0` is less than `+0`. Otherwise non-NaN operands use their numeric ordering, including infinities and subnormals.
+- FEQ treats the two signed zeros as equal. FLT and FLE use numeric ordering, so neither zero is less than the other.
+- If either comparison operand is NaN, the comparison result is zero. FEQ sets `NV` exactly for a signaling NaN; FLT and FLE set `NV` for any NaN.
+- Apart from the stated `NV`, these operations produce zero flags.
+
+### Conversions
+
+For valid rounding modes:
+
+- Float-to-integer conversion rounds the exact numeric input to an integer first. If that rounded integer is representable in the destination type, it is returned; `NX` is set exactly when the input was not already that integer. Both floating-point zeros convert exactly to integer zero.
+- If the rounded integer is not representable, `NV` is set and `NX` is clear. Signed conversion returns `0x80000000` for a value below the signed range and `0x7FFFFFFF` for a value above it. Unsigned conversion returns `0x00000000` below its range and `0xFFFFFFFF` above it. Negative and positive infinity use the corresponding lower and upper saturation values. Any NaN returns the upper saturation value.
+- Integer-to-float conversion rounds the exact integer to binary32. It sets `NX` exactly when the result differs from that integer; all other flags are zero. Integer zero produces positive floating-point zero.
+
+## Test strategy
+
+The following is required executable evidence, not a substitute for the contract:
+
+1. Build a Cocotb reference model using integer and exact rational arithmetic. Decode binary32 by fields; compute conversion rounding and representability exactly, without host floating-point rounding. For every check, drive inputs, allow combinational settling, then assert the **entire** `result` and `flags`.
+2. Sweep all 256 operation encodings and all eight rounding-mode encodings. Check assigned operations against the model and every unassigned encoding for zero outputs. For conversions, explicitly check zero outputs for each invalid mode; for every other operation, verify that changing only the mode never changes either output.
+3. For each sign operation, test all four combinations of operand signs while holding distinct magnitude and payload patterns fixed. Include normal values, zeros, infinities, and both NaN classes with nontrivial payloads. Change operand2’s magnitude separately and verify it cannot affect the result.
+4. For FMIN/FMAX and all comparisons, test each ordered pair of distinct representatives of negative infinity, negative normal, negative subnormal, both zeros, positive subnormal, positive normal, positive infinity, quiet NaN, and signaling NaN. Include unequal NaN payloads and test both operand orders. Assert the selected raw operand bits, Boolean result, canonical NaN where required, and exact flags. Add equal nonzero pairs and explicitly check both orders of signed zeros.
+5. For FCLASS, test both signs and boundary fractions/exponents for every class, including smallest and largest subnormals and normals, infinities, and multiple quiet and signaling NaN payloads. Assert the exact one-hot word and zero flags. For both FMV operations, use distinct bit patterns including each zero, infinities, and NaNs; assert an exact 32-bit copy. Vary `operand2` independently for all unary operations and verify no output change.
+6. For each conversion and each valid mode, compare against the exact model for:
+   - both zeros, subnormal boundaries, values immediately below, at, and above integer and half-integer boundaries, with both signs;
+   - values around the signed and unsigned destination limits, infinities, and both NaN classes for float-to-integer conversion;
+   - integer values around binary32 precision transitions, including `2^24`, halfway cases on both sides of representable values, signed extrema, and unsigned maximum for integer-to-float conversion.
+   
+   Vary the rounding mode independently for each fixed operand. Assert saturation direction and that invalid conversion sets `NV` without `NX`; separately assert exact versus inexact `NX`.
+7. Add reproducible seeded random binary32 and integer operands for every operation and valid conversion mode, checking the same exact model. Include consecutive input changes without a clock and verify outputs settle to the new operation’s values, with no dependence on earlier vectors.

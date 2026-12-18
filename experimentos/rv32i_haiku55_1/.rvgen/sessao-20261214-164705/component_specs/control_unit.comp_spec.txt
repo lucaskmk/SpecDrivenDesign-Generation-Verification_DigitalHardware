@@ -1,0 +1,409 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_src_a_pc : out std_logic;
+        alu_src_b_imm : out std_logic;
+        reg_we : out std_logic;
+        mem_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Decode opcode, funct3 and funct7 into the datapath controls: ALU operation, operand source selection, register write enable, memory write, result source, and jump and branch type flags.
+
+## Timing
+
+- `control_unit` is purely combinational. It has no clock input and no internal state.
+- Every output is a function of `instr` alone, evaluated continuously.
+- After `instr` changes, outputs are valid once the change propagates through the logic. Observers sample after settling, with no clock edge.
+- An output never lags `instr` by a cycle. A new `instr` value is reflected without any clock edge.
+- Each `instr` value yields exactly one output vector. No output depends on any previous `instr` value.
+- In the CPU, the outputs for the current `instr` are the controls for that cycle. The register file, PC, and data memory write commit on the rising clock edge that ends the instruction. This unit does not define or affect that edge.
+
+## Reset
+
+- This unit has no reset input and no internal state. Its public entity has no `rst` port.
+- Its outputs are defined for every `instr` value, including `0x00000000`, without any reset sequence.
+- Reset masking is a parent obligation, applied by the top level and not by this unit:
+  - `rd_we = reg_we AND NOT rst` (Consumer obligation 7).
+  - `data_write = mem_write AND NOT rst` (Consumer obligation 9).
+- Because this unit does not gate its outputs, reset-dependent behavior is a parent-only concept. It has no unit-level test. Reset outcomes are observable only at the CPU level, and only on public ports after `rst` is released.
+
+## Behavior
+
+### Port semantics
+
+| Port | Direction | Width | Meaning |
+|---|---|---|---|
+| `instr` | in | 32 | RV32I instruction word. Decode inputs are `instr[6:0]` (opcode), `instr[14:12]` (funct3), and `instr[31:25]` (funct7, only where Operations says it is decoded). Within `instr[31:25]`, `instr[30]` is the funct7 bit 5 selector (SUB, SRA, SRAI). No other bit affects any output. |
+| `alu_op` | out | 4 | ALU operation code (see Operations). Meaningful only for instructions whose ALU result is used (see Consumer obligations 4, 6, 7, 8). For branches, `alu_op = SUB` is an output value only. |
+| `alu_src_a_pc` | out | 1 | `'1'`: ALU operand A is the current PC. `'0'`: ALU operand A is `rs1`. |
+| `alu_src_b_imm` | out | 1 | `'1'`: ALU operand B is the immediate of the instruction's format (I, S, U, or J). `'0'`: ALU operand B is `rs2`. |
+| `reg_we` | out | 1 | `'1'`: the instruction writes its `rd` register. It is asserted regardless of the value of `rd`, including `rd = x0`. |
+| `mem_write` | out | 1 | `'1'`: the instruction is a store. |
+| `wb_sel` | out | 2 | Writeback source code (see Operations). Meaningful only when `reg_we = '1'`. |
+| `is_branch` | out | 1 | `'1'`: conditional branch with a valid `funct3`. This is a qualifier flag (see Consumer obligation 3). |
+| `is_jal` | out | 1 | `'1'`: `JAL`. |
+| `is_jalr` | out | 1 | `'1'`: `JALR` with `funct3 = 000`. |
+
+### Encoding ownership
+
+This unit has no generated dependencies and no direct dependency whose selector encoding it must match (`Semantic contracts of direct dependencies: (none)`). The `alu_op` and `wb_sel` codes in Operations are defined by this unit.
+
+- No other entity is required to share these numeric values.
+- The CPU top level consumes `alu_op` and `wb_sel` as defined here. If the top-level ALU or writeback mux uses a different internal encoding, the top level must adapt the codes explicitly, as a mapping in the parent. Such an adapter does not change this unit's ports or outputs.
+
+### Immediate source per format (`alu_src_b_imm`)
+
+This port does not select among immediate formats. It only selects "immediate" versus "rs2". The top level selects which immediate is used from `instr[6:0]` (Consumer obligation 1).
+
+| Format | Instructions | `alu_src_b_imm` | Reason |
+|---|---|---|---|
+| R | OP | `0` | Operand B is `rs2`. |
+| I | OP-IMM, LOAD, JALR | `1` | Operand B is `imm_i`. |
+| S | STORE | `1` | Operand B is `imm_s`, so ADD forms `rs1 + S`. |
+| U | LUI, AUIPC | `1` | Operand B is `imm_u`. |
+| J | JAL | `1` | Operand B is `imm_j`, so ADD with `alu_src_a_pc = 1` forms `pc + J`. |
+| B | BRANCH | `0` | Branch comparison uses `rs1` and `rs2`. The branch target is not computed by the ALU. |
+
+### Consumer obligations (parent design obligations)
+
+The CPU top level must implement these rules. They are the only mapping between this unit's outputs and the datapath. None of them changes this unit's outputs. The top level decodes `instr[6:0]` and `instr[14:12]` where stated.
+
+Source labels: "CPU contract" means text present in the supplied CPU contract. "Parent design obligation" means a requirement of this approved architecture that is not stated in the supplied CPU contract. No ALU or branch-unit contract is in scope (`Semantic contracts of direct dependencies: (none)`), so no obligation below is attributed to another specification.
+
+1. **Operand B immediate select.** When `alu_src_b_imm = '1'`, the top level selects the immediate by opcode (parent design obligation):
+   - `0010011` (OP-IMM), `0000011` (LOAD), `1100111` (JALR): `imm_i`
+   - `0100011` (STORE): `imm_s`
+   - `0110111` (LUI), `0010111` (AUIPC): `imm_u`
+   - `1101111` (JAL): `imm_j`
+
+   When `alu_src_b_imm = '0'`, operand B is `rs2`. The immediate generator produces the formats with the bit mappings given in the CPU reference. This unit does not select among immediates.
+
+2. **ALU operand A.** `alu_src_a_pc = '1'` selects the current PC (`instr_addr`). `'0'` selects `rs1` (parent design obligation).
+
+3. **Branch gating.** The branch comparison source is the branch comparison logic, which is a function of `instr[14:12]`, `rs1`, and `rs2` only (parent design obligation). The top level forms the branch decision as:
+   - `branch_taken = is_branch AND branch_unit.taken`
+
+   `branch_taken` is the only branch signal used by the next-PC mux. `branch_unit.taken` is never used directly. The comparison is not a constant: it is `'1'` only for some operand values. For a non-branch word whose `instr[14:12]` matches a branch `funct3`, such as `ADDI` with `funct3 = 000` (the `beq` form), the comparison is true whenever `rs1 = rs2` and false otherwise. The `is_branch` qualifier is what prevents such non-branch words from taking a branch.
+
+4. **JAL and JALR sums are computed by the ALU (parent design obligation).** The supplied CPU contract does not state this. It states only the address rules `rs1 + I` (loads and JALR-style addressing) and `rs1 + S` (stores), and the next-PC priority in Consumer obligation 6. The ALU-ownership split is therefore a parent architecture decision, to be verified in the CPU design, not a claim from another specification.
+   - JAL: ALU ADD with A = PC (`alu_src_a_pc = 1`) and B = `imm_j`. The result is `pc + J`.
+   - JALR: ALU ADD with A = `rs1` (`alu_src_a_pc = 0`) and B = `imm_i`. The result is `rs1 + I`.
+
+5. **Branch target uses a dedicated adder (parent design obligation).** `pc + imm_b` is computed by a separate adder outside the ALU. This unit never routes `imm_b` to the ALU. Branch comparison uses `rs1` and `rs2` directly, through the branch comparison logic (Consumer obligation 3). The supplied CPU contract does not specify this adder; it is a parent architecture decision.
+
+6. **Next PC priority.** The CPU contract requires the priority JAL/JALR, then branch taken, then `pc + 4`. The selection in this order is:
+   1. `is_jal = '1'`: `alu_result` (`pc + imm_j`).
+   2. `is_jalr = '1'`: `alu_result AND 0xFFFFFFFE` (the ALU sum with bit 0 cleared).
+   3. `branch_taken = '1'` (that is, `is_branch AND branch_unit.taken`): `pc + imm_b` (dedicated branch adder).
+   4. Otherwise: `pc + 4` (dedicated incrementer).
+
+   `is_jal`, `is_jalr`, and `is_branch` are mutually exclusive (see invariants), so the order only fixes the mux. The ALU does not compute the branch target.
+
+7. **Writeback mux (`wb_sel`)** (parent design obligation).
+   - `00`: ALU result. This is also the value written for ALU-result instructions.
+   - `01`: data memory read value, after the load selection and sign or zero extension.
+   - `10`: `pc + 4` (the return address for JAL and JALR).
+   - `11`: `imm_u` (`instr[31:12] || 12'b0`). Produced only by LUI.
+
+   The register write is `rd_we = reg_we AND NOT rst`, with `rd_addr = instr[11:7]`. This gating is a parent obligation. Writes to `x0` are ignored by the register file, which the CPU contract's register rules require.
+
+8. **Data memory address.** The CPU contract requires `data_addr = rs1 + I` for loads and `rs1 + S` for stores, in bytes, unmasked. This design drives `data_addr` from the ALU result. The ALU operation is ADD with A = `rs1` and B = `imm_i` (load) or `imm_s` (store). Byte offset bits stay in `data_addr`.
+
+9. **Data memory write.** The CPU contract requires `data_write = '1'` for stores and `'0'` otherwise, and `data_write_data` carrying `rs2`. This design gates it as `data_write = mem_write AND NOT rst` (parent obligation). `data_write_data` is driven directly from `rs2`, unshifted. It must not be routed through the ALU or the load/store unit. This unit does not provide a store-data selector.
+
+10. **Access width and signedness (informative; not outputs of this unit).** This unit does not output access width or signedness. The load/store unit takes them directly from `instr[14:12]` at the top level. The CPU contract's `data_width` encoding (`00` byte, `01` half, `10` word) is applied as follows. These tables are top-level mappings and are not checked against this unit. No test of `control_unit` may expect them on its ports.
+
+    Load rows (`data_width` from `funct3`):
+    - `000` (LB, signed): `data_width = "00"`
+    - `001` (LH, signed): `data_width = "01"`
+    - `010` (LW): `data_width = "10"`
+    - `100` (LBU, zero-extended): `data_width = "00"`
+    - `101` (LHU, zero-extended): `data_width = "01"`
+
+    Store row (`data_width` from `funct3`, no extension):
+    - `000` (SB), `001` (SH), `010` (SW): `data_width = "00"`, `"01"`, `"10"` respectively.
+
+    Sign-extension flag for loads (top level): `signed_load = NOT funct3[2]`. The flag is `'1'` (sign-extend) for LB, LH, and LW (`funct3[2] = 0`), and `'0'` (zero-extend) for LBU and LHU (`funct3[2] = 1`).
+
+11. **LUI ALU result is unused.** LUI's `alu_op` and `alu_src_*` values are defined only so the outputs are fully specified. The ALU result is not written for LUI, because `wb_sel = 11` selects `imm_u`.
+
+### Decode rules
+
+- The opcode is `instr[6:0]`. Any opcode not listed in Operations is illegal.
+- Any illegal combination produces the inactive output vector (defined below). This covers unsupported opcodes, unsupported `funct3` or `funct7` values for a listed opcode, `FENCE`, `SYSTEM`, and every opcode outside the RV32I set listed here.
+- The inactive output vector is: `alu_op = 0000`, `alu_src_a_pc = '0'`, `alu_src_b_imm = '0'`, `reg_we = '0'`, `mem_write = '0'`, `wb_sel = 00`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`.
+- For the 37 valid RV32I instructions, outputs are exactly the values in the table below.
+- Output invariants that hold for every `instr` value:
+  - At most one of `is_branch`, `is_jal`, `is_jalr` is `'1'`.
+  - `reg_we` and `mem_write` are never both `'1'`.
+  - `mem_write = '1'` only for stores.
+  - `is_branch`, `is_jal`, `is_jalr` are `'1'` only for their own opcodes.
+  - `wb_sel = 11` only for LUI.
+  - `alu_op` is never `1010` to `1111`.
+
+### Per-instruction output table
+
+`ALU` = `alu_op`, `A_PC` = `alu_src_a_pc`, `B_IMM` = `alu_src_b_imm`, `WE` = `reg_we`, `MW` = `mem_write`, `WB` = `wb_sel`, `BR`/`JAL`/`JALR` = flags.
+
+| Instruction | opcode | funct3 | funct7 | ALU | A_PC | B_IMM | WE | MW | WB | BR | JAL | JALR |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| lui | 0110111 | – | – | ADD | 0 | 1 | 1 | 0 | 11 | 0 | 0 | 0 |
+| auipc | 0010111 | – | – | ADD | 1 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| jal | 1101111 | – | – | ADD | 1 | 1 | 1 | 0 | 10 | 0 | 1 | 0 |
+| jalr | 1100111 | 000 | – | ADD | 0 | 1 | 1 | 0 | 10 | 0 | 0 | 1 |
+| beq | 1100011 | 000 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| bne | 1100011 | 001 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| blt | 1100011 | 100 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| bge | 1100011 | 101 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| bltu | 1100011 | 110 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| bgeu | 1100011 | 111 | – | SUB | 0 | 0 | 0 | 0 | 00 | 1 | 0 | 0 |
+| lb | 0000011 | 000 | – | ADD | 0 | 1 | 1 | 0 | 01 | 0 | 0 | 0 |
+| lh | 0000011 | 001 | – | ADD | 0 | 1 | 1 | 0 | 01 | 0 | 0 | 0 |
+| lw | 0000011 | 010 | – | ADD | 0 | 1 | 1 | 0 | 01 | 0 | 0 | 0 |
+| lbu | 0000011 | 100 | – | ADD | 0 | 1 | 1 | 0 | 01 | 0 | 0 | 0 |
+| lhu | 0000011 | 101 | – | ADD | 0 | 1 | 1 | 0 | 01 | 0 | 0 | 0 |
+| sb | 0100011 | 000 | – | ADD | 0 | 1 | 0 | 1 | 00 | 0 | 0 | 0 |
+| sh | 0100011 | 001 | – | ADD | 0 | 1 | 0 | 1 | 00 | 0 | 0 | 0 |
+| sw | 0100011 | 010 | – | ADD | 0 | 1 | 0 | 1 | 00 | 0 | 0 | 0 |
+| addi | 0010011 | 000 | – | ADD | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| slti | 0010011 | 010 | – | SLT | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| sltiu | 0010011 | 011 | – | SLTU | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| xori | 0010011 | 100 | – | XOR | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| ori | 0010011 | 110 | – | OR | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| andi | 0010011 | 111 | – | AND | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| slli | 0010011 | 001 | 0000000 | SLL | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| srli | 0010011 | 101 | 0000000 | SRL | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| srai | 0010011 | 101 | 0100000 | SRA | 0 | 1 | 1 | 0 | 00 | 0 | 0 | 0 |
+| add | 0110011 | 000 | 0000000 | ADD | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| sub | 0110011 | 000 | 0100000 | SUB | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| sll | 0110011 | 001 | 0000000 | SLL | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| slt | 0110011 | 010 | 0000000 | SLT | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| sltu | 0110011 | 011 | 0000000 | SLTU | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| xor | 0110011 | 100 | 0000000 | XOR | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| srl | 0110011 | 101 | 0000000 | SRL | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| sra | 0110011 | 101 | 0100000 | SRA | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| or | 0110011 | 110 | 0000000 | OR | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+| and | 0110011 | 111 | 0000000 | AND | 0 | 0 | 1 | 0 | 00 | 0 | 0 | 0 |
+
+### Notes on the table
+
+- For `lui`, `alu_op = ADD`, `alu_src_a_pc = 0`, and `alu_src_b_imm = 1` are placeholder values. The ALU result is not used because `wb_sel = 11` selects `imm_u`.
+- For `slli`, `srli`, and `srai`, `instr[24:20]` (shift amount) affects no output.
+- For `srai` and `srli`, `instr[30]` is the only decoded bit that separates them.
+- Branch `alu_op = SUB` and `alu_src_b_imm = 0` are output values only. Branch condition evaluation and target computation are outside this unit (Consumer obligations 3 and 5).
+- Loads and stores: `alu_op = ADD` and `alu_src_b_imm = 1` are output values only, and they feed the address adder (Consumer obligation 8).
+
+### Changes in this revision
+
+- **Reset input removed from test scope.** This unit has no `rst` port. No test of this unit drives or ties off `rst`. Reset is a parent-only concept (see Reset).
+- **Cross-contract attributions removed.** Consumer obligations 4 and 5 (ALU ownership of JAL/JALR sums, dedicated branch adder) are restated as parent design obligations. The supplied CPU contract does not state them, and no ALU contract is in scope.
+- **ALU codes stated as a parent requirement.** Codes `0000` to `1001` are a requirement that the CPU datapath implements these operations for the instructions that use the ALU result. This is not verified against an ALU contract.
+- **Check 2 x0 pass made explicit.** The x0 pass now includes pattern (f) (see Test strategy, check 2).
+- **Branch gating.** `branch_taken = is_branch AND branch_unit.taken` is unchanged. The comparison is a function of `rs1` and `rs2` and is not a constant.
+- **Encoding ownership.** `alu_op` and `wb_sel` codes are defined by this unit. No direct dependency is required to share them. A parent with different internal codes adapts them explicitly.
+- **LUI.** LUI emits `wb_sel = 11` (`imm_u`) and `alu_op = ADD` as a placeholder. `COPY_B` (`1010`) is not produced, and `1010` to `1111` are never produced by this unit.
+- **Opcode claim.** `add` (`0110011`) and `addi` (`0010011`) differ only in opcode bit 5 (`instr[5]`), as stated in Test strategy, check 3.
+- **Sign-extension flag.** `signed_load = NOT funct3[2]` (Consumer obligation 10).
+
+## Operations
+
+### Opcode classes (`instr[6:0]`)
+
+| Class | opcode | Valid `funct3` | Valid `funct7` |
+|---|---|---|---|
+| LUI | 0110111 | any (not decoded) | ignored |
+| AUIPC | 0010111 | any (not decoded) | ignored |
+| JAL | 1101111 | any (not decoded) | ignored |
+| JALR | 1100111 | 000 only | ignored |
+| BRANCH | 1100011 | 000, 001, 100, 101, 110, 111 | ignored |
+| LOAD | 0000011 | 000, 001, 010, 100, 101 | ignored |
+| STORE | 0100011 | 000, 001, 010 | ignored |
+| OP-IMM | 0010011 | any (see below) | decoded only for `funct3 = 001` (must be `0000000`) and `funct3 = 101` (must be `0000000` or `0100000`); ignored otherwise |
+| OP | 0110011 | any (see below) | `0000000` for all `funct3`; `0100000` additionally for `funct3 = 000` and `101`; any other value is illegal |
+
+### OP-IMM funct3 map
+
+| funct3 | Instruction | `funct7` rule |
+|---|---|---|
+| 000 | addi | ignored (immediate bits) |
+| 001 | slli | must be `0000000` |
+| 010 | slti | ignored |
+| 011 | sltiu | ignored |
+| 100 | xori | ignored |
+| 101 | srli / srai | `0000000` → srli; `0100000` → srai; other → illegal |
+| 110 | ori | ignored |
+| 111 | andi | ignored |
+
+### OP funct3 map
+
+| funct3 | `funct7 = 0000000` | `funct7 = 0100000` | Other `funct7` |
+|---|---|---|---|
+| 000 | add | sub | illegal |
+| 001 | sll | illegal | illegal |
+| 010 | slt | illegal | illegal |
+| 011 | sltu | illegal | illegal |
+| 100 | xor | illegal | illegal |
+| 101 | srl | sra | illegal |
+| 110 | or | illegal | illegal |
+| 111 | and | illegal | illegal |
+
+### ALU operation codes (`alu_op`)
+
+These codes are defined by `control_unit`.
+
+**Parent requirement (not verified against an ALU contract).** No ALU contract is in scope (`Semantic contracts of direct dependencies: (none)`). The CPU datapath must implement codes `0000` to `1001` with the results below for the instructions that use its result. If the datapath uses a different internal encoding, the parent must adapt the codes explicitly. This unit is not judged against any ALU specification.
+
+| Code | Name | Result |
+|---|---|---|
+| 0000 | ADD | A + B (32-bit, wraps) |
+| 0001 | SUB | A − B (32-bit, wraps) |
+| 0010 | SLL | A shifted left by B[4:0] |
+| 0011 | SLT | 1 if A < B signed, else 0 |
+| 0100 | SLTU | 1 if A < B unsigned, else 0 |
+| 0101 | XOR | A xor B |
+| 0110 | SRL | A shifted right logically by B[4:0] |
+| 0111 | SRA | A shifted right arithmetically by B[4:0] |
+| 1000 | OR | A or B |
+| 1001 | AND | A and B |
+| 1010–1111 | — | never produced by this unit |
+
+### Writeback source (`wb_sel`)
+
+These codes are defined by `control_unit`. The top level maps them as stated in Consumer obligation 7.
+
+| Code | Source | Produced by |
+|---|---|---|
+| 00 | ALU result | all ALU-result instructions and all non-writing instructions |
+| 01 | Data memory read value (after load extension) | LOAD |
+| 10 | Return address (`pc + 4`) | JAL, JALR |
+| 11 | Upper immediate (`imm_u`) | LUI only |
+
+### Flag encoding
+
+All single-bit outputs use `'1'` for active and `'0'` for inactive. The load sign-extension flag at the top level (Consumer obligation 10) uses `'1'` for sign-extend.
+
+## Edge cases
+
+- **All-zero word** `0x00000000`: opcode `0000000` is illegal. Output is the inactive vector.
+- **`JAL x0, 0`** `0x0000006F`: `is_jal = '1'`, `reg_we = '1'`, `wb_sel = 10`, `alu_src_a_pc = '1'`, `alu_src_b_imm = '1'`, `alu_op = 0000`. `rd = x0` does not change any output. The next PC is `pc + imm_j = pc` (parent obligation 6), so the PC holds at this instruction.
+- **`LUI x0, imm`**: outputs are identical to LUI with `rd ≠ x0`. `wb_sel = 11`, `reg_we = '1'`. The write to `x0` is ignored by the register file.
+- **`rd = x0`** on any other writing instruction: outputs are identical to those with `rd ≠ x0`. `reg_we` stays `'1'`.
+- **`rs1 = x0` or `rs2 = x0`**: no effect on any output.
+- **Equal register fields**: any equality among `rd`, `rs1`, and `rs2` is legal and has no effect on any output. Examples that must be accepted: `rs1 = rs2` (for example `beq x5, x5`), `rs1 = rd` (for example `jalr x5, x5, 0`, `addi x5, x5, 1`), `rs2 = rd` (for example `add x5, x6, x5`), and all three equal. Outputs for these words equal the table row for the same opcode and funct fields.
+- **Immediate and non-decoded bits**: `instr[31:20]` for I-type, `instr[31:25]` where it is not funct7, `instr[11:7]`, `instr[24:20]` where it is not a shift amount, `instr[30:21]` for J-type, `instr[19:12]`, `instr[20]`, and `instr[7]` have no effect on any output, except where Decode rules and Operations explicitly decode them. `instr[30]` is decoded only as stated below.
+- **Decoded `instr[31:25]`** is funct7 only for OP, and for OP-IMM with `funct3 ∈ {001, 101}`. For every other legal opcode, `instr[31:25]` is immediate and has no effect.
+- **`instr[30]`** is decoded for OP (SUB/SRA selector), OP-IMM with `funct3 = 101` (SRAI selector), and the funct7 legality rules. Elsewhere it has no effect.
+- **Shift amount** `instr[24:20]`: no effect on any output, including `shamt = 31`. For `slli`, `srli`, and `srai`, `alu_op` and `alu_src_b_imm` do not depend on it.
+- **Shifts with illegal `funct7`**: `SLLI` with `funct7 ≠ 0000000` is illegal. `SRLI` and `SRAI` with `funct7` other than `0000000` or `0100000` are illegal.
+- **OP with illegal `funct7`**: for example `0000001` (the M-extension value) is illegal. `0100000` with `funct3 ∈ {001, 010, 011, 100, 110, 111}` is illegal.
+- **OP-IMM with `funct3 ∈ {000, 010, 011, 100, 110, 111}`**: `instr[31:25]` is an immediate and is ignored. These are legal for every value of `instr[31:25]`.
+- **Branch `funct3 ∈ {010, 011}`**: illegal. Output is the inactive vector. This is a unit-level rule only. The CPU contract defines no architectural outcome for reserved branch encodings, so CPU conformance tests do not issue them.
+- **JALR `funct3 ≠ 000`**: illegal. Output is the inactive vector. Unit-level only, for the same reason.
+- **Load `funct3 ∈ {011, 110, 111}`**: illegal. Output is the inactive vector. Unit-level only.
+- **Store `funct3 ∈ {011, 100, 101, 110, 111}`**: illegal. Output is the inactive vector. Unit-level only.
+- **Unsupported opcodes**: `0001111` (FENCE) and `1110011` (SYSTEM) are illegal. Any opcode with `instr[1:0] ≠ 11` is illegal. Unit-level only: the contract has no exception mechanism.
+- **Branch flag on non-branch words**: `is_branch` is `'1'` only for the six valid BRANCH words. A top level that uses the branch comparison alone would take branches on non-branch words whose `funct3` matches a branch and whose operands satisfy the comparison, for example ADDI with `funct3 = 000` and `rs1 = rs2`. Consumer obligation 3 prevents this by requiring `is_branch AND branch_unit.taken`. This unit cannot prevent it by its outputs.
+- **Misaligned instruction addresses**: not applicable to this unit. It does not see the PC.
+- **Metavalued input** (`U`, `X`, `Z`, `W`, `-`, `L`, `H` on any bit of `instr`): not defined by this contract. Tests must not drive such values.
+- **Output invariants** from Behavior must hold for every legal and illegal input.
+
+## Test strategy
+
+**Oracle.** Build an independent expected-value function from the Behavior table and the Operations rules. It takes `instr` and returns the nine output values (`alu_op`, `alu_src_a_pc`, `alu_src_b_imm`, `reg_we`, `mem_write`, `wb_sel`, `is_branch`, `is_jal`, `is_jalr`), or the inactive vector. Every check compares all nine DUT output ports with the oracle exactly. Drive `instr`, wait for the combinational outputs to settle (for example one cocotb `Timer` step with no clock), then sample. No clock is driven in any test. The unit has no `rst` port, and no test drives or ties off any reset signal.
+
+**Scope.** These are component-level tests of `control_unit` only. The `alu_op`, `wb_sel`, and flag outputs are unit-level ports. They are not CPU public ports, so CPU public-port tests cannot observe them directly. CPU tests observe only the effects of these controls on the public ports:
+
+- `instr_addr`: next-PC effects of JAL, JALR, and branches, and the PC used by AUIPC and JAL link values.
+- `data_addr`, `data_write`, `data_width`, `data_write_data`: address, store enable, and store data effects of loads and stores.
+- Register values: not a CPU port. A register result is observable only indirectly, by a later instruction whose effect reaches a public port. Examples are a store whose `data_write_data` or `data_addr` carries the register value, or a JALR or branch whose target or taken decision depends on it.
+
+No CPU-level test may claim to check `alu_op`, `wb_sel`, `alu_src_*`, `reg_we`, `mem_write`, or the `is_*` flags directly. CPU-level behavior (LUI result, store data, branch gating, immediate selection, target computation, JAL/JALR sums) is covered by CPU-level tests against the CPU contract, through the observation paths above. Those CPU tests are defined in the CPU contract and are not derived from this unit's oracle.
+
+**1. Exhaustive decode sweep.**
+- Enumerate every combination of `instr[31:25]`, `instr[14:12]`, and `instr[6:0]`: 2^17 = 131072 vectors.
+- For each vector, fill `instr[24:20]`, `instr[19:15]`, and `instr[11:7]` from a fixed seed. Run a second pass with `instr[11:7] = 0` and a third with `instr[11:7] = 31`, with the other non-decode fields still taken from the seed.
+- Claim checked: outputs depend only on the 17 decode bits. The same 17-bit value must yield the same outputs regardless of the other fields.
+- This check does not claim coverage of equal-field combinations among `rd`, `rs1`, and `rs2`. Those are covered by checks 2 and 5.
+- Shift amount claim, checked explicitly: for each shift word (`slli`, `srli`, `srai`), sweep `instr[24:20]` over all 32 values with the rest fixed. `alu_op` and `alu_src_b_imm` must not change.
+- Report counts per class (valid per instruction, illegal per class) to show every class was exercised.
+
+**2. Legal-instruction table check (all 37 rows).**
+- For each row, build a legal word with a non-zero immediate and register fields set in one of the following patterns. Compare all nine outputs with the row, including `wb_sel = 11` for `lui`.
+  - (a) Distinct operands: `rd = 1`, `rs1 = 2`, `rs2 = 3`.
+  - (b) Equal `rs1` and `rs2`, distinct from `rd`: `rs1 = rs2 = 5`, `rd = 6`.
+  - (c) Equal `rs1` and `rd`, distinct from `rs2`: `rs1 = rd = 5`, `rs2 = 6`.
+  - (d) Equal `rs2` and `rd`, distinct from `rs1`: `rs2 = rd = 5`, `rs1 = 6`.
+  - (e) All three equal: `rs1 = rs2 = rd = 5`.
+  - (f) All three equal to 31.
+- x0 pass, for every row. The same patterns are built with the value 0 (`x0`) in place of the pattern's values:
+  - (a0) `rd = 0`, `rs1 = 2`, `rs2 = 3`.
+  - (b0) `rs1 = rs2 = 0`, `rd = 6`.
+  - (c0) `rs1 = rd = 0`, `rs2 = 6`.
+  - (d0) `rs2 = rd = 0`, `rs1 = 6`.
+  - (e0) `rs1 = rs2 = rd = 0`.
+  - (f0) Pattern (f) with 0 in place of 31. This is the all-zero register-field word, which is the same word as (e0). It is therefore run once and counted under (e0). Pattern (f) is not excluded: its x0 instance is (e0).
+- Branch and store rows have no `rd` write. Pattern (c) and (d) for these rows still set `instr[11:7]` to the stated value, since that field is part of the word. Expected outputs are the table row.
+- Patterns (b) to (f) are required for every row. They are not inferred from check 5.
+- All-ones variant: set to `1` every bit that is not a decoded bit of that row. Decoded bits are opcode `[6:0]`, funct3 `[14:12]` where the class decodes it, `instr[31:25]` where it is funct7 (OP rows, and OP-IMM funct3 `001` and `101` rows), and `instr[30]` where it is a selector. Non-decoded bits, including all `instr[31:25]` bits of non-funct7 rows, all `instr[14:12]` bits of LUI, AUIPC, and JAL, and `instr[24:20]` of shift rows, are set to `1`. For shift rows, `instr[24:20] = 11111` is shamt 31 and is legal.
+- Consequence: the `slli`, `srli`, and `srai` rows keep `funct7` at `0000000` or `0100000` in the all-ones variant. The `add` and `sub` rows keep `funct7` at their table values. Each all-ones word matches its row.
+
+**3. Single-factor pair checks.** Each pair must differ only in the stated factor. All other outputs are equal.
+- `add` → `sub`: only `instr[30]` changes. Expected: `alu_op` 0000 → 0001, nothing else.
+- `srli` → `srai`: only `instr[30]` changes. Expected: `alu_op` 0110 → 0111, nothing else.
+- `add` → `addi`: the only differing bit is opcode bit 5 (`instr[5]`): `0110011` → `0010011`. Opcode bit 6 is `0` in both, so it does not change. Build the pair with `instr[31:25] = 0000000` and the same `funct3`, `rs1`, `rs2`, and `rd`, so no other bit differs. Expected: `alu_src_b_imm` 0 → 1, nothing else.
+- `slt` → `sltu`: only `funct3` bit 0 changes. Expected: `alu_op` 0011 → 0100.
+- `slti` → `sltiu`: only `funct3` bit 0 changes. Expected: `alu_op` 0011 → 0100.
+- `auipc` → `lui`: only opcode bit 5 changes (`0010111` → `0110111`). Expected: `alu_src_a_pc` 1 → 0, `wb_sel` 00 → 11. `alu_op` is `0000` in both.
+- `jal` → `jalr`: both words use `instr[14:12] = 000`, with identical `instr[31:15]` and `instr[11:7]`. The only changed bit is opcode bit 3 (`1101111` → `1100111`). Expected: `is_jal` 1 → 0, `is_jalr` 0 → 1, `alu_src_a_pc` 1 → 0. `alu_op`, `alu_src_b_imm`, `reg_we`, `wb_sel`, `mem_write`, and `is_branch` are unchanged.
+- `beq` through `bgeu`: vary `funct3` across the six valid values. Expected: outputs identical across all six.
+- `lb`, `lh`, `lw`, `lbu`, `lhu`: vary `funct3` across the five valid values. Expected: outputs identical across all five.
+- `sb`, `sh`, `sw`: vary `funct3` across the three valid values. Expected: outputs identical across all three.
+
+**4. Single-bit mutation from each legal base.**
+- For each of the 37 legal words, flip each of the 32 bits individually and compare the DUT with the oracle for the mutated word.
+- This gives 37 × 32 = 1184 checks. Each mutated word must match the oracle, including the inactive vector where the flip makes the word illegal.
+
+**5. Register-field independence and equality coverage.**
+- Scope: `rd` is `instr[11:7]`, `rs1` is `instr[19:15]`, and `rs2` is `instr[24:20]`. For branch and store rows, these bit fields are immediates. The independence claim applies to the bits regardless of their architectural meaning. For shift rows, `rs2` is `shamt`.
+- 5a. One-field sweeps. For each of the 37 legal base words, with a base of `rd = 1`, `rs1 = 2`, `rs2 = 3`:
+  - sweep `rd` over 0..31 with `rs1 = 2`, `rs2 = 3` fixed;
+  - sweep `rs1` over 0..31 with `rd = 1`, `rs2 = 3` fixed;
+  - sweep `rs2` over 0..31 with `rd = 1`, `rs1 = 2` fixed.
+  This checks each field's independence from a fixed base. It does not, by itself, cover equality among fields.
+- 5b. Equal-field pairwise coverage. For each of the 37 legal base words, enumerate every value pair for the three equality patterns and the all-equal pattern:
+  - P_a: `rs1 = rs2 = v`, `rd = w`, with `v, w ∈ 0..31` (1024 vectors). Includes `w = v` and `w ≠ v`.
+  - P_b: `rs1 = rd = v`, `rs2 = w`, with `v, w ∈ 0..31` (1024 vectors).
+  - P_c: `rs2 = rd = v`, `rs1 = w`, with `v, w ∈ 0..31` (1024 vectors).
+  - P_d: `rs1 = rs2 = rd = v`, with `v ∈ 0..31` (32 vectors).
+  Per row: 3104 vectors. Over 37 rows: 114848 vectors. Every pattern's free value takes all 32 values, so both `rd ≠ rs` and `rd = rs` cases are exercised by the pattern in which that equality holds.
+- 5c. Scope note. All-distinct triples are not enumerated exhaustively. They are covered by 5a (the fixed base and the one-field sweeps) and by the seeded fields of check 1. The claim is limited to what 5a and 5b enumerate.
+- Expected: outputs equal the oracle for the base word (or the table row) for every vector in 5a and 5b.
+
+**6. Illegal-encoding table (unit level only).**
+- Explicit words for each illegal case in Edge cases: all-zero word, `FENCE`, `SYSTEM`, `funct7 = 0000001` on OP, `SLLI` with `funct7 = 0100000`, `JALR` with `funct3 = 001`, branch `funct3 = 010` and `011`, load `funct3 = 011`, store `funct3 = 011`, and an opcode with `instr[1:0] = 00`.
+- Expected: every output equals the inactive vector.
+- These words are not driven through CPU public ports. The CPU contract defines no outcome for them.
+
+**7. Invariant monitor.**
+- During all sweeps above, check on every sample: at most one of the three flags is high, `reg_we` and `mem_write` are never both high, `mem_write` is high only for stores, each flag is high only for its own opcode, `wb_sel = 11` only for LUI, and `alu_op` is never in `1010` to `1111`.
+
+**8. Timing check (no clock, no state).**
+- Apply `instr = JAL x0, 0`, settle, and sample. Then apply a different legal word, settle without any clock edge, and sample. Expected: the second sample reflects the new word immediately.
+- Apply the same word twice with a different word in between, and confirm the output depends only on the current word.
+
+**9. Consumer-adaptation checks (integration, out of scope for this unit).**
+- The parent obligations in Consumer obligations 1 to 11 are checked only in the CPU test suite, against the CPU contract. They include immediate select by opcode, branch gating (`is_branch AND branch_unit.taken`), JAL/JALR sums and the dedicated branch adder (parent design obligations 4 and 5), next-PC priority, `wb_sel = 11` writeback of `imm_u`, load/store width and sign extension, `rs2` wired to `data_write_data`, and `data_write` / `rd_we` gated by `NOT rst`.
+- They are observed only through public CPU ports (`instr_addr`, `data_addr`, `data_write`, `data_width`, `data_write_data`, `data_read_data`). Reset gating is observed only after `rst` is released. Register results are observed indirectly, for example by a later store whose `data_write_data` or `data_addr` carries the register value, or by a later JALR or branch whose target or decision depends on it.
+- This unit's test plan does not claim these obligations, and no check here drives or observes them.

@@ -33,12 +33,12 @@ from pathlib import Path
 from . import comparar as cmp
 
 __all__ = ["GRUPOS", "FASE_PARA_GRUPO", "Metricas", "Telemetria", "sessoes",
-           "telemetria_de", "tabela_texto", "tabela_markdown"]
+           "telemetria_de", "tabela_texto", "tabela_markdown", "como_json"]
 
 # Ordem das colunas e das linhas. "linha de base" só existe em evoluções
 # (testes antigos e juiz na ISA antiga, sem IA).
 GRUPOS = ("planejamento", "linha de base", "contratos", "vhdl", "testes",
-          "correcao", "juiz", "outros")
+          "correcao", "juiz", "act4", "outros")
 
 FASE_PARA_GRUPO: dict[str, str] = {
     # planejamento: o que a CPU tem de fazer e como dividir
@@ -85,6 +85,7 @@ class Metricas:
     chamadas: int = 0
     tokens_entrada: int = 0
     tokens_saida: int = 0
+    tokens_raciocinio: int = 0
     segundos_modelo: float = 0.0
     segundos_simulacao: float = 0.0
     falhas: int = 0
@@ -95,8 +96,8 @@ class Metricas:
     custo_usd: float | None = None
 
     def somar(self, outra: "Metricas") -> None:
-        for nome in ("chamadas", "tokens_entrada", "tokens_saida", "segundos_modelo",
-                     "segundos_simulacao", "falhas", "recusas_validador",
+        for nome in ("chamadas", "tokens_entrada", "tokens_saida", "tokens_raciocinio",
+                     "segundos_modelo", "segundos_simulacao", "falhas", "recusas_validador",
                      "recusas_revisor", "erros_provedor", "repeticoes_rede"):
             setattr(self, nome, getattr(self, nome) + getattr(outra, nome))
         if outra.custo_usd is not None:
@@ -113,6 +114,11 @@ class Telemetria:
     grupos: dict[str, Metricas]
     fases: dict[str, Metricas]     # só eventos `llm`, por fase fina
     triagem: Counter = field(default_factory=Counter)   # causa -> vezes
+    decisoes: Counter = field(default_factory=Counter)  # (decisor, resultado, origem) -> vezes
+    sobrescritas: Counter = field(default_factory=Counter)  # (decisor, regra) -> vezes
+    transicoes: list[dict] = field(default_factory=list)    # linha do tempo de etapas e decisoes
+    decisoes_instrumentadas: bool = False  # True se a sessao traz eventos `decisao` nativos
+    raciocinio_registrado: bool = False    # algum evento llm traz `tokens_raciocinio` numerico
     repeticoes_registradas: bool = False   # algum evento llm traz `repeticoes_rede`
     parou_no_teto: bool = False
     execucoes: int = 1             # `inicio` + `retomada`
@@ -162,34 +168,103 @@ def _falhas_do_placar(placar: object) -> int:
     return max(0, int(m.group(2)) - int(m.group(1)))
 
 
+def _decisoes_legadas(eventos: list[dict]) -> tuple[Counter, list[dict]]:
+    """Infere decisoes de sessoes gravadas antes do evento `decisao`."""
+    dec: Counter = Counter()
+    trilha: list[dict] = []
+
+    def add(d: dict, decisor: str, resultado: str, origem: str = "legado",
+            bloco: str | None = None) -> None:
+        dec[(decisor, resultado, origem)] += 1
+        item = {"t": d.get("t"), "evento": "decisao", "decisor": decisor,
+                "resultado": resultado, "origem": origem}
+        if bloco:
+            item["bloco"] = bloco
+        trilha.append(item)
+
+    for d in eventos:
+        ev = d.get("evento")
+        bloco = d.get("bloco")
+        if ev == "especificacao_aprovada":
+            add(d, "revisao_semantica_especificacao", "approved", "llm", bloco)
+        elif ev == "especificacao_reprovada":
+            add(d, "revisao_semantica_especificacao", "revise", "llm", bloco)
+        elif ev == "dependencia_semantica_revisada":
+            add(d, "revisao_semantica_especificacao", "revise_dependencia", "llm",
+                d.get("bloco_solicitante"))
+        elif ev == "triagem_componente":
+            add(d, "triagem_componente", str(d.get("causa") or "?"), "legado", bloco)
+        elif ev == "diagnostico_componente":
+            res = "testbench" if d.get("passou") else "falhou"
+            add(d, "confirmacao_diagnostico", res, "diagnostico_independente", bloco)
+        elif ev == "vhdl_bloqueado_por_revisao_testbench":
+            add(d, "guarda_componente", "testbench", "override_deterministico", bloco)
+        elif ev == "revisao_convergencia_componente":
+            add(d, "revisao_convergencia_componente", str(d.get("veredito") or "?"), "llm", bloco)
+        elif ev == "candidato_rejeitado_testbench":
+            add(d, "guarda_componente", "descartar_candidato", "deterministico", bloco)
+        elif ev == "candidato_teste_revertido":
+            add(d, "guarda_componente", "reverter_candidato", "deterministico", bloco)
+        elif ev == "hipotese_causal_executada":
+            add(d, "hipotese_causal", str(d.get("status") or "?"), "exploracao_adaptativa",
+                d.get("foco"))
+        elif ev == "exploracao_cpu_esgotada":
+            add(d, "roteamento_juiz", "exploracao_esgotada", "deterministico", d.get("foco"))
+        elif ev == "localizacao_vhdl":
+            add(d, "escolha_arquivo", str(d.get("arquivo") or "?"), "llm")
+        elif ev == "hipotese_localizacao_executada":
+            add(d, "confirmacao_localizacao",
+                "autorizada" if d.get("reproduziu") else "bloqueada",
+                "simulacao_componente", bloco)
+        elif ev == "reversao_regressao_oficial_focada":
+            add(d, "portao_pos_correcao", "rollback_regressao_oficial", "simulacao_componente")
+        elif ev == "reversao":
+            add(d, "portao_pos_correcao", "rollback_placar_piorou", "juiz")
+        elif ev == "spec-riscv-act":
+            add(d, "portao_act4", str(d.get("veredito") or "?"), "act4")
+    return dec, trilha
+
+
 def telemetria_de(sessao: Path, precos: cmp.Precos | None = None) -> Telemetria:
     grupos = {g: Metricas() for g in GRUPOS}
     fases: dict[str, Metricas] = {}
     triagem: Counter = Counter()
+    decisoes: Counter = Counter()
+    sobrescritas: Counter = Counter()
+    transicoes: list[dict] = []
     modelo = provedor = ""
     placar = "-"
-    registradas = teto = False
+    registradas = teto = raciocinio_reg = decisoes_inst = False
     execucoes = 0
 
-    # `escolha` e `correcao` servem aos dois laços: o de componente (depois
-    # da triagem) e o do juiz. Antes da primeira execução do juiz na ISA nova
-    # (fumaça ou suíte; a linha de base da evolução não conta), são correção
-    # de componente.
+    # Antes da primeira execução do juiz na ISA nova (fumaça ou suíte; a linha
+    # de base da evolução não conta), `escolha` e `correcao` pertencem à
+    # correção de componente. Depois que o juiz começa, toda fase conhecida
+    # acionada no laço de investigação/regressão/correção pertence ao grupo
+    # `juiz` (fases desconhecidas continuam em `outros`).
     juiz_comecou = False
 
     def grupo_da_fase(fase: object) -> str:
-        g = FASE_PARA_GRUPO.get(str(fase), "outros")
+        nome = str(fase)
+        g = FASE_PARA_GRUPO.get(nome, "outros")
+        if juiz_comecou and nome in FASE_PARA_GRUPO:
+            return "juiz"
         return "correcao" if g == "juiz" and not juiz_comecou else g
 
-    for d in _eventos(sessao):
+    eventos = _eventos(sessao)
+    for d in eventos:
         ev = d.get("evento")
         if ev == "spec-riscv-test" and d.get("rotulo") != "linha-de-base":
             juiz_comecou = True
         if ev == "llm":
             g = grupo_da_fase(d.get("fase"))
+            rac = d.get("tokens_raciocinio")
+            if isinstance(rac, int):
+                raciocinio_reg = True
             parcial = Metricas(chamadas=1,
                                tokens_entrada=int(d.get("tokens_entrada") or 0),
                                tokens_saida=int(d.get("tokens_saida") or 0),
+                               tokens_raciocinio=int(rac or 0),
                                segundos_modelo=float(d.get("segundos") or 0))
             if "repeticoes_rede" in d:
                 registradas = True
@@ -218,6 +293,9 @@ def telemetria_de(sessao: Path, precos: cmp.Precos | None = None) -> Telemetria:
             g = "linha de base" if d.get("rotulo") == "linha-de-base" else "juiz"
             grupos[g].segundos_simulacao += float(d.get("segundos") or 0)
             grupos[g].falhas += _falhas_do_placar(d.get("placar"))
+        elif ev == "spec-riscv-act":
+            grupos["act4"].segundos_simulacao += float(d.get("segundos") or 0)
+            grupos["act4"].falhas += _falhas_do_placar(d.get("placar"))
         elif ev in ("candidato_lote_rejeitado", "plano_teste_rejeitado"):
             grupos["testes"].recusas_validador += 1
         elif ev == "plano_evolucao_invalido":
@@ -233,13 +311,35 @@ def telemetria_de(sessao: Path, precos: cmp.Precos | None = None) -> Telemetria:
             teto = True
         elif ev == "triagem_componente":
             triagem[str(d.get("causa") or "?")] += 1
+        elif ev == "decisao":
+            decisoes_inst = True
+            decisor = str(d.get("decisor") or "?")
+            resultado = str(d.get("resultado") or "?")
+            origem = str(d.get("origem") or "?")
+            decisoes[(decisor, resultado, origem)] += 1
+            if d.get("sobrescrita"):
+                sobrescritas[(decisor, str(d["sobrescrita"]))] += 1
+            transicoes.append({k: v for k, v in d.items()
+                               if k in ("t", "evento", "decisor", "resultado", "origem",
+                                        "decisao_llm", "sobrescrita", "bloco", "alvo",
+                                        "foco", "motivo", "iteracao", "tentativa", "camada")})
+        elif ev == "etapa":
+            transicoes.append({k: v for k, v in d.items()
+                               if k in ("t", "evento", "etapa", "acao", "bloco", "modo",
+                                        "acao_plano", "placar", "iteracoes", "motivo")})
         elif ev == "fim":
             placar = str(d.get("placar") or "-")
+
+    if not decisoes_inst:
+        decisoes, transicoes = _decisoes_legadas(eventos)
 
     return Telemetria(experimento=sessao.parent.parent.name,
                       sessao=sessao.name.removeprefix("sessao-"),
                       modelo=modelo or "?", provedor=provedor or "?", placar=placar,
                       grupos=grupos, fases=fases, triagem=triagem,
+                      decisoes=decisoes, sobrescritas=sobrescritas,
+                      transicoes=transicoes, decisoes_instrumentadas=decisoes_inst,
+                      raciocinio_registrado=raciocinio_reg,
                       repeticoes_registradas=registradas, parou_no_teto=teto,
                       execucoes=max(1, execucoes))
 
@@ -328,12 +428,94 @@ def _nota(precos_ok: bool) -> str:
             f"repeticoes_rede. Custo: ESTIMATIVA = tokens x {fonte}; modelo local = 0.")
 
 
-def tabela_texto(tels: list[Telemetria], precos_ok: bool, *, detalhado: bool = False) -> str:
+def _grade_decisoes(t: Telemetria) -> list[list[str]]:
+    linhas = [["decisor", "resultado", "origem", "vezes"]]
+    for (decisor, resultado, origem), vezes in sorted(
+            t.decisoes.items(), key=lambda x: (x[0][0], -x[1], x[0][1], x[0][2])):
+        linhas.append([decisor, resultado, origem, str(vezes)])
+    return linhas
+
+
+def _resumo_decisoes(tels: list[Telemetria]) -> list[list[str]]:
+    decisores = sorted({d for t in tels for d, _, _ in t.decisoes})
+    grade = [["experimento", "modelo", *decisores, "overrides"]]
+    for t in tels:
+        por_dec: dict[str, Counter] = {}
+        for (dec, res, _), n in t.decisoes.items():
+            por_dec.setdefault(dec, Counter())[res] += n
+        celulas = [
+            ", ".join(f"{r}:{n}" for r, n in por_dec[d].most_common()) if d in por_dec else "-"
+            for d in decisores
+        ]
+        ov = sum(t.sobrescritas.values())
+        grade.append([t.experimento, t.modelo, *celulas, str(ov)])
+    return grade
+
+
+def _metrica_dict(m: Metricas) -> dict:
+    return {
+        "chamadas": m.chamadas,
+        "tokens_entrada": m.tokens_entrada,
+        "tokens_saida": m.tokens_saida,
+        "tokens_raciocinio": m.tokens_raciocinio,
+        "segundos_modelo": round(m.segundos_modelo, 2),
+        "segundos_simulacao": round(m.segundos_simulacao, 2),
+        "falhas": m.falhas,
+        "recusas_validador": m.recusas_validador,
+        "recusas_revisor": m.recusas_revisor,
+        "erros_provedor": m.erros_provedor,
+        "repeticoes_rede": m.repeticoes_rede,
+        "custo_usd": round(m.custo_usd, 6) if m.custo_usd is not None else None,
+    }
+
+
+def como_json(tels: list[Telemetria]) -> list[dict]:
+    """Exporta a telemetria (fases, decisoes, overrides e trilha) como JSON."""
+    out = []
+    for t in tels:
+        out.append({
+            "experimento": t.experimento,
+            "sessao": t.sessao,
+            "modelo": t.modelo,
+            "provedor": t.provedor,
+            "placar": t.placar,
+            "execucoes": t.execucoes,
+            "parou_no_teto": t.parou_no_teto,
+            "decisoes_instrumentadas": t.decisoes_instrumentadas,
+            "raciocinio_registrado": t.raciocinio_registrado,
+            "total": _metrica_dict(t.total),
+            "grupos": {g: _metrica_dict(m) for g, m in t.grupos.items() if not _vazio(m)},
+            "fases": {f: _metrica_dict(m) for f, m in sorted(t.fases.items())},
+            "triagem": dict(t.triagem),
+            "decisoes": [
+                {"decisor": d, "resultado": r, "origem": o, "vezes": n}
+                for (d, r, o), n in sorted(t.decisoes.items())
+            ],
+            "sobrescritas": [
+                {"decisor": d, "regra": r, "vezes": n}
+                for (d, r), n in sorted(t.sobrescritas.items())
+            ],
+            "transicoes": t.transicoes,
+        })
+    return out
+
+
+def tabela_texto(tels: list[Telemetria], precos_ok: bool, *,
+                 detalhado: bool = False, decisoes: bool = False) -> str:
     partes = []
     for t in tels:
-        partes.append(_cabecalho(t) + "\n" + _grade_texto([list(COLUNAS)] + _linhas(t, detalhado)))
+        bloco = _cabecalho(t) + "\n" + _grade_texto([list(COLUNAS)] + _linhas(t, detalhado))
+        if decisoes and t.decisoes:
+            tag = "nativas" if t.decisoes_instrumentadas else "inferidas do log legado"
+            bloco += f"\n\nDecisoes ({tag})\n" + _grade_texto(_grade_decisoes(t))
+            if t.sobrescritas:
+                ov = ", ".join(f"{d}:{r}={n}" for (d, r), n in t.sobrescritas.most_common())
+                bloco += f"\nSobrescritas deterministicas: {ov}"
+        partes.append(bloco)
     if len(tels) > 1:
         partes.append("Chamadas por grupo\n" + _grade_texto(_resumo(tels)))
+        if decisoes and any(t.decisoes for t in tels):
+            partes.append("Decisoes por experimento\n" + _grade_texto(_resumo_decisoes(tels)))
     return "\n\n".join(partes) + "\n\n" + _nota(precos_ok) + "\n"
 
 
@@ -344,12 +526,20 @@ def _grade_markdown(grade: list[list[str]]) -> str:
     return "\n".join(linhas)
 
 
-def tabela_markdown(tels: list[Telemetria], precos_ok: bool, *, detalhado: bool = False) -> str:
+def tabela_markdown(tels: list[Telemetria], precos_ok: bool, *,
+                    detalhado: bool = False, decisoes: bool = False) -> str:
     partes = [f"# Telemetria por fase ({date.today():%Y-%m-%d})"]
     if len(tels) > 1:
         partes.append("## Chamadas por grupo\n\n" + _grade_markdown(_resumo(tels)))
+        if decisoes and any(t.decisoes for t in tels):
+            partes.append("## Decisoes por experimento\n\n"
+                          + _grade_markdown(_resumo_decisoes(tels)))
     for t in tels:
-        partes.append(f"## {t.experimento}\n\n{_cabecalho(t)}\n\n"
-                      + _grade_markdown([list(COLUNAS)] + _linhas(t, detalhado)))
+        secao = (f"## {t.experimento}\n\n{_cabecalho(t)}\n\n"
+                 + _grade_markdown([list(COLUNAS)] + _linhas(t, detalhado)))
+        if decisoes and t.decisoes:
+            tag = "nativas" if t.decisoes_instrumentadas else "inferidas do log legado"
+            secao += f"\n\n### Decisoes ({tag})\n\n" + _grade_markdown(_grade_decisoes(t))
+        partes.append(secao)
     partes.append(_nota(precos_ok))
     return "\n\n".join(partes) + "\n"

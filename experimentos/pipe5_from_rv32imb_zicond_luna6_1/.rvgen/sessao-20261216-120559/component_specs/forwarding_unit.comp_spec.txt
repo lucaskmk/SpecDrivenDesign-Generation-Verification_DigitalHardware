@@ -1,0 +1,80 @@
+# Component semantic contract: forwarding_unit
+
+## Public interface
+```vhdl
+entity forwarding_unit is
+    port(
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs1_data_in : in std_logic_vector(31 downto 0);
+        rs2_data_in : in std_logic_vector(31 downto 0);
+        ex_mem_reg_write : in std_logic;
+        ex_mem_is_load : in std_logic;
+        ex_mem_rd : in std_logic_vector(4 downto 0);
+        ex_mem_result : in std_logic_vector(31 downto 0);
+        mem_wb_reg_write : in std_logic;
+        mem_wb_rd : in std_logic_vector(4 downto 0);
+        mem_wb_data : in std_logic_vector(31 downto 0);
+        rs1_data_out : out std_logic_vector(31 downto 0);
+        rs2_data_out : out std_logic_vector(31 downto 0)
+    );
+end forwarding_unit;
+```
+
+## Responsibility
+Select each EX operand from its ID/EX value, EX/MEM result when eligible, or MEM/WB writeback value. Apply independently to rs1 and rs2 so ALU, branch, jump-register, multiply/divide, address, and store-data operations all see forwarded values.
+
+## Timing
+
+The component is purely combinational. Each output reflects the current input values after combinational propagation; there is no clock, latency, or retained state.
+
+## Reset
+
+None. The component has no reset input and no reset behavior.
+
+## Behavior
+
+The two operands are selected independently.
+
+For each operand, use the following priority:
+
+1. Select the corresponding `ex_mem_result` when `ex_mem_reg_write = '1'`, `ex_mem_is_load = '0'`, `ex_mem_rd` is nonzero, and `ex_mem_rd` equals that operand’s address.
+2. Otherwise, select `mem_wb_data` when `mem_wb_reg_write = '1'`, `mem_wb_rd` is nonzero, and `mem_wb_rd` equals that operand’s address.
+3. Otherwise, select the corresponding input operand value.
+
+Specifically, `rs1_data_out` uses `rs1_addr` and `rs1_data_in`; `rs2_data_out` uses `rs2_addr` and `rs2_data_in`. A source address of x0 is never forwarded. A destination address of x0 is never eligible for forwarding. `ex_mem_is_load` excludes only EX/MEM forwarding; MEM/WB forwarding remains eligible regardless of the originating instruction.
+
+The rules apply to all consumers of the selected operands, including ALU, branch, jump-register, multiply/divide, address-generation, and store-data operations. The component does not decode instruction types or distinguish among those consumers.
+
+Behavior is specified for binary (`'0'` and `'1'`) input values. Behavior for meta-values such as `'X'` or `'Z'` is unspecified.
+
+## Operations
+
+none
+
+## Edge cases
+
+- If neither forwarding source is eligible for an operand, that operand’s output equals its corresponding input value.
+- If EX/MEM and MEM/WB are both eligible for the same operand, EX/MEM wins.
+- An EX/MEM load never forwards, even when its destination matches; MEM/WB may still forward for that operand.
+- A write-enable of `'0'` makes that stage ineligible, regardless of destination match or data value.
+- A destination of x0 is ineligible even if its write-enable is `'1'` and the source address is x0.
+- A source address of x0 always selects its corresponding input value, even if a nonzero destination or an x0 destination otherwise appears to match.
+- A match for one operand does not affect selection for the other operand. The operands may select from different sources in the same evaluation.
+
+## Test strategy
+
+Use a combinational Cocotb test that drives inputs, waits for combinational settling, and checks both outputs after each drive. Use pairwise-distinct data values, for example `rs1_data_in = 0x13579BDF`, `rs2_data_in = 0x2468ACE0`, `ex_mem_result = 0xA5A55A5A`, and `mem_wb_data = 0x5A5AA5A5`, so an incorrect source selection is observable. Change one semantic factor at a time except in explicitly identified independence and priority checks.
+
+- **Input-value routing:** Set both write enables low and use nonzero, distinct source addresses. Check that each output equals its corresponding input value. Change only `rs1_data_in`, then only `rs2_data_in`, and check that only the corresponding output changes.
+- **EX/MEM selection:** For `rs1`, set `rs1_addr = 5`, `ex_mem_rd = 5`, `ex_mem_reg_write = '1'`, and `ex_mem_is_load = '0'`; disable MEM/WB. Check `rs1_data_out = ex_mem_result`. Repeat for `rs2`, matching only `rs2_addr`. In each case, keep the other operand’s address distinct from the destination and verify its output remains unchanged.
+- **MEM/WB selection:** For each operand separately, match its address to a nonzero `mem_wb_rd`, set `mem_wb_reg_write = '1'`, disable EX/MEM, and check that operand’s output equals `mem_wb_data`. Verify the other output remains unchanged when its address does not match.
+- **EX/MEM eligibility controls:** Start with an otherwise matching, enabled, non-load EX/MEM destination and confirm EX/MEM selection. Change only `ex_mem_reg_write` to `'0'` and confirm fallback to the eligible MEM/WB value, or to the input value when MEM/WB is disabled. Restore the write enable; change only `ex_mem_is_load` to `'1'` and verify the same fallback. This establishes both EX/MEM exclusion conditions independently.
+- **MEM/WB write-enable control:** Start with a matching, enabled MEM/WB destination and confirm MEM/WB selection. Change only `mem_wb_reg_write` to `'0'` and verify fallback to the input value when EX/MEM is disabled.
+- **Destination x0 exclusion:** For each stage separately, set its destination to `00000`, its write enable to `'1'`, and the source address to `00000`. Verify that neither stage forwards and that the output equals the corresponding input value.
+- **Source x0 exclusion:** Set a source address to `00000` while a nonzero EX/MEM destination and a nonzero MEM/WB destination are otherwise enabled. Verify that this operand’s output remains its input value. Test each operand separately.
+- **Address matching:** For each forwarding stage and each operand, begin with a match and verify forwarding. Change only the destination address to a different nonzero value and verify that the operand falls back to the next eligible source, or its input if none is eligible.
+- **EX/MEM priority:** Make both stages eligible for one nonzero source address, with distinct EX/MEM and MEM/WB data. Verify that the output equals `ex_mem_result`. Change only `ex_mem_is_load` to `'1'` and verify that the output changes to `mem_wb_data`.
+- **Independent simultaneous selection:** Drive both source addresses to distinct nonzero destinations, with EX/MEM matching only `rs1_addr` and MEM/WB matching only `rs2_addr`. Verify `rs1_data_out = ex_mem_result` and `rs2_data_out = mem_wb_data`. Then exchange which destination each stage matches, changing only the destination addresses, and verify the outputs exchange sources accordingly.
+- **Same-source matching:** Set `rs1_addr = rs2_addr` to the same nonzero destination and make both stages eligible. Verify both outputs select `ex_mem_result`. Make EX/MEM ineligible while leaving MEM/WB eligible and verify both select `mem_wb_data`.
+- **Combinational response:** With an eligible match held constant, change only the selected stage’s data value and verify the corresponding output follows it without a clock event. Repeat for each operand and each forwarding source.

@@ -1,0 +1,383 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk             : in  std_logic;
+        rst             : in  std_logic;
+        instr_addr      : out std_logic_vector(31 downto 0);
+        instr_data      : in  std_logic_vector(31 downto 0);
+        data_addr       : out std_logic_vector(31 downto 0);
+        data_write      : out std_logic;
+        data_width      : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data  : in  std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+5-stage pipelined RV32IMFCB_Zicond_Zicsr top-level CPU implementing IF (with IALIGN=16 and RV32C decompression), ID (GPR+FP read/bypass), EX (ALU, iterative DIV/REM, FPU FMA/conv-cmp/iterative FDIV-FSQRT, CSRs, branch/jump/MRET, and precise exception resolution), MEM (registered data bus + LSU), and WB (GPR+FP writeback) with asynchronous active-high reset.
+
+## Timing
+
+- **5-stage pipelined execution**: Outside of reset (`rst = '0'`), instructions flow through five pipeline stages—`IF` (Instruction Fetch & RV32C Decompression), `ID` (Instruction Decode, GPR/FP Register Read & WB Bypass), `EX` (Execute: ALU, Iterative Div/Rem, 3-Unit FPU, CSRs, Branch/Jump/MRET & Precise Trap Resolution), `MEM` (Registered Data Bus & LSU), and `WB` (GPR/FP Writeback)—separated by four synchronous pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) updated on the rising edge of `clk`.
+- **Pipeline throughput and latencies**:
+  - Single-cycle `EX` instructions (all RV32I, `FENCE` NOPs, RV32C `Zca`/`Zcf` except `FDIV.S`/`FSQRT.S`, `MUL*`, `Zba`, `Zbb`, `Zbs`, `Zicond`, `CSRR*`, `MRET`, `fpu_fma`, `fpu_conv_cmp`, and `FLW`/`FSW`) advance one stage per rising clock edge with a steady-state throughput of 1 instruction retired per cycle when no hazards occur, updating `MEM` bus outputs on the rising edge entering `MEM` and committing `reg_file`/`fp_reg_file` writeback on the rising edge exiting `WB`.
+  - **Integer and FP load-use stall**: Inserts a 1-cycle stall (freezing `PC` and `IF/ID` for 1 clock cycle and injecting a NOP bubble into `ID/EX`) when an integer load (`LB`/`LH`/`LW`/`LBU`/`LHU`/`C.LW`/`C.LWSP`) or FP load (`FLW`/`C.FLW`/`C.FLWSP`) in `ID/EX` is followed immediately by a consumer in `IF/ID`.
+  - **CSR / `MRET` serialization stall**: When a `Zicsr` instruction (`CSRR*`) or `MRET` resides in `IF/ID`, `hazard_unit` stalls `PC` and `IF/ID` (injecting NOP bubbles into `ID/EX`) while `id_ex_valid = '1'` or `ex_mem_valid = '1'` (1 to 2 stall cycles when older instructions are in `EX` or `MEM`) until all older instructions have drained past `EX/MEM`.
+  - **Control redirect and precise trap flush**: Taken branches, `JAL`, `JALR`, `C.J`, `C.JAL`, `C.JR`, `C.JALR`, `C.BEQZ`, `C.BNEZ`, `MRET`, and synchronous traps resolve in `EX`, flushing the two speculative instructions in `IF/ID` and `ID/EX` on the rising clock edge that updates `PC` to the target or trap vector address (a 2-cycle control penalty). A faulting instruction in `EX` (`ex_trap = '1'`) also flushes `EX/MEM` so it becomes a NOP bubble and commits no register, memory, or `minstret` side effect.
+  - **Multi-cycle `div_unit` stall (`DIV`/`DIVU`/`REM`/`REMU`)**: `div_unit` latches inputs on the rising edge when `start = '1'`, asserts `busy = '1'` for 32 cycles, and asserts `done = '1'` on the 33rd cycle. A valid `DIV*`/`REM*` instruction in `ID/EX` stalls `PC`, `IF/ID`, and `ID/EX` (inserting NOP bubbles into `EX/MEM`) from initial `EX` entry until `div_unit.done = '1'` (33 stall cycles total: 1 launch cycle + 32 busy cycles), advancing into `EX/MEM` on the rising edge following `done = '1'`.
+  - **Multi-cycle `fpu_div_sqrt` stall (`FDIV.S`/`FSQRT.S`)**: When a non-trapping `FDIV.S` or `FSQRT.S` enters `ID/EX`, `fpu_div_sqrt` captures operands on the rising edge when `start = '1'`, asserts `busy = '1'` for its finite multi-cycle recurrence window, and asserts `done = '1'` for 1 cycle upon completion. `PC`, `IF/ID`, and `ID/EX` stall (inserting NOP bubbles into `EX/MEM`) until `fpu_div_sqrt.done = '1'`, advancing the result into `EX/MEM` and committing `fflags` on the rising edge following `done = '1'`.
+- **Instruction fetch (`IF`) and `IALIGN = 16`**: `instr_addr` continuously drives the current 32-bit `PC` register (2-byte aligned, `pc(0) = '0'`; `pc(1)` may be `'0'` or `'1'`). `instr_data` is an asynchronous read returning the 4 consecutive little-endian bytes `ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`. `rvc_decompressor` combinationally detects length (`is_compressed`) and expands 16-bit instructions (`instr_data(15 downto 0)`) into canonical 32-bit instructions (`instr_32`). When `if_id_en = '1'` and `if_id_flush = '0'`, `IF/ID` latches `pc`, `pc_next_seq` (`pc + 2` if `is_compressed = '1'` else `pc + 4`), `instr_32`, `instr_data`, `is_compressed`, `illegal_c`, and `valid <= '1'` on the rising edge of `clk`.
+- **Registered data memory bus (`MEM`)**:
+  - `data_addr`, `data_write`, `data_width`, and `data_write_data` are driven strictly from the `EX/MEM` pipeline registers (never combinationally from `instr_data`, `ID`, or `EX`), updating synchronously on the rising edge of `clk`.
+  - Reads are asynchronous during `MEM`: `data_read_data` supplies the 32-bit little-endian word at aligned address `data_addr and 0xFFFFFFFC`, propagating combinationally through `lsu` to be registered in `MEM/WB` on the rising edge of `clk`.
+  - Writes are synchronous at the end of `MEM`: for valid non-trapping store instructions (`SB`, `SH`, `SW`, `C.SW`, `C.SWSP`, `FSW`, `C.FSW`, `C.FSWSP`) in `EX/MEM` when `rst = '0'`, `data_write = '1'`, `data_width`, `data_addr`, and `data_write_data` remain stable throughout the `MEM` cycle so external memory commits the store on the rising edge of `clk`.
+- **Register files (`WB`) and `WB`-to-`ID` bypass**:
+  - `reg_file` updates occur strictly on the rising edge of `clk` when `rst = '0'`, `mem_wb.reg_write = '1'`, `mem_wb.valid = '1'`, and `mem_wb.rd_addr /= "00000"`.
+  - `fp_reg_file` updates occur strictly on the rising edge of `clk` when `rst = '0'`, `mem_wb.fp_reg_write = '1'`, `mem_wb.valid = '1'`, across all 32 indices `"00000"`..`"11111"` (`f0` is writable).
+  - Intra-cycle `WB`-to-`ID` bypasses (`wb_bypass_a`/`wb_bypass_b` for GPRs; `fp_wb_bypass_a`/`fp_wb_bypass_b`/`fp_wb_bypass_c` plus internal `fp_reg_file` bypass for FPRs) operate combinationally in `ID`, routing `mem_wb` writeback data directly to the `ID` operand outputs prior to the rising edge.
+- **Synchronous CSR, FPU flag, trap, and `MRET` updates**: `csr_unit` reads (`csr_rdata`, `csr_illegal`, `frm_out`, `fs_off_out`, `mtvec_out`, `mepc_out`) settle combinationally prior to the rising clock edge; CSR writes (`csr_commit`), FP flags/dirty updates (`fp_commit`, `fp_dirty`), trap entries (`trap_enter`), trap returns (`mret_exec`), and `mcycle`/`minstret` updates commit synchronously on the rising edge of `clk` at the `EX -> EX/MEM` boundary when `rst = '0'`.
+- **Combinational settling**: `rvc_decompressor`, `control_unit`, `imm_gen`, `reg_file`/`fp_reg_file` reads, `WB`-to-`ID` bypass muxes, `forwarding_unit`, `fp_forwarding_unit`, `hazard_unit`, `EX` forwarding muxes, `alu`, `branch_unit`, `fpu_fma`, `fpu_conv_cmp`, `csr_unit` combinational paths, trap/misalignment detectors, and `lsu` all settle combinationally prior to each rising edge of `clk`.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`'1'`).
+- Whenever `rst = '1'`, immediately and without waiting for a clock edge:
+  - The 32-bit `PC` register is cleared to `0x00000000`, so `instr_addr` outputs `0x00000000`.
+  - All 32 general-purpose registers (`x0` through `x31`) in `reg_file` and all 32 floating-point registers (`f0` through `f31`) in `fp_reg_file` are cleared to `0x00000000` and read as `0x00000000`.
+  - All four pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) are cleared to NOP bubbles (`valid = '0'`, `reg_write = '0'`, `fp_reg_write = '0'`, `mem_read = '0'`, `fp_mem_read = '0'`, `mem_write = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `is_div = '0'`, `is_fp = '0'`, `fpu_unit_sel = "00"`, `fp_uses_rm = '0'`, `fp_sets_flags = '0'`, `is_csr = '0'`, `is_ecall = '0'`, `is_ebreak = '0'`, `is_mret = '0'`, `is_illegal = '0'`, `illegal_c = '0'`, `is_compressed = '0'`, `rd_addr = "00000"`, `instr = 0x00000000`).
+  - Both iterative units (`div_unit` and `fpu_div_sqrt`) are asynchronously reset to idle (`busy = '0'`, `done = '0'`, `result = 0x00000000`; `fpu_div_sqrt.fflags = "00000"`), aborting any active operation.
+  - `csr_unit` is asynchronously reset (`mstatus = 0x00003800` with `MIE = '0'`, `MPIE = '0'`, `MPP = "11"`, `FS = "01"`; `fcsr`/`frm`/`fflags = 0x00000000`; `mtvec = 0x00000000`; `mepc = 0x00000000`; `mcause = 0x00000000`; `mtval = 0x00000000`; `mscratch = 0x00000000`; `mcycle`/`mcycleh = 0`; `minstret`/`minstreth = 0`; `misa = 0x40001124`; `mhartid = 0x00000000`).
+  - `data_write` is immediately deasserted (`'0'`), and `data_addr`, `data_width`, and `data_write_data` are cleared to zeros.
+  - Rising edges of `clk` occurring while `rst = '1'` are ignored for `PC`, pipeline registers, `reg_file`, `fp_reg_file`, `div_unit`, `fpu_div_sqrt`, and `csr_unit`.
+- When `rst` transitions from `'1'` to `'0'`, execution begins fetching from `instr_addr = 0x00000000` with empty (NOP bubble) pipeline stages, idle iterative units, zeroed `x0..x31` and `f0..f31`, and reset CSR state.
+
+## Behavior
+
+### Mandatory Subcomponent Decomposition
+
+`cpu` instantiates each of the following 16 components **exactly once** and does not reimplement their behavior internally: `rvc_decompressor`, `imm_gen`, `reg_file`, `fp_reg_file`, `control_unit`, `branch_unit`, `lsu`, `alu`, `div_unit`, `fpu_fma`, `fpu_div_sqrt`, `fpu_conv_cmp`, `csr_unit`, `forwarding_unit`, `fp_forwarding_unit`, and `hazard_unit`.
+
+### External Port Semantics
+
+- **`clk`**: System clock; rising edge updates `PC`, pipeline registers, `div_unit`, `fpu_div_sqrt`, `csr_unit`, `reg_file` and `fp_reg_file` writeback, and external memory stores when `rst = '0'`.
+- **`rst`**: Asynchronous active-high reset.
+- **`instr_addr(31 downto 0)`**: Current 32-bit byte address from the `IF`-stage `PC` register (`instr_addr(0)` is always `'0'` for `IALIGN = 16`).
+- **`instr_data(31 downto 0)`**: 4 consecutive little-endian bytes fetched asynchronously starting at `instr_addr` (`ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`).
+- **`data_addr(31 downto 0)`**: Registered effective 32-bit byte address from `EX/MEM` (`fwd_rs1 + imm_i` for integer/FP loads; `fwd_rs1 + imm_s` for integer/FP stores). Bits `data_addr(1 downto 0)` are never masked off.
+- **`data_write`**: Registered store write enable from `EX/MEM` (`ex_mem.mem_write and ex_mem.valid`). Driven to `'1'` only when `rst = '0'` and a valid, non-trapping store (`SB`, `SH`, `SW`, `C.SW`, `C.SWSP`, `FSW`, `C.FSW`, `C.FSWSP`) resides in `MEM`; driven to `'0'` for all non-store instructions, `FENCE`/HINTs, illegal encodings, trapped instructions (including misaligned stores and FP stores when `mstatus.FS = "00"`), flushed/NOP bubbles, and whenever `rst = '1'`.
+- **`data_width(1 downto 0)`**: Registered access width from `EX/MEM`: `"00"` for byte (`LB`, `LBU`, `SB`, or non-memory default), `"01"` for halfword (`LH`, `LHU`, `SH`), `"10"` for word (`LW`, `SW`, `C.LW`, `C.LWSP`, `C.SW`, `C.SWSP`, `FLW`, `FSW`, `C.FLW`, `C.FLWSP`, `C.FSW`, `C.FSWSP`).
+- **`data_write_data(31 downto 0)`**: Registered unmodified 32-bit forwarded store value from `EX/MEM`: `fwd_rs2` for integer stores (`SB`, `SH`, `SW`, `C.SW`, `C.SWSP`) or `fp_fwd_fs2` for FP stores (`FSW`, `C.FSW`, `C.FSWSP`). External data memory writes the low 8, 16, or 32 bits according to `data_width` at byte address `data_addr`.
+- **`data_read_data(31 downto 0)`**: 32-bit little-endian word from external data memory at aligned address `data_addr and 0xFFFFFFFC` (bytes at `7:0`, `15:8`, `23:16`, `31:24`; halfwords at `15:0` and `31:16`).
+
+### Five-Stage Pipeline Architecture and Datapath Routing
+
+#### 1. `IF` Stage, RV32C Decompression, and `IF/ID` Pipeline Register
+- `instr_addr` outputs `pc`.
+- `rvc_decompressor` receives `instr_raw <= instr_data` and produces `if_instr_32`, `if_is_compressed`, and `if_illegal_c`.
+- Combinational `if_pc_next_seq` equals `pc + 2` when `if_is_compressed = '1'`, else `pc + 4` (32-bit modular addition).
+- On a rising edge of `clk` (`rst = '0'`):
+  - **Next `PC`**: If `pc_en = '1'`, `pc` updates to `csr_unit.mtvec_out` when `ex_trap = '1'`, else `ex_target_pc` when `ex_redirect = '1'`, else `if_pc_next_seq`. If `pc_en = '0'`, `pc` holds its value.
+  - **`IF/ID` register**: When `if_id_en = '1'`, if `if_id_flush = '1'`, `IF/ID` is cleared to a NOP bubble (`valid <= '0'`, `instr <= 0x00000000`, `instr_raw <= 0x00000000`, `pc <= 0x00000000`, `pc_next_seq <= 0x00000000`, `is_compressed <= '0'`, `illegal_c <= '0'`); otherwise `IF/ID` latches `pc`, `pc_next_seq <= if_pc_next_seq`, `instr <= if_instr_32`, `instr_raw <= instr_data`, `is_compressed <= if_is_compressed`, `illegal_c <= if_illegal_c`, and `valid <= '1'`. When `if_id_en = '0'`, `IF/ID` holds its contents.
+
+#### 2. `ID` Stage and `ID/EX` Pipeline Register
+- `control_unit` decodes `if_id.instr`; `imm_gen` extracts `imm_i`, `imm_s`, `imm_b`, `imm_u`, and `imm_j` from `if_id.instr`.
+- Integer register indices: `id_rs1_addr = if_id.instr(19 downto 15)`, `id_rs2_addr = if_id.instr(24 downto 20)`, `id_rd_addr = if_id.instr(11 downto 7)`.
+- FP register indices: `id_fs1_addr = if_id.instr(19 downto 15)`, `id_fs2_addr = if_id.instr(24 downto 20)`, `id_fs3_addr = if_id.instr(31 downto 27)`, `id_fd_addr = if_id.instr(11 downto 7)`.
+- `reg_file` reads `rf_rs1_data` at `id_rs1_addr` and `rf_rs2_data` at `id_rs2_addr`; `fp_reg_file` reads `fp_rf_fs1_data`, `fp_rf_fs2_data`, and `fp_rf_fs3_data` at `id_fs1_addr`, `id_fs2_addr`, and `id_fs3_addr`.
+- **`WB`-to-`ID` bypass muxes**:
+  - Integer (`forwarding_unit.wb_bypass_a`, `wb_bypass_b`): `id_rs1_data` selects `mem_wb.wb_data` when `wb_bypass_a = '1'`, else `rf_rs1_data`; `id_rs2_data` selects `mem_wb.wb_data` when `wb_bypass_b = '1'`, else `rf_rs2_data`.
+  - Floating-point (`fp_forwarding_unit.fp_wb_bypass_a/b/c`, matching `fp_reg_file` internal write-to-read bypass): `id_fs1_data`/`id_fs2_data`/`id_fs3_data` select `mem_wb.wb_data` when the corresponding `fp_wb_bypass_* = '1'`, else `fp_rf_fs*_data` (including for `f0 = "00000"`).
+- **Hazard monitoring (`hazard_unit`)**:
+  - `id_uses_rs1 <= if_id.valid and ctrl.uses_rs1`, `id_uses_rs2 <= if_id.valid and ctrl.uses_rs2`.
+  - `id_uses_fs1 <= if_id.valid and ctrl.uses_fs1`, `id_uses_fs2 <= if_id.valid and ctrl.uses_fs2`, `id_uses_fs3 <= if_id.valid and ctrl.uses_fs3`.
+  - `id_is_csr_or_mret <= if_id.valid and (ctrl.is_csr or ctrl.is_mret)`.
+  - `id_ex_mem_read <= id_ex.valid and id_ex.mem_read` (integer loads only: `ctrl.wb_sel = "01"` and `ctrl.reg_write = '1'`).
+  - `id_ex_fp_mem_read <= id_ex.valid and id_ex.fp_mem_read` (FP loads only: `ctrl.wb_sel = "01"` and `ctrl.fp_reg_write = '1'`).
+  - `hazard_unit` arbitrates `div_busy`, `fpu_busy`, `ex_trap`, `ex_redirect`, integer/FP load-use hazards, and CSR/`MRET` serialization stalls to drive `pc_en`, `if_id_en`, `if_id_flush`, `id_ex_en`, `id_ex_flush`, and `ex_mem_flush`.
+- Control signals gated with `if_id.valid` (so NOP bubbles carry all write/memory/branch/jump/div/FP/CSR/system/illegal flags as `'0'`) advance into `ID/EX` on the rising edge of `clk` (`rst = '0'`):
+  - When `id_ex_en = '1'`, if `id_ex_flush = '1'`, `ID/EX` clears to a NOP bubble; otherwise `ID/EX` latches `if_id.pc`, `if_id.pc_next_seq`, `if_id.instr`, `if_id.instr_raw`, `if_id.is_compressed`, `if_id.illegal_c`, `id_rs1_data`, `id_rs2_data`, `id_fs1_data`, `id_fs2_data`, `id_fs3_data`, register indices (`rs1_addr`, `rs2_addr`, `fs1_addr`, `fs2_addr`, `fs3_addr`, `rd_addr`), all five immediates, and decoded controls (`alu_op`, `alu_src_a`, `alu_src_b`, `reg_write`, `wb_sel`, `mem_read`, `fp_mem_read`, `mem_write`, `data_width`, `load_unsigned`, `branch_op`, `is_branch`, `is_jal`, `is_jalr`, `is_div`, `fp_reg_write`, `is_fp`, `fpu_unit_sel`, `fpu_op`, `fp_uses_rm`, `fp_sets_flags`, `uses_rs1`, `is_csr`, `csr_op`, `is_ecall`, `is_ebreak`, `is_mret`, `is_illegal`, `valid <= if_id.valid`). When `id_ex_en = '0'`, `ID/EX` holds its contents.
+
+#### 3. `EX` Stage: Forwarding, Execution Units, CSRs, Precise Traps, and `EX/MEM` Register
+- **Integer `EX` Operand Forwarding (`forwarding_unit`)**:
+  - `fwd_a` selects `fwd_rs1`: `"10"` selects `ex_mem.alu_result` (which carries `pc_next_seq` for `JAL`/`JALR`/`C.JAL`/`C.JALR`, `csr_rdata` for `CSRR*`, `div_unit.result` for `DIV*`/`REM*`, `fpu_conv_cmp.result` for integer-dest FP ops, or `alu.result` for all other non-load ops); `"01"` selects `mem_wb.wb_data`; `"00"` selects `id_ex.rs1_data`.
+  - `fwd_b` selects `fwd_rs2`: `"10"` selects `ex_mem.alu_result`; `"01"` selects `mem_wb.wb_data`; `"00"` selects `id_ex.rs2_data`.
+  - `ex_mem_reg_write` = `ex_mem.reg_write and ex_mem.valid`, `ex_mem_mem_read` = `ex_mem.mem_read and ex_mem.valid`, `mem_wb_reg_write` = `mem_wb.reg_write and mem_wb.valid`.
+  - `fwd_rs1` and `fwd_rs2` feed `alu`, `branch_unit`, `div_unit`, `JALR` target adder, `fpu_conv_cmp` (for `FCVT.S.W`, `FCVT.S.WU`, `FMV.W.X`), `csr_unit` write data (`CSRRW`/`CSRRS`/`CSRRC`), and integer store data (`fwd_rs2`).
+- **Floating-Point `EX` Operand Forwarding (`fp_forwarding_unit`)**:
+  - `fp_fwd_a`, `fp_fwd_b`, `fp_fwd_c` select `fp_fwd_fs1`, `fp_fwd_fs2`, `fp_fwd_fs3` independently for all 32 registers `f0..f31` (never suppressing `"00000"`): `"10"` selects `ex_mem.alu_result` (when `ex_mem.fp_reg_write = '1'`, `ex_mem.fp_mem_read = '0'`, `ex_mem.valid = '1'`), `"01"` selects `mem_wb.wb_data` (when `mem_wb.fp_reg_write = '1'`, `mem_wb.valid = '1'`), and `"00"` selects `id_ex.fs*_data`.
+  - `fp_fwd_fs1`, `fp_fwd_fs2`, `fp_fwd_fs3` feed `fpu_fma` (`a`, `b`, `c`), `fpu_div_sqrt` (`a`, `b`), `fpu_conv_cmp` (`a` when `id_ex.uses_rs1 = '0'`, and `b`), and FP store data (`fp_fwd_fs2` for `FSW`/`C.FSW`/`C.FSWSP`).
+- **Integer ALU (`alu`) and Iterative Divider (`div_unit`)**:
+  - `alu` Operand A (`id_ex.alu_src_a`): `'0'` selects `fwd_rs1`; `'1'` selects `id_ex.pc`.
+  - `alu` Operand B (`id_ex.alu_src_b`): `"00"` selects `fwd_rs2`; `"01"` selects `id_ex.imm_i`; `"10"` selects `id_ex.imm_s`; `"11"` selects `id_ex.imm_u`.
+  - `div_unit.div_op` adaptation from `id_ex.alu_op`: `"001111"` (`0x0F`, `DIV`) -> `"00"`, `"010000"` (`0x10`, `DIVU`) -> `"01"`, `"010001"` (`0x11`, `REM`) -> `"10"`, `"010010"` (`0x12`, `REMU`) -> `"11"`, else `"00"`.
+  - `div_start = id_ex.valid and id_ex.is_div and (not ex_trap) and (not div_unit.busy) and (not div_unit.done)`.
+  - `div_busy` (to `hazard_unit`) = `id_ex.valid and id_ex.is_div and (not ex_trap) and (not div_unit.done)`.
+- **Floating-Point Rounding Mode and Three-Unit FPU (`fpu_fma`, `fpu_div_sqrt`, `fpu_conv_cmp`)**:
+  - Instruction `rm` field is `id_ex.instr(14 downto 12)`. Effective rounding mode `effective_rm` = `csr_unit.frm_out` when `id_ex.instr(14 downto 12) = "111"` (`DYN`), else `id_ex.instr(14 downto 12)`.
+  - `rm_illegal = id_ex.valid and id_ex.is_fp and id_ex.fp_uses_rm` when `effective_rm in {"101", "110", "111"}` else `'0'`.
+  - `fpu_fma` receives `a <= fp_fwd_fs1`, `b <= fp_fwd_fs2`, `c <= fp_fwd_fs3`, `op <= id_ex.fpu_op(2 downto 0)`, `rm <= effective_rm`.
+  - `fpu_div_sqrt` receives `is_sqrt <= id_ex.fpu_op(0)`, `a <= fp_fwd_fs1`, `b <= fp_fwd_fs2`, `rm <= effective_rm`.
+    - `fpu_start = id_ex.valid and (id_ex.fpu_unit_sel = "10") and (not ex_trap) and (not fpu_div_sqrt.busy) and (not fpu_div_sqrt.done)`.
+    - `fpu_busy` (to `hazard_unit`) = `id_ex.valid and (id_ex.fpu_unit_sel = "10") and (not ex_trap) and (not fpu_div_sqrt.done)`.
+  - `fpu_conv_cmp` receives `a <= fwd_rs1 when id_ex.uses_rs1 = '1' else fp_fwd_fs1`, `b <= fp_fwd_fs2`, `op <= fpu_conv_cmp_op`, `rm <= effective_rm`, where `cpu` explicitly adapts `control_unit`'s `id_ex.fpu_op` encoding to `fpu_conv_cmp`'s private `op` encoding:
+    - `"1100"` (`0xC`, `FMV.X.W` in `control_unit`) -> `"1101"` (`0xD`, `FMV.X.W` in `fpu_conv_cmp`)
+    - `"1101"` (`0xD`, `FMV.W.X` in `control_unit`) -> `"1110"` (`0xE`, `FMV.W.X` in `fpu_conv_cmp`)
+    - `"1110"` (`0xE`, `FCLASS.S` in `control_unit`) -> `"1100"` (`0xC`, `FCLASS.S` in `fpu_conv_cmp`)
+    - `"0000"`..`"1011"` (`0x0`..`0xB`) and `"1111"` (`0xF`) -> `id_ex.fpu_op` unchanged.
+  - `fpu_result` and `fpu_fflags` select from `fpu_fma` (`"01"`), `fpu_div_sqrt` (`"10"`), or `fpu_conv_cmp` (`"11"`), defaulting to zeros for `"00"`.
+- **CSR Unit (`csr_unit`) and Synchronous Trap / `MRET` Resolution**:
+  - `csr_addr <= id_ex.instr(31 downto 20)`.
+  - `csr_we_req <= '1'` when `id_ex.is_csr = '1'` and (`id_ex.csr_op(1 downto 0) = "01"` or `id_ex.rs1_addr /= "00000"`), else `'0'`.
+  - `csr_wdata <= (26 downto 0 => '0') & id_ex.rs1_addr` when `id_ex.csr_op(2) = '1'` else `fwd_rs1`.
+  - **Misalignment checks** (using `eff_addr = alu.result`, gated when `not (id_ex.is_fp and csr_unit.fs_off_out)`):
+    - `load_misaligned`: `(id_ex.mem_read = '1' or id_ex.fp_mem_read = '1')` and ((`id_ex.data_width = "01"` and `eff_addr(0) = '1'`) or (`id_ex.data_width = "10"` and `eff_addr(1 downto 0) /= "00"`)).
+    - `store_misaligned`: `id_ex.mem_write = '1'` and ((`id_ex.data_width = "01"` and `eff_addr(0) = '1'`) or (`id_ex.data_width = "10"` and `eff_addr(1 downto 0) /= "00"`)).
+  - **Illegal instruction condition (`illegal_ex`)**: `id_ex.illegal_c or id_ex.is_illegal or (id_ex.is_csr and csr_unit.csr_illegal) or (id_ex.is_fp and csr_unit.fs_off_out) or rm_illegal`.
+  - **`ex_trap`**: `id_ex.valid and (illegal_ex or id_ex.is_ebreak or id_ex.is_ecall or load_misaligned or store_misaligned)`.
+  - **Trap priority (`trap_cause`, `trap_val`)**:
+    1. `illegal_ex = '1'`: `trap_cause = 0x00000002` (`2`), `trap_val = x"0000" & id_ex.instr_raw(15 downto 0)` if `id_ex.is_compressed = '1'` else `id_ex.instr_raw`.
+    2. `id_ex.is_ebreak = '1'`: `trap_cause = 0x00000003` (`3`), `trap_val = id_ex.pc`.
+    3. `id_ex.is_ecall = '1'`: `trap_cause = 0x0000000B` (`11`), `trap_val = 0x00000000`.
+    4. `load_misaligned = '1'`: `trap_cause = 0x00000004` (`4`), `trap_val = eff_addr`.
+    5. `store_misaligned = '1'`: `trap_cause = 0x00000006` (`6`), `trap_val = eff_addr`.
+  - **`csr_unit` synchronous strobes and trap inputs** (for `ex_busy = div_busy or fpu_busy`):
+    - `trap_enter <= ex_trap`
+    - `trap_pc <= id_ex.pc`
+    - `trap_cause <= trap_cause_sig`
+    - `trap_val <= trap_val_sig`
+    - `mret_exec <= id_ex.valid and id_ex.is_mret and (not ex_trap) and (not ex_busy)`
+    - `csr_commit <= id_ex.valid and id_ex.is_csr and (not ex_trap) and (not ex_busy)`
+    - `fp_commit <= id_ex.valid and id_ex.is_fp and id_ex.fp_sets_flags and (not ex_trap) and (not ex_busy)`
+    - `fp_flags_in <= fpu_fflags`
+    - `fp_dirty <= id_ex.valid and id_ex.fp_reg_write and (not ex_trap) and (not ex_busy)`
+    - `instret_inc <= id_ex.valid and (not ex_trap) and (not ex_busy)`
+- **`EX` Result Selection (`ex_result`)**:
+  - `id_ex.pc_next_seq` when `id_ex.wb_sel = "10"` (`JAL`/`JALR`/`C.JAL`/`C.JALR`).
+  - `csr_unit.csr_rdata` when `id_ex.wb_sel = "11"` (`CSRR*`).
+  - `div_unit.result` when `id_ex.is_div = '1'`.
+  - `fpu_result` when `id_ex.is_fp = '1'` and `id_ex.mem_read = '0'` and `id_ex.fp_mem_read = '0'` and `id_ex.mem_write = '0'`.
+  - `alu.result` otherwise (ALU, `MUL*`, `Zba`, `Zbb`, `Zbs`, `Zicond`, `LUI`, `AUIPC`, and load/store effective `data_addr`).
+- **Branch/Jump/`MRET` Resolution (`branch_unit`)**:
+  - `branch_unit` evaluates `branch_taken` from `fwd_rs1`, `fwd_rs2`, `id_ex.branch_op`, and `id_ex.is_branch and id_ex.valid`.
+  - `ex_redirect = id_ex.valid and (not ex_trap) and (id_ex.is_mret or id_ex.is_jal or id_ex.is_jalr or (id_ex.is_branch and branch_taken))`.
+  - Target address `ex_target_pc`:
+    - If `id_ex.is_mret = '1'`: `csr_unit.mepc_out`.
+    - Else if `id_ex.is_jalr = '1'`: `(fwd_rs1 + id_ex.imm_i) and 0xFFFFFFFE` (bit 0 cleared, bit 1 preserved for `IALIGN = 16`).
+    - Else if `id_ex.is_jal = '1'`: `id_ex.pc + id_ex.imm_j` (32-bit modular addition).
+    - Else (`branch_taken = '1'`): `id_ex.pc + id_ex.imm_b` (32-bit modular addition).
+- **`EX/MEM` register**:
+  - On a rising edge of `clk` (`rst = '0'`): when `ex_mem_flush = '1'` (including both `ex_trap = '1'` and `ex_busy = '1'`), `EX/MEM` is cleared to a NOP bubble (`valid <= '0'`, `reg_write <= '0'`, `fp_reg_write <= '0'`, `mem_read <= '0'`, `fp_mem_read <= '0'`, `mem_write <= '0'`); otherwise `EX/MEM` latches `ex_result` (as `alu_result`), `fp_fwd_fs2` when `id_ex.is_fp = '1'` else `fwd_rs2` (as `write_data`), `id_ex.rd_addr`, `id_ex.reg_write and id_ex.valid`, `id_ex.fp_reg_write and id_ex.valid`, `id_ex.wb_sel`, `id_ex.mem_read and id_ex.valid`, `id_ex.fp_mem_read and id_ex.valid`, `id_ex.mem_write and id_ex.valid`, `id_ex.data_width`, `id_ex.load_unsigned`, and `valid <= id_ex.valid`.
+
+#### 4. `MEM` Stage and `MEM/WB` Pipeline Register
+- External data bus outputs are driven directly from `EX/MEM`:
+  - `data_addr <= ex_mem.alu_result`
+  - `data_write <= ex_mem.mem_write and ex_mem.valid`
+  - `data_width <= ex_mem.data_width`
+  - `data_write_data <= ex_mem.write_data`
+- `lsu` combinationally produces 32-bit aligned and sign/zero-extended `load_data` from `ex_mem.alu_result(1 downto 0)`, `ex_mem.data_width`, `ex_mem.load_unsigned`, and `data_read_data` (passing raw 32-bit word for `LW`/`FLW`/`C.LW*`/`C.FLW*`).
+- `mem_wb_data` selects `lsu.load_data` when `ex_mem.wb_sel = "01"` (`LOAD` or `FLW`), else `ex_mem.alu_result`.
+- On a rising edge of `clk` (`rst = '0'`), `MEM/WB` latches `mem_wb_data` (as `wb_data`), `ex_mem.rd_addr`, `ex_mem.reg_write and ex_mem.valid`, `ex_mem.fp_reg_write and ex_mem.valid`, and `valid <= ex_mem.valid` (unconditionally draining `MEM` into `WB` even during stalls or `ex_trap`).
+
+#### 5. `WB` Stage
+- `reg_file` receives `rd_addr <= mem_wb.rd_addr`, `rd_data <= mem_wb.wb_data`, and `reg_write <= mem_wb.reg_write and mem_wb.valid`; writes to `x0` (`"00000"`) are ignored.
+- `fp_reg_file` receives `fd_addr <= mem_wb.rd_addr`, `fd_data <= mem_wb.wb_data`, and `fp_reg_write <= mem_wb.fp_reg_write and mem_wb.valid`; all registers `f0..f31` (including `f0 = "00000"`) are writable.
+
+### Rising-Edge Control Priority
+
+On every rising edge of `clk`, control events take effect in strict priority order:
+1. **`rst = '1'` (asynchronous)**: Clear `PC` to `0x00000000`, clear all GPRs (`x0..x31`) and FPRs (`f0..f31`), clear `IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB` to NOP bubbles, reset `div_unit`, `fpu_div_sqrt`, and `csr_unit`, and force `data_write = '0'`.
+2. **Precise `EX` trap (`ex_trap = '1'`)**: Update `PC <= csr_unit.mtvec_out`, update `mepc`/`mcause`/`mtval`/`mstatus` in `csr_unit`, flush `IF/ID`, `ID/EX`, and `EX/MEM` (`if_id_flush = '1'`, `id_ex_flush = '1'`, `ex_mem_flush = '1'`), and allow `MEM/WB` to advance normally (retiring older non-faulting instructions).
+3. **Multicycle `EX` unit busy (`ex_trap = '0'`, `div_busy = '1'` or `fpu_busy = '1'`)**: Freeze `PC`, `IF/ID`, and `ID/EX` (`pc_en = '0'`, `if_id_en = '0'`, `id_ex_en = '0'`), inject NOP bubble into `EX/MEM` (`ex_mem_flush = '1'`), and let `MEM/WB` advance normally.
+4. **`EX` control redirect (`ex_trap = '0'`, `div_busy = '0'`, `fpu_busy = '0'`, `ex_redirect = '1'`)**: Update `PC <= ex_target_pc` (with `mstatus` updated on `MRET`), flush `IF/ID` and `ID/EX` (`if_id_flush = '1'`, `id_ex_flush = '1'`), and advance `EX/MEM` and `MEM/WB` normally.
+5. **`ID` stall (`ex_trap = '0'`, `div_busy = '0'`, `fpu_busy = '0'`, `ex_redirect = '0'`, integer load-use, FP load-use, or CSR/`MRET` serialization)**: Freeze `PC` and `IF/ID` (`pc_en = '0'`, `if_id_en = '0'`), inject NOP bubble into `ID/EX` (`id_ex_flush = '1'`), and advance `EX/MEM` and `MEM/WB` normally.
+6. **Normal advance**: Update `PC <= if_pc_next_seq` (`pc + 2` or `pc + 4`) and advance all four pipeline registers (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`).
+
+### Halt Loops (`JAL x0, 0` and `C.J 0`)
+
+Executing `JAL x0, 0` (`0x0000006F`) or `C.J 0` (`0xA001`) at address `H` advances `PC` speculatively through the two following slots while the jump propagates through `IF` and `ID`; when it reaches `EX`, `ex_redirect = '1'` redirects `PC` back to `H` and flushes the speculative instructions in `IF/ID` and `ID/EX` to NOP bubbles, without ever allowing any instruction past `H` to reach `EX/MEM` or `WB`, asserting `data_write = '0'` and leaving all architectural registers and CSRs (except `mcycle` and `minstret` counting the completed `JAL`/`C.J`) unchanged.
+
+## Operations
+
+The `cpu` executes all 142 instructions of `RV32IMFCB_Zicond_Zicsr` (plus `FENCE`/`FENCE.TSO` and RV32I/RV32C HINTs as NOPs), raising precise synchronous M-mode traps on illegal instructions, `ECALL`, `EBREAK`/`C.EBREAK`, and misaligned loads/stores.
+
+### Pipeline, Datapath, CSR, and Trap Encodings
+
+#### Pipeline Control Priority (`hazard_unit` + `rst`)
+| Priority | Condition | `PC` | `IF/ID` | `ID/EX` | `EX/MEM` | `MEM/WB` |
+|---|---|---|---|---|---|---|
+| 1 | `rst = '1'` (async) | `0x00000000` | Bubble | Bubble | Bubble | Bubble |
+| 2 | `ex_trap = '1'` | `mtvec_out` | Bubble | Bubble | Bubble | Advance |
+| 3 | `div_busy = '1'` or `fpu_busy = '1'` | Hold | Hold | Hold | Bubble | Advance |
+| 4 | `ex_redirect = '1'` | `ex_target_pc` | Bubble | Bubble | Advance | Advance |
+| 5 | `id_stall` (int/FP load-use or CSR/`MRET` drain) | Hold | Hold | Bubble | Advance | Advance |
+| 6 | Normal advance | `pc + (2 if C else 4)` | Advance | Advance | Advance | Advance |
+
+#### `EX` Forwarding Selectors (`fwd_a`/`fwd_b` for GPRs; `fp_fwd_a`/`fp_fwd_b`/`fp_fwd_c` for FPRs)
+| Encoding | Source | GPR Condition (`rd /= 0`) | FPR Condition (all `f0..f31`, incl. `fd = 0`) |
+|---|---|---|---|
+| `"00"` | `ID/EX` operand | Neither `EX/MEM` nor `MEM/WB` qualifies | Neither `EX/MEM` nor `MEM/WB` qualifies |
+| `"10"` | `EX/MEM` result (`ex_mem.alu_result`) | `ex_mem_reg_write='1'`, `ex_mem_mem_read='0'`, `ex_mem_rd /= 0`, `ex_mem_rd = ex_rsX` | `ex_mem_fp_reg_write='1'`, `ex_mem_fp_mem_read='0'`, `ex_mem_fd = ex_fsX` |
+| `"01"` | `MEM/WB` writeback (`mem_wb.wb_data`) | `EX/MEM` false, `mem_wb_reg_write='1'`, `mem_wb_rd /= 0`, `mem_wb_rd = ex_rsX` | `EX/MEM` false, `mem_wb_fp_reg_write='1'`, `mem_wb_fd = ex_fsX` |
+| `"11"` | Reserved (never emitted) | — | — |
+
+#### `data_width` (Registered External Bus Output)
+| Encoding | Access Width | Used By |
+|---|---|---|
+| `"00"` | Byte (8-bit) / non-memory default | `LB`, `LBU`, `SB`, non-load/store, NOP bubble |
+| `"01"` | Halfword (16-bit) | `LH`, `LHU`, `SH` |
+| `"10"` | Word (32-bit) | `LW`, `SW`, `C.LW`, `C.LWSP`, `C.SW`, `C.SWSP`, `FLW`, `FSW`, `C.FLW`, `C.FLWSP`, `C.FSW`, `C.FSWSP` |
+| `"11"` | Reserved (never emitted) | — |
+
+#### `div_unit.div_op` / `fpu_conv_cmp.op` Adaptation and `fpu_unit_sel` Routing in `EX`
+| Unit / Selector | Input Code in `ID/EX` | Sub-unit Control | Instructions |
+|---|---|---|---|
+| `div_unit` | `alu_op = "001111".."010010"` (`0x0F..0x12`) | `div_op = "00","01","10","11"` | `DIV`, `DIVU`, `REM`, `REMU` (32-cycle iterative) |
+| `fpu_fma` | `fpu_unit_sel = "01"`, `fpu_op = 0x0..0x6` | `op = fpu_op(2 downto 0)` | `FADD.S`, `FSUB.S`, `FMUL.S`, `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S` |
+| `fpu_div_sqrt` | `fpu_unit_sel = "10"`, `fpu_op = 0x0..0x1` | `is_sqrt = fpu_op(0)` | `FDIV.S`, `FSQRT.S` (multi-cycle iterative) |
+| `fpu_conv_cmp` | `fpu_unit_sel = "11"`, `fpu_op = 0x0..0xB` | `op = fpu_op`, `a = fwd_rs1` if `uses_rs1='1'` else `fp_fwd_fs1` | `FSGNJ*`, `FMIN.S`, `FMAX.S`, `FEQ/FLT/FLE.S`, `FCVT.*` |
+| `fpu_conv_cmp` | `fpu_unit_sel = "11"`, `fpu_op = 0xC` (`"1100"`) | `op = 0xD` (`"1101"`), `a = fp_fwd_fs1` | `FMV.X.W` |
+| `fpu_conv_cmp` | `fpu_unit_sel = "11"`, `fpu_op = 0xD` (`"1101"`) | `op = 0xE` (`"1110"`), `a = fwd_rs1` | `FMV.W.X` |
+| `fpu_conv_cmp` | `fpu_unit_sel = "11"`, `fpu_op = 0xE` (`"1110"`) | `op = 0xC` (`"1100"`), `a = fp_fwd_fs1` | `FCLASS.S` |
+
+#### Synchronous Exceptions (`mcause` / `mtval`) and Implemented CSR Map (`csr_unit`)
+| `mcause` | Exception Cause | `mtval` | Trigger Condition in `EX` (`id_ex.valid = '1'`) |
+|---:|---|---|---|
+| `2` | Illegal instruction | `0x0000 & ci` (if C) else `instr_raw` | `illegal_c`, `is_illegal`, `csr_illegal`, `is_fp and fs_off_out`, or `rm_illegal` |
+| `3` | Breakpoint | `id_ex.pc` | `EBREAK` (`0x00100073`) or `C.EBREAK` (`0x9002`) |
+| `4` | Load address misaligned | `eff_addr` (`alu.result`) | `LH`/`LHU` with `eff_addr(0)='1'`; `LW`/`FLW`/`C.LW*`/`C.FLW*` with `eff_addr(1:0) /= "00"` |
+| `6` | Store address misaligned | `eff_addr` (`alu.result`) | `SH` with `eff_addr(0)='1'`; `SW`/`FSW`/`C.SW*`/`C.FSW*` with `eff_addr(1:0) /= "00"` |
+| `11` | Environment call (M-mode) | `0x00000000` | `ECALL` (`0x00000073`) |
+
+Implemented CSRs: `0x001` `fflags` (URW, bits `[4:0]` = `NV,DZ,OF,UF,NX`), `0x002` `frm` (URW, bits `[2:0]`), `0x003` `fcsr` (URW, `frm & fflags`), `0x300` `mstatus` (MRW: `MIE` bit 3, `MPIE` bit 7, `MPP` bits `[12:11]` fixed `"11"`, `FS` bits `[14:13]` WARL), `0x301` `misa` (MRW WARL constant `0x40001124`), `0x305` `mtvec` (MRW, `mtvec_out = BASE[31:2] & "00"`), `0x340` `mscratch` (MRW), `0x341` `mepc` (MRW, `mepc(0)='0'` for `IALIGN = 16`), `0x342` `mcause` (MRW), `0x343` `mtval` (MRW), `0xB00`/`0xB80` `mcycle`/`mcycleh` (MRW), `0xB02`/`0xB82` `minstret`/`minstreth` (MRW), `0xC00`/`0xC80` `cycle`/`cycleh` (RO), `0xC02`/`0xC82` `instret`/`instreth` (RO), `0xF14` `mhartid` (MRO constant `0x00000000`).
+
+### Complete 142-Instruction ISA Summary (+ `FENCE` NOP)
+
+#### RV32I Base Integer Instructions (37 Instructions) + `FENCE` NOP
+| Instruction(s) | Format | `opcode` | `funct3` / `funct7` | Architectural Effect |
+|---|---|---|---|---|
+| `LUI`, `AUIPC` | U | `0110111` / `0010111` | `---` | `rd := imm_u` (`LUI`) or `pc + imm_u` (`AUIPC`) |
+| `JAL` | J | `1101111` | `---` | `rd := pc_next_seq` (`pc+4`); `pc := pc + imm_j` |
+| `JALR` | I | `1100111` | `000` | `rd := pc_next_seq` (`pc+4`); `pc := (rs1 + imm_i) and 0xFFFFFFFE` |
+| `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU` | B | `1100011` | `000,001,100,101,110,111` | `pc := pc + imm_b` if predicate holds else `pc_next_seq` |
+| `LB`, `LH`, `LW`, `LBU`, `LHU` | I | `0000011` | `000,001,010,100,101` | `rd := sext/zext(mem[rs1 + imm_i])` (trap `mcause=4` if misaligned) |
+| `SB`, `SH`, `SW` | S | `0100011` | `000,001,010` | `mem[rs1 + imm_s] := rs2` (trap `mcause=6` if misaligned) |
+| `ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI` | I | `0010011` | `000,010,011,100,110,111` | `rd := rs1 op imm_i` |
+| `SLLI`, `SRLI`, `SRAI` | I | `0010011` | `001/0000000`, `101/0000000`, `101/0100000` | `rd := rs1 << / >> shamt` |
+| `ADD`, `SUB`, `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND` | R | `0110011` | `000..111` (`0000000`/`0100000`) | `rd := rs1 op rs2` |
+| `FENCE` (incl. `FENCE.TSO` & HINTs) | I | `0001111` | `000` | Architectural NOP (`pc := pc + 4`, no trap, no state write) |
+
+#### RV32M (8), Zba (3), Zbb (18), Zbs (8), and Zicond (2) Instructions
+| Extension | Instructions | Encoding | Architectural Effect |
+|---|---|---|---|
+| RV32M | `MUL`, `MULH`, `MULHSU`, `MULHU` | `opcode=0110011`, `funct7=0000001`, `funct3=000..011` | 1-cycle `alu` low/high 32 bits of 64-bit product |
+| RV32M | `DIV`, `DIVU`, `REM`, `REMU` | `opcode=0110011`, `funct7=0000001`, `funct3=100..111` | 32-cycle `div_unit` quotient/remainder (handles `/0` and `MIN/-1`) |
+| Zba | `SH1ADD`, `SH2ADD`, `SH3ADD` | `opcode=0110011`, `funct7=0010000`, `funct3=010,100,110` | `rd := (rs1 << {1,2,3}) + rs2` |
+| Zbb | `ANDN`, `ORN`, `XNOR`, `MIN`, `MINU`, `MAX`, `MAXU`, `ZEXT.H`, `ROL`, `ROR` | `opcode=0110011` | 1-cycle `alu` bit logic, signed/unsigned extrema, `rs1(15:0)`, rotations |
+| Zbb | `CLZ`, `CTZ`, `CPOP`, `SEXT.B`, `SEXT.H`, `RORI`, `ORC.B`, `REV8` | `opcode=0010011` | 1-cycle `alu` bit counts, sign-exts, imm rotate, `ORC.B` (`00111`), RV32 `REV8` (`0x698`) |
+| Zbs | `BCLR`/`BCLRI`, `BEXT`/`BEXTI`, `BINV`/`BINVI`, `BSET`/`BSETI` | `0110011` / `0010011`, `funct3=001/101` | 1-cycle `alu` single-bit clear, extract (`0`/`1`), invert, set |
+| Zicond | `CZERO.EQZ`, `CZERO.NEZ` | `opcode=0110011`, `funct7=0000111`, `funct3=101,111` | `rd := 0` if `rs2 = 0` (`EQZ`) or `rs2 /= 0` (`NEZ`), else `rs1` |
+
+#### Zicsr and M-Mode System Instructions (9 Instructions, `opcode = 1110011`)
+| Instruction | `funct3` / `funct12` | Architectural Effect |
+|---|---|---|
+| `CSRRW`, `CSRRS`, `CSRRC` | `001`, `010`, `011` | Atomic read CSR to `rd` (`CSRRW` skips read effect only on side-effects; `CSRRS`/`CSRRC` skip write if `rs1=x0`), write/set/clear via `rs1` |
+| `CSRRWI`, `CSRRSI`, `CSRRCI` | `101`, `110`, `111` | Atomic read CSR to `rd`, write/set/clear via `zimm = zext(instr(19:15))` (`CSRRSI`/`CSRRCI` skip write if `zimm=0`) |
+| `ECALL` | `0x00000073` | Synchronous trap `mcause = 11`, `mtval = 0`, `mepc = pc` |
+| `EBREAK` | `0x00100073` | Synchronous trap `mcause = 3`, `mtval = pc`, `mepc = pc` |
+| `MRET` | `0x30200073` | `pc := mepc_out`, `MIE := MPIE`, `MPIE := 1`, `MPP := "11"` (flushes `IF/ID`, `ID/EX`) |
+
+#### RV32F Floating-Point Instructions (26 Instructions, IEEE 754-2008 binary32)
+| Instruction(s) | `opcode` / `funct7` / `funct3` | Destination & Flags | Architectural Effect |
+|---|---|---|---|
+| `FLW` | `0000111`, `funct3=010` | `f[rd]`, no `fflags`, `FS="11"` | `f[rd] := mem32[x[rs1] + imm_i]` (trap `mcause=4` if `addr(1:0)/="00"`) |
+| `FSW` | `0100111`, `funct3=010` | RAM, no `fflags` | `mem32[x[rs1] + imm_s] := f[rs2]` (trap `mcause=6` if `addr(1:0)/="00"`) |
+| `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S` | `1000011..1001111`, `fmt=00` | `f[rd]`, `fflags`, `FS="11"` | Single-rounded `±(f[rs1] * f[rs2]) ± f[rs3]` via `fpu_fma` |
+| `FADD.S`, `FSUB.S`, `FMUL.S` | `1010011`, `0x00,0x04,0x08`, `rm` | `f[rd]`, `fflags`, `FS="11"` | `f[rs1] {+,-,*} f[rs2]` via `fpu_fma` |
+| `FDIV.S`, `FSQRT.S` | `1010011`, `0x0C,0x2C`, `rm` | `f[rd]`, `fflags`, `FS="11"` | Multi-cycle `f[rs1]/f[rs2]` or `sqrt(f[rs1])` via `fpu_div_sqrt` |
+| `FSGNJ.S`, `FSGNJN.S`, `FSGNJX.S` | `1010011`, `0x10`, `000..010` | `f[rd]`, no `fflags`, `FS="11"` | Sign bit from `f[rs2]` / `not f[rs2]` / `s1 xor s2`, magnitude from `f[rs1]` |
+| `FMIN.S`, `FMAX.S` | `1010011`, `0x14`, `000,001` | `f[rd]`, `NV` on `sNaN`, `FS="11"` | IEEE `minNum`/`maxNum` (`-0.0 < +0.0`, non-NaN if one NaN, `0x7FC00000` if both NaN) |
+| `FEQ.S`, `FLT.S`, `FLE.S` | `1010011`, `0x50`, `010,001,000` | `x[rd]`, `NV` (`sNaN` / any NaN) | `1` if true else `0` (`-0.0 == +0.0`) |
+| `FCVT.W.S`, `FCVT.WU.S` | `1010011`, `0x60`, `rs2=0/1`, `rm` | `x[rd]`, `NV`/`NX` | Convert binary32 `f[rs1]` to signed/unsigned 32-bit int with saturation |
+| `FCVT.S.W`, `FCVT.S.WU` | `1010011`, `0x68`, `rs2=0/1`, `rm` | `f[rd]`, `NX`, `FS="11"` | Convert signed/unsigned `x[rs1]` to binary32 |
+| `FMV.X.W`, `FCLASS.S` | `1010011`, `0x70`, `funct3=000,001` | `x[rd]`, no `fflags` | Raw 32-bit copy `f[rs1] -> x[rd]` (`op = 0xD`) or 10-bit one-hot class mask (`op = 0xC`) |
+| `FMV.W.X` | `1010011`, `0x78`, `funct3=000` | `f[rd]`, no `fflags`, `FS="11"` | Raw 32-bit copy `x[rs1] -> f[rd]` (`op = 0xE`) |
+
+#### RV32C Compressed Instructions (`Zca` 27 + `Zcf` 4 = 31 Instructions, `instr_data(1 downto 0) /= "11"`, `pc_next_seq = pc + 2`)
+| Quadrant | Instructions | Canonical 32-bit Expansion (`rvc_decompressor`) |
+|---|---|---|
+| `00` | `C.ADDI4SPN`, `C.LW`, `C.FLW` (`Zcf`), `C.SW`, `C.FSW` (`Zcf`) | `ADDI rd', x2, nzuimm`; `LW`/`FLW`/`SW`/`FSW` with `rd'/rs1'/rs2' -> x8..x15 / f8..f15` |
+| `01` | `C.NOP`, `C.ADDI`, `C.JAL`, `C.LI`, `C.ADDI16SP`, `C.LUI`, `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.J`, `C.BEQZ`, `C.BNEZ` | Canonical 32-bit equivalents (`C.JAL` saves **`pc + 2`** in `x1`; HINT encodings expand to valid `rd=x0`/`shamt=0`/`imm=0` NOPs) |
+| `10` | `C.SLLI`, `C.LWSP`, `C.FLWSP` (`Zcf`), `C.JR`, `C.MV`, `C.EBREAK`, `C.JALR`, `C.ADD`, `C.SWSP`, `C.FSWSP` (`Zcf`) | Canonical 32-bit equivalents (`C.JALR` saves **`pc + 2`** in `x1`; `C.FLWSP` allows `f0`; `C.EBREAK` -> `0x00100073`) |
+
+## Edge cases
+
+- **Reset supremacy and mid-flight abort**: Asserting `rst = '1'` while a `SW`/`FSW` is active in `EX/MEM` (`data_write = '1'`), while `div_unit` or `fpu_div_sqrt` is busy, or while CSRs/`f0..f31` hold non-zero values must immediately force `instr_addr = 0x00000000`, `data_write = '0'`, all pipeline registers to NOP bubbles, all `x0..x31` and `f0..f31` to `0x00000000`, `csr_unit` to reset defaults (`mstatus.FS = "01"`, `mstatus.MPP = "11"`, `mstatus.MIE = '0'`, `fcsr = 0`), and both iterative units to idle without waiting for a clock edge; rising clock edges during `rst = '1'` must be ignored.
+- **RV32C (`IALIGN = 16`) link addresses, mixed lengths, and `C.JR`/`C.JALR` targets**:
+  - `C.JAL` and `C.JALR` must write `pc + 2` (never `pc + 4`) into `x1`, whereas 32-bit `JAL` and `JALR` write `pc + 4`.
+  - A 32-bit instruction starting at `4k + 2` (e.g., `0x00000002`) advances to `4k + 6` (`0x00000006`); a compressed instruction at `4k` advances to `4k + 2`.
+  - `C.JR`, `C.JALR`, and `JALR` clear bit 0 of `(fwd_rs1 + imm_i)` while preserving bit 1 (`pc(1)`), and support `rd = rs1` (computing target from pre-update `fwd_rs1` while writing `pc_next_seq` to `rd`).
+  - `mepc` preserves bit 1 and forces bit 0 to `'0'`, so trapping or returning via `MRET` on a 2-byte aligned instruction restores `pc` with `pc(1)` intact.
+- **Architectural NOPs and HINTs (must NOT trap)**: `FENCE` (`opcode = "0001111"`, `funct3 = "000"`, including `FENCE.TSO = 0x8330000F` and non-zero `fm`/`pred`/`succ`/`rs1`/`rd`), `C.NOP` with non-zero immediate, `C.ADDI` with `imm = 0`, `C.ADDI`/`C.LI`/`C.LUI` (`nzimm /= 0`)/`C.SLLI`/`C.MV`/`C.ADD` with `rd = x0`, and `C.SRLI`/`C.SRAI`/`C.SLLI` with `shamt = 0` (`ci(12) = '0'`) must execute as NOPs (`is_illegal = '0'`) without writing `x0` or trapping. Conversely, `0x0000` (`C.ADDI4SPN` with `nzuimm = 0`), `C.ADDI16SP`/`C.LUI` with `imm = 0`, `C.LWSP x0`, `C.JR x0` (`0x8002`), `C.SLLI`/`C.SRLI`/`C.SRAI` with `ci(12) = '1'`, and RV64/RV32D compressed encodings (`C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`) must trap with `mcause = 2`.
+- **`f0` writability vs. `x0` hardwired zero**:
+  - Integer `x0` always reads `0x00000000`, ignores writes, and never triggers integer forwarding, `WB`-to-`ID` bypass, or integer load-use stalls.
+  - Floating-point `f0` (`"00000"`) is a normal writable register: `FLW f0`, `C.FLWSP f0`, `FADD.S f0, ...`, `FMV.W.X f0, ...` write `f0`, and `fp_forwarding_unit`, `fp_reg_file` bypass, and `hazard_unit` (`fp_load_use`) must forward, bypass, and stall on `f0` identically to `f1..f31`.
+- **Cross-register-file isolation (`x[rd]` vs. `f[rd]`)**: `FEQ.S`, `FLT.S`, `FLE.S`, `FCVT.W.S`, `FCVT.WU.S`, `FMV.X.W`, and `FCLASS.S` write `x[rd]` (`reg_write = '1'`, `fp_reg_write = '0'`) and forward on the integer path (`forwarding_unit`), never modifying `f[rd]`; `FCVT.S.W`, `FCVT.S.WU`, and `FMV.W.X` read `x[rs1]` (`fwd_rs1`) and write `f[rd]`. Integer loads do not trigger `fp_load_use`, and `FLW`/`C.FLW*` do not trigger `int_load_use`.
+- **Upper `fpu_conv_cmp` encoding adaptation (`FMV.X.W`, `FMV.W.X`, `FCLASS.S`)**: `control_unit` emits `fpu_op` values `0xC` (`FMV.X.W`), `0xD` (`FMV.W.X`), and `0xE` (`FCLASS.S`), whereas `fpu_conv_cmp.op` expects `0xC` (`FCLASS.S`), `0xD` (`FMV.X.W`), and `0xE` (`FMV.W.X`). Failing to adapt `0xC -> 0xD`, `0xD -> 0xE`, and `0xE -> 0xC` causes `FMV.X.W` to execute `FCLASS.S`, `FMV.W.X` to execute `FMV.X.W`, and `FCLASS.S` to execute `FMV.W.X`. In addition, `FMV.X.W` and `FCLASS.S` read `fp_fwd_fs1` (`uses_rs1 = '0'`), whereas `FMV.W.X` reads integer `fwd_rs1` (`uses_rs1 = '1'`).
+- **FP store data forwarding**: `FSW`/`C.FSW`/`C.FSWSP` use integer `fwd_rs1 + imm_s` for `data_addr` and FP `fp_fwd_fs2` for `data_write_data`, ensuring back-to-back `FADD.S f1, ...` -> `FSW f1, 0(x1)` forwards via `fp_fwd_b = "10"` and `FLW f1, 0(x2)` -> `FSW f1, 0(x1)` stalls 1 cycle and forwards via `MEM/WB` (`"01"`).
+- **Double data hazard (`EX/MEM` vs. `MEM/WB` priority)**: Applies to both GPRs (`forwarding_unit`) and FPRs (`fp_forwarding_unit`); when both `EX/MEM` (non-load) and `MEM/WB` target the same active source register, `EX/MEM` (`"10"`) strictly wins.
+- **Load-use hazard false-stall avoidance**: `LOAD`/`FLW` followed by an instruction that does not read the loaded register (e.g., `LUI`, `AUIPC`, `JAL`, `OP-IMM` with matching bits `24:20`, or integer `ADD` after `FLW f5` with `rs1 = x5`) must **not** stall.
+- **Speculative side-effect suppression on redirect and trap**: When a branch, jump, `MRET`, or trap resolves in `EX`, younger instructions in `IF/ID` and `ID/EX` (even `SW`/`FSW`, `DIV`, `FDIV.S`, `FSQRT.S`, `CSRRW`, `FADD.S`, `ECALL`) must be flushed to NOP bubbles before reaching `EX/MEM`, never modifying `PC`, `data_write`, `x1..x31`, `f0..f31`, `fflags`, `CSRs`, or `minstret`. A faulting instruction in `EX` (`ex_trap = '1'`) must flush `EX/MEM` so it never asserts `data_write = '1'`, never modifies `rd`/`fd`, never commits `fflags`, never triggers `div_unit`/`fpu_div_sqrt`, and never increments `minstret`, while any older non-trapping instruction already in `EX/MEM` completes `MEM`/`WB` normally.
+- **CSR / FP serialization and `mstatus.FS` semantics**:
+  - `csr_stall` drains `ID/EX` and `EX/MEM` before any `CSRR*` or `MRET` enters `EX`, guaranteeing that `fsflagsi zero, 0` clears `fflags` before a subsequent `FADD.S`/`FDIV.S`, `frflags t0` immediately after `FADD.S`/`FDIV.S` reads the updated cumulative flags, and `CSRR*` updating `frm` or `mstatus.FS` takes effect before a subsequent FP instruction in `EX`.
+  - When `mstatus.FS = "00"`, any RV32F/`Zcf` instruction (including `FLW`, `FSW`, `FSGNJ*`, `FMV.*`, `FCLASS.S`, `C.FLW*`, `C.FSW*`) and any read or write of `fflags`/`frm`/`fcsr` traps with `mcause = 2` without altering `fflags`, `f0..f31`, `x[rd]`, or RAM.
+  - When `mstatus.FS /= "00"`, modifying `f0..f31`, writing `fflags`/`frm`/`fcsr`, or raising non-zero `fflags` transitions `mstatus.FS <= "11"`; exact flagless integer-destination FP ops (`FMV.X.W`, `FCLASS.S`, and comparisons/conversions with `fflags = "00000"`) preserve `mstatus.FS`.
+  - Dynamic rounding mode (`instr(14 downto 12) = "111"`) resolves to `csr_unit.frm_out`; if `frm_out in {"101", "110", "111"}` when an `fp_uses_rm = '1'` instruction reaches `EX`, it traps with `mcause = 2`.
+- **Non-flag FP ops and IEEE-754 binary32 corners**: `FSGNJ*`, `FMV.X.W`, `FMV.W.X`, `FCLASS.S`, `FLW`, `FSW`, `C.FLW*`, `C.FSW*` never alter `fflags` and never canonicalize NaNs; `FMA` with `0 * Inf + qNaN` sets `NV` and outputs `0x7FC00000`; `FMIN.S`/`FMAX.S` order `-0.0 < +0.0`, return the numeric operand for single-NaN, and `0x7FC00000` for dual-NaN; `FEQ.S(-0.0, +0.0) = 1`; `FLT.S`/`FLE.S` set `NV` on any NaN (`qNaN` or `sNaN`); `FCVT.W*.S` saturates and sets `NV` (not `OF`); subnormals are never flushed to zero; `FFLAGS` is strictly cumulative OR across valid non-trapping FP ops.
+- **Multi-cycle iterative `div_unit` and `fpu_div_sqrt` corners**: Both units never start for NOP bubbles, flushed speculative instructions, or trapped instructions; both drain preceding `MEM`/`WB` instructions cleanly without re-executing stores; `DIV`/`DIVU`/`REM`/`REMU` obey `/0` and `0x80000000 / -1` rules; `FDIV.S`/`FSQRT.S` obey IEEE-754 `DZ`, `NV` (`0/0`, `Inf/Inf`, `sqrt(-x)`), subnormals, and all 5 `rm` modes.
+- **Read-only CSR access & `minstret` accuracy**: `CSRRS`/`CSRRC`/`CSRRSI`/`CSRRCI` on RO CSRs (`cycle*`, `instret*`, `mhartid`) with `rs1 = x0` / `zimm = 0` (`csr_we_req = '0'`) succeed legally without trapping, whereas `CSRRW`/`CSRRWI` (even with `0`) or `CSRRS`/`CSRRC`/`CSRRSI`/`CSRRCI` with `rs1 /= x0` / `zimm /= 0` trap with `mcause = 2`. `minstret` increments only for valid non-trapping instructions retiring through `EX` (excluding reset, NOP bubbles, stalls, flushed speculative instructions, and trapped instructions).
+- **32-bit PC wraparound & halt loops**: `PC = 0xFFFFFFFE` + `2` and `PC = 0xFFFFFFFC` + `4` wrap to `0x00000000`. Both `JAL x0, 0` (`0x0000006F`) and `C.J 0` (`0xA001`) loop cleanly at the halt address with `data_write = '0'`.
+- **Zbb/Zbs/Zicond/M corner cases**: `CLZ(0)=32`, `CTZ(0)=32`, `CPOP(0)=0`, `CPOP(0xFFFFFFFF)=32`, `ROL`/`ROR`/`RORI` by `0` preserve `rs1`, `BEXT`/`BEXTI` zero bits `31 downto 1`, `REV8` uses `0x698`, `ZEXT.H` requires `rs2 = 0`, `CZERO.EQZ`/`CZERO.NEZ` treat `0x80000000` as non-zero, and `MULHSU` treats `rs1` signed and `rs2` unsigned.
+
+## Test strategy
+
+The Cocotb test plan drives `cpu` via its public ports (`clk`, `rst`, `instr_data`, `data_read_data`) connected to a behavioral byte-addressed virtual ROM (returning 4 little-endian bytes starting at `instr_addr` combinationally, supporting 2-byte aligned `instr_addr`) and behavioral virtual RAM (returning aligned little-endian words combinationally on `data_read_data` for `data_addr and 0xFFFFFFFC` during `MEM`, and committing 8/16/32-bit little-endian writes on rising `clk` when `data_write = '1'`). All architectural results (GPRs, FPRs, CSRs, `fflags`, `mepc`, `mcause`, `mtval`, `minstret`) and pipeline timings (stalls, flushes, redirects, traps) are observed strictly via `instr_addr`, `data_addr`, `data_write`, `data_width`, `data_write_data`, and `SW`/`FSW` stores to virtual RAM. Every test varies one semantic factor at a time using distinct, non-zero operand values.
+
+1. **Asynchronous Reset (Idle, Mid-Store, Mid-`DIV`, Mid-`FDIV.S`, and CSRs)**
+   - *Control classes*: `rst = '1'` vs `'0'`; static `clk` vs rising edges during `rst = '1'`; reset asserted during `SW`/`FSW` (`data_write = '1'` in `MEM`), during `div_unit` busy cycle 10, and during `fpu_div_sqrt` busy cycle 8 after writing non-zero values to `x1..x31`, `f0..f31`, `mscratch`, `mtvec`, `mepc`, `fcsr`, and `mstatus`.
+   - *Procedure*: Assert `rst = '1'` with `clk = '0'` and verify immediately before any clock edge that `instr_addr = 0x00000000` and `data_write = '0'`. Apply 3 rising clock edges while `rst = '1'` (with `SW` at ROM `0x00000000`), verifying `instr_addr` remains `0x00000000`, `data_write = '0'`, and RAM is untouched. Deassert `rst = '0'` and read back `x1`, `x31`, `f0`, `f15`, `f31` via `SW`/`FSW` and `mstatus` (`0x00003800`), `fcsr` (`0`), `mtvec` (`0`), `mepc` (`0`), `mcause` (`0`), `mtval` (`0`), `mscratch` (`0`), `mcycle` (low count), `minstret` (exact count) via `CSRRS` + `SW`, confirming reset values and that aborted `div_unit`/`fpu_div_sqrt` operations do not stall or complete.
+
+2. **RV32C (`Zca` + `Zcf`, `IALIGN = 16`), Mixed 16/32-Bit Fetch, Link `+2`/`+4`, and Halt Loops**
+   - *Control classes*: Sequential 16-bit compressed stream (`+2`), 32-bit instruction at `4k + 2` (`+4`), wraparound (`0xFFFFFFFE -> 0x00000000`, `0xFFFFFFFC -> 0x00000000`), `C.JAL`/`C.JALR` (`pc + 2` link) vs `JAL`/`JALR` (`pc + 4` link), `C.JR`/`C.JALR` target with bit 1 = `'1'` and bit 0 = `'0'`, `C.J 0` (`0xA001`) and `JAL x0, 0` (`0x0000006F`) halt loops, all 31 `Zca`+`Zcf` instructions, and `FENCE`/`FENCE.TSO`/RV32I+RV32C HINTs.
+   - *Procedure*:
+     - Execute a mixed sequence `C.ADDI` at `0x0000` (`+2`), 32-bit `ADDI` at `0x0002` (`+4`), `C.LI` at `0x0006` (`+2`), verifying exact `instr_addr` progression `0x0 -> 0x2 -> 0x6 -> 0x8`.
+     - Execute `C.JAL` at `0x0010` and `C.JALR` at `0x0032` (to `x10 = 0x00000053`, odd address) verifying target `0x00000052` (bit 1 preserved, bit 0 cleared) and stored `x1` link values `0x00000012` and `0x00000034` (distinct from `+4`).
+     - Sweep all 27 `Zca` instructions (`C.ADDI4SPN`, `C.LW`, `C.SW`, `C.NOP`, `C.ADDI`, `C.JAL`, `C.LI`, `C.ADDI16SP`, `C.LUI` sign-extension, `C.SRLI`, `C.SRAI`, `C.ANDI`, `C.SUB`, `C.XOR`, `C.OR`, `C.AND`, `C.J`, `C.BEQZ`, `C.BNEZ`, `C.SLLI`, `C.LWSP`, `C.JR`, `C.MV`, `C.JALR`, `C.ADD`, `C.SWSP`, and `C.EBREAK` tested with trap handler), all 4 `Zcf` instructions (`C.FLW`, `C.FSW`, `C.FLWSP f0`, `C.FSWSP`), `FENCE`, `FENCE.TSO`, and HINTs (`C.NOP 1`, `C.ADDI x0, 5`, `C.LI x0, 3`, `C.LUI x0, 1`, `C.SLLI x8, 0`, `C.SLLI x0, 2`, `C.SRLI x8, 0`, `C.SRAI x8, 0`, `C.MV x0, x8`, `C.ADD x0, x8`), verifying no trap occurs (`mcause` unchanged) and registers/RAM remain clean.
+     - Test both `JAL x0, 0` and `C.J 0` at non-zero `PC` followed by speculative `SW` in shadow slots, confirming `data_write = '0'` and closed loop on `instr_addr`.
+
+3. **Control Transfers, Speculative Flush, and All 6 `BRANCH` Types (`JAL`, `JALR`, `BEQ`..`BGEU`, `C.BEQZ`, `C.BNEZ`)**
+   - *Control classes*: `JAL`, `JALR` (`rd = rs1` and odd sum), `C.BEQZ`/`C.BNEZ`, and all 6 `BRANCH` opcodes (taken with shadow `SW`/`FSW`/`DIV`/`FDIV.S` vs untaken).
+   - *Procedure*: Place speculative `SW`, `FSW`, and `DIV` in the two shadow slots following each taken control transfer; verify `PC` redirects in `EX`, zero shadow stores reach `MEM`, `div_unit` never starts, and link register (`pc + 4` or `pc + 2`) is immediately visible at the target via `WB`-to-`ID` bypass. Verify untaken branches do execute the following two instructions.
+
+4. **Integer and FP Data Hazard Forwarding, `f0` Writability, and Load-Use Stalls**
+   - *Control classes*: Distance-1 (`EX/MEM -> EX`), distance-2 (`MEM/WB -> EX`), distance-3 (`WB -> ID` bypass), double hazard (`EX/MEM` over `MEM/WB`), for both GPRs (`x1..x31`, `x0` suppressed) and FPRs (`f0`, `f1..f31`, with `f0` **not** suppressed across `fs1`, `fs2`, `fs3`, `FSW`, `C.FSWSP`); load-use stalls after `LW`/`C.LWSP` and `FLW`/`C.FLWSP` (including `FLW f0` -> `FADD.S f2, f0, f1` and `FLW f0` -> `FSW f0, 0(x1)`); false-stall avoidance (`LW x0`, `LUI`/`AUIPC`/`JAL`, `OP-IMM` matching `rs2` bits, cross-file `FLW f5` -> `ADD x6, x5, x7`).
+   - *Procedure*: Run back-to-back dependent chains with zero `NOP` padding, including `FMADD.S f0, f1, f2, f3` -> `FMADD.S f4, f0, f0, f0` -> `FSW f4, 0(x8)` and `FADD.S f0, f1, f2` -> `FSW f0, 4(x8)` -> `FLW f0, 8(x8)` -> `FSW f0, 12(x8)`, verifying exact `instr_addr` stall cycles and RAM outputs.
+
+5. **Multi-Cycle Iterative Units (`div_unit` and `fpu_div_sqrt`)**
+   - *Control classes*: `DIV`, `DIVU`, `REM`, `REMU` (all 4 ops, `/0`, `0x80000000 / -1`, forwarded operands, forwarded result, preceding `SW` drain, flushed speculative `DIV`) and `FDIV.S`, `FSQRT.S` (normal, subnormal, `1.0/0.0` `DZ`, `0.0/0.0` `NV`, `Inf/Inf` `NV`, `sqrt(-1.0)` `NV`, overflow/underflow across `rm`, forwarded operands, forwarded result, preceding `FSW` drain, flushed speculative `FDIV.S`).
+   - *Procedure*: Observe `instr_addr` stall duration, single-cycle `data_write = '1'` drain of preceding stores, exact RAM results via `SW`/`FSW`, and exact `fflags` via `FRFLAGS` (`CSRRS rd, fflags, x0`).
+
+6. **Complete RV32F (`fpu_fma`, `fpu_conv_cmp`, `fpu_div_sqrt`) Execution & `fflags`/`frm` Accuracy**
+   - *Control classes*: All 26 RV32F instructions across all 5 valid `rm` (`RNE`, `RTZ`, `RDN`, `RUP`, `RMM`) and `DYN` (`"111"`), subnormals, canonical `0x7FC00000`, FMA single rounding (`0 * Inf + qNaN`, intermediate overflow/underflow absorbed by `c`, cancellation beyond 24 bits), `FMIN`/`FMAX` (`-0.0 < +0.0`, single-NaN, dual-NaN), `FEQ`/`FLT`/`FLE` (`-0.0 == +0.0`, `qNaN` vs `sNaN` `NV`), `FCVT.W*.S` saturation, `FCVT.S.W*`, and specifically `FMV.X.W`, `FMV.W.X`, and `FCLASS.S` (tested with distinct bit patterns across all 10 IEEE-754 classes including `-subnormal` `0x80000001` and non-canonical `qNaN` `0x7FC01234`, plus back-to-back `FMV.W.X -> FMV.X.W` and `FMV.W.X -> FCLASS.S`, verifying raw 32-bit copy vs 10-bit one-hot mask and `fflags` preservation).
+   - *Procedure*: Clear `fflags` with `fsflagsi zero, 0`, execute each target instruction (varying one factor at a time), store `f[rd]`/`x[rd]` and `frflags` to RAM, and verify exact IEEE-754 binary32 results, raw move bit patterns, classification masks, and cumulative `fflags`.
+
+7. **Zicsr, CSR/FP Serialization, `mstatus.FS`, Precise Traps, Misaligned Accesses, and `MRET`**
+   - *Control classes*: All 6 `CSRR*` ops (`CSRRW`, `CSRRS`, `CSRRC`, `CSRRWI`, `CSRRSI`, `CSRRCI`), RO CSR read (`csr_we_req = '0'`) vs write trap (`csr_we_req = '1'`), CSR/FP serialization (`fsflagsi` -> `fadd.s`, `fadd.s` -> `frflags`, `fdiv.s` -> `frflags`, `fsrmi` -> `fadd.s`), `mstatus.FS` (`"00"` trapping FP/`fcsr`/`frm`/`fflags` with `mcause = 2`; `"01"` -> `"11"` on `FLW`/`FADD.S`/`FSGNJ.S`/`FMV.W.X`/`fcsr` write vs preserved on `FMV.X.W`/`FCLASS.S`), invalid `rm` (`"101"`/`"110"` in instruction or `"101"`..`"111"` in `frm` with `DYN`), `ECALL` (`mcause = 11`), `EBREAK`/`C.EBREAK` (`mcause = 3`), illegal opcodes (`0x00000000`, `0xFFFFFFFF`, `0x0000`, RV64 `REV8` `0x6B805093`, `ZEXT.H` `rs2/=0`, `C.FLD`, `FENCE.I`), misaligned loads (`LH`/`LHU`/`LW`/`FLW` -> `mcause = 4`) and misaligned stores (`SH`/`SW`/`FSW` -> `mcause = 6`), `MRET` (`pc <- mepc`, `MIE <- MPIE`, `MPIE <- 1`), and `mcycle`/`minstret` counters.
+   - *Procedure*: Install a trap handler via `csrw mtvec, t0` that records `mepc`, `mcause`, `mtval`, and `mstatus` to RAM, increments `mepc` by 2 or 4 (testing `mepc(1)` preservation!), and returns via `MRET`. For each trap class, place a store (`SW`/`FSW`) immediately after the faulting instruction and an older store before it; verify the older store commits, the faulting instruction (if misaligned store) and younger instructions NEVER assert `data_write = '1'` or alter `x[rd]`/`f[rd]`/`fflags`, `mepc`/`mcause`/`mtval`/`mstatus` match exact values, `minstret` excludes trapped/flushed instructions, and `MRET` resumes execution cleanly.
+
+8. **Complete 142-Instruction ISA Sweep & Registered `MEM` Alignment Matrix**
+   - *Control classes*: All 76 integer RV32IMB_Zicond instructions (`LB`/`LBU` offsets `0..3`, `LH`/`LHU` offsets `0,2`, `LW`, `SB`/`SH`/`SW` registered timing 3 cycles after `IF`, `LUI`/`AUIPC` at non-zero `PC`, `MULHSU`, `SH*ADD`, `Zbb`, `Zbs`, `Zicond`), plus all 26 `F`, 31 `C`, and 9 `Zicsr`/system instructions.
+   - *Procedure*: Execute every instruction with distinguishable operands, verifying exact results in RAM via `SW`/`FSW` and confirming `data_write = '0'` on all non-store cycles.

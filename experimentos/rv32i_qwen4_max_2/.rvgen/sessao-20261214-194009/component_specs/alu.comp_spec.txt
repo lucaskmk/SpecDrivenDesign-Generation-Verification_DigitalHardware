@@ -1,0 +1,379 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit integer unit. alu_op selects ADD, SUB, SLL, SLT (signed), SLTU (unsigned), XOR, SRL, SRA, OR, AND. Operand b supplies the shift amount as b(4 downto 0) for both register and immediate shifts; SRA uses shift_right(signed(a), n) and SRL uses shift_right(unsigned(a), n). Comparison results are zero-extended to 32 bits (x"00000001" / x"00000000"). All arithmetic wraps modulo 2^32 with no overflow flag. Also serves as the effective-address adder (ADD) for loads and stores and as the pc+U adder for AUIPC.
+
+## Timing
+
+- Purely combinational. The component has no `clk` port, no reset port, no
+  enable, and no internal storage; it never waits for an event other than a
+  change on `a`, `b` or `alu_op`.
+- `result` must be re-evaluated whenever any of `a`, `b`, `alu_op` changes, and
+  must be stable and correct once propagation settles (same simulation time,
+  after delta cycles). A testbench sampling in the read-only phase of the same
+  timestep, or after any nonzero delay, must observe the value specified here.
+- While all inputs are held constant, `result` must remain constant across
+  arbitrarily long simulated time and across arbitrarily many repeated
+  settling samples. Stability is expressed in **elapsed simulation time**
+  (e.g. repeated `Timer` waits), never in clock edges: this entity declares no
+  clock, so no clock is driven and no edge is observable.
+- Latency is zero cycles: the value produced for an input vector is available in
+  the same timestep in which the inputs are presented. There is no pipelining,
+  no multi-cycle handshake, and no ordering requirement between the three
+  inputs (arrival order of `a`, `b`, `alu_op` changes is unobservable).
+- `result` has exactly one driver and is driven at all times (never left
+  undriven, never latched, never high-impedance for binary inputs).
+
+## Reset
+
+`none`. There is no reset port and no reset-dependent behavior. The output is
+determined solely by the present inputs, regardless of any external reset
+activity or of previously applied input vectors. No power-up or initialization
+sequence is required or observable.
+
+## Behavior
+
+Operand roles:
+
+- `a` is the left operand for every operation (minuend, shift source, left
+  comparison operand, left bitwise operand).
+- `b` is the right operand for ADD, SUB, SLT, SLTU, XOR, OR, AND: all 32 bits of
+  `b` participate.
+- For SLL, SRL, SRA the shift amount is `n = unsigned(b(4 downto 0))`, i.e.
+  `n ∈ 0..31`. Bits `b(31 downto 5)` are **ignored** for these three operations
+  and must have no effect on `result`.
+- `alu_op` is a 4-bit selector. All 16 codes are defined (see `## Operations`);
+  there is no illegal, reserved, or undefined code, and no error/flag output.
+
+Value semantics:
+
+- All 32-bit patterns of `a` and `b` are legal inputs. No input value is
+  reserved, and no operand value is special-cased (in particular `a = 0` and
+  `b = 0` are ordinary operands; register-`x0` semantics are not part of this
+  component).
+- Arithmetic (ADD, SUB) is performed modulo 2^32: the mathematically exact
+  integer result is reduced to its low 32 bits. There is no saturation, no
+  overflow/underflow indication, no carry-out, and no trapping. ADD and SUB are
+  bit-identical whether the operands are read as signed or unsigned; only the
+  interpretation of the *result* differs, and that interpretation is not part of
+  this component.
+- ADD is linear in `b` modulo 2^32: if `b` changes by `Δ`, the ADD result changes
+  by exactly `Δ mod 2^32` (and the SUB result by `−Δ mod 2^32`). No bit of `b`
+  is dropped, replicated, or sign-extended inside ADD/SUB. In particular,
+  changing only `b(31 downto 5)` from `0x00000055` to `0xFFFFFF55` is a delta of
+  `0xFFFFFF00` (−256), so ADD must move by −256 and SUB by +256, modulo 2^32.
+- Signed interpretation is used only by SLT and SRA: two's complement over 32
+  bits with weight −2^31 on bit 31. Unsigned interpretation is used by SLTU and
+  by the shift-amount/zero-fill semantics of SLL and SRL, where bit 31 of `a`
+  carries weight +2^31.
+- Comparison operations produce a **zero-extended** boolean:
+  `x"00000001"` when the relation holds, `x"00000000"` otherwise. Bits
+  `result(31 downto 1)` are always `0` for SLT and SLTU; a one-bit-only or
+  sign-extended (`x"FFFFFFFF"`) true value is non-conformant.
+- SLT and SLTU are independent relations. For a fixed operand pair they may
+  legitimately produce the **same** value (both true, both false, or one each);
+  no rule of this contract requires them to differ for any particular pair.
+- Shift operations fill vacated bit positions with `0` (SLL, SRL) or with copies
+  of `a(31)` (SRA). Bits shifted out of the 32-bit window are discarded.
+  Consequently SRL and SRA are **identical whenever `a(31) = '0'`**, for every
+  `n`; they can differ only when `a(31) = '1'` and `n ≥ 1`.
+- Bitwise operations (XOR, OR, AND) act independently per bit index: for every
+  `i` in `0..31`, `result(i)` depends only on `a(i)`, `b(i)` and `alu_op`.
+- ADD is also the effective-address computation for loads (`rs1 + I`) and stores
+  (`rs1 + S`), and the `pc + U` computation for AUIPC. In that role the ALU
+  applies **no** alignment masking, no bit-0 clearing, no segment/limit check,
+  and no wrap suppression: address arithmetic wraps modulo 2^32 exactly like
+  any other ADD, and odd results are preserved.
+- The contract is stated for inputs whose bits are all `'0'` or `'1'`. Behavior
+  for metavalue (`'X'`, `'U'`, `'Z'`, …) inputs is outside this contract and is
+  not tested.
+
+## Operations
+
+Encoding rule (normative, all 16 codes):
+
+- `alu_op(2 downto 0)` selects the operation class.
+- `alu_op(3)` is a modifier that is meaningful **only** for class `000`
+  (ADD vs SUB) and class `101` (SRL vs SRA). For every other class,
+  `alu_op(3)` is ignored: codes `1xxx` behave identically to `0xxx` with the
+  same low three bits.
+
+| `alu_op` | Mnemonic | `result` (all values reduced to 32 bits) |
+|---|---|---|
+| `0000` | ADD  | `(unsigned(a) + unsigned(b)) mod 2^32` |
+| `0001` | SLL  | `(unsigned(a) * 2^n) mod 2^32`, `n = unsigned(b(4:0))` |
+| `0010` | SLT  | `1` if `signed(a) < signed(b)` else `0`, zero-extended |
+| `0011` | SLTU | `1` if `unsigned(a) < unsigned(b)` else `0`, zero-extended |
+| `0100` | XOR  | bitwise `a xor b` |
+| `0101` | SRL  | `floor(unsigned(a) / 2^n)`, zero fill, `n = unsigned(b(4:0))` |
+| `0110` | OR   | bitwise `a or b` |
+| `0111` | AND  | bitwise `a and b` |
+| `1000` | SUB  | `(unsigned(a) - unsigned(b)) mod 2^32` |
+| `1001` | SLL  | identical to `0001` |
+| `1010` | SLT  | identical to `0010` |
+| `1011` | SLTU | identical to `0011` |
+| `1100` | XOR  | identical to `0100` |
+| `1101` | SRA  | `floor(signed(a) / 2^n)` reduced mod 2^32 (sign fill), `n = unsigned(b(4:0))` |
+| `1110` | OR   | identical to `0110` |
+| `1111` | AND  | identical to `0111` |
+
+`alu_op(3) = 1` with class `101` selects SRA (arithmetic); `alu_op(3) = 0` with
+class `101` selects SRL (logical). `alu_op(3) = 1` with class `000` selects SUB;
+`alu_op(3) = 0` with class `000` selects ADD. No other code combination changes
+the operation.
+
+Encoding ownership and parent adaptation (normative):
+
+- This 4-bit encoding is the **private** selector contract of `alu`. It is not
+  shared with, imposed on, or derived from any other component's selector
+  encoding, and no other entity is required to adopt these numeric values.
+- `alu` has no generated dependencies, so it performs no adaptation internally.
+  The **parent** is responsible for producing `alu_op` from the instruction
+  fields (`opcode`, `funct3`, `funct7`/`instr(30)`), either by an explicit
+  mapping table from its own control encoding to the codes above, or by decoding
+  the instruction fields directly into these codes. Whatever the parent's
+  internal encoding is, the value presented on `alu_op` must be exactly the code
+  in the table for the intended RV32I operation.
+- In particular, for register shifts the parent must select `1101` (SRA) when
+  `instr(30) = '1'` and `0101` (SRL) when `instr(30) = '0'`; for immediate shifts
+  the same rule applies with `shamt` placed on `b(4 downto 0)`. For SUB the
+  parent must present `1000` (or any code with class `000` and bit 3 set).
+- `alu_op` is an internal signal. Conformance of this encoding is checked only by
+  component-level tests on `alu`; CPU public-port tests observe architectural
+  state and bus behavior, never `alu_op` itself.
+
+## Edge cases
+
+Arithmetic (ADD, SUB), modulo 2^32, no flags:
+
+| `a` | `b` | ADD | SUB |
+|---|---|---|---|
+| `FFFFFFFF` | `00000001` | `00000000` | `FFFFFFFE` |
+| `00000000` | `00000001` | `00000001` | `FFFFFFFF` |
+| `7FFFFFFF` | `00000001` | `80000000` | `7FFFFFFE` |
+| `80000000` | `00000001` | `80000001` | `7FFFFFFF` |
+| `00000000` | `00000000` | `00000000` | `00000000` |
+| any `v` | same `v` | `2v mod 2^32` | `00000000` |
+
+- ADD must not mask low bits: `(00000001, 00000002) → 00000003`;
+  `(00000003, FFFFFFFE) → 00000001`. Address wrap:
+  `(00001000, FFFFF800) → 00000800`; `(FFFFFFF0, 00000020) → 00000010`;
+  AUIPC-style `(7FFFFFFC, 80000000) → FFFFFFFC`.
+- Upper-bit sensitivity of `b` for ADD/SUB, with `a = 800000F3`:
+  `b = 00000055` ⇒ ADD `80000148`, SUB `8000009E`;
+  `b = FFFFFF55` ⇒ ADD `80000048`, SUB `8000019E`.
+  The two `b` values differ by `0xFFFFFF00` (−256), so ADD decreases by 256
+  (`80000148 → 80000048`) and SUB increases by 256 (`8000009E → 8000019E`).
+  An ADD result of `7FFFFF48` for this pair would correspond to a −512 delta and
+  is non-conformant.
+
+Shift amount extraction (`n = b(4:0)`):
+
+- `b = 00000020` (32) ⇒ `n = 0`; `b = FFFFFFE0` ⇒ `n = 0`; `b = FFFFFFFF` ⇒
+  `n = 31`; `b = A5A5A5A0` ⇒ `n = 0`. Upper bits of `b` must be unobservable for
+  SLL/SRL/SRA, but fully observable for ADD/SUB/SLT/SLTU/XOR/OR/AND.
+- `n = 0`: SLL, SRL and SRA all return `a` unchanged, including
+  `a = 80000000` under SRA (no sign propagation without shifting).
+- `n = 31`, `a = 80000001`: SLL ⇒ `80000000`, SRL ⇒ `00000001`,
+  SRA ⇒ `FFFFFFFF`.
+- `n = 31`, `a = 7FFFFFFF`: SLL ⇒ `80000000`, SRL ⇒ `00000000`,
+  SRA ⇒ `00000000` (SRL and SRA coincide because `a(31) = 0`).
+- `a = 00000001`, `n = 1`: SLL ⇒ `00000002`, SRL ⇒ `00000000`,
+  SRA ⇒ `00000000` (SRL and SRA coincide because `a(31) = 0`).
+- `a = 80000000`, `n = 1`: SLL ⇒ `00000000`, SRL ⇒ `40000000`,
+  SRA ⇒ `C0000000`.
+- `a = FFFFFFFF`, `n = 1`: SLL ⇒ `FFFFFFFE`, SRL ⇒ `7FFFFFFF`,
+  SRA ⇒ `FFFFFFFF`.
+- Bits shifted out are lost, not wrapped: `a = 80000001`, SLL `n = 1`
+  ⇒ `00000002`.
+
+Comparisons:
+
+| `a` | `b` | SLT | SLTU |
+|---|---|---|---|
+| `80000000` | `7FFFFFFF` | `00000001` | `00000000` |
+| `7FFFFFFF` | `80000000` | `00000000` | `00000001` |
+| `FFFFFFFF` | `00000001` | `00000001` | `00000000` |
+| `00000000` | `FFFFFFFF` | `00000000` | `00000001` |
+| `FFFFFFFF` | `FFFFFFFF` | `00000000` | `00000000` |
+| `80000000` | `80000000` | `00000000` | `00000000` |
+| `00000000` | `00000000` | `00000000` | `00000000` |
+
+- Equality is never "less than", for either signedness.
+- True is exactly `00000001`, never `FFFFFFFF` or any value with a nonzero
+  upper 31 bits.
+- Upper-bit sensitivity of `b` for SLT is **operand-dependent**: with
+  `a = 800000F3`, both `b = 00000055` (+85) and `b = FFFFFF55` (−171) are greater
+  than `signed(a) = −2147483405`, so SLT is `00000001` for both. A pair that
+  actually flips the signed relation is `a = 00000000` with `b = 00000055`
+  (SLT `00000001`) versus `b = FFFFFF55` (SLT `00000000`).
+
+Bitwise:
+
+- `a = A5A55A5A`, `b = 0F0FF0F0`: XOR ⇒ `AAAAAAAA`,
+  OR ⇒ `AFAFFAFA`, AND ⇒ `05055050`.
+- `a = b` ⇒ XOR `00000000`, OR `a`, AND `a`.
+- `b = 00000000` ⇒ XOR `a`, OR `a`, AND `00000000`.
+- `b = FFFFFFFF` ⇒ XOR `not a`, OR `FFFFFFFF`, AND `a`.
+
+Selector:
+
+- Codes `1001`, `1010`, `1011`, `1100`, `1110`, `1111` must produce
+  bit-identical results to `0001`, `0010`, `0011`, `0100`, `0110`, `0111`
+  respectively for the same `a`, `b`. They must not produce zero, `a`, `b`, or
+  any stale/undefined value.
+
+## Test strategy
+
+All checks compare the **full 32-bit** `result` vector against an independently
+computed expected value (Python reference model using `& 0xFFFFFFFF`,
+two's-complement conversion for signed relations, and `n = b & 0x1F` for
+shifts). Every group below is mandatory and must be reported separately.
+Each stimulus is applied combinationally: drive inputs, allow settling
+(`await Timer(1, unit="ns")` or read-only-phase sampling), then check.
+
+Because `alu` declares no `clk` port, the testbench **must not** import or use
+`Clock`/`RisingEdge`/`FallingEdge` and **must not** start a clock. All timing is
+expressed with `Timer` waits and read-only-phase sampling only. Randomized
+groups use a recorded, reproducible seed and at least the stated vector counts.
+
+1. **Selector decode fingerprint (all 16 codes, one factor varied).**
+   Fix `a = 800000F3`, `b = 00000055` (`n = 21`). These operands are chosen so
+   the ten operations yield ten pairwise-distinct results, therefore any
+   mis-decode is detected:
+   ADD `80000148`, SUB `8000009E`, SLL `1E600000`, SLT `00000001`,
+   SLTU `00000000`, XOR `800000A6`, SRL `00000400`, SRA `FFFFFC00`,
+   OR `800000F7`, AND `00000051`.
+   Sweep `alu_op` over all 16 codes with `a`, `b` unchanged; require the mapping
+   in `## Operations`, including the six alias codes. Vary **only** `alu_op`
+   between vectors.
+
+2. **Modifier-bit isolation (control classes `000`/`101` vs others).**
+   With the fingerprint operands held fixed, for each class in
+   `{001, 010, 011, 100, 110, 111}` apply `0xxx` then `1xxx`, changing only
+   `alu_op(3)`: results must be bit-identical and equal to the base operation.
+   For classes `000` and `101`, the same one-bit change must switch
+   ADD↔SUB and SRL↔SRA and the two results must differ (guaranteed by the
+   fingerprint operands: `80000148` vs `8000009E`, `00000400` vs `FFFFFC00`).
+   Repeat with `a = 00000001, b = 00000001`: ADD `00000002` vs SUB `00000000`
+   must differ, while SRL and SRA are both `00000000` and are **required to be
+   equal** there (`a(31) = 0`). This confirms the modifier rule is decoded from
+   `alu_op` alone and is not operand-dependent; no SRL/SRA difference is
+   demanded for this pair.
+
+3. **ADD/SUB arithmetic and wrap.**
+   Apply every row of the ADD/SUB edge-case table, plus `a = b` for
+   `a ∈ {00000000, 00000001, 7FFFFFFF, 80000000, FFFFFFFF, A5A55A5A}`
+   (SUB must be exactly `00000000`). Then 2000 random `(a, b)` pairs per op
+   against the model. Vary only `alu_op(3)` between the ADD and SUB run over the
+   identical pair list so any shared-path mistake appears as a mismatch.
+
+4. **Address / `pc+U` role of ADD (no masking).**
+   Directed pairs: `(00000000, FFFFFFFF) → FFFFFFFF`,
+   `(00001000, FFFFF800) → 00000800`, `(FFFFFFFF, 00000001) → 00000000`,
+   `(7FFFFFFC, 80000000) → FFFFFFFC`, `(FFFFFFF0, 00000020) → 00000010`,
+   `(00000001, 00000002) → 00000003`, `(00000003, FFFFFFFE) → 00000001`.
+   The last two prove bit 0 is not cleared and odd effective addresses are
+   passed through. Additionally sweep `b ∈ {FFFFFFFC, FFFFFFFD, FFFFFFFE,
+   FFFFFFFF}` with `a = 00000004` and require the four distinct wrapped results
+   `00000000..00000003`.
+
+5. **Shift-amount slicing (selection of `b(4:0)`).**
+   Hold `a = 800000F3` (asymmetric, bit 31 set, bit 0 set) and op fixed.
+   For each `n` in `0..31`, first apply `b = n`, record the result; then apply
+   `b = n | 00000020`, `b = n | FFFFFFE0`, `b = n | A5A5A5A0`,
+   `b = n | 80000000` — only `b(31:5)` changes, so every result must equal the
+   `b = n` result. Run the whole sweep for SLL, SRL and SRA (3 × 32 × 5 vectors).
+   Contrast test (upper `b` bits observable outside shifts): with the same
+   `a = 800000F3` and `n = 21`, compare `b = 00000055` versus `b = FFFFFF55` for
+   **SLTU, ADD, SUB, XOR, OR, AND** — results **must change**:
+   SLTU `00000000`→`00000001`, ADD `80000148`→`80000048`,
+   SUB `8000009E`→`8000019E`, XOR `800000A6`→`7FFFFFA6`,
+   OR `800000F7`→`FFFFFFF7`, AND `00000051`→`80000051`.
+   The two `b` values differ by `0xFFFFFF00` (−256), so the ADD expectation is
+   `0x80000148 − 0x100 = 0x80000048` (a `0x7FFFFF48` expectation would imply a
+   −512 delta and must not be used); SUB moves the opposite way by +256.
+   **SLT is excluded from this contrast set**: for `a = 800000F3` both `b`
+   values give SLT `00000001`, and requiring a change would contradict the
+   signed semantics. SLT upper-bit sensitivity is instead checked with the
+   relation-flipping pair `a = 00000000`: `b = 00000055` ⇒ SLT `00000001`,
+   `b = FFFFFF55` ⇒ SLT `00000000` (only `b(31:5)` differs between the two).
+
+6. **Shift semantics, one factor at a time.**
+   - Amount sweep: for `a ∈ {00000001, 80000000, 80000001, 7FFFFFFF, FFFFFFFF,
+     A5A55A5A}` and each `n ∈ 0..31`, check SLL/SRL/SRA against the model
+     (6 × 32 × 3 vectors). `n = 0` must return `a` for all three ops.
+   - Direction/sign discrimination: apply the directed triples
+     `(a=00000001, n=1)`, `(a=80000000, n=1)`, `(a=FFFFFFFF, n=1)`,
+     `(a=80000001, n=31)`, `(a=7FFFFFFF, n=31)` from `## Edge cases`, checking
+     each of the three results against its exactly specified value.
+     For triples with `a(31) = 1` — `(80000000, 1)`, `(FFFFFFFF, 1)`,
+     `(80000001, 31)` — all three values must be pairwise distinct, so SLL
+     cannot pass as SRL nor SRL as SRA.
+     For triples with `a(31) = 0` — `(00000001, 1)`, `(7FFFFFFF, 31)` — only SLL
+     must differ from the other two; SRL and SRA are **required to be equal**
+     (`00000000` in both triples), and demanding three distinct values there
+     would reject a conformant ALU.
+   - Sign-source discrimination for SRA: with `n = 4` fixed, vary only `a(31)`
+     (`a = 0FFFFFF0` vs `a = 8FFFFFF0`). SRA must give `00FFFFFF` vs `F8FFFFFF`
+     (vacated high nibble filled from `a(31)`), while SRL must give `00FFFFFF`
+     vs `08FFFFFF` (vacated bits always zero). This is the check that
+     distinguishes SRL from SRA for the sign-fill path.
+
+7. **Signed vs unsigned comparison classes.**
+   Apply every row of the comparison table; for each pair vary **only**
+   `alu_op` between `0010` and `0011` so a signed/unsigned confusion is
+   exposed by the sign-mixed rows. Assert full-word equality with `00000001` /
+   `00000000` (explicitly reject `FFFFFFFF` and any nonzero upper bits). Rows
+   where both relations agree (e.g. equal operands) are checked for that agreed
+   value; no difference is required. Add 2000 random pairs per op against the
+   model, plus a directed set covering
+   `{00000000, 00000001, 7FFFFFFF, 80000000, FFFFFFFE, FFFFFFFF}`² (36 pairs)
+   for both ops. Include `a = b` for all six values (must be `00000000`).
+
+8. **Bitwise per-bit independence (no bit crossing).**
+   For each `i` in `0..31`: `(a, b) = (1<<i, 1<<i)` ⇒ AND `1<<i`, OR `1<<i`,
+   XOR `00000000`; `(1<<i, 00000000)` ⇒ AND `0`, OR `1<<i`, XOR `1<<i`;
+   `(00000000, 1<<i)` ⇒ AND `0`, OR `1<<i`, XOR `1<<i`. Then the
+   `A5A55A5A / 0F0FF0F0` vector (XOR `AAAAAAAA`, OR `AFAFFAFA`, AND `05055050`)
+   and the `b = 0` / `b = FFFFFFFF` / `a = b` identities from `## Edge cases`,
+   plus 1000 random pairs per op. Only `alu_op` varies within each triple so a
+   wrong bitwise op cannot alias.
+
+9. **Statelessness, ordering independence, and combinational timing.**
+   Build a vector list covering groups 1–8. Apply it forward, then in reverse,
+   then in a seeded shuffled order, and finally re-apply the first 32 vectors
+   again; every occurrence of a vector must produce the identical result
+   (no history dependence, no reset needed). Then hold one vector's inputs
+   constant and take 20 repeated settling samples separated by
+   `await Timer(1, unit="ns")` (20 ns of elapsed simulation time, **no clock
+   driven, no edge awaited**), requiring `result` unchanged at every sample.
+   Then, from a settled vector, change exactly one input at a time
+   (`a` only, `b` only, `alu_op` only) and require `result` to match the new
+   expected value after settling within the same timestep (read-only-phase
+   sample) or after a 1 ns `Timer` — proving no latching and no dependence on
+   input arrival order.
+
+10. **Randomized cross-check and coverage closure.**
+    5000 random `(a, b, alu_op)` triples with `alu_op` drawn uniformly from all
+    16 codes, plus a biased pool where `b` is drawn from
+    `{0..31, 32..63, 0xFFFFFFE0..0xFFFFFFFF}` and `a` from
+    `{0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF}` to stress shift-amount slicing
+    and sign boundaries. Compare against the reference model. Coverage must
+    show: every one of the 16 codes hit; every `n ∈ 0..31` hit for each of
+    SLL/SRL/SRA; both outcomes (`00000000` and `00000001`) hit for SLT and SLTU;
+    at least one SRL/SRA pair with `a(31) = 1, n ≥ 1` where the two results
+    differ; at least one ADD carry-out wrap and one SUB borrow wrap; and no
+    metavalue bit observed on `result` for any applied binary stimulus.

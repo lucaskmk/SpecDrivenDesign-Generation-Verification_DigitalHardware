@@ -1,0 +1,369 @@
+# Component semantic contract: imm_gen
+
+## Public interface
+```vhdl
+entity imm_gen is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm_i : out std_logic_vector(31 downto 0);
+        imm_s : out std_logic_vector(31 downto 0);
+        imm_b : out std_logic_vector(31 downto 0);
+        imm_u : out std_logic_vector(31 downto 0);
+        imm_j : out std_logic_vector(31 downto 0)
+    );
+end imm_gen;
+```
+
+## Responsibility
+Purely combinational immediate generator. Decodes the instruction word into the five sign-extended 32-bit immediates I, S, B, U and J using the exact bit map of the ISA reference (B and J with their implicit zero LSB, U without sign extension). Uses resize(signed(...), 32) for sign extension and never hand-replicates a sign bit.
+
+## Timing
+
+- `imm_gen` is **purely combinational**. It has no `clk`, no enable, no strobe, and no `rst` port.
+- Every output is a pure function of the current `instr` value. There is **no clocked latency**, no pipelining, and no retention of a previous input.
+- After `instr` changes, all five outputs (`imm_i`, `imm_s`, `imm_b`, `imm_u`, `imm_j`) reflect the new value at the end of that evaluation. No settling sequence, no handshake, and no "valid" indicator exists or is required.
+- **Mutual consistency:** for any single `instr`, the five outputs are simultaneously the values defined by that same word. No ordering or simultaneity guarantee beyond this is needed by consumers; a consumer may read any subset of the outputs at any time.
+- **History independence:** the value produced for a given `instr` never depends on what was applied before. Re-applying the same `instr` after any other `instr` must reproduce bit-identical outputs.
+- Transient values observed during an input transition are **not specified**; only the settled value for a stable `instr` is normative. Consumers must sample when `instr` is stable.
+- No simulation time elapses as a consequence of an input change; the response is functional, not temporal.
+
+## Reset
+
+**none.** There is no reset port and no internal state, therefore no reset value exists for any output. Before `instr` is driven to a defined value, outputs are unspecified. As soon as `instr` is fully defined (`'0'`/`'1'` on all 32 bits), the outputs are fully determined by `## Behavior` with no additional condition, wait, or initialization step.
+
+## Behavior
+
+**Input**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `instr` | 32 | Raw instruction word. Treated strictly as a bit field source. No legality, alignment, or opcode validation is performed. |
+
+**Outputs**
+
+| Port | Width | Semantics |
+|---|---|---|
+| `imm_i` | 32 | I-type immediate, sign-extended from 12 source bits. |
+| `imm_s` | 32 | S-type immediate, sign-extended from 12 source bits. |
+| `imm_b` | 32 | B-type immediate, sign-extended from 13 source bits, LSB forced to `'0'`. |
+| `imm_u` | 32 | U-type immediate, **not** sign-extended: `instr(31:12)` followed by twelve `'0'` bits. |
+| `imm_j` | 32 | J-type immediate, sign-extended from 21 source bits, LSB forced to `'0'`. |
+
+Normative properties:
+
+1. **Unconditional production.** All five outputs are produced for **every** 32-bit `instr` value. The component contains no opcode selector: it does not decide which immediate "applies" to the instruction. Choosing among I/S/B/U/J is exclusively the consumer's responsibility (driven by `opcode`). Consequently there is no "inactive output" state — every output is always meaningful.
+2. **Sign source.** For `imm_i`, `imm_s`, `imm_b`, and `imm_j` the sign bit of the source vector is `instr(31)` in every case. Sign extension to 32 bits is performed by `resize(signed(source), 32)` on the assembled source vector; manually replicating `instr(31)` into the upper bits is prohibited.
+3. **No extension for U.** `imm_u` is exactly 32 bits wide by construction. No signed conversion, no `resize`, and no replication of `instr(31)` may be applied to it.
+4. **Implicit zeros.** `imm_b(0) = '0'` and `imm_j(0) = '0'` for all `instr`. These bits are literals in the source assembly, not copies of any instruction bit. Consequence: `imm_b` and `imm_j` are always even and can **never** equal `0xFFFFFFFF`; their all-ones-input results are `0xFFFFFFFE` (see E2).
+5. **Exactness.** Values are exact 32-bit two's-complement results. There is no saturation, no clamping, and no wraparound (all five results fit in 32 bits by construction).
+6. **No cross-coupling.** No output depends on another output. Each output depends only on `instr`.
+
+**Value ranges (invariant for all inputs)**
+
+| Output | Signed range | Hex range | Parity / low bits |
+|---|---|---|---|
+| `imm_i` | −2048 … +2047 | `0xFFFFF800` … `0x000007FF` | arbitrary |
+| `imm_s` | −2048 … +2047 | `0xFFFFF800` … `0x000007FF` | arbitrary |
+| `imm_b` | −4096 … +4094 | `0xFFFFF000` … `0x00000FFE` | always even |
+| `imm_u` | unsigned 0 … `0xFFFFF000` | `0x00000000` … `0xFFFFF000` | bits 11:0 always `'0'` |
+| `imm_j` | −1048576 … +1048574 | `0xFFF00000` … `0x000FFFFE` | always even |
+
+**Instruction bits used by each output (all other bits are unused)**
+
+| Output | Used bits of `instr` | Unused bits of `instr` |
+|---|---|---|
+| `imm_i` | 31:20 | 19:0 |
+| `imm_s` | 31:25, 11:7 | 24:20, 6:0 |
+| `imm_b` | 31, 30:25, 11:8, 7 | 24:20, 6:0 |
+| `imm_u` | 31:12 | 11:0 |
+| `imm_j` | 31, 30:21, 20, 19:12 | 11:0 |
+
+Unused bits have **no influence** on the corresponding output for any defined input value.
+
+## Operations
+
+There is **no encoded selector**: `imm_gen` has no control input, and no opcode, `funct3`, or `funct7` field selects, enables, or gates any output. The five derivations below are unconditional and simultaneous. They are listed as operations because each is a distinct data transformation (slice, repack, extend).
+
+`imm_gen` has **no generated dependencies** and exposes no selector port. Therefore no selector-encoding contract exists between components, and no parent-side adaptation between numeric encodings is defined or required. Any opcode-driven choice among I/S/B/U/J happens entirely in the consumer, outside this component, and is derived from the instruction fields there.
+
+| Op | Output | Source assembly (MSB → LSB) | Source width | Extension to 32 bits |
+|---|---|---|---|---|
+| O1 | `imm_i` | `instr(31:20)` | 12 | `resize(signed(...), 32)`, sign = `instr(31)` |
+| O2 | `imm_s` | `instr(31:25)` ‖ `instr(11:7)` | 12 | `resize(signed(...), 32)`, sign = `instr(31)` |
+| O3 | `imm_b` | `instr(31)` ‖ `instr(7)` ‖ `instr(30:25)` ‖ `instr(11:8)` ‖ `'0'` | 13 | `resize(signed(...), 32)`, sign = `instr(31)` |
+| O4 | `imm_u` | `instr(31:12)` ‖ `"000000000000"` | 32 | none (already 32 bits) |
+| O5 | `imm_j` | `instr(31)` ‖ `instr(19:12)` ‖ `instr(20)` ‖ `instr(30:21)` ‖ `'0'` | 21 | `resize(signed(...), 32)`, sign = `instr(31)` |
+
+Bit-position mapping (normative, per output):
+
+| Immediate bit | Source |
+|---|---|
+| `imm_i[11:0]` | `instr(31:20)` |
+| `imm_i[31:12]` | copy of `instr(31)` |
+| `imm_s[11:5]` | `instr(31:25)` |
+| `imm_s[4:0]` | `instr(11:7)` |
+| `imm_s[31:12]` | copy of `instr(31)` |
+| `imm_b[12]` | `instr(31)` |
+| `imm_b[11]` | `instr(7)` |
+| `imm_b[10:5]` | `instr(30:25)` |
+| `imm_b[4:1]` | `instr(11:8)` |
+| `imm_b[0]` | literal `'0'` |
+| `imm_b[31:13]` | copy of `instr(31)` |
+| `imm_u[31:12]` | `instr(31:12)` |
+| `imm_u[11:0]` | literal `'0'` |
+| `imm_j[20]` | `instr(31)` |
+| `imm_j[19:12]` | `instr(19:12)` |
+| `imm_j[11]` | `instr(20)` |
+| `imm_j[10:1]` | `instr(30:21)` |
+| `imm_j[0]` | literal `'0'` |
+| `imm_j[31:21]` | copy of `instr(31)` |
+
+Prohibited transformations: treating `imm_b` as an S-type immediate (i.e., mapping `instr(11:7)` to `imm[4:0]`), treating `imm_j` as a U-type immediate, sign-extending `imm_u`, or zero-extending any of O1/O2/O3/O5.
+
+## Edge cases
+
+| # | Condition | Required result |
+|---|---|---|
+| E1 | `instr = 0x00000000` | `imm_i = imm_s = imm_b = imm_u = imm_j = 0x00000000` |
+| E2 | `instr = 0xFFFFFFFF` | `imm_i = imm_s = 0xFFFFFFFF`; `imm_b = imm_j = 0xFFFFFFFE`; `imm_u = 0xFFFFF000` |
+| E3 | Most negative I/S (`instr(31:20) = 0x800` or S-source `= 0x800`) | `0xFFFFF800` (−2048) |
+| E4 | Most positive I/S (source `= 0x7FF`) | `0x000007FF` (+2047) |
+| E5 | Most negative B (`instr = 0x80000063`) | `imm_b = 0xFFFFF000` (−4096) |
+| E6 | Most positive B (`instr = 0x7E000FE3`) | `imm_b = 0x00000FFE` (+4094) |
+| E7 | Most negative J (`instr = 0x8000006F`) | `imm_j = 0xFFF00000` (−1048576) |
+| E8 | Most positive J (`instr = 0x7FFFF06F`) | `imm_j = 0x000FFFFE` (+1048574) |
+| E9 | `imm_u` with `instr(31) = '1'` (`instr = 0x80000037`) | `imm_u = 0x80000000`; must **not** be `0xFFF80000` nor `0xFFFFFFFF` |
+| E10 | Any `instr` | `imm_b(0) = '0'`, `imm_j(0) = '0'`, `imm_u(11:0) = "000000000000"` |
+| E11 | `instr(7)` toggled while `instr(31)` fixed | `imm_b` changes by ±2048; `imm_s` changes by ±1 only; `imm_i`, `imm_u`, and `imm_j` unchanged (bit 7 is unused by I/U/J) |
+| E12 | `instr(20)` toggled while all other J sources fixed | `imm_j` changes by exactly 2048; `imm_u` changes by `0x00100000`; `imm_i` changes by ±1 (`instr(20)` is `imm_i[0]`); `imm_s` and `imm_b` unchanged |
+| E13 | All unused bits of an output set to `'1'` | That output is bit-identical to the case with those bits `'0'` |
+| E14 | `instr(6:0) = 0x7F`, everything else `'0'` | All five outputs `0x00000000` (bits 6:0 are unused by every immediate) |
+| E15 | `instr` contains `'X'`/`'Z'` | Contract makes no assertion; tests must drive only `'0'`/`'1'` |
+| E16 | Identical numeric ranges of `imm_i` and `imm_s` | Equal range does **not** imply equal source: `instr = 0x00000F80` gives `imm_i = 0x00000000`, `imm_s = 0x0000001F`, `imm_b = 0x0000081E` |
+
+Explicit corrections to previously published edge-case values:
+
+- **E2 (corrected).** The former text claimed `imm_b = imm_j = 0xFFFFFFFF` for `0xFFFFFFFF`. This contradicted E10: `imm_b[0]` and `imm_j[0]` are literal `'0'`, so neither output can ever be all-ones. With `instr(7) = '1'` and `instr(11:8) = 0xF`, the B source is `0x1FFE` → `0xFFFFFFFE`; with `instr(19:12) = 0xFF`, `instr(20) = '1'`, `instr(30:21) = 0x3FF`, the J source is `0x1FFFFE` → `0xFFFFFFFE`.
+- **E6 (corrected).** The former vector `0x3E000F63` has `instr(7) = '0'` and `instr(30:25) = 0x1F`, yielding `imm_b = 0x000003FE`, not `0x00000FFE`. The maximum-positive-B vector is `0x7E000FE3` (`instr(31) = '0'`, `instr(30:25) = 0x3F`, `instr(7) = '1'`, `instr(11:8) = 0xF`), which yields `0x00000FFE`.
+- **E16 (corrected).** For `0x00000F80`, `instr(7) = '1'` sets `imm_b[11]`, so `imm_b = 0x800 | 0x1E = 0x0000081E`, not `0x0000001E`. The three outputs remain pairwise distinct, which is the point of the case.
+
+No overflow, saturation, or truncation case exists: every derivation is exact within 32 bits.
+
+## Test strategy
+
+**Corrections applied in this revision** (all golden values below supersede the previously published ones):
+
+1. T6 bit-26 probe: `imm_i`, `imm_s`, `imm_b`, `imm_j` corrected from `0x00000000`/`0x00000002`/`0x00000002`/`0x00000000` to `0x00000040` each.
+2. T6 bit-25 probe: `imm_j` corrected from `0x00000010` to `0x00000020`; the claim that this probe discriminates J is withdrawn (all four extended outputs agree at `0x00000020`).
+3. T6 bit-20 probe: `imm_i` corrected from `0x00000000` to `0x00000001`.
+4. T2 unused-bit mutation vector `0x01F00FFF` replaced by `0x01F000FF`, which preserves the used field `instr(11:7) = 0x01` and yields `imm_s = 0x00000001` as stated (`0x01F00FFF` changes `instr(11:8)` to `0xF` and would yield `0x0000001E`).
+5. T3 maximum-B vector `0x3E000F63` replaced by `0x7E000FE3` (the former yields `0x000003FE`).
+6. T3 forced-LSB vectors: `0x00000FFF` expected `imm_b` corrected to `0x0000081E` (the review evidence's `0x0000080E` is also an arithmetic slip: `instr(11:8) = 0xF` contributes `0x1E`, not `0x0E`); `0x3FF00F7F → 0x00000FFE` (actually `0x000003FE`) replaced by `0x7FF00FFF → 0x00000FFE`.
+7. E2 and the T7 all-ones row: `imm_b` and `imm_j` corrected from `0xFFFFFFFF` to `0xFFFFFFFE`.
+8. E16 and the T2 cross-output line: `imm_b` for `0x00000F80` corrected from `0x0000001E` to `0x0000081E`.
+9. T8 B-sweep case count corrected from 8192 to 4096: the B source has 12 variable bits (`instr(31)`, `instr(30:25)`, `instr(7)`, `instr(11:8)`) plus the literal `'0'` LSB.
+10. Three supplementary T6 routing probes (bits 30, 24, 21) added to restore the discrimination power lost by correcting the bit-25 row.
+11. **T6 supplementary bit-30 probe (corrected in this revision).** The expected `imm_s` for `instr = 0x40000000` is corrected from `0xFFFFF800` to `0x00000400`. Per the normative bit map, the S source is `instr(31:25) ‖ instr(11:7) = 0b0100000 ‖ 00000 = 0x400` with sign bit `instr(31) = '0'`, so `imm_s = 0x00000400`. The former value `0xFFFFF800` corresponds to source `0x800` and would require `instr(31) = '1'`, contradicting the bit map and the harness's independent golden model. The accompanying rationale is also corrected: with `0x00000400`, `imm_s` agrees in sign and magnitude with `imm_i`/`imm_j`, and an implementation that reuses the I slice for S would also produce `0x00000400`; therefore this probe does **not** reject I-slice reuse for S (see the corrected reading below).
+
+**Golden reference.** The test harness carries an independent model that, for a given `instr`, computes all five expected values directly from the bit-map table in `## Operations`. On **every** vector the harness compares **all five** outputs bit-exactly (not only the targeted one), because a mis-route in one path can be masked when only the targeted output is checked. The golden model must be written from the bit map, never copied from the vector tables, so that a shared transcription error cannot make a wrong implementation pass.
+
+**Evidence artifact.** Each case emits one record: `instr`, the five observed outputs, the five expected values, the control-class label, and PASS/FAIL. A case fails on the first differing bit and reports the bit index. The suite summary reports case counts per control class. The whole suite is executed twice — once in forward order and once in reversed order — and the per-vector records must be identical, proving history independence.
+
+**Control classes.**
+
+| Class | Transformation under test | Causal relation |
+|---|---|---|
+| C-I | O1 slice + sign extension | `imm_i = sext12(instr(31:20))` |
+| C-S | O2 repack + sign extension | `imm_s = sext12(instr(31:25) ‖ instr(11:7))` |
+| C-B | O3 repack + forced LSB + sign extension | `imm_b = sext13(instr(31) ‖ instr(7) ‖ instr(30:25) ‖ instr(11:8) ‖ '0')` |
+| C-U | O4 zero-fill, no extension | `imm_u = instr(31:12) & 0xFFFFF000` |
+| C-J | O5 repack + forced LSB + sign extension | `imm_j = sext21(instr(31) ‖ instr(19:12) ‖ instr(20) ‖ instr(30:21) ‖ '0')` |
+| X-DC | Unused-bit immunity | Changing an unused bit leaves the output unchanged |
+| X-INV | Structural invariants | `imm_b(0)=0`, `imm_j(0)=0`, `imm_u(11:0)=0`, range table |
+
+**Method.** For each class: (a) drive a base vector; (b) apply mutations that change **exactly one** semantic factor (one source field, or one bit, or the unused-bit mask) while all other `instr` bits are held at values chosen so that a wrong selection, wrong slice, or wrong extension would produce a different result; (c) assert all five outputs. A mutation that alters a *used* field is not an unused-bit mutation and must be labeled as such.
+
+### T1 — C-I: slice and sign extension
+
+Base vectors (only `instr(31:20)` varies; `instr(19:0)` held at a distinguishing pattern):
+
+| `instr` | `imm_i` expected | Factor isolated |
+|---|---|---|
+| `0xFFF00093` | `0xFFFFFFFF` | most negative I |
+| `0x7FF00093` | `0x000007FF` | most positive I |
+| `0x80000093` | `0xFFFFF800` | sign boundary (differs from previous only in bit 31) |
+| `0x00100093` | `0x00000001` | unit magnitude |
+| `0x00000093` | `0x00000000` | zero |
+
+Distinguishability: `0xFFF…` vs `0x7FF…` separates sign extension from zero extension; `0x800…` vs `0x7FF…` isolates the sign bit alone.
+
+Unused-bit mutation (X-DC), one factor at a time — set `instr(19:0) = 0x000FFFFF`:
+
+| `instr` | `imm_i` expected |
+|---|---|
+| `0xFFFFFFFF` | `0xFFFFFFFF` |
+| `0x7FFFFFFF` | `0x000007FF` |
+| `0x800FFFFF` | `0xFFFFF800` |
+| `0x001FFFFF` | `0x00000001` |
+| `0x000FFFFF` | `0x00000000` |
+
+A wider slice that swallowed `rs1`/`funct3`/`rd`/`opcode` fails at least one of these.
+
+### T2 — C-S: repack and sign extension
+
+| `instr` | `imm_s` expected | Factor isolated |
+|---|---|---|
+| `0xFE000FA3` | `0xFFFFFFFF` | −1 (source `0xFFF`) |
+| `0x7E000FA3` | `0x000007FF` | +2047 |
+| `0x80000023` | `0xFFFFF800` | −2048 |
+| `0x000000A3` | `0x00000001` | +1 |
+| `0x00000023` | `0x00000000` | zero |
+
+Unused-bit mutation — set `instr(24:20) = 0x1F` and `instr(6:0) = 0x7F`, preserving every used bit:
+
+| `instr` | `imm_s` expected |
+|---|---|
+| `0xFFF00FFF` | `0xFFFFFFFF` |
+| `0x7FF00FFF` | `0x000007FF` |
+| `0x81F0007F` | `0xFFFFF800` |
+| `0x01F000FF` | `0x00000001` |
+
+Cross-output disambiguation (same vector, three different answers): `instr = 0x00000F80` → `imm_i = 0x00000000`, `imm_s = 0x0000001F`, `imm_b = 0x0000081E`. This single vector rejects "reuse the I source for S" and "treat B as S".
+
+### T3 — C-B: repack, forced LSB, sign extension
+
+| `instr` | `imm_b` expected | Factor isolated |
+|---|---|---|
+| `0xFE000FE3` | `0xFFFFFFFE` | −2 |
+| `0x80000063` | `0xFFFFF000` | −4096 (minimum) |
+| `0x7E000FE3` | `0x00000FFE` | +4094 (maximum) |
+| `0x00000063` | `0x00000000` | zero |
+
+Single-factor quadruple proving `imm_b[11]` comes from `instr(7)` and not from `instr(31)` (all other B-source bits — `instr(30:25)`, `instr(11:8)` — held at `'0'`):
+
+| Case | `instr(31)` | `instr(7)` | Example `instr` | `imm_b` |
+|---|---|---|---|---|
+| A | `'0'` | `'0'` | `0x00000063` | `0x00000000` |
+| B | `'0'` | `'1'` | `0x000000E3` | `0x00000800` |
+| C | `'1'` | `'0'` | `0x80000063` | `0xFFFFF000` |
+| D | `'1'` | `'1'` | `0x800000E3` | `0xFFFFF800` |
+
+Only `instr(7)` differs between A/B and between C/D; the delta is exactly +2048 in both pairs.
+
+Forced-LSB evidence (X-INV): for every vector above, and additionally for `0x00000FFF` (expected `imm_b = 0x0000081E`) and `0x7FF00FFF` (expected `imm_b = 0x00000FFE`), assert `imm_b(0) = '0'` and the full expected value. `0x7FF00FFF` is the corrected maximum-B vector `0x7E000FE3` with the unused bits set (`instr(24:20) = 0x1F`, `instr(6:0) = 0x7F`).
+
+### T4 — C-U: zero-fill with no sign extension
+
+| `instr` | `imm_u` expected | Factor isolated |
+|---|---|---|
+| `0x00000037` | `0x00000000` | zero |
+| `0x00001037` | `0x00001000` | smallest non-zero quantum |
+| `0x7FFFF037` | `0x7FFFF000` | largest positive |
+| `0x80000037` | `0x80000000` | **critical**: rejects sign-extension of the 20-bit field (`0xFFF80000`) and full replication (`0xFFFFFFFF`) |
+| `0xFFFFF037` | `0xFFFFF000` | all-ones field |
+
+Unused-bit mutation — set `instr(11:0) = 0xFFF`:
+
+| `instr` | `imm_u` expected |
+|---|---|
+| `0xFFFFFFFF` | `0xFFFFF000` |
+| `0x800FFFFF` | `0x80000000` |
+| `0x000FFFFF` | `0x00000000` |
+
+Invariant (X-INV): `imm_u(11:0) = "000000000000"` asserted on every vector of the suite.
+
+### T5 — C-J: repack, forced LSB, sign extension
+
+| `instr` | `imm_j` expected | Factor isolated |
+|---|---|---|
+| `0x0000006F` | `0x00000000` | zero |
+| `0x0020006F` | `0x00000002` | +2 (smallest positive) |
+| `0x0040006F` | `0x00000004` | +4 |
+| `0xFFFFF06F` | `0xFFFFFFFE` | −2 |
+| `0x8000006F` | `0xFFF00000` | −1048576 (minimum) |
+| `0x7FFFF06F` | `0x000FFFFE` | +1048574 (maximum) |
+
+Single-factor pair proving `imm_j[11]` comes from `instr(20)`:
+
+| `instr` | `imm_j` expected |
+|---|---|
+| `0x7FE0006F` | `0x000007FE` |
+| `0x7FF0006F` | `0x00000FFE` |
+
+Only `instr(20)` differs; the delta is exactly +2048.
+
+Unused-bit mutation — set `instr(11:0) = 0xFFF`:
+
+| `instr` | `imm_j` expected |
+|---|---|
+| `0x00400FFF` | `0x00000004` |
+| `0x80000FFF` | `0xFFF00000` |
+| `0x7FFFFFFF` | `0x000FFFFE` |
+
+### T6 — Routing probes (single hot bit, all five outputs asserted)
+
+Each probe changes exactly one `instr` bit from the all-zero word; all five expected values are stated so that a swapped field mapping cannot pass.
+
+| `instr` | `imm_i` | `imm_s` | `imm_b` | `imm_u` | `imm_j` |
+|---|---|---|---|---|---|
+| `0x80000000` (bit 31) | `0xFFFFF800` | `0xFFFFF800` | `0xFFFFF000` | `0x80000000` | `0xFFF00000` |
+| `0x02000000` (bit 25) | `0x00000020` | `0x00000020` | `0x00000020` | `0x02000000` | `0x00000020` |
+| `0x04000000` (bit 26) | `0x00000040` | `0x00000040` | `0x00000040` | `0x04000000` | `0x00000040` |
+| `0x00100000` (bit 20) | `0x00000001` | `0x00000000` | `0x00000000` | `0x00100000` | `0x00000800` |
+| `0x00001000` (bit 12) | `0x00000000` | `0x00000000` | `0x00000000` | `0x00001000` | `0x00001000` |
+| `0x00000800` (bit 11) | `0x00000000` | `0x00000010` | `0x00000010` | `0x00000000` | `0x00000000` |
+| `0x00000080` (bit 7) | `0x00000000` | `0x00000001` | `0x00000800` | `0x00000000` | `0x00000000` |
+| `0x0000007F` (bits 6:0) | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` |
+
+Supplementary probes (added in this revision; the bit-30 row carries the corrected expected value):
+
+| `instr` | `imm_i` | `imm_s` | `imm_b` | `imm_u` | `imm_j` |
+|---|---|---|---|---|---|
+| `0x40000000` (bit 30) | `0x00000400` | `0x00000400` | `0x00000400` | `0x40000000` | `0x00000400` |
+| `0x01000000` (bit 24) | `0x00000010` | `0x00000000` | `0x00000000` | `0x01000000` | `0x00000000` |
+| `0x00200000` (bit 21) | `0x00000002` | `0x00000000` | `0x00000000` | `0x00200000` | `0x00000002` |
+
+Reading of the probes (normative commentary, corrected):
+
+- **Bit 31** exercises all four sign-extension paths and the U no-extension path simultaneously.
+- **Bit 30** (corrected): with only `instr(30)` set, `imm_i`, `imm_s`, `imm_b`, and `imm_j` all yield `0x00000400` (`instr(30)` feeds `imm_i[10]`, `imm_s[10]` via `instr(31:25)`, `imm_b[10]` via `instr(30:25)`, and `imm_j[10]` via `instr(30:21)`), while `imm_u` yields `0x40000000`. Because `imm_s` agrees in sign and magnitude with `imm_i`/`imm_j` at `0x00000400`, this probe does **not** discriminate S from I routing: an implementation that reuses the I slice for S would also produce `0x00000400` and would pass this vector. The former expected value `0xFFFFF800` and the former divergence claim are withdrawn as arithmetically wrong. Discrimination of the S repack rests on the bit-11 and bit-7 probes (which separate S from I/U/J and from B) and on the T2 vectors; discrimination of J rests on bits 31, 20, and 19:12.
+- **Bit 26**: `imm_i`, `imm_s`, `imm_b`, `imm_j` all yield `0x00000040` (each maps `instr(26)` onto its own bit 6), while `imm_u` yields `0x04000000`; it rejects off-by-one slice boundaries and misclassified "unused" bits.
+- **Bit 25**: after correction all four extended outputs agree at `0x00000020`; this probe is **not** a J discriminator. The previous claim that J differed at `0x00000010` was arithmetically wrong (`instr(25)` feeds `imm_j[5]` via `instr(30:21)`, giving `0x20`).
+- **Bit 20** is the true J discriminator: only `imm_j` responds (`0x00000800` via `imm_j[11] ← instr(20)`); `imm_i`/`imm_s`/`imm_b` are zero and `imm_u` is `0x00100000`.
+- **Bit 21**: `imm_i` and `imm_j` both yield `0x00000002`, demonstrating the documented aliasing of `instr(21..30)` between the I and J paths; `imm_s`/`imm_b` are zero.
+- **Bit 24**: only `imm_i` (`0x00000010`) and `imm_u` (`0x01000000`) respond; `imm_s`/`imm_b`/`imm_j` are zero.
+- **Bit 12**: `imm_j = 0x00001000` via `imm_j[19:12] ← instr(19:12)` while I/S/B are zero; `imm_u` shares `0x00001000`.
+- **Bit 11** separates S/B (`0x00000010`) from I/U/J (`0`). **Bit 7** separates S (`+1`) from B (`+2048`). **Bits 6:0** prove total immunity to the lowest opcode bits.
+- Aliasing note: for `instr(21..30)`, `imm_i` and `imm_j` receive identical contributions (both take `instr(20+k)` into bit `k`). J discrimination therefore rests on bits 31, 20, and 19:12, covered by the bit-31, bit-20, and bit-12 probes.
+
+### T7 — Combined vector (all five outputs from one word)
+
+| `instr` | `imm_i` | `imm_s` | `imm_b` | `imm_u` | `imm_j` |
+|---|---|---|---|---|---|
+| `0x555555D5` | `0x00000555` | `0x0000054B` | `0x00000D4A` | `0x55555000` | `0x00055D54` |
+| `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` |
+| `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFE` | `0xFFFFF000` | `0xFFFFFFFE` |
+
+All five values in the first row are pairwise distinct, so a single comparison round exercises every path simultaneously with no masking. In the all-ones row, `imm_b` and `imm_j` are `0xFFFFFFFE`, not `0xFFFFFFFF`, because their LSB is a literal `'0'`.
+
+### T8 — Field sweeps (bounded exhaustive evidence)
+
+Unused bits are held at a **distinguishing** pattern (`'1'`) so that any over-wide slice is detected throughout the sweep.
+
+| Sweep | Enumerated space | Fixed pattern for unused bits | Cases |
+|---|---|---|---|
+| I | all `2^12` values of `instr(31:20)` | `instr(19:0) = 0x000FFFFF` | 4096 |
+| S | all `2^12` values of `{instr(31:25), instr(11:7)}` | `instr(24:20) = 0x1F`, `instr(6:0) = 0x7F` | 4096 |
+| B | all `2^12` values of `{instr(31), instr(30:25), instr(7), instr(11:8)}` (the 13th source bit is the literal `'0'`) | `instr(24:20) = 0x1F`, `instr(6:0) = 0x7F` | 4096 |
+| U | all `2^20` values of `instr(31:12)` | `instr(11:0) = 0xFFF` | 1048576 |
+| J | structured (below) | `instr(11:0) = 0xFFF` in at least half the cases | ≤ 20000 |
+
+J sweep composition (full `2^21` enumeration is not required): (a) all-zeros and all-ones of each J source field individually; (b) single-bit walk — for each of the 21 used J bits, base = all used bits `'1'` with unused bits `'1'`, then that bit cleared, and vice versa; (c) boundary set `{0, +2, −2, −4096, +4094, −1048576, +1048574}` expressed as instruction words; (d) 10000 pseudo-random words with `instr(11:0)` randomized in half of them.
+
+Every sweep case asserts the targeted output **and** the other four outputs against the golden model, and re-asserts the X-INV invariants (`imm_b(0)`, `imm_j(0)`, `imm_u(11:0)`, range table).
+
+### Pass/fail criteria
+
+- A case passes only if all five outputs match the golden model on all 32 bits.
+- The suite passes only if: every case passes; the forward and reversed runs produce identical records; every control class C-I…C-J, X-DC, X-INV has a non-zero case count; and every probe in T6 (including the supplementary probes) and every vector in T1–T5 is present in the run with the corrected expected values above.
+- Any mismatch reports the case label, `instr`, the failing output, and the first differing bit index.

@@ -1,0 +1,224 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        addr : in std_logic_vector(31 downto 0);
+        store_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        mem_write : in std_logic;
+        width_in : in std_logic_vector(1 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Data-side formatting. Passes the effective byte address unmasked to data_addr and passes rs2 to data_write_data. It forwards mem_write and data_width unchanged. For loads it selects the byte (addr[1:0]) or halfword (addr[1]) from data_read_data in little-endian order. It sign-extends for LB and LH using resize(signed(...)) and zero-extends for LBU and LHU (funct3 selects). LW returns the full word.
+
+## Timing
+
+`load_store_unit` is purely combinational. It has no clock, no state and no memory of earlier inputs. Every output is a function of the present inputs only and settles after any input change.
+
+| Output | Depends on |
+|---|---|
+| `data_addr` | `addr` only |
+| `data_write` | `mem_write` only |
+| `data_width` | `width_in` only |
+| `data_write_data` | `store_data` only |
+| `load_data` | `funct3`, `addr(1 downto 0)`, `data_read_data` only |
+
+`rst` is not an input of this unit, and no output depends on it. `## Reset` states where the reset gating of `mem_write` is done.
+
+## Reset
+
+The unit has no reset input, no state and no power-up value. `data_write` is always exactly `mem_write`. The unit adds no gating.
+
+**Definite wiring rule. It resolves the "optional" versus "mandatory" conflict and supersedes every earlier "may", "optionally" or "gates it" wording, including the wording in the `cpu` spec.**
+- The parent `cpu` of this design always drives this unit's `mem_write` with `mem_write_from_decoder AND NOT rst`. This wiring is mandatory in this design. It is not a configurable option.
+- This unit never gates. Neither it nor `control_unit` has a reset input, so the parent is the only place the gating can live.
+- Consequence: while `rst = '1'`, this implementation drives `data_write = '0'`, even with a store at ROM[0].
+- The public CPU contract does not require that value while `rst = '1'`. That is the only sense in which the gating is "optional" in the `cpu` spec. It describes what a validator may rely on, not whether this design wires the gate. The `cpu` spec's T1b must be treated as the private implementation check below, not as a public requirement.
+- The public CPU contract requires only:
+  - `instr_addr = 0x00000000` and registers reading zero while `rst = '1'`, combinationally with no clock edge;
+  - `data_write = '1'` in the cycle of a store (with `rst = '0'`);
+  - `data_write = '0'` for every non-store instruction.
+- Validator-facing tests must not assert any `data_write` value while `rst = '1'`.
+- Only the private, labelled gating check in `## Test strategy`, item 9, may assert `data_write = '0'` during reset. It holds because this implementation always gates, not because the CPU contract demands it.
+
+Unit-level tests do not exercise `rst`.
+
+## Behavior
+
+**Inputs**
+
+| Port | Meaning |
+|---|---|
+| `addr` | Effective byte address, an unsigned 32-bit vector. Bits `1:0` choose the byte lane for byte loads. Bit `1` chooses the halfword for halfword loads. |
+| `store_data` | Value of `rs2`, offered for stores. |
+| `funct3` | Load-type selector (private encoding of this unit, see `## Operations`). |
+| `mem_write` | `'1'` marks a store cycle, `'0'` a non-store cycle. The parent supplies it already gated with `not rst` (see `## Reset`). |
+| `width_in` | Access width: `"00"` byte, `"01"` halfword, `"10"` word. |
+| `data_read_data` | The 32-bit little-endian word at base `addr & 0xFFFFFFFC`. Lane 0 is bits `7:0`, lane 1 is `15:8`, lane 2 is `23:16`, lane 3 is `31:24`. |
+
+**Selector origin and adaptation (explicit).**
+- This unit has no generated dependencies, so no adaptation between selector encodings is needed.
+- The parent derives both selectors directly from the instruction fields:
+  - `funct3 = instr(14:12)`. For the canonical load opcode `0000011` this is exactly the encoding in `## Operations`.
+  - `width_in = instr(13:12)` for loads and stores. This gives `"00"` for LB, LBU and SB, `"01"` for LH, LHU and SH, and `"10"` for LW and SW.
+- These encodings are private to this unit. They need not match the selectors of `alu`, `branch_unit` or `control_unit`. The parent never routes another component's selector into this unit.
+- For non-load instructions `funct3` still carries `instr(14:12)`. `load_data` is then meaningless, and the parent's write-back selection ignores it.
+- The CPU's public ports do not expose `funct3`, `width_in` or `load_data`. Only `data_width` and the effect of loads on later register values are observable there.
+
+**Pass-through outputs** (no masking, no modification, no gating by any other input):
+- `data_addr = addr`, bit for bit. The low two bits are **not** masked.
+- `data_write = mem_write`.
+- `data_width = width_in`. This includes the unused value `"11"`.
+- `data_write_data = store_data`, all 32 bits, whatever `width_in` is. The consumer uses only the low 8, 16 or 32 bits.
+
+**Load formatting output** `load_data`:
+- It depends only on `funct3`, `addr(1 downto 0)` and `data_read_data`. It does not depend on `mem_write`, `width_in`, `store_data` or `addr(31 downto 2)`.
+- It is always computed, even when `mem_write = '1'`. During stores and for non-load instructions its value has no meaning and consumers must ignore it.
+
+With `W = data_read_data`:
+- Byte lane by `addr(1:0)`: `"00"` gives `W(7:0)`, `"01"` gives `W(15:8)`, `"10"` gives `W(23:16)`, `"11"` gives `W(31:24)`.
+- Halfword by `addr(1)`: `'0'` gives `W(15:0)`, `'1'` gives `W(31:16)`.
+- Word: all of `W`.
+
+Extension:
+- Signed (LB, LH) uses `resize(signed(field), 32)`, which replicates bit 7 of the byte or bit 15 of the halfword.
+- Zero (LBU, LHU) fills the upper bits with `'0'`.
+
+**Alignment scope.** The only precondition on data accesses is alignment per width. There is no "non-negative", sign or other range precondition on addresses.
+- Byte accesses may use any `addr(1:0)`.
+- Halfword accesses have `addr(0) = '0'`.
+- Word accesses have `addr(1:0) = "00"`.
+
+Misaligned accesses are outside the system contract, and no CPU-level test may rely on them. The unit stays deterministic anyway: halfword loads ignore `addr(0)`, and word loads ignore `addr(1:0)`. This is a private choice, checked only in the unit-level private group (`## Test strategy`, item 8).
+
+**Address values.** `addr` is an unsigned 32-bit vector. Values with bit 31 set (such as `0x80000002` or `0xFFFFFFFF`), and addresses that result from `rs1 + imm` wrapping modulo 2^32, are ordinary valid inputs. The unit passes them through unchanged. The same holds for the PC on the instruction side: its only precondition is 4-alignment, and wrapped values such as `0xFFFFFFF4` are valid. This unit does not see the PC.
+
+## Operations
+
+The selector is `funct3`, the private load-type encoding, equal to `instr(14:12)` for the load opcode. `W` is `data_read_data`.
+
+**Canonical load group** (the only codes the RV32I conformance tests use):
+
+| `funct3` | Operation | `load_data` |
+|---|---|---|
+| `"000"` | LB | sign-extended selected byte (lane from `addr(1:0)`) |
+| `"001"` | LH | sign-extended selected halfword (`addr(1)`) |
+| `"010"` | LW | `W` |
+| `"100"` | LBU | zero-extended selected byte |
+| `"101"` | LHU | zero-extended selected halfword |
+
+**Non-canonical group (Group N: component-defined, not RV32I behavior, never counted as conformance, always reported separately):**
+
+| `funct3` | `load_data` |
+|---|---|
+| `"011"`, `"110"`, `"111"` | `x"00000000"` (private determinism choice) |
+
+- The value `x"00000000"` is a property of this unit only. It is not in the RV32I reference, and no CPU-level public-port test may depend on it.
+- Unit-level checks of it belong to the non-canonical group.
+- Stores (`funct3` `"000"`, `"001"`, `"010"` in the instruction) select the width through `width_in`, not through this unit's `funct3`.
+- The pass-through outputs never depend on `funct3`.
+
+## Edge cases
+
+- **Unmasked address:** `data_addr = addr` even when `addr(1:0) /= "00"`. Byte accesses legitimately have non-zero low bits. Routing is tested with values such as `0x00000003`, `0xFFFFFFFF` and `0x80000002`. This is a bus-routing test only and does not make a misaligned halfword or word access valid.
+- **Address wrap:** the unit never interprets the address. Values near `0xFFFFFFFF` or `0x00000000` after a wrap pass through unchanged. Only the parent's adder defines the wrap. No address is "negative" or invalid for being high.
+- **Upper address bits:** `addr(31:2)` never affects `load_data`.
+- **Misaligned halfword or word (outside the system contract, unit-level private):**
+  - `"01"` behaves as `"00"` and `"11"` as `"10"` for LH and LHU.
+  - LW at any `addr(1:0)` returns `W`.
+  - This is asserted only in the unit-level private group (item 8).
+- **Sign boundary:**
+  - LB: `0x7F` gives `0x0000007F`; `0x80` gives `0xFFFFFF80`.
+  - LH: `0x7FFF` gives `0x00007FFF`; `0x8000` gives `0xFFFF8000`.
+  - LBU and LHU never set bits above the selected field.
+- **Reserved `funct3`** (`"011"`, `"110"`, `"111"`): `load_data = x"00000000"` for all other inputs. This is private Group N behavior.
+- **Store cycles:** the four pass-through outputs follow their inputs. `load_data` is still defined by `funct3`, `addr(1:0)` and `data_read_data`, but is meaningless.
+- **No reset in this unit:** `data_write` is exactly `mem_write`. The `not rst` gating is the parent's definite, always-present wiring (see `## Reset`). It is not a public CPU-contract requirement.
+- **Independence:** `mem_write`, `width_in` and `store_data` never alter `load_data`. `funct3` never alters the pass-through outputs.
+- **Unknown values:** no behavior is defined for `'U'`, `'X'` or other non-`'0'`/`'1'` inputs, and tests must not rely on any.
+
+## Test strategy
+
+All unit tests are combinational. Apply inputs, wait a short settle time, then sample. Each test checks **all five outputs** against an independent reference model in the testbench. The model uses arithmetic (shifts, subtraction of 2^n), not the unit's structure.
+
+**Reporting groups** (reported separately):
+- **Conformance group:** items 1 to 3, the canonical parts of 4 to 7, and the aligned randomized sweep in item 8.
+- **Non-canonical group (Group N, component-defined):** reserved `funct3` checks (`"011"`, `"110"`, `"111"`), wherever they appear. This includes the reserved codes inside the sweeps of items 4, 7 and 8.
+- **Unit-level private group:** the misaligned checks in item 8.
+- **Parent-integration group:** item 9. Its public-contract checks and its private gating check are reported apart from each other.
+
+Reserved-code and misaligned results are never counted as RV32I conformance evidence. A sweep that mixes canonical and reserved `funct3` values is split: the canonical subset counts as conformance, and the reserved subset is reported in Group N.
+
+Unless labelled "unit-level private", load tests use only aligned accesses:
+- LB and LBU use any `addr(1:0)`.
+- LH and LHU use `addr(1:0) ∈ {"00","10"}`.
+- LW uses `addr(1:0) = "00"`.
+
+Addresses are unsigned 32-bit values. Tests must not require them to be "non-negative", and values with bit 31 set are valid.
+
+**Distinguishable source words.** Every byte in a word is different.
+- `WA = 0x8C7D6E9F`. Lanes 0..3 are `9F` (negative), `6E` (positive), `7D` (positive), `8C` (negative). Halfword 0 is `6E9F` (positive), halfword 1 is `8C7D` (negative).
+- `WB = 0x73829162`. Lanes 0..3 are `62` (positive), `91` (negative), `82` (negative), `73` (positive). Halfword 0 is `9162` (negative), halfword 1 is `7382` (positive).
+- Boundary words: `0x0000007F`, `0x00000080`, `0x00007FFF`, `0x00008000`, `0xFFFFFFFF`, `0x00000000`. Each value is placed in each lane or halfword in turn, with other lanes at a different value such as `0xA5`.
+
+**1. Byte select (LB/LBU).**
+- Relation: `load_data` is the byte at lane `addr(1:0)`, extended per `funct3`.
+- Procedure: for each `funct3 ∈ {"000","100"}`, each `addr(1:0) ∈ {00,01,10,11}` and each of `WA`, `WB`. Vary only `addr(1:0)`, then only `funct3`.
+- LB and LBU must differ in bits 31:8 where the lane's top bit is set, and be equal where it is clear.
+- Place `0x7F` and `0x80` in the selected lane, with other lanes at the opposite sign.
+
+**2. Halfword select (LH/LHU), aligned.**
+- Relation: `load_data` is the halfword chosen by `addr(1)`, extended per `funct3`.
+- Procedure: for each `funct3 ∈ {"001","101"}`, each `addr(1:0) ∈ {"00","10"}` and each of `WA`, `WB`. Vary only `addr(1)`, then only `funct3`.
+- Check the `0x7FFF` and `0x8000` boundaries with the other halfword at the opposite sign.
+
+**3. Word (LW), aligned.**
+- `funct3 = "010"`, `addr(1:0) = "00"`, with `WA`, `WB`, `0xFFFFFFFF` and `0x00000000`. Expect `load_data = data_read_data`.
+
+**4. Selector decode.**
+- Pass A, `addr(1:0) = "00"`: with `WA`, then `WB`, step `funct3` over all 8 values. Check the five canonical codes against `## Operations` (conformance). Check the three reserved codes as the non-canonical group (result `0` although the word is nonzero).
+- Pass B, `addr(1:0) = "10"`: with `WA`, then `WB`, step `funct3` over all 8 values except `"010"`. Expect lane 2 for LB and LBU, halfword 1 for LH and LHU, and `0` for reserved codes (non-canonical). No LW value is asserted.
+- Pass C, `addr(1:0) ∈ {"01","11"}`: check only LB, LBU (conformance) and the reserved codes (non-canonical). No value is asserted for LH, LHU or LW.
+- LW at `addr(1:0) /= "00"` appears only in the unit-level private group (item 8).
+
+**5. Address-bit independence.**
+- Hold `funct3`, `addr(1:0)` and the word fixed. Flip `addr(31:2)` among `0`, all-ones, `0x80000000`, `0x12345678` and a walking one. `load_data` must not change, and `data_addr` must equal `addr` exactly.
+- Run for LB with all `addr(1:0)`, LH with `addr(1:0) = "10"` and LW with `addr(1:0) = "00"`.
+
+**6. Pass-through routing.** Vary one input at a time while the others hold different non-trivial values, so crossed wiring is caught.
+- `data_addr`: `0`, `1`, `2`, `3`, `0xFFFFFFFF`, `0x80000003`, walking-one and walking-zero patterns. Check exact 32-bit equality. This tests routing only.
+- `data_write_data`: `0xDEADBEEF`, `0x01234567`, walking one, `0`, for every `width_in` including `"00"`.
+- `data_write`: toggle `mem_write` alone for `funct3 = "000"`, `"001"`, `"010"`. It follows exactly, with no other gating.
+- `data_width`: step `width_in` over `"00"`, `"01"`, `"10"`, `"11"` with `mem_write` at both values. Check exact forwarding.
+
+**7. Non-interference.**
+- Vary `funct3` over all 8 values with every other input fixed. No pass-through output may change. The reserved values are reported in Group N.
+- With `funct3`, `addr` and `data_read_data` fixed, vary `mem_write`, `width_in` and `store_data` singly and jointly. `load_data` must not change.
+
+**8. Combinational behavior, randomized sweep and private group.**
+- Apply a sequence of input changes with no clock. Each output reflects only the latest inputs, and returning to an earlier vector reproduces the earlier outputs exactly.
+- Aligned randomized sweep: at least 2000 vectors, each checked on all five outputs. Cover every canonical `funct3`, all four `addr(1:0)` values for byte loads, both `mem_write` values, and addresses with bit 31 set. Reserved codes may appear but are reported in the non-canonical group.
+- Unit-level private group (misaligned): vectors with `funct3 ∈ {"001","101"}` and `addr(0) = '1'`, and `funct3 = "010"` with `addr(1:0) /= "00"`. They check only determinism under the private rule in `## Behavior` and exact pass-through of the four pass-through outputs. Results are not evidence of CPU behavior.
+
+**9. Parent integration (CPU-level tests, outside unit tests).**
+- This is an obligation on the `cpu` tests, using only what the public CPU contract guarantees.
+- Validator-facing checks:
+  - With ROM[0] a store (`sb`, `sh` or `sw`) and `rst` released, `data_write = '1'` in that instruction's cycle, with the correct `data_width`.
+  - For every non-store instruction, `data_write = '0'`.
+  - During `rst = '1'`, check only `instr_addr = 0x00000000` and registers reading zero, combinationally with no clock edge. Assert no `data_write` value.
+- Private, labelled implementation check (reported separately, never counted as a validator-facing requirement): because the parent always gates `mem_write` with `not rst` (see `## Reset`), this check confirms `data_write = '0'` while `rst = '1'`, including with a store at ROM[0]. This is the only check that may assert `data_write` during reset. It replaces any "optional" T1b wording in the `cpu` tests.
+- Test programs must build instruction words from the real field positions: `rs1 = instr(19:15)`, `rs2 = instr(24:20)`, `rd = instr(11:7)`. Every register a test relies on must be preset explicitly. A test must not claim that `rd`, `rs1` and `rs2` name the same register unless the encoded fields really are equal.
+- CPU public-port tests observe only `data_addr`, `data_write`, `data_width`, `data_write_data` and the effect of loads on later register values. They do not observe `funct3` or `load_data` directly, and they do not observe `width_in` other than through `data_width`.
+- CPU load and store tests use aligned addresses. A base such as `V(i) & 0xFFFFFFFC` is acceptable. An arbitrary `V(i)` ending in `0xB1` is not acceptable for LH or LW. Addresses with bit 31 set or produced by 32-bit wrap are valid test addresses.
+- CPU tests do not use reserved load `funct3` codes (`"011"`, `"110"`, `"111"`) for conformance. Any such sweep is Group N and is reported separately.

@@ -1,0 +1,116 @@
+# Component semantic contract: regfile
+
+## Public interface
+```vhdl
+entity regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end regfile;
+```
+
+## Responsibility
+32 x 32-bit register file with two asynchronous read ports and one synchronous write port. x0 always reads as zero and writes to x0 are discarded. While rst is high, both read ports return zero without waiting for a clock edge.
+
+## Timing
+
+- `rs1_data` and `rs2_data` are purely asynchronous (combinational) outputs. They are a function of `rst`, the current stored register contents, and the current values of `rs1_addr` / `rs2_addr`. Any change on `rs1_addr`, `rs2_addr`, `rst`, or on the stored state is reflected on the outputs within the same simulation delta cycle, with no clock edge and no latency cycles.
+- The write port is synchronous. Stored state changes only on a rising edge of `clk`. Falling edges, idle time, and changes on `we`, `rd_addr`, or `rd_data` between edges never alter stored state.
+- At a rising edge of `clk` with `rst = '0'`, the values of `we`, `rd_addr`, and `rd_data` sampled at that edge determine whether a write commits and to which register. Values present before or after the edge do not participate.
+- Inputs are sampled at the rising edge only; the contract defines no setup/hold window, so a testbench must hold `we`, `rd_addr`, and `rd_data` stable across the rising edge and must not change them simultaneously with it.
+- Outputs are stable and meaningful at all times, including when no write has ever occurred (they then reflect the reset/zero state).
+- There is one clock domain; `clk` is the only edge-sensitive input.
+
+## Reset
+
+- `rst` is asynchronous and active high. It is level-sensitive, not edge-sensitive.
+- While `rst = '1'`, `rs1_data` and `rs2_data` are both `0x00000000`, unconditionally and immediately, independent of `rs1_addr`, `rs2_addr`, `clk`, and of what was written before. This must hold on assertion without waiting for any clock edge.
+- While `rst = '1'`, no write commits. `we = '1'` with any `rd_addr` (including nonzero) and any `rd_data` has no effect, no matter how many rising edges occur.
+- `rst` has priority over the write port at a rising edge: a write coincident with `rst = '1'` does not take effect.
+- Reset places all 32 architectural registers in the zero state. After `rst` is deasserted, every address reads `0x00000000` until written, and reads resume combinationally without requiring a clock edge.
+- After `rst` deassertion the component behaves normally on the next rising edge; no additional synchronization or settling edge is required for reads.
+
+## Behavior
+
+- Architectural state: 32 registers `R[0..31]`, each 32 bits wide. `R[0]` is a constant architectural zero and is not writable; `R[1..31]` are general purpose.
+- Read port 1: `rs1_data = 0x00000000` when `rst = '1'`, otherwise `rs1_data = R(rs1_addr)`. `rs1_addr` is a 5-bit index; all 32 encodings are valid and none is reserved except index 0, which always yields zero.
+- Read port 2: `rs2_data = 0x00000000` when `rst = '1'`, otherwise `rs2_data = R(rs2_addr)`. Identical semantics to port 1, independent address.
+- The two read ports are independent: each decodes its own address, and both may be read simultaneously with different addresses.
+- Write port: on a rising edge of `clk`, if `rst = '0'` and `we = '1'` and `rd_addr /= "00000"`, then `R(rd_addr)` becomes `rd_data`. In every other case the stored state is unchanged.
+- `we = '0'` means "no write", regardless of `rd_addr` and `rd_data`.
+- `rd_addr = "00000"` means "discard the write", regardless of `we` and `rd_data`; `R[0]` reads as zero at all times.
+- A write is observable on both read ports only after the committing edge, and only for the addressed register; all other registers are unaffected.
+- No other state, side effects, or outputs exist. The component has no instruction fetch, no memory interface, and no error/exception signalling.
+- Register contents are not observable except through the two read ports.
+
+## Operations
+
+There is no multi-bit operation selector, opcode, or funct field. The single control input is the 1-bit write enable:
+
+| `we` | Meaning (with `rst = '0'`) |
+|---|---|
+| `'0'` | No write; stored state unchanged at the rising edge |
+| `'1'` | Write `rd_data` to `R(rd_addr)` at the rising edge, unless `rd_addr = "00000"`, in which case the write is discarded |
+
+`rst` overrides the table: with `rst = '1'`, both `we` values behave as "no write" and both read ports output zero. `rs1_addr` and `rs2_addr` are index selectors, not operations: every 5-bit value selects exactly one register, with `"00000"` selecting the constant zero.
+
+## Edge cases
+
+- Writing to `rd_addr = "00000"` with `we = '1'` and any nonzero `rd_data`: discarded; subsequent reads of index 0 still return `0x00000000`, and no other register changes.
+- Writing to `rd_addr = "00000"` with `rd_data = 0x00000000`: also a no-op; indistinguishable from any other x0 write.
+- Write and read of the same address in the same cycle: the read ports present the *old* value up to and including the instant before the committing edge; after the edge they present the *new* value. A read must never observe a partially updated or mixed value.
+- Write to address A while reading address B, A /= B, in the same cycle: B is unaffected before, during, and after the edge.
+- `rs1_addr = rs2_addr`: both read data outputs carry the same value.
+- `rs1_addr` or `rs2_addr` equal to `"00000"` while other registers hold nonzero data: the corresponding output is exactly `0x00000000`.
+- Changing `rs1_addr`/`rs2_addr` between clock edges: outputs follow immediately, with no clock edge required.
+- `we` asserted for one edge only: exactly one register is updated, exactly once. `we` held high for many edges: the same register is rewritten each edge with the then-current `rd_data`, which is legal and idempotent for a constant `rd_data`.
+- `rd_data` values at the extremes: `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FFFFFFF` are stored and read back bit-exactly.
+- `rst` asserted while `we = '1'` and a valid nonzero `rd_addr` is presented: no write commits and reads go to zero immediately.
+- `rst` asserted concurrently with a rising edge: reset wins; no register is updated, and reads are zero.
+- `rst` held high across many rising edges with writes attempted: state remains (and returns to) zero.
+- `rst` deasserted without any intervening write: every address reads `0x00000000`.
+- Address `"11111"` (31) is an ordinary writable register; address `"00000"` is the only special index.
+- `rd_data` changing after the committing edge does not retroactively change the stored value.
+- Simultaneous deassertion of `rst` and presentation of a write: the write commits only at the first rising edge at which `rst` is sampled `'0'`.
+
+## Test strategy
+
+Normative, executable evidence plan. Each step varies exactly one semantic factor while all others are held constant. All observations are taken after the simulation has settled following the stimulus delta. Stimulus on `we`, `rd_addr`, and `rd_data` is aligned to falling edges (or at least away from rising edges) so that the sampled value at a rising edge is unambiguous.
+
+**Distinguishable-value requirement (applies to every selection/index test).** Before any address-decoding verification, preload all nonzero registers with pairwise-distinct constants and confirm the distinctness of the set used. Required generator: `D(k) = 0xA5A50000 or (k << 8) or (0xFF - k)` for `k = 1..31`; `D(k)` is nonzero and pairwise distinct because `k` occupies bits 15:8 injectively and `0xFF - k` occupies bits 7:0 injectively. Every selection test must run with at least 31 live registers holding pairwise-distinct values, so that selecting the wrong index, dropping an address bit, or aliasing two registers cannot pass.
+
+1. **Reset read baseline.** Keep `rst = '1'`. Sweep `rs1_addr` over all 32 encodings and, independently, `rs2_addr` over all 32 encodings, then both simultaneously with different addresses. Expect `0x00000000` on both ports for every combination, with no clock edge in between. Causal relation: `rst = '1'` forces both outputs to zero regardless of address.
+
+2. **Fill and verify distinct set.** With `rst = '0'`, for `k = 1..31` present `we = '1'`, `rd_addr = k`, `rd_data = D(k)` and apply one rising edge each. Then, in a separate phase, sweep `rs1_addr = k` alone (holding `rs2_addr` fixed at some already-verified nonzero index) and expect exactly `D(k)`; repeat with the ports swapped. Any wrong selection yields a different member of the distinct set and fails.
+
+3. **Address-bit sensitivity (aliasing).** For each address bit `b` in 0..4, choose a pair differing only in bit `b`: `(2,3)` for `b=0`, and `(1, 1 or (1<<b))` for `b=1..4`, i.e. `(1,3)`, `(1,5)`, `(1,9)`, `(1,17)`. Write distinct values to the pair, then read each address and require the value written to it. A dropped or shorted address bit makes the two reads equal and fails. Additionally read the pair `(15, 31)` to cover the top address bit at the high end.
+
+4. **x0 read and write discard.** Read index 0 with both ports and expect `0x00000000` while other registers hold nonzero data. Then attempt writes to `rd_addr = "00000"` with `rd_data` taking `0xFFFFFFFF`, `0x12345678`, and `0x00000001`, each with `we = '1'` and one rising edge; after each attempt re-read index 0 with both ports and require `0x00000000`. Also re-read one unrelated nonzero register after these attempts and require it is unchanged.
+
+5. **Write-enable gating (no-write control).** Preload register `a` with `D(a)`. Drive `we = '0'`, `rd_addr = a`, `rd_data = 0xFFFFFFFF` and apply at least two rising edges; read `a` and require `D(a)`. Repeat with `we = '0'` and `rd_addr` taking `0`, `5`, and `31`, one factor at a time. Then, without changing `rd_addr` or `rd_data`, set `we = '1'` for exactly one edge and require `0xFFFFFFFF`. This control distinguishes "written" from "unchanged".
+
+6. **Write-data integrity (bit sensitivity).** Fix `rd_addr = a` and `we = '1'`. Vary only `rd_data` over `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FFFFFFF`, `0x00000001`, `0xAAAAAAAA`, `0x55555555`, and walking-one `1 << b` for `b = 0..31` (at least the subset `b = 0,1,7,8,15,16,23,24,31`). After each single-edge write, read `a` and require bit-exact equality. This detects stuck, swapped, or truncated data bits.
+
+7. **Synchronous write timing.** Preload `a`. With `we = '1'`, `rd_addr = a`, apply a rising edge committing `D(a)`. Then, between that edge and the next rising edge, change `rd_data` to a different value and sample `rs1_data` for `a`; require it still equals the value committed at the previous edge. Also confirm that a falling edge alone with `we = '1'` and new `rd_data` commits nothing.
+
+8. **Read-during-write, same address.** Preload `a = D(a)`. Just before a rising edge present `we = '1'`, `rd_addr = a`, `rd_data = D'(a)`, `rs1_addr = a`; sample `rs1_data` and require `D(a)`. Immediately after the edge sample again and require `D'(a)`. This pins the old-value-before / new-value-after boundary and forbids mixed or partially updated reads.
+
+9. **Two-port independence.** With all registers holding distinct values, drive `rs1_addr = 5`, `rs2_addr = 21`, require `D(5)` and `D(21)` in the same sample. Swap the addresses and require the outputs swap. Set both to the same address and require identical outputs. Set `rs1_addr = 0` with `rs2_addr = 21` and require `0` and `D(21)`. Then, with no clock edge in between, change `rs1_addr` from `5` to `9` and require `rs1_data` to change from `D(5)` to `D(9)` before the next edge — this is the evidence that reads are asynchronous.
+
+10. **Asynchronous reset assertion.** With all registers holding distinct values and both read addresses pointing at nonzero registers, assert `rst` at a time not coincident with a rising edge. Without allowing any clock edge, sample both read ports and require `0x00000000`. Then sweep `rs1_addr` and `rs2_addr` across all 32 encodings while `rst` stays high and require both ports remain zero for every address.
+
+11. **Reset suppresses writes and clears state.** Hold `rst = '1'` and, for `a` in a sample covering `0`, `1`, `16`, `31`, present `we = '1'`, `rd_addr = a`, `rd_data = D(a)` and apply at least two rising edges each. Deassert `rst` and, with no writes, read all 32 addresses; require `0x00000000` everywhere. This proves both that no write committed during reset and that state is architecturally zero after reset.
+
+12. **Reset priority at the edge.** Arrange `we = '1'`, `rd_addr = a` nonzero, `rd_data = D(a)`, and assert `rst` concurrently with the rising edge. After deasserting `rst`, read `a` and require `0x00000000`, proving reset dominates the write at a coincident edge.
+
+13. **Boundary index sweep.** Exercise index transitions `0 -> 1`, `1 -> 0`, `30 -> 31`, `31 -> 30`, and `0 -> 31` on both read ports (one port changed at a time), and write/read `31` with `D(31)` and `D(31) xor 0xFFFFFFFF` to confirm the highest index is ordinary writable state and that `0` remains the only constant-zero index.
+
+Each numbered step must be reported as an independent pass/fail observation with the driven stimulus values and the observed values, so that a failure localizes to exactly one semantic factor.

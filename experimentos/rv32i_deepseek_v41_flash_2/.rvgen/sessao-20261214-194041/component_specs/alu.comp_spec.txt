@@ -1,0 +1,304 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        zero : out std_logic
+    );
+end alu;
+```
+
+## Responsibility
+Perform all RV32I integer arithmetic, logic, comparison, and shift operations selected by a 4-bit ALU opcode.
+
+## Timing
+
+- The ALU is purely combinational. It has no clock port and no storage elements.
+- `result` and `zero` are functions of `a`, `b`, and `alu_op` only. They must be fully settled and valid after the propagation delay from any change on any input, with no edge, enable, or handshake required.
+- There is no notion of a "current" or "previous" operand: every input change is immediately reflected on the outputs.
+- In the single-cycle CPU, the ALU outputs are sampled by the rising edge of `clk`; the ALU itself imposes no setup or hold requirement beyond its combinational delay.
+- Both outputs are always driven to a defined `'0'`/`'1'` value for every input combination. `result` is never left undriven, and no output may be `'U'`, `'X'`, `'Z'`, `'-'`, or `'W'` after the propagation delay.
+
+## Reset
+
+none.
+
+The ALU has no reset port and no state. Asserting the CPU reset does not change, force, or clear `result` or `zero`; they remain the pure combinational function of the current inputs described in `## Behavior`.
+
+## Behavior
+
+### Inputs
+
+| Port | Width | Semantics |
+|---|---|---|
+| `a` | 32 | First operand. Interpreted as an unsigned 32-bit pattern for logic, shift, and unsigned-compare operations, and as a two's-complement signed value for `SLT`. |
+| `b` | 32 | Second operand. Same dual interpretation as `a`. For the three shift operations, only `b(4 downto 0)` is semantically significant; `b(31 downto 5)` is ignored. |
+| `alu_op` | 4 | Operation selector. Encodings are defined in `## Operations`. |
+
+### Outputs
+
+| Port | Width | Semantics |
+|---|---|---|
+| `result` | 32 | The 32-bit result of the selected operation. All arithmetic is reduced modulo 2^32; there is no carry, overflow, or exception output. |
+| `zero` | 1 | `'1'` if and only if `result` equals `x"00000000"`; `'0'` otherwise. |
+
+### Rules
+
+1. `zero` is derived from `result` only. It is not a comparison flag, not an equality flag on `a` and `b`, and not a sign flag. Two unequal operands may produce `zero = '1'` (for example `ADD` of `x"FFFFFFFF"` and `x"00000001"`), and two equal operands may produce `zero = '0'` (for example `ADD` of `x"00000001"` and `x"00000001"`).
+2. `result` is always exactly 32 bits wide. No operation produces a wider value, and no operation truncates a narrower value.
+3. Arithmetic (`ADD`, `SUB`) wraps modulo 2^32. No saturation and no overflow indication is produced.
+4. Comparisons (`SLT`, `SLTU`) produce exactly `x"00000001"` for true and `x"00000000"` for false. They never produce `x"FFFFFFFF"` or any other nonzero encoding.
+5. `SLT` compares `a` and `b` as two's-complement signed 32-bit integers. `SLTU` compares them as unsigned 32-bit integers.
+6. Shifts use `b(4 downto 0)` as an unsigned shift amount in the range 0 to 31. `b(31 downto 5)` has no effect on `result`.
+7. `SLL` and `SRL` shift in zeros. `SRA` replicates `a(31)` into the vacated high bits.
+8. A shift amount of 0 leaves `result` equal to `a` for `SLL`, `SRL`, and `SRA`.
+9. Reserved `alu_op` encodings produce `result = x"00000000"` and therefore `zero = '1'`. This is deterministic and must not be treated as "don't care".
+10. The ALU provides no pass-through operation. A consumer that needs `b` alone (for example `LUI`) must select `ADD` with `a = x"00000000"`.
+11. **`SLL`, `SRL`, and `SRA` are shifts, never rotations.** Bits shifted out of the 32-bit word are discarded; no bit of `a` re-enters at the opposite end. With `n = unsigned(b(4 downto 0))` (0 to 31) and bit index `i` running from 0 (LSB) to 31 (MSB):
+    - `SLL`: `result(i) = a(i - n)` for `i >= n`; `result(i) = '0'` for `i < n`.
+    - `SRL`: `result(i) = a(i + n)` for `i + n <= 31`; `result(i) = '0'` for `i + n > 31`.
+    - `SRA`: `result(i) = a(i + n)` for `i + n <= 31`; `result(i) = a(31)` for `i + n > 31`.
+
+    A rotate-left or rotate-right implementation (for example `a rol b(4 downto 0)`) computes a different function and violates this contract. In particular, the reported failure evidence that `SLL` of `a = x"8000000F"` with `b(4 downto 0) = 18` must be `x"003E0000"` is rejected: `x"003E0000"` is the rotate-left result (bit 31 re-entering at bit 17), whereas the required logical shift discards bit 31 because `31 + 18 = 49 > 31`, and yields `x"003C0000"`. The same rejection applies to the reported `SLL` values for shift amounts 15, 16, and 31 in T5.
+
+## Operations
+
+`alu_op(2 downto 0)` selects the base operation group; `alu_op(3)` selects the alternate variant of groups `000` and `101`. All other combinations are reserved.
+
+| `alu_op` | Operation | `result` |
+|---|---|---|
+| `0000` | `ADD` | `(a + b) mod 2^32` |
+| `0001` | `SLL` | `a` shifted left by `b(4 downto 0)`, zeros shifted in, bits shifted past bit 31 discarded |
+| `0010` | `SLT` | `x"00000001"` if `signed(a) < signed(b)`, else `x"00000000"` |
+| `0011` | `SLTU` | `x"00000001"` if `unsigned(a) < unsigned(b)`, else `x"00000000"` |
+| `0100` | `XOR` | `a xor b` |
+| `0101` | `SRL` | `a` shifted right by `b(4 downto 0)`, zeros shifted in, bits shifted past bit 0 discarded |
+| `0110` | `OR` | `a or b` |
+| `0111` | `AND` | `a and b` |
+| `1000` | `SUB` | `(a - b) mod 2^32` |
+| `1001` | reserved | `x"00000000"` |
+| `1010` | reserved | `x"00000000"` |
+| `1011` | reserved | `x"00000000"` |
+| `1100` | reserved | `x"00000000"` |
+| `1101` | `SRA` | `a` shifted right by `b(4 downto 0)`, `a(31)` shifted in, bits shifted past bit 0 discarded |
+| `1110` | reserved | `x"00000000"` |
+| `1111` | reserved | `x"00000000"` |
+
+For every reserved encoding, `zero = '1'`.
+
+## Edge cases
+
+| Case | Required behavior |
+|---|---|
+| `a = b = x"00000000"` for any defined op | `result = x"00000000"`, `zero = '1'` for all ten defined operations. |
+| `ADD` with `a = x"FFFFFFFF"`, `b = x"00000001"` | `result = x"00000000"`, `zero = '1'` (wrap, and `zero` from `result` not from operand equality). |
+| `ADD` with `a = x"7FFFFFFF"`, `b = x"00000001"` | `result = x"80000000"`, `zero = '0'` (no signed overflow trap). |
+| `SUB` with `a = x"00000000"`, `b = x"00000001"` | `result = x"FFFFFFFF"`, `zero = '0'`. |
+| `SUB` with `a = b` | `result = x"00000000"`, `zero = '1'`. |
+| `SLT` with `a = x"80000000"`, `b = x"00000001"` | `result = x"00000001"` (signed `-2^31 < 1`). |
+| `SLTU` with `a = x"80000000"`, `b = x"00000001"` | `result = x"00000000"` (unsigned `2^31 > 1`). |
+| `SLT` with `a = x"7FFFFFFF"`, `b = x"FFFFFFFF"` | `result = x"00000000"` (signed `2^31-1 > -1`). |
+| `SLTU` with `a = x"7FFFFFFF"`, `b = x"FFFFFFFF"` | `result = x"00000001"` (unsigned `2^31-1 < 2^32-1`). |
+| `SLT` or `SLTU` with `a = b` | `result = x"00000000"`, `zero = '1'`. |
+| Shift amount 0 (`b(4 downto 0) = 0`) | `result = a` for `SLL`, `SRL`, and `SRA`. |
+| Shift amount 31 (`b(4 downto 0) = 31`) | `SLL` of `x"00000001"` gives `x"80000000"`; `SRL` of `x"80000000"` gives `x"00000001"`; `SRA` of `x"80000000"` gives `x"FFFFFFFF"`. |
+| `b(31 downto 5)` nonzero, `b(4 downto 0)` fixed | `result` is identical to the case where `b(31 downto 5)` is zero. Only the low five bits of `b` matter for `SLL`, `SRL`, and `SRA`. |
+| `SRA` with `a(31) = '0'` | Vacated high bits are `'0'`; `SRA` and `SRL` agree for that operand. |
+| `SRA` with `a(31) = '1'` and shift amount > 0 | Vacated high bits are `'1'`; `SRA` differs from `SRL`. |
+| `SLL` of `x"80000001"` by 1 | `result = x"00000002"`; a rotate-left would give `x"00000003"`, which is not RV32I `SLL`. |
+| `SLL` of `x"8000000F"` by 18 | `result = x"003C0000"`; a rotate-left would give `x"003E0000"`, which is not RV32I `SLL`. |
+| `SRL` of `x"00000001"` by 1 | `result = x"00000000"`; a rotate-right would give `x"80000000"`, which is not RV32I `SRL`. |
+| `XOR` with `a = b` | `result = x"00000000"`, `zero = '1'`. |
+| `AND` with `b = x"00000000"` | `result = x"00000000"`, `zero = '1'`, regardless of `a`. |
+| `OR` with `b = x"FFFFFFFF"` | `result = x"FFFFFFFF"`, `zero = '0'`, regardless of `a`. |
+| Reserved `alu_op` | `result = x"00000000"`, `zero = '1'`, for every `a` and `b`. |
+| Consumer needs `b` unchanged | Use `ADD` with `a = x"00000000"`; there is no dedicated pass-through encoding. |
+
+## Test strategy
+
+All vectors drive only `a`, `b`, and `alu_op`, and observe only `result` and `zero`. No internal signal may be read. Expected values are produced by an independent reference model that masks every intermediate to 32 bits and converts to signed with `v - 2**32 if v >= 2**31 else v` for `SLT`. Each test below varies exactly one semantic factor relative to its stated baseline. A test passes only if every assertion in it holds; on mismatch the failing vector (`a`, `b`, `alu_op`, expected, observed) is reported.
+
+**Resolution of the reported `SLL` conflict.** The expected `SLL` values in T1 and T5 are the logical-shift results required by `## Behavior` rules 7 and 11, and they are retained unchanged. The reported failure evidence is rejected because it assumes a rotate-left (barrel-rotate) interpretation, in which bit 31 re-enters at bit 17 for a shift amount of 18. RV32I `SLL` is `rs1 << rs2[4:0]` with zeros shifted in, so bits shifted past bit 31 are discarded. Concretely, for `a = x"8000000F"` and `b(4 downto 0) = 18`, the set bits of `a` are at positions 0, 1, 2, 3, and 31; the logical shift moves them to 18, 19, 20, 21, and 49, and position 49 is discarded, giving `x"003C0000"`. T13 below is the explicit rotate-versus-shift discriminator that makes this rule observable.
+
+### T1 — Opcode selection with a discriminating operand pair
+
+Baseline: `a = x"8000000F"`, `b = x"00000012"`. These ten expected results are pairwise distinct, so a wrong opcode selection cannot pass.
+
+| `alu_op` | Operation | Expected `result` | Expected `zero` |
+|---|---|---|---|
+| `0000` | `ADD` | `x"80000021"` | `0` |
+| `0001` | `SLL` | `x"003C0000"` | `0` |
+| `0010` | `SLT` | `x"00000001"` | `0` |
+| `0011` | `SLTU` | `x"00000000"` | `1` |
+| `0100` | `XOR` | `x"8000001D"` | `0` |
+| `0101` | `SRL` | `x"00002000"` | `0` |
+| `0110` | `OR` | `x"8000001F"` | `0` |
+| `0111` | `AND` | `x"00000002"` | `0` |
+| `1000` | `SUB` | `x"7FFFFFFD"` | `0` |
+| `1101` | `SRA` | `x"FFFFE000"` | `0` |
+
+Assert both `result` and `zero` for each row. This single baseline simultaneously exercises opcode decoding, signed/unsigned comparison, shift direction, and shift fill. The `SLL` row is the logical-shift result: `b(4 downto 0) = 18`, `a` has bits 0–3 and bit 31 set, so the result has bits 18–21 set and bit 31 is discarded.
+
+### T2 — Reserved encodings
+
+For each of `1001`, `1010`, `1011`, `1100`, `1110`, `1111`, drive four operand pairs: the T1 baseline, `a = b = x"00000000"`, `a = x"FFFFFFFF"` with `b = x"00000000"`, and `a = x"00000000"` with `b = x"FFFFFFFF"`. Assert `result = x"00000000"` and `zero = '1'` for all 24 vectors. This proves reserved codes are deterministic and not aliased onto a defined operation.
+
+### T3 — `zero` derivation
+
+`zero` must track `result`, not operand equality and not the opcode.
+
+| Operation | `a` | `b` | Expected `result` | Expected `zero` | Purpose |
+|---|---|---|---|---|---|
+| `ADD` | `x"FFFFFFFF"` | `x"00000001"` | `x"00000000"` | `1` | zero result from unequal operands |
+| `ADD` | `x"00000001"` | `x"00000001"` | `x"00000002"` | `0` | equal operands, nonzero result |
+| `SUB` | `x"12345678"` | `x"12345678"` | `x"00000000"` | `1` | zero result |
+| `XOR` | `x"A5A5A5A5"` | `x"A5A5A5A5"` | `x"00000000"` | `1` | zero result |
+| `OR` | `x"00000000"` | `x"00000000"` | `x"00000000"` | `1` | zero result |
+| `OR` | `x"00000001"` | `x"00000001"` | `x"00000001"` | `0` | equal operands, nonzero result |
+| `AND` | `x"FFFFFFFF"` | `x"00000000"` | `x"00000000"` | `1` | zero result |
+| `AND` | `x"FFFFFFFF"` | `x"FFFFFFFF"` | `x"FFFFFFFF"` | `0` | nonzero result |
+| `SLL` | `x"00000000"` | `x"0000001F"` | `x"00000000"` | `1` | zero result |
+| `SLL` | `x"00000001"` | `x"00000000"` | `x"00000001"` | `0` | nonzero result |
+| `SRL` | `x"00000000"` | `x"0000001F"` | `x"00000000"` | `1` | zero result |
+| `SRA` | `x"00000000"` | `x"0000001F"` | `x"00000000"` | `1` | zero result |
+| `SRA` | `x"80000000"` | `x"0000001F"` | `x"FFFFFFFF"` | `0` | nonzero result |
+| `SLT` | `x"00000005"` | `x"00000005"` | `x"00000000"` | `1` | false comparison |
+| `SLTU` | `x"00000005"` | `x"00000005"` | `x"00000000"` | `1` | false comparison |
+| `SLT` | `x"00000004"` | `x"00000005"` | `x"00000001"` | `0` | true comparison |
+| `SLTU` | `x"00000004"` | `x"00000005"` | `x"00000001"` | `0` | true comparison |
+
+### T4 — Shift amount truncation
+
+Hold `a = x"8000000F"` and `alu_op` fixed at each of `SLL`, `SRL`, `SRA` in turn. Vary only `b` over `x"00000012"`, `x"00000032"`, `x"00000052"`, `x"00000072"`, `x"7FFFFFF2"`, `x"FFFFFFF2"`. All six share `b(4 downto 0) = x"12"`. Assert that all six produce the same `result` for a given `alu_op`, and that this result equals the reference model. This isolates the "only `b(4 downto 0)` matters" rule from the shift-amount value itself.
+
+### T5 — Shift amount boundaries
+
+Hold `a = x"80000001"` and vary only `b(4 downto 0)` over `0`, `1`, `15`, `16`, `31` (drive `b` as `x"00000000"`, `x"00000001"`, `x"0000000F"`, `x"00000010"`, `x"0000001F"`).
+
+| `alu_op` | `b(4 downto 0)` | Expected `result` |
+|---|---|---|
+| `SLL` | 0 | `x"80000001"` |
+| `SLL` | 1 | `x"00000002"` |
+| `SLL` | 15 | `x"00008000"` |
+| `SLL` | 16 | `x"00010000"` |
+| `SLL` | 31 | `x"80000000"` |
+| `SRL` | 0 | `x"80000001"` |
+| `SRL` | 1 | `x"40000000"` |
+| `SRL` | 15 | `x"00010000"` |
+| `SRL` | 16 | `x"00008000"` |
+| `SRL` | 31 | `x"00000001"` |
+| `SRA` | 0 | `x"80000001"` |
+| `SRA` | 1 | `x"C0000000"` |
+| `SRA` | 15 | `x"FFFF0000"` |
+| `SRA` | 16 | `x"FFFF8000"` |
+| `SRA` | 31 | `x"FFFFFFFF"` |
+
+The amount-0 rows prove the identity case; the amount-31 rows prove the extreme fill; the `SRL`/`SRA` pairs at amounts 1, 15, 16, 31 prove the fill bit is `a(31)` and not a constant. The `SLL` rows are logical-shift results: `a = x"80000001"` has bit 0 and bit 31 set, so shifting left by `n` sets bit `n` and discards bit 31 whenever `31 + n > 31` (that is, for every `n > 0`). For example, `SLL` by 15 gives `x"00008000"` (bit 0 moved to bit 15, bit 31 discarded), not the rotate-left value `x"0000C000"`.
+
+### T6 — Signed versus unsigned comparison
+
+Hold `alu_op` fixed at `SLT` for one pass and at `SLTU` for a second pass over the same operand pairs, so the only factor that changes between passes is the selector.
+
+| `a` | `b` | Expected `SLT` | Expected `SLTU` |
+|---|---|---|---|
+| `x"80000000"` | `x"00000001"` | `x"00000001"` | `x"00000000"` |
+| `x"00000001"` | `x"80000000"` | `x"00000000"` | `x"00000001"` |
+| `x"7FFFFFFF"` | `x"FFFFFFFF"` | `x"00000000"` | `x"00000001"` |
+| `x"FFFFFFFF"` | `x"7FFFFFFF"` | `x"00000001"` | `x"00000000"` |
+| `x"80000000"` | `x"80000000"` | `x"00000000"` | `x"00000000"` |
+| `x"00000000"` | `x"00000000"` | `x"00000000"` | `x"00000000"` |
+| `x"FFFFFFFF"` | `x"FFFFFFFF"` | `x"00000000"` | `x"00000000"` |
+| `x"00000000"` | `x"00000001"` | `x"00000001"` | `x"00000001"` |
+| `x"00000001"` | `x"00000000"` | `x"00000000"` | `x"00000000"` |
+
+Additionally assert that every comparison result is exactly `x"00000001"` or `x"00000000"`, never `x"FFFFFFFF"` and never any other value.
+
+### T7 — Arithmetic wrap
+
+| Operation | `a` | `b` | Expected `result` |
+|---|---|---|---|
+| `ADD` | `x"FFFFFFFF"` | `x"00000001"` | `x"00000000"` |
+| `ADD` | `x"7FFFFFFF"` | `x"00000001"` | `x"80000000"` |
+| `ADD` | `x"80000000"` | `x"80000000"` | `x"00000000"` |
+| `ADD` | `x"FFFFFFFF"` | `x"FFFFFFFF"` | `x"FFFFFFFE"` |
+| `SUB` | `x"00000000"` | `x"00000001"` | `x"FFFFFFFF"` |
+| `SUB` | `x"80000000"` | `x"00000001"` | `x"7FFFFFFF"` |
+| `SUB` | `x"00000000"` | `x"80000000"` | `x"80000000"` |
+| `SUB` | `x"FFFFFFFF"` | `x"FFFFFFFF"` | `x"00000000"` |
+
+### T8 — Bitwise identity and bit-position sensitivity
+
+Alternating patterns are used so that a swapped, shifted, or duplicated bit changes the result.
+
+| Operation | `a` | `b` | Expected `result` |
+|---|---|---|---|
+| `XOR` | `x"A5A5A5A5"` | `x"5A5A5A5A"` | `x"FFFFFFFF"` |
+| `OR` | `x"A5A5A5A5"` | `x"5A5A5A5A"` | `x"FFFFFFFF"` |
+| `AND` | `x"A5A5A5A5"` | `x"5A5A5A5A"` | `x"00000000"` |
+| `XOR` | `x"A5A5A5A5"` | `x"00000000"` | `x"A5A5A5A5"` |
+| `OR` | `x"A5A5A5A5"` | `x"00000000"` | `x"A5A5A5A5"` |
+| `AND` | `x"A5A5A5A5"` | `x"00000000"` | `x"00000000"` |
+| `XOR` | `x"A5A5A5A5"` | `x"FFFFFFFF"` | `x"5A5A5A5A"` |
+| `OR` | `x"A5A5A5A5"` | `x"FFFFFFFF"` | `x"FFFFFFFF"` |
+| `AND` | `x"A5A5A5A5"` | `x"FFFFFFFF"` | `x"A5A5A5A5"` |
+| `XOR` | `x"0F0F0F0F"` | `x"00FF00FF"` | `x"0FF00FF0"` |
+| `OR` | `x"0F0F0F0F"` | `x"00FF00FF"` | `x"0FFF0FFF"` |
+| `AND` | `x"0F0F0F0F"` | `x"00FF00FF"` | `x"000F000F"` |
+
+### T9 — Operand dependence
+
+For each of the ten defined encodings, hold `alu_op` fixed and drive the **full cross product** of `a` and `b` over the four-value set `S = {x"00000000", x"00000001", x"80000000", x"FFFFFFFF"}`. That is 4 × 4 = 16 vectors per operation and 160 vectors total. Assert the reference-model result for every vector.
+
+The sweep must be a cross product, not two independent one-dimensional sweeps. A sweep of `a` over `S` with `b` fixed, followed by a sweep of `b` over `S` with `a` fixed, yields only 8 vectors per operation (80 total) and, for `ADD`, `SUB`, `XOR`, and `OR`, never produces `result = x"00000000"`. The cross product is chosen so that, for every one of the ten defined operations, at least one vector yields `result = x"00000000"` and at least one yields `result /= x"00000000"`, exercising `zero` in both directions. The following witnesses are contained in the cross product:
+
+| Operation | Zero-result witness (`a`, `b`) | Nonzero-result witness (`a`, `b`) |
+|---|---|---|
+| `ADD` | `x"FFFFFFFF"`, `x"00000001"` | `x"00000000"`, `x"00000001"` |
+| `SLL` | `x"00000000"`, `x"00000001"` | `x"00000001"`, `x"00000000"` |
+| `SLT` | `x"00000000"`, `x"00000000"` | `x"00000000"`, `x"00000001"` |
+| `SLTU` | `x"00000000"`, `x"00000000"` | `x"00000000"`, `x"00000001"` |
+| `XOR` | `x"00000000"`, `x"00000000"` | `x"00000000"`, `x"00000001"` |
+| `SRL` | `x"00000000"`, `x"00000001"` | `x"00000001"`, `x"00000000"` |
+| `OR` | `x"00000000"`, `x"00000000"` | `x"00000000"`, `x"00000001"` |
+| `AND` | `x"00000000"`, `x"FFFFFFFF"` | `x"FFFFFFFF"`, `x"FFFFFFFF"` |
+| `SUB` | `x"00000000"`, `x"00000000"` | `x"00000000"`, `x"00000001"` |
+| `SRA` | `x"00000000"`, `x"00000001"` | `x"80000000"`, `x"00000001"` |
+
+This catches any operation that ignores an operand or hardcodes a constant. For the non-commutative operations (`SUB`, `SLT`, `SLTU`, `SLL`, `SRL`, `SRA`) it also catches a swapped `a`/`b`, because `S` contains asymmetric pairs such as `a = x"00000000"`, `b = x"00000001"`. For the commutative operations (`ADD`, `XOR`, `OR`, `AND`) a swap of `a` and `b` is unobservable by definition and is not a defect.
+
+### T10 — Exhaustive boundary sweep
+
+Drive the cross product of `a` and `b` over `{x"00000000", x"00000001", x"7FFFFFFF", x"80000000", x"FFFFFFFF", x"A5A5A5A5", x"5A5A5A5A", x"00000012", x"8000000F"}` (9 values each) with all 16 `alu_op` encodings, and compare both `result` and `zero` against the reference model. This is 1296 vectors and covers every defined operation, every reserved encoding, and the sign-boundary operands together.
+
+### T11 — Statelessness and input-order independence
+
+Apply vector `V = (a = x"8000000F", b = x"00000012", alu_op = x"0000")`, then a different vector `W = (a = x"00000000", b = x"FFFFFFFF", alu_op = x"0111")`, then `V` again. Assert that `result` and `zero` for the two `V` applications are identical. Repeat with `V` and `W` swapped. Additionally, for a fixed final input triple, apply the three input changes in two different orders and assert the final `result` and `zero` are identical. This is the evidence for the combinational timing contract and for the absence of hidden state.
+
+### T12 — Output validity
+
+For every vector in T1 through T13, assert that `result` contains only `'0'` and `'1'` characters and that `zero` is exactly `'0'` or `'1'`. No vector may leave an output undriven or at an unknown value.
+
+### T13 — Shift versus rotate discrimination
+
+Every vector below has a different expected `result` under a rotate (barrel-rotate) interpretation than under the required logical/arithmetic shift interpretation. They are the direct evidence that `SLL`, `SRL`, and `SRA` discard the bits shifted out of the 32-bit word instead of re-entering them at the opposite end, and they are the vectors that refute the reported failure evidence.
+
+| `alu_op` | `a` | `b(4 downto 0)` | Required `result` | Rotate result (must NOT be produced) |
+|---|---|---|---|---|
+| `SLL` | `x"8000000F"` | 18 | `x"003C0000"` | `x"003E0000"` |
+| `SLL` | `x"80000001"` | 1 | `x"00000002"` | `x"00000003"` |
+| `SLL` | `x"80000000"` | 1 | `x"00000000"` | `x"00000001"` |
+| `SLL` | `x"FFFFFFFF"` | 1 | `x"FFFFFFFE"` | `x"FFFFFFFF"` |
+| `SLL` | `x"80000001"` | 15 | `x"00008000"` | `x"0000C000"` |
+| `SLL` | `x"80000001"` | 16 | `x"00010000"` | `x"00018000"` |
+| `SLL` | `x"80000001"` | 31 | `x"80000000"` | `x"C0000000"` |
+| `SRL` | `x"00000001"` | 1 | `x"00000000"` | `x"80000000"` |
+| `SRL` | `x"80000001"` | 1 | `x"40000000"` | `x"C0000000"` |
+| `SRA` | `x"00000001"` | 1 | `x"00000000"` | `x"80000000"` |
+| `SRA` | `x"80000001"` | 15 | `x"FFFF0000"` | `x"00030000"` |
+
+Assert the required `result` and `zero` for each row, and additionally assert that the rotate result is not produced. For the `SLL` rows, the required result is obtained by discarding every bit of `a` whose position plus the shift amount exceeds 31; for the `SRL` and `SRA` rows, the required result is obtained by discarding every bit of `a` whose position is below the shift amount and filling with `'0'` (`SRL`) or `a(31)` (`SRA`).

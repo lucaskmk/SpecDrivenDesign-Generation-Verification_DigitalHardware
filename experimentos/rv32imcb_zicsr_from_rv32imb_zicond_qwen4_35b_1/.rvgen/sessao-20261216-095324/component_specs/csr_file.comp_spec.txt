@@ -1,0 +1,229 @@
+# Component semantic contract: csr_file
+
+## Public interface
+```vhdl
+entity csr_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_rdata : out std_logic_vector(31 downto 0);
+        sys_op : in std_logic_vector(3 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        zimm : in std_logic_vector(4 downto 0);
+        trap_en : in std_logic;
+        trap_pc : in std_logic_vector(31 downto 0);
+        trap_cause : in std_logic_vector(31 downto 0);
+        trap_val : in std_logic_vector(31 downto 0);
+        mret : in std_logic;
+        instret_inc : in std_logic
+    );
+end csr_file;
+```
+
+## Responsibility
+Machine-mode CSR bank. Combinational read: csr_rdata is the current contents of the CSR selected by csr_addr, with cycle/cycleh and instret/instreth mirroring mcycle/mcycleh and minstret/minstreth, mhartid constant zero, misa constant (MXL = 01 in bits 31:30, I = bit 8, M = bit 12, C = bit 2, all other listed extension bits zero), and mstatus returning MIE (bit 3), MPIE (bit 7) and MPP = "11" (bits 12:11) with every other bit zero. Synchronous write on the rising edge of clk, driven by sys_op: CSRRW writes rs1_data, CSRRS writes old OR rs1_data and is omitted when the rs1 field is x0, CSRRC writes old AND NOT rs1_data and is omitted when the rs1 field is x0, CSRRWI/CSRRSI/CSRRCI use the 5-bit zimm with the same omission rules; the value presented to rd is always the pre-write contents. Trap entry (trap_en = '1') sets mepc <= trap_pc with bit 0 forced to '0', mcause <= trap_cause with bit 31 = '0', mtval <= trap_val, mstatus.MPIE <= mstatus.MIE, mstatus.MIE <= '0', mstatus.MPP <= "11". MRET sets mstatus.MIE <= mstatus.MPIE, mstatus.MPIE <= '1', mstatus.MPP <= "11". mcycle increments by one on every rising edge with rst = '0' and an explicit write in the same cycle wins over the increment; minstret increments when instret_inc = '1'. Writes to mepc force bit 0 to '0' (WARL for IALIGN = 16). While rst = '1' every CSR is asynchronously cleared to its reset value (mstatus.MIE = 0, mstatus.MPP = "11", mtvec = 0, mepc = 0, mcause = 0, mtval = 0, mscratch = 0, mcycle = 0, minstret = 0) without waiting for a clock edge.
+
+## Timing
+
+- `csr_rdata` is a **pure combinational** function of `csr_addr` and the current CSR state. It has no dependence on `clk`, on `sys_op`, on `trap_en`, on `mret`, or on `instret_inc`. It settles in the same simulation time step as any change of `csr_addr` or of the CSR state.
+- Every state change (CSR write, trap entry, MRET, counter increment) is committed on the **rising edge of `clk`**.
+- In the cycle in which an update is committed, `csr_rdata` still presents the **pre-update** contents of the addressed CSR. The post-update contents become visible only after that edge.
+- `rst` is **asynchronous and level sensitive**. It is not sampled at a clock edge: while `rst = '1'` the CSR state holds its reset values and `csr_rdata` reflects them immediately, with no edge required.
+- `csr_addr` never causes a state change; it only selects the combinational read.
+- There is no enable, no output-valid and no handshake: all inputs are meaningful every cycle, and exactly one update per CSR can be committed per rising edge.
+- Inputs other than `rst` and `csr_addr` have no effect between two rising edges.
+
+## Reset
+
+- Active high, asynchronous, level sensitive. While `rst = '1'`:
+  - all writable CSR state is held at its reset value;
+  - `csr_rdata` reads the reset value of the addressed CSR combinationally;
+  - `mcycle` does **not** increment and `minstret` does **not** increment, regardless of `instret_inc`;
+  - `sys_op` writes, `trap_en` and `mret` are ignored.
+- On deassertion of `rst` with no clock edge, the state remains at the reset values; the first rising edge with `rst = '0'` commits the first increment.
+
+| Address | Name | Read value while `rst = '1'` |
+|---|---|---|
+| `0x300` | `mstatus` | `0x00001800` (MIE = 0, MPIE = 0, MPP = `"11"`) |
+| `0x301` | `misa` | `0x40001104` (constant, not a reset value) |
+| `0x305` | `mtvec` | `0x00000000` |
+| `0x340` | `mscratch` | `0x00000000` |
+| `0x341` | `mepc` | `0x00000000` |
+| `0x342` | `mcause` | `0x00000000` |
+| `0x343` | `mtval` | `0x00000000` |
+| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | `0x00000000` / `0x00000000` |
+| `0xB02` / `0xB82` | `minstret` / `minstreth` | `0x00000000` / `0x00000000` |
+| `0xC00` / `0xC80` | `cycle` / `cycleh` | `0x00000000` / `0x00000000` (mirrors) |
+| `0xC02` / `0xC82` | `instret` / `instreth` | `0x00000000` / `0x00000000` (mirrors) |
+| `0xF14` | `mhartid` | `0x00000000` (constant) |
+
+## Behavior
+
+**Read path.** `csr_rdata` is the current contents of the CSR selected by `csr_addr`, according to the map in `## Operations`. Constants (`misa`, `mhartid`) and mirrors (`cycle`, `cycleh`, `instret`, `instreth`) are presented combinationally and track their sources at every instant.
+
+**Write path.** When `sys_op` selects one of the six CSR-write operations, the addressed CSR is updated on the rising edge of `clk`. Let `old` be the pre-edge contents of the CSR at `csr_addr` and `wdata` the operation's write value:
+
+- `CSRRW`: `wdata = rs1_data`
+- `CSRRS`: `wdata = old OR rs1_data`
+- `CSRRC`: `wdata = old AND NOT rs1_data`
+- `CSRRWI`: `wdata = zero_extend(zimm)` (value `0x00000000`..`0x0000001F`, never sign-extended)
+- `CSRRSI`: `wdata = old OR zero_extend(zimm)`, **omitted** when `zimm = "00000"`
+- `CSRRCI`: `wdata = old AND NOT zero_extend(zimm)`, **omitted** when `zimm = "00000"`
+
+An omitted operation performs **no write at all**: the CSR is unchanged and, for the counters, the increment of that cycle is not suppressed. The value presented on `csr_rdata` during the write cycle is always `old`, independent of the operation and independent of any destination register.
+
+Before storage, the WARL transformations of the addressed CSR are applied to `wdata` (bit 0 of `mepc` forced to `'0'`; `mstatus` fields restricted as per the map).
+
+**Omission contract and parent adaptation.** The Zicsr reference ties the set/clear omission to the **register index** `rs1 = x0` (and, for the immediate forms, to `zimm = 0`). The `csr_file` port list exposes only the operand **value** `rs1_data`, not the register index, so it cannot by itself distinguish `CSRRS rd, csr, x0` from `CSRRS rd, csr, x5` when `x5` happens to hold zero. The contract is therefore split explicitly:
+
+- The **parent** owns the register-index rule. Before asserting `sys_op`, the parent must suppress the write for `CSRRS`/`CSRRC` whenever the decoded source register index is `x0` (and likewise for `CSRRSI`/`CSRRCI` when `zimm = 0`, although `csr_file` also guards that case). This is what makes `CSRRS rd, mhartid, x0` legal (no write attempted, no illegal-instruction trap on the RO CSR) while `CSRRS rd, mhartid, x5` with `x5 = 0` is an attempted write and traps.
+- `csr_file` performs **no value-based omission for the register forms**. When `sys_op` requests `CSRRS`/`CSRRC`, it commits `old OR rs1_data` / `old AND NOT rs1_data` unconditionally, even when `rs1_data = x"00000000"`. For a non-`x0` source register holding zero this is the architecturally required behavior (the write is attempted; `old OR 0 = old`, and for a counter the explicit write still wins over the increment).
+- `csr_file` **does** keep the value-based omission for the immediate forms (`CSRRSI`/`CSRRCI` with `zimm = "00000"`), because `zimm` is a direct input and the reference defines that omission on the immediate value itself.
+
+**Trap entry.** When `trap_en = '1'`, on the rising edge of `clk`:
+
+- `mepc` ← `trap_pc` with bit 0 forced to `'0'` (bit 1 preserved);
+- `mcause` ← `trap_cause` with bit 31 forced to `'0'`;
+- `mtval` ← `trap_val` verbatim;
+- `mstatus.MPIE` ← current `mstatus.MIE`; `mstatus.MIE` ← `'0'`; `mstatus.MPP` ← `"11"`.
+
+No other CSR is affected by trap entry.
+
+**MRET.** When `mret = '1'`, on the rising edge of `clk`: `mstatus.MIE` ← current `mstatus.MPIE`; `mstatus.MPIE` ← `'1'`; `mstatus.MPP` ← `"11"`. No other CSR is affected.
+
+**Counters.** `mcycle`/`mcycleh` are the low and high halves of one 64-bit unsigned cycle count; `minstret`/`minstreth` are the halves of one 64-bit unsigned instruction count. On every rising edge with `rst = '0'`:
+
+1. the cycle count is incremented by 1 modulo 2^64;
+2. the instruction count is incremented by 1 modulo 2^64 if and only if `instret_inc = '1'`;
+3. if the same cycle contains a CSR write to `0xB00` or `0xB02`, bits 31:0 of the corresponding count are replaced by the written value;
+4. if it contains a write to `0xB80` or `0xB82`, bits 63:32 are replaced by the written value.
+
+Steps 3 and 4 therefore make an explicit write win over the increment for the half it addresses; the other half is unaffected by the write. An omitted operation (immediate forms with `zimm = 0`, or any operation the parent suppressed for `rs1 = x0`) is not a write, so it does not suppress the increment.
+
+**Precedence.** When several update sources target the same CSR in the same cycle, the precedence is `trap_en` > `mret` > `sys_op` write. Sources targeting different CSRs all take effect in the same cycle. `rst = '1'` overrides everything.
+
+## Operations
+
+### `sys_op` selector encoding
+
+`sys_op(3)` requests a CSR write; `sys_op(2 downto 0)` carries the Zicsr `funct3` encoding. This encoding is private to `csr_file`; the parent adapts its own decode to it.
+
+| `sys_op` | Operation | Write value | Omitted by `csr_file` when |
+|---|---|---|---|
+| `0xxx` | none | — | always |
+| `1000` | reserved | — | always (treated as none) |
+| `1001` | `CSRRW` | `rs1_data` | never |
+| `1010` | `CSRRS` | `old OR rs1_data` | never (parent suppresses `rs1 = x0` before asserting) |
+| `1011` | `CSRRC` | `old AND NOT rs1_data` | never (parent suppresses `rs1 = x0` before asserting) |
+| `1100` | reserved | — | always (treated as none) |
+| `1101` | `CSRRWI` | `zero_extend(zimm)` | never |
+| `1110` | `CSRRSI` | `old OR zero_extend(zimm)` | `zimm = "00000"` |
+| `1111` | `CSRRCI` | `old AND NOT zero_extend(zimm)` | `zimm = "00000"` |
+
+`rs1_data` is used only by the register forms (`1001`, `1010`, `1011`); `zimm` only by the immediate forms (`1101`, `1110`, `1111`). The other operand input is ignored for the committed write, but the addressed CSR is still read onto `csr_rdata` for every operation.
+
+### CSR address map
+
+| Address | Name | Access | Read value | Write semantics |
+|---|---|---|---|---|
+| `0x300` | `mstatus` | MRW | bit 3 = MIE, bit 7 = MPIE, bits 12:11 = `"11"`, all other bits `0` | bits 3 and 7 writable; bits 12:11 forced to `"11"`; all other bits ignored |
+| `0x301` | `misa` | MRW (constant) | `0x40001104` = MXL `"01"` in bits 31:30, I = bit 8, M = bit 12, C = bit 2, A/E/F and all other bits `0` | ignored |
+| `0x305` | `mtvec` | MRW | stored value verbatim, including bits 1:0 | verbatim |
+| `0x340` | `mscratch` | MRW | verbatim | verbatim |
+| `0x341` | `mepc` | MRW | bits 31:1 verbatim, bit 0 = `'0'` | value stored with bit 0 forced to `'0'`; bit 1 preserved |
+| `0x342` | `mcause` | MRW | verbatim | verbatim (only trap entry forces bit 31 to `'0'`) |
+| `0x343` | `mtval` | MRW | verbatim | verbatim |
+| `0xB00` | `mcycle` | MRW | cycle count bits 31:0 | see counter rule |
+| `0xB02` | `minstret` | MRW | instruction count bits 31:0 | see counter rule |
+| `0xB80` | `mcycleh` | MRW | cycle count bits 63:32 | see counter rule |
+| `0xB82` | `minstreth` | MRW | instruction count bits 63:32 | see counter rule |
+| `0xC00` | `cycle` | RO | `mcycle` | ignored |
+| `0xC02` | `instret` | RO | `minstret` | ignored |
+| `0xC80` | `cycleh` | RO | `mcycleh` | ignored |
+| `0xC82` | `instreth` | RO | `minstreth` | ignored |
+| `0xF14` | `mhartid` | MRO | `0x00000000` | ignored |
+
+Any address not listed above is outside the defined map: it reads as `0x00000000` and writes to it have no effect on any CSR state.
+
+## Edge cases
+
+- `sys_op = "0000"`, `"1000"` or `"1100"`: no CSR is written; `csr_rdata` remains a valid read of `csr_addr`.
+- `CSRRW`/`CSRRWI` with an all-zero operand **is not omitted**: the addressed CSR becomes `0x00000000` (subject to its WARL rules).
+- `CSRRSI`/`CSRRCI` with `zimm = "00000"` are omitted by `csr_file`: the CSR is bit-identical afterwards and, for `0xB00`/`0xB02`/`0xB80`/`0xB82`, the increment of that cycle still occurs.
+- `CSRRS`/`CSRRC` are **never** omitted by `csr_file` on operand value. If the parent asserts `sys_op = "1010"`/`"1011"` with `rs1_data = x"00000000"`, `csr_file` commits `old OR 0 = old` / `old AND NOT 0 = old`; for a counter this is an explicit write and suppresses that cycle's increment. The `rs1 = x0` suppression is the parent's responsibility and is not observable through `csr_file` ports alone.
+- Writing `misa`, `cycle`, `cycleh`, `instret`, `instreth` or `mhartid` changes nothing anywhere, including the counters they mirror or source.
+- Writing `mstatus` with bits 12:11 other than `"11"` leaves MPP at `"11"`; writing any bit outside 3 and 7 leaves the read value unchanged in that bit.
+- `mepc` written with bit 0 = `'1'` reads back with bit 0 = `'0'`; bit 1 is preserved (`0x00000002` → `0x00000002`, `0x00000003` → `0x00000002`). The same forcing applies to the `trap_pc` path and to `CSRRS`/`CSRRC` results.
+- Trap entry with `trap_cause(31) = '1'` stores `mcause` with bit 31 = `'0'`; an explicit CSR write to `mcause` does **not** force bit 31.
+- A CSR write to `0xB00`/`0xB02` in the same cycle as the increment yields exactly the written value (the increment and any carry are discarded). A write to `0xB80`/`0xB82` replaces the high half and discards the carry coming from the low half; the low half still increments.
+- Low-half wrap: `0xFFFFFFFF` + 1 yields `0x00000000` in the low half and `high + 1` in the high half. Full 64-bit wrap yields all-zero halves.
+- `trap_en = '1'` together with `mret = '1'`: the trap update wins for `mstatus`, `mepc`, `mcause`, `mtval`; the MRET update is discarded.
+- `trap_en = '1'` together with a CSR write to `mepc`, `mcause`, `mtval` or `mstatus`: the trap update wins for that CSR; a concurrent write to any other CSR still takes effect.
+- `mret = '1'` together with a CSR write to `mstatus`: the MRET update wins.
+- `instret_inc = '1'` together with `trap_en = '1'`: both are honored independently; the instruction count increments.
+- `rst = '1'` in the same cycle as a write, trap or MRET: the update is discarded and the reset values are held.
+- `csr_addr` changing while `rst = '1'`: `csr_rdata` follows the address and returns the reset value of each addressed CSR.
+- `zimm = "11111"` yields `0x0000001F`, never `0xFFFFFF1F` (zero extension, not sign extension).
+
+## Test strategy
+
+All observations use `csr_rdata` with `csr_addr` held stable. "Pre-edge sample" means reading in the cycle before the committing rising edge; "post-edge sample" means reading after it. Every case below varies exactly one semantic factor; the full matrix is re-run whenever a constant changes. These tests exercise `csr_file` in isolation; the parent's `rs1 = x0` suppression is a parent-level concern and is not directly observable here.
+
+**T1 — Read address decode.** Control class: `csr_addr`. Load each writable CSR with a distinct pattern that differs from every other in at least eight bit positions: `mscratch ← 0x0000A5A5`, `mtvec ← 0x00001234`, `mepc ← 0x00002000`, `mcause ← 0x0000000B`, `mtval ← 0x00003004`, `mstatus ← 0x00000008`. With no edge in between, sweep `csr_addr` over `0x300, 0x305, 0x340, 0x341, 0x342, 0x343` and require each read to equal exactly the pattern written to that address. Then repeat with the patterns rotated by one address (`mscratch ← 0x00005A5A`, `mtvec ← 0x0000A5A5`, `mepc ← 0x00001234`, `mcause ← 0x00002000`, `mtval ← 0x0000000B`, `mstatus ← 0x00000080`) to prove the mapping is positional and not coincidental. A swapped or duplicated address cannot pass either run.
+
+**T2 — Constant and packed reads.** Control class: `csr_addr` with constant sources.
+- Read `0x301` with no prior write → `0x40001104`. Then `CSRRW misa ← 0xFFFFFFFF`; read again → still `0x40001104`.
+- Read `0xF14` → `0x00000000`. Then `CSRRW mhartid ← 0xFFFFFFFF`; read → `0x00000000`.
+- `mstatus` packing, varying one flag at a time: MIE=1/MPIE=0 → `0x00001808`; MIE=0/MPIE=1 → `0x00001880`; MIE=1/MPIE=1 → `0x00001888`; MIE=0/MPIE=0 → `0x00001800`. Then write `0x00001008` (MPP = `"10"`) → read `0x00001808`; write `0x00000000` → read `0x00001800`. This proves bits 12:11 are forced and that no other bit is retained.
+
+**T3 — Mirror routing.** Control class: `csr_addr` on the four mirror addresses. With `instret_inc = '0'` (so the instruction count is frozen), write `minstret ← 0x33333333` and `minstreth ← 0x44444444`; read `0xC02` → `0x33333333` and `0xC82` → `0x44444444`. The two halves differ in every nibble, so a swapped mirror cannot pass. For the cycle mirrors, write `mcycle ← 0x11111111` and `mcycleh ← 0x22222222`, then in a single cycle read `0xB00` and `0xC00` (must be bit-identical) and `0xB80` and `0xC80` (must be bit-identical), and require `0xC00 ≠ 0xC80` with `0xC00` matching the low half.
+
+**T4 — `sys_op` decode.** Control class: `sys_op`, six classes. Set `mscratch ← 0xF0F0F0F0` before each sub-case. Use operands that are mutually distinguishable: `rs1_data = 0x0FF00FF0`, `zimm = "10101"`. Expected post-edge values:
+
+| `sys_op` | Expected `mscratch` |
+|---|---|
+| `1001` | `0x0FF00FF0` |
+| `1010` | `0xFFF0FFF0` |
+| `1011` | `0xF000F000` |
+| `1101` | `0x00000015` |
+| `1110` | `0xF0F0F0F5` |
+| `1111` | `0xF0F0F0E0` |
+
+All six results differ from one another, so a mis-decoded selector cannot pass. Also run `1101` with `zimm = "11111"` → `0x0000001F` (proves zero, not sign, extension) and `1001` with `rs1_data = 0xFFFFFFFF` → `0xFFFFFFFF` (proves no masking).
+
+**T5 — Omission rules.** Control class: operation form and operand. With `mscratch ← 0xDEADBEEF`:
+- Immediate-form omission (performed by `csr_file`): `CSRRSI` with `zimm = "00000"` → unchanged; `CSRRCI` with `zimm = "00000"` → unchanged.
+- Contrast (never omitted): `CSRRW` with `rs1_data = 0x00000000` → `0x00000000`; `CSRRWI` with `zimm = "00000"` → `0x00000000`.
+- Register-form non-omission (performed by `csr_file`): `CSRRS` with `rs1_data = 0x00000000` → `0xDEADBEEF` (commits `old OR 0`); `CSRRC` with `rs1_data = 0x00000000` → `0xDEADBEEF` (commits `old AND NOT 0`). This confirms `csr_file` does not value-gate the register forms; the `rs1 = x0` case is the parent's adaptation.
+
+Counter discriminator (immediate form, the only omission `csr_file` performs): set `minstret ← 0x00000000`, set `instret_inc = '1'`, then apply `CSRRSI` to `0xB02` with `zimm = "00000"`. After the edge `minstret` must read `0x00000001`: the operation is omitted, so no write occurs and the increment is not suppressed. A performed write of the old value would instead win over the increment and leave `0x00000000`, so this separates "omitted" from "written with old value". (With `instret_inc = '0'` no increment occurs and the post-edge value is `0x00000000` regardless, so that setting cannot discriminate and must not be used for this check.)
+
+**T6 — Pre-write read semantics.** Control class: `sys_op`. For each of the six operations, with `old = 0xF0F0F0F0` and the expected new value from T4, sample `csr_rdata` in the cycle before the edge and require `0xF0F0F0F0`; sample after the edge and require the T4 value. Vary only the operation.
+
+**T7 — Trap entry.** Control class: `trap_en`. Precondition `mstatus ← 0x00000008` (MIE = 1), `mepc ← 0`, `mcause ← 0`, `mtval ← 0`. Apply `trap_en = '1'` for one edge with `trap_pc = 0x00000023`, `trap_cause = 0x8000000B`, `trap_val = 0x00000004`. Require: `mepc = 0x00000022`, `mcause = 0x0000000B`, `mtval = 0x00000004`, `mstatus = 0x00001880`. Then vary one factor at a time: `trap_pc = 0x00000022` → `mepc = 0x00000022`; `trap_pc = 0x00000026` → `mepc = 0x00000026` (bit 1 preserved); `trap_cause = 0x0000000B` → `mcause = 0x0000000B`; precondition `mstatus ← 0x00000000` (MIE = 0) → post-trap `mstatus = 0x00001800` (MPIE captured 0). Also confirm `mscratch`, `mtvec` and both counters are untouched by trap entry.
+
+**T8 — MRET.** Control class: `mret`. Preload `mepc ← 0x00000077`, `mcause ← 0x0000000B`, `mtval ← 0x00000004`, `mscratch ← 0x0000A5A5`. Vary only the pre-state of `mstatus`: `0x00001880` (MIE=0, MPIE=1) → `0x00001888`; `0x00001800` (MIE=0, MPIE=0) → `0x00001880`; `0x00001808` (MIE=1, MPIE=0) → `0x00001880`; `0x00001888` → `0x00001888`. In every run require `mepc`, `mcause`, `mtval`, `mscratch` unchanged.
+
+**T9 — `mcycle`.** Control class: increment vs. write.
+- Reset hold: toggle `clk` several times with `rst = '1'` → `0xB00` and `0xB80` read `0x00000000`.
+- Increment: deassert `rst`; after one edge read `0x00000001`; after five more edges read `0x00000006`.
+- Write wins: write `mcycle ← 0x0000FFFF`; the post-edge read must be `0x0000FFFF`, not `0x00010000`; the next edge yields `0x00010000`.
+- Carry: write `mcycleh ← 0x00000000`, then `mcycle ← 0xFFFFFFFF`; after one edge `mcycle = 0x00000000` and `mcycleh = 0x00000001`.
+- High-half write: write `mcycleh ← 0x000000AB` → reads `0x000000AB`.
+
+**T10 — `minstret`.** Control class: `instret_inc` vs. write.
+- `instret_inc = '0'`: write `minstret ← 0x00000064`; after five edges still `0x00000064`.
+- `instret_inc = '1'`: from `0x00000064`, after five edges `0x00000069`.
+- Write wins: with `instret_inc = '1'`, write `minstret ← 0x00000010`; post-edge read `0x00000010`.
+- Carry: `minstreth ← 0x00000000`, `minstret ← 0xFFFFFFFF`, `instret_inc = '1'`, one edge → `minstret = 0x00000000`, `minstreth = 0x00000001`.
+
+**T11 — Asynchronous reset.** Control class: `rst`. Preload non-reset values (`mscratch ← 0xFFFFFFFF`, `mcycle ← 0xFFFFFFFF`, `mepc ← 0x00000022`, `mcause ← 0x0000000B`, `mtval ← 0x00000004`, `mstatus ← 0x00000008`, `minstret ← 0x00000005`). Hold `clk` at a stable level with **no edge**, assert `rst = '1'`, and require every address of the reset table to read its reset value immediately. Then, with `rst = '1'` and `clk` toggling, drive `sys_op = "1001"` with `rs1_data = 0xFFFFFFFF`, `trap_en = '1'`, `mret = '1'` and `instret_inc = '1'` simultaneously; all reads must remain at reset values. Deassert `rst` with no edge: reads still show reset values; the first edge with `rst = '0'` produces `mcycle = 0x00000001`.
+
+**T12 — Reserved and unmapped addresses.** Control class: `csr_addr` outside the map, and reserved `sys_op`. Read `0x000`, `0x302`, `0x344`, `0x3A0`, `0xBC0`, `0xFFF` → `0x00000000` each. Apply `CSRRW` with `rs1_data = 0xFFFFFFFF` to each; afterwards re-read every mapped CSR and require no change anywhere. Apply `sys_op = "0000"`, `"1000"`, `"1100"` with `csr_addr = 0x340` and `rs1_data = 0xFFFFFFFF`; `mscratch` must be unchanged in all three.
+
+**T13 — Update-source precedence.** Control class: concurrent `trap_en`, `mret`, `sys_op`.
+- `trap_en = '1'` and `mret = '1'` together, precondition `mstatus ← 0x00000008`: post-edge `mstatus` must be `0x00001880` (trap result), not `0x00001888` (MRET result).
+- `trap_en = '1'` with `csr_addr = 0x341` and `CSRRW` of `0x00000044`, `trap_pc = 0x00000023`: `mepc` must read `0x00000022`, not `0x00000044`.
+- `mret = '1'` with `csr_addr = 0x300` and `CSRRW` of `0x00000000`, precondition MPIE = 1: `mstatus` must read `0x00001888`, not `0x00001800`.
+- `trap_en = '1'` with `csr_addr = 0x340` and `CSRRW` of `0x00000077`: `mscratch = 0x00000077` **and** the trap fields updated in the same edge (different targets both take effect).

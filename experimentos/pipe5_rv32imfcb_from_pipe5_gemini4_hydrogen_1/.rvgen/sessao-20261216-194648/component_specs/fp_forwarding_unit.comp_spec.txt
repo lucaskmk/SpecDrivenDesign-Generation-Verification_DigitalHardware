@@ -1,0 +1,145 @@
+# Component semantic contract: fp_forwarding_unit
+
+## Public interface
+```vhdl
+entity fp_forwarding_unit is
+    port(
+        id_fs1_addr : in std_logic_vector(4 downto 0);
+        id_fs2_addr : in std_logic_vector(4 downto 0);
+        id_fs3_addr : in std_logic_vector(4 downto 0);
+        ex_fs1_addr : in std_logic_vector(4 downto 0);
+        ex_fs2_addr : in std_logic_vector(4 downto 0);
+        ex_fs3_addr : in std_logic_vector(4 downto 0);
+        ex_mem_fp_reg_write : in std_logic;
+        ex_mem_fp_mem_read : in std_logic;
+        ex_mem_fd_addr : in std_logic_vector(4 downto 0);
+        mem_wb_fp_reg_write : in std_logic;
+        mem_wb_fd_addr : in std_logic_vector(4 downto 0);
+        fp_fwd_a : out std_logic_vector(1 downto 0);
+        fp_fwd_b : out std_logic_vector(1 downto 0);
+        fp_fwd_c : out std_logic_vector(1 downto 0);
+        fp_wb_bypass_a : out std_logic;
+        fp_wb_bypass_b : out std_logic;
+        fp_wb_bypass_c : out std_logic
+    );
+end fp_forwarding_unit;
+```
+
+## Responsibility
+Combinational floating-point data-hazard forwarding controller generating EX mux selects (fp_fwd_a/b/c) and WB-to-ID bypass enables (fp_wb_bypass_a/b/c) for fs1, fs2, and fs3 across all 32 registers f0..f31 without suppressing f0.
+
+## Timing
+
+`fp_forwarding_unit` is purely combinational and has zero clock latency. Every output (`fp_fwd_a`, `fp_fwd_b`, `fp_fwd_c`, `fp_wb_bypass_a`, `fp_wb_bypass_b`, `fp_wb_bypass_c`) updates immediately in response to any change on the input ports.
+
+## Reset
+
+none
+
+## Behavior
+
+`fp_forwarding_unit` resolves floating-point read-after-write data hazards across all 32 floating-point registers (`f0` through `f31`, addresses `"00000"` through `"11111"`) for three independent source-operand channels:
+
+- Channel `a` corresponds to source operand `fs1` (`ex_fs1_addr` -> `fp_fwd_a`, `id_fs1_addr` -> `fp_wb_bypass_a`).
+- Channel `b` corresponds to source operand `fs2` (`ex_fs2_addr` -> `fp_fwd_b`, `id_fs2_addr` -> `fp_wb_bypass_b`).
+- Channel `c` corresponds to source operand `fs3` (`ex_fs3_addr` -> `fp_fwd_c`, `id_fs3_addr` -> `fp_wb_bypass_c`).
+
+Each channel is evaluated independently from the other two channels. Unlike integer `x0`, floating-point register `f0` (`"00000"`) is writable and participates identically to `f1..f31`; address `"00000"` is never suppressed for EX forwarding or WB-to-ID bypass.
+
+### EX Forwarding Outputs (`fp_fwd_a`, `fp_fwd_b`, `fp_fwd_c`)
+
+For each channel `k` in `{a, b, c}` with EX source address `ex_fsk_addr`:
+
+1. **`EX/MEM` forwarding qualification:** `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '0'`, and `ex_mem_fd_addr = ex_fsk_addr`. When this holds, `fp_fwd_k` outputs `"10"`.
+2. **`MEM/WB` forwarding qualification:** When `EX/MEM` forwarding does not qualify, and `mem_wb_fp_reg_write = '1'` and `mem_wb_fd_addr = ex_fsk_addr`, `fp_fwd_k` outputs `"01"`.
+3. **No forwarding:** When neither `EX/MEM` nor `MEM/WB` qualifies, `fp_fwd_k` outputs `"00"`.
+
+`EX/MEM` forwarding has strict priority over `MEM/WB` forwarding whenever both stages qualify for the same `ex_fsk_addr`. When `ex_mem_fp_mem_read = '1'`, the `EX/MEM` stage holds a floating-point load whose memory data is not available from the `EX/MEM` computation result, so `EX/MEM` forwarding is disqualified and `fp_fwd_k` falls back to `MEM/WB` forwarding (`"01"`) if `MEM/WB` qualifies, or `"00"` otherwise.
+
+### WB-to-ID Bypass Outputs (`fp_wb_bypass_a`, `fp_wb_bypass_b`, `fp_wb_bypass_c`)
+
+For each channel `k` in `{a, b, c}` with ID source address `id_fsk_addr`:
+
+- `fp_wb_bypass_k = '1'` if and only if `mem_wb_fp_reg_write = '1'` and `mem_wb_fd_addr = id_fsk_addr`.
+- Otherwise, `fp_wb_bypass_k = '0'`.
+
+WB-to-ID bypass depends exclusively on `mem_wb_fp_reg_write`, `mem_wb_fd_addr`, and `id_fsk_addr`; it is unaffected by `ex_mem_*` or `ex_fs*_addr` inputs.
+
+## Operations
+
+### EX Forwarding Select Encoding (`fp_fwd_a`, `fp_fwd_b`, `fp_fwd_c`)
+
+| Encoding | Selected Operand Source | Condition |
+|---|---|---|
+| `"00"` | `ID/EX` register-file operand (no forwarding) | Neither `EX/MEM` nor `MEM/WB` qualifies |
+| `"01"` | `MEM/WB` writeback result | `EX/MEM` does not qualify, `mem_wb_fp_reg_write = '1'`, and `mem_wb_fd_addr = ex_fsk_addr` |
+| `"10"` | `EX/MEM` computation result | `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '0'`, and `ex_mem_fd_addr = ex_fsk_addr` |
+| `"11"` | Reserved (never output) | — |
+
+### WB-to-ID Bypass Enable Encoding (`fp_wb_bypass_a`, `fp_wb_bypass_b`, `fp_wb_bypass_c`)
+
+| Encoding | Selected ID Operand Source | Condition |
+|---|---|---|
+| `'0'` | Register-file read port value | `mem_wb_fp_reg_write = '0'` or `mem_wb_fd_addr /= id_fsk_addr` |
+| `'1'` | `MEM/WB` writeback value (bypass) | `mem_wb_fp_reg_write = '1'` and `mem_wb_fd_addr = id_fsk_addr` |
+
+## Edge cases
+
+- **Register `f0` (`"00000"`) hazards:** When `ex_mem_fd_addr = "00000"` or `mem_wb_fd_addr = "00000"` with the respective write enable `'1'`, a matching `ex_fsk_addr = "00000"` or `id_fsk_addr = "00000"` must produce `"10"`, `"01"`, or `'1'`. When the write enable is `'0'`, address `"00000"` must produce `"00"` and `'0'`.
+- **Double hazard (`EX/MEM` and `MEM/WB` both match):** When `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '0'`, `mem_wb_fp_reg_write = '1'`, and `ex_mem_fd_addr = mem_wb_fd_addr = ex_fsk_addr`, `fp_fwd_k` must select `"10"` (`EX/MEM`), never `"01"`.
+- **Load in `EX/MEM` (`ex_mem_fp_mem_read = '1'`) with address match:**
+  - If `MEM/WB` does not match `ex_fsk_addr`, `fp_fwd_k` must be `"00"`.
+  - If `MEM/WB` simultaneously matches `ex_fsk_addr` (`mem_wb_fp_reg_write = '1'` and `mem_wb_fd_addr = ex_fsk_addr`), `fp_fwd_k` must be `"01"`.
+- **Load in `EX/MEM` with `ex_mem_fp_reg_write = '0'`:** `fp_fwd_k` cannot select `"10"`; evaluation proceeds normally between `"01"` and `"00"`.
+- **Shared source register across channels:** If two or all three of `ex_fs1_addr`, `ex_fs2_addr`, `ex_fs3_addr` (or `id_fs1_addr`, `id_fs2_addr`, `id_fs3_addr`) carry the same register address, all matching channels must assert simultaneously.
+- **Mixed outcomes across channels:** At any instant, `fp_fwd_a`, `fp_fwd_b`, and `fp_fwd_c` may independently take any combination of `"00"`, `"01"`, and `"10"`, and `fp_wb_bypass_a`, `fp_wb_bypass_b`, and `fp_wb_bypass_c` may independently take any combination of `'0'` and `'1'`.
+- **Cross-stage isolation:** Matching `id_fsk_addr` against `ex_mem_fd_addr` when `ex_mem_fp_reg_write = '1'` must never assert `fp_wb_bypass_k`, and matching `ex_fsk_addr` must never affect `fp_wb_bypass_k`.
+- **Single-bit address mismatch:** Any difference in even 1 bit of the 5-bit register address (`bit 0` through `bit 4`) must result in no match.
+
+## Test strategy
+
+The test plan verifies every selection, priority, suppression, bypass, and 5-bit address-matching rule by keeping non-tested channels and stages at distinct, non-aliasing addresses and varying one semantic factor per stimulus step.
+
+### 1. EX Forwarding Selection (`fp_fwd_a`, `fp_fwd_b`, `fp_fwd_c`)
+
+- **Control classes:**
+  - `EX_NO_FWD` (`"00"`): no qualifying write in `EX/MEM` or `MEM/WB`.
+  - `EX_FROM_EX_MEM` (`"10"`): `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '0'`, `ex_mem_fd_addr = ex_fsk_addr`.
+  - `EX_FROM_MEM_WB` (`"01"`): `mem_wb_fp_reg_write = '1'`, `mem_wb_fd_addr = ex_fsk_addr`, `EX/MEM` non-qualifying.
+  - `EX_DOUBLE_HAZARD_PRIORITY` (`"10"`): both `EX/MEM` (with `ex_mem_fp_mem_read = '0'`) and `MEM/WB` match `ex_fsk_addr`.
+  - `EX_LOAD_DISQUALIFIED_NO_WB` (`"00"`): `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '1'`, `ex_mem_fd_addr = ex_fsk_addr`, `MEM/WB` non-matching.
+  - `EX_LOAD_DISQUALIFIED_WITH_WB` (`"01"`): `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '1'`, `ex_mem_fd_addr = ex_fsk_addr`, and `MEM/WB` matching `ex_fsk_addr`.
+- **Distinguishability and single-factor checks:**
+  - Assign mutually distinct 5-bit addresses to `ex_fs1_addr`, `ex_fs2_addr`, `ex_fs3_addr`, `ex_mem_fd_addr`, `mem_wb_fd_addr`, and `id_fs1..3_addr` so any channel cross-coupling or stage confusion immediately yields an observable wrong output.
+  - For each channel `k` in `{a, b, c}` independently (while the other two channels remain in `EX_NO_FWD` with distinct non-matching addresses):
+    1. Hold `ex_mem_fd_addr = ex_fsk_addr`, `ex_mem_fp_mem_read = '0'`, `mem_wb_fp_reg_write = '0'`; toggle `ex_mem_fp_reg_write` (`'0' -> '1' -> '0'`) and assert `fp_fwd_k` transitions `"00" -> "10" -> "00"`.
+    2. Hold `ex_mem_fp_reg_write = '1'`, `ex_mem_fd_addr = ex_fsk_addr`, `mem_wb_fp_reg_write = '0'`; toggle `ex_mem_fp_mem_read` (`'0' -> '1' -> '0'`) and assert `fp_fwd_k` transitions `"10" -> "00" -> "10"`.
+    3. Hold `mem_wb_fd_addr = ex_fsk_addr`, `ex_mem_fp_reg_write = '0'`; toggle `mem_wb_fp_reg_write` (`'0' -> '1' -> '0'`) and assert `fp_fwd_k` transitions `"00" -> "01" -> "00"`.
+    4. Hold `mem_wb_fp_reg_write = '1'`, `mem_wb_fd_addr = ex_fsk_addr`, `ex_mem_fd_addr = ex_fsk_addr`, `ex_mem_fp_mem_read = '0'`; toggle `ex_mem_fp_reg_write` (`'0' -> '1'`) and assert `fp_fwd_k` transitions `"01" -> "10"` (proving `EX/MEM` priority).
+    5. From that double-hazard state, toggle only `ex_mem_fp_mem_read` (`'0' -> '1'`) and assert `fp_fwd_k` transitions `"10" -> "01"` (proving load disqualification falls back to `MEM/WB`).
+  - Drive simultaneous mixed-channel permutations across `(fp_fwd_a, fp_fwd_b, fp_fwd_c)` covering `("10", "01", "00")`, `("00", "10", "01")`, `("01", "00", "10")`, and `("10", "10", "10")`.
+
+### 2. WB-to-ID Bypass Enable (`fp_wb_bypass_a`, `fp_wb_bypass_b`, `fp_wb_bypass_c`)
+
+- **Control classes:**
+  - `ID_NO_BYPASS` (`'0'`): `mem_wb_fp_reg_write = '0'` or `mem_wb_fd_addr /= id_fsk_addr`.
+  - `ID_BYPASS` (`'1'`): `mem_wb_fp_reg_write = '1'` and `mem_wb_fd_addr = id_fsk_addr`.
+- **Distinguishability and single-factor checks:**
+  - Assign mutually distinct 5-bit addresses to `id_fs1_addr`, `id_fs2_addr`, `id_fs3_addr`, `ex_fs1..3_addr`, and `ex_mem_fd_addr` so ID-channel aliasing or EX-to-ID leakage cannot pass.
+  - For each channel `k` in `{a, b, c}` independently:
+    1. Hold `mem_wb_fd_addr = id_fsk_addr` and `ex_mem_fp_reg_write = '0'`; toggle `mem_wb_fp_reg_write` (`'0' -> '1' -> '0'`) and assert `fp_wb_bypass_k` transitions `'0' -> '1' -> '0'`.
+    2. Hold `mem_wb_fp_reg_write = '0'` and set `ex_mem_fd_addr = id_fsk_addr`; toggle `ex_mem_fp_reg_write` (`'0' -> '1'`) and `ex_mem_fp_mem_read` (`'0' -> '1'`) and assert `fp_wb_bypass_k` remains `'0'` (proving `EX/MEM` does not trigger WB-to-ID bypass).
+  - Drive all 8 combinations of `(fp_wb_bypass_a, fp_wb_bypass_b, fp_wb_bypass_c)` (`"000"` through `"111"`) by matching subsets of `{id_fs1_addr, id_fs2_addr, id_fs3_addr}` to `mem_wb_fd_addr` while non-matching ID addresses differ.
+
+### 3. Full 5-Bit Address Matching and `f0` (`"00000"`) Non-Suppression
+
+- **Control classes:**
+  - `F0_NON_SUPPRESSION`: address `"00000"` tested across all EX and ID channels.
+  - `ALL_32_REGISTERS`: full sweep of register indices `0..31` (`"00000".."11111"`).
+  - `WALKING_ONE_BIT_MISMATCH`: single-bit differences in bit positions `0..4`.
+- **Distinguishability and single-factor checks:**
+  - For `F0_NON_SUPPRESSION`, set the target channel address and destination address to `"00000"` while keeping all other source addresses at distinct non-zero addresses (`"00001"`, `"00010"`, etc.):
+    - With `ex_mem_fp_reg_write = '1'`, `ex_mem_fp_mem_read = '0'`, `ex_mem_fd_addr = "00000"`, `ex_fsk_addr = "00000"`, assert `fp_fwd_k = "10"`, then toggle `ex_mem_fp_reg_write` to `'0'` and assert `"00"`.
+    - With `mem_wb_fp_reg_write = '1'`, `mem_wb_fd_addr = "00000"`, `ex_fsk_addr = "00000"`, `id_fsk_addr = "00000"`, assert `fp_fwd_k = "01"` and `fp_wb_bypass_k = '1'`, then toggle `mem_wb_fp_reg_write` to `'0'` and assert `"00"` and `'0'`.
+  - For `ALL_32_REGISTERS`, sweep `r` from `0` to `31`, assigning `r` to the active source/destination pair and `((r + 1) mod 32)` to non-active ports, verifying exact `"10"`, `"01"`, and `'1'` activation for every register `f0..f31`.
+  - For `WALKING_ONE_BIT_MISMATCH`, starting from a matching pair at base `"00000"` and again at base `"10101"` with write enables asserted (`'1'`), flip exactly one bit `b` in `{0, 1, 2, 3, 4}` of `ex_mem_fd_addr` or `mem_wb_fd_addr` at a time and assert that the corresponding output transitions from active (`"10"`, `"01"`, `'1'`) to inactive (`"00"`, `"00"`, `'0'`).

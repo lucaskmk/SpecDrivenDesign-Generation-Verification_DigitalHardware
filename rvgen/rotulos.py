@@ -56,7 +56,11 @@ class Catalogo:
     pontos: tuple[Ponto, ...]
 
     def ativos(self, isa: str) -> tuple[Ponto, ...]:
-        return tuple(p for p in self.pontos if isa == "rv32im" or not p.so_rv32m)
+        return tuple(
+            p for p in self.pontos
+            if isa in ("rv32im", "rv32imb_zicond", "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr")
+            or not p.so_rv32m
+        )
 
     def cks(self, isa: str) -> set[str]:
         return {p.ck for p in self.ativos(isa)}

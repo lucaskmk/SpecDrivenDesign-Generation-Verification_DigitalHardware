@@ -1,0 +1,698 @@
+# Component semantic contract: ctrl
+
+## Public interface
+```vhdl
+entity ctrl is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        alu_src : out std_logic;
+        imm_sel : out std_logic_vector(2 downto 0);
+        pc_src : out std_logic_vector(1 downto 0);
+        branch_taken : out std_logic;
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_sel : out std_logic_vector(2 downto 0)
+    );
+end ctrl;
+```
+
+## Responsibility
+Pure combinational instruction decoder. Decodes opcode(6:0), funct3(2:0) and funct7(6:0) of the current instruction and emits every non-arithmetic control signal: reg_write, wb_sel (00 = ALU result, 01 = pc+4 for JAL/JALR, 10 = load data), alu_src (0 = rs2, 1 = immediate), imm_sel (selects I/S/B/U/J), pc_src (00 = pc+4, 01 = taken branch, 10 = JAL, 11 = JALR), branch_taken (beq/bne/blt/bge/bltu/bgeu condition evaluated from rs1/rs2), mem_write, mem_width ("00"/"01"/"10") and load_sel (LB/LH/LW/LBU/LHU). It distinguishes funct7 = 0x00, 0x01, 0x04, 0x05, 0x07, 0x10, 0x14, 0x20, 0x24 and 0x30 before looking at funct3, so Zicond (0x07) is never confused with SRL/AND and Zbs/Zbb unary OP-IMM forms are separated by instr(24:20).
+
+## Timing
+
+- `ctrl` is **purely combinational and memoryless**. It has no clock port, no enable, no strobe, and no internal storage of any kind.
+- Every output is a function of the *current* values of `instr`, `rs1_data`, `rs2_data` only. No output depends on any previous input, on elapsed simulation time, or on the order in which inputs changed.
+- **Latency: zero cycles.** After any input change, all nine outputs reach their final values within the same simulation time step (delta settling). There is no pipeline stage, no stall, no handshake, and no back-pressure.
+- Inputs may change at any instant, including between clock edges and including simultaneous changes of two or three inputs. The outputs always reflect the final settled combination of the inputs; no intermediate or transitional value is specified or guaranteed.
+- **Glitch-freedom is not promised.** Consumers must sample the outputs only when the inputs are stable (i.e., at the architectural commit point). Functional correctness is guaranteed at steady state only.
+- Throughput: one instruction word is decoded per evaluation. There is no notion of "busy", "valid", or "ready".
+- No timing checks, no setup/hold requirements, no maximum-delay obligation.
+
+## Reset
+
+`none`.
+
+- `ctrl` has no reset port and no state to initialize.
+- At simulation time zero, before the first evaluation triggered by an input change, the outputs hold their VHDL initial value (`'U'`). From the first evaluation onward they are always driven to a defined value from their declared domains; they are never left floating, never `'Z'`, and never retain a stale value.
+- No reset sequence, no reset duration, and no post-reset stabilization window is defined or required.
+
+## Behavior
+
+### Revision note (this revision, and what does not change)
+
+**No selector encoding, no decode-key rule, and no output semantics change.** The numeric codes of `wb_sel`, `imm_sel`, `pc_src`, `mem_width` and `load_sel`, the class-default table, the INERT tuple, the branch-condition table and the 76 legal decode keys are all unchanged. `ctrl` has no generated dependencies, so no dependency interface changes and **no cross-component selector adaptation is introduced by this revision**. Two stimulus-level contract conflicts are fixed, and they are the *only* changes:
+
+1. **The T8 branch pair is re-encoded to a single-field variation (contract conflict fixed).** The prior pair `0x00208063` (`beq x1,x2,#0`) vs `0x00000063` (`beq x0,x0,#0`) differs in **both** `rs1` (`instr[19:15]`) and `rs2` (`instr[24:20]`), directly contradicting Pass criterion 6 ("each pair differs in exactly one register-index field"). A branch word has **no `rd` field** — bits `[11:7]` are part of the B immediate and are `00000` for offset `#0` — so the only register-index fields a branch pair can legitimately vary are `rs1` and `rs2`. The pair is replaced by `0x00208063` (`beq x1,x2,#0`) vs `0x00200063` (`beq x0,x2,#0`), which differs **only** in `rs1`. This preserves the test's purpose — register-index fields never influence any `ctrl` output, and `branch_taken` depends solely on the `rs1_data`/`rs2_data` ports — while making the single-field invariant hold uniformly across all five pairs. Left unrevised, the test would either silently violate its own criterion or force a relaxation of criterion 6; the stimulus is corrected and the rule is made explicit in Edge case 17.
+2. **The T7 `funct7` sweep now includes `funct7 = 0x24` (coverage gap fixed).** T7 mandates a sweep of all **eleven** `funct7` values of opcode `0110011`, but its `'0'`-group stimulus list omitted `0x24` (`BCLR`/`BEXT`), so one mandated value was never witnessed. The anchors `bclr` `0x483110B3` and `bext` `0x483150B3` are added to the `'0'` group, so every one of the eleven values (`0x00, 0x01, 0x04, 0x05, 0x07, 0x10, 0x14, 0x20, 0x24, 0x30, 0x34`) is now exercised at the component level. Coverage is **not** deferred to T14; T7 itself is complete.
+
+Everything established by prior revisions is retained unchanged: the seven corrected OP-IMM anchors (`0x60011093`, `0x00415093`, `0x40415093`, `0x60415093`, `0x28715093`, `0x69815093`, `0x48211093`), the corrected store anchors (`0x0030A023`, `0x00302023`), the corrected `rd`-variation anchors (`0x00310033`, `0x00012003`), `BINVI` legality, the **21**-row OP-IMM table, the **eleven**-value `funct7` enumeration for opcode `0110011`, and the canonical 76-word anchor set.
+
+### General law
+
+For every combination of the three inputs, `ctrl` produces exactly one output tuple. The mapping is **total**: for all 2³² values of `instr`, and for all values of `rs1_data` and `rs2_data` (each taken over defined values, i.e. not containing `'X'` or `'Z'` — see Edge case 11), the nine outputs take values from their declared domains and are never `'U'`, `'Z'`, or `'X'`.
+
+Totality means that every input has exactly one defined output tuple. It does **not** mean that every input decodes to a legal instruction: any word whose decode key is not one of the 76 legal keys produces the INERT tuple (`## Operations`).
+
+### Legal-key predicate
+
+```
+LEGAL(instr)  ⇔  the decode key (opcode, funct3, funct7[, instr[24:20]]) of `instr`
+                 is one of the 76 legal keys enumerated in `## Operations`
+```
+
+`LEGAL` is a property of the input word only. It is **not** an output of `ctrl`, it is not observable on any port, and no test may require `ctrl` to expose it. Tests compute it in their golden model and use it to select which invariant form to assert. **The golden model classifies stimuli by decode key and never by a mnemonic label appearing in test prose** (Edge cases 17–18).
+
+The 76 legal keys are: 37 under opcode `0110011`, **21 under opcode `0010011` (including `BINVI`)**, 5 loads, 3 stores, 6 branches, 2 U-type, 1 JAL, 1 JALR.
+
+### Classification
+
+The instruction is classified from `opcode`, then refined by `funct3`, then by `funct7`, and — where the tables require it — by `instr[24:20]`. The fields that participate in the key are exactly:
+
+- `opcode`, `funct3`, `funct7` for every class;
+- `instr[24:20]` additionally, for opcode `0010011`, **only in the rows where the OP-IMM table constrains it**: `funct3=001` with `funct7=0x30` (the Zbb unary group) and `funct3=101` with `funct7 ∈ {0x14, 0x34}` (`ORC.B`, `REV8`). In every other OP-IMM row — including `SLLI`, `SRLI`, `SRAI`, `RORI`, `BSETI`, `BCLRI`, **`BINVI`**, `BEXTI` — `instr[24:20]` carries the shift amount or bit index and does not affect any output;
+- `rs2 = instr[24:20]` additionally, for opcode `0110011` when `funct7 = 0x04` (the `ZEXT.H` variant).
+
+No other register-index field (`rd`, `rs1`, `rs2` elsewhere) ever participates in the key or in any output. This refinement order is a property of the encoding space, not a preference: **no two instructions of the 76-instruction set share the same decode key**. Consequently:
+
+- `funct7 = 0x07` (Zicond) is never conflated with `funct7 = 0x00` (`SRL`) or `0x20` (`SRA`, `ANDN`, …) even though both use `funct3 = 101` / `111`.
+- The Zbb/Zbs OP-IMM unary forms (`CLZ`, `CTZ`, `CPOP`, `SEXT.B`, `SEXT.H`, `ORC.B`, `REV8`, `RORI`, `BCLRI`, `BEXTI`, **`BINVI`**, `BSETI`) are separated from `SLLI`/`SRLI`/`SRAI` by `instr[31:25]` **and**, where the table constrains it, by `instr[24:20]`.
+- Within opcode `0100011`, `funct3` alone selects the store width: `000` = `SB`, `001` = `SH`, `010` = `SW`. No other field can change this.
+
+### Output semantics
+
+| Output | Domain | Meaning |
+|---|---|---|
+| `reg_write` | `'0'`,`'1'` | `'1'` iff the instruction's architectural effect is a write to `rd`. Independent of the value of the `rd` field. |
+| `wb_sel` | `"00"`,`"01"`,`"10"` | Write-back source: `"00"` = ALU result, `"01"` = `pc+4` (link), `"10"` = load data. `"11"` is unreachable. |
+| `alu_src` | `'0'`,`'1'` | Second ALU operand: `'0'` = `rs2`, `'1'` = the immediate selected by `imm_sel`. |
+| `imm_sel` | `"000"`…`"100"` | Immediate form: I / S / B / U / J. Codes `"101"`,`"110"`,`"111"` are unreachable. |
+| `pc_src` | `"00"`…`"11"` | Next-PC source: `pc+4`, taken branch, JAL target, JALR target. |
+| `branch_taken` | `'0'`,`'1'` | `'1'` iff the instruction is a conditional branch **and** its condition holds on `rs1_data`/`rs2_data`. Forced `'0'` for every other instruction, including every INERT word. |
+| `mem_write` | `'0'`,`'1'` | `'1'` iff the instruction is `SB`, `SH`, or `SW`. |
+| `mem_width` | `"00"`,`"01"`,`"10"` | Access size: byte / halfword / word. `"11"` is unreachable. |
+| `load_sel` | `"000"`…`"100"` | Load form: LB / LH / LW / LBU / LHU. Codes `"101"`…`"111"` are unreachable. |
+
+### Class defaults
+
+Every legal instruction belongs to exactly one class. The tuple below is the class default; the overlay tables in `## Operations` modify only the columns marked "varies".
+
+| Class | opcode | `reg_write` | `wb_sel` | `alu_src` | `imm_sel` | `pc_src` | `branch_taken` | `mem_write` | `mem_width` | `load_sel` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **R** (OP, 0x33) | `0110011` | `1` | `00` | `0` | `000` | `00` | `0` | `0` | `00` | `000` |
+| **I** (OP-IMM, 0x13) | `0010011` | `1` | `00` | `1` | `000` | `00` | `0` | `0` | `00` | `000` |
+| **LD** (loads, 0x03) | `0000011` | `1` | `10` | `1` | `000` | `00` | `0` | `0` | varies | varies |
+| **ST** (stores, 0x23) | `0100011` | `0` | `00` | `1` | `001` | `00` | `0` | `1` | varies | `000` |
+| **BR** (branches, 0x63) | `1100011` | `0` | `00` | `0` | `010` | `00`/`01` | condition | `0` | `00` | `000` |
+| **U** (LUI/AUIPC) | `0110111` / `0010111` | `1` | `00` | `1` | `011` | `00` | `0` | `0` | `00` | `000` |
+| **J** (JAL, 0x6F) | `1101111` | `1` | `01` | `0` | `100` | `10` | `0` | `0` | `00` | `000` |
+| **JR** (JALR, 0x67) | `1100111` | `1` | `01` | `1` | `000` | `11` | `0` | `0` | `00` | `000` |
+
+Cardinality check (must hold for the golden table): R = 37, I = **21**, LD = 5, ST = 3, BR = 6, U = 2, J = 1, JR = 1 → **76 instructions**. This count is consistent with the OP-IMM table, which contains exactly 21 legal rows, and with the STORE table, whose three rows (`funct3 = 000/001/010`) are `SB`, `SH`, `SW`.
+
+INERT words are **not** a ninth class: they inherit no default and are specified by the single INERT tuple in `## Operations`.
+
+### Defined-but-not-consumed values
+
+Where an output is not consumed by the instruction's class, it is driven to a **stable, defined constant**, never to an unknown:
+
+- `wb_sel = "00"` whenever `reg_write = '0'` (branches, stores) and for INERT words.
+- `mem_width = "00"` and `load_sel = "000"` for every instruction that is neither a load nor a store, and for every INERT word. **For a legal store this is not the case**: `mem_width` varies over `"00"`, `"01"`, `"10"` with `funct3`.
+- `imm_sel = "000"` for every instruction with no immediate operand (all of class R) and for every INERT word.
+- `alu_src = '0'` for classes R, BR, and J, and for every INERT word.
+
+These constants are part of the contract: a consumer may rely on them being deterministic, and a test may assert them.
+
+### Scope limits (what `ctrl` does **not** emit)
+
+- No ALU operation code. The arithmetic unit's operation selection is derived elsewhere from the same instruction word.
+- No selector for the first ALU operand. For `AUIPC` the consumer substitutes the PC; `ctrl` only asserts that the second operand is the U-type immediate (`alu_src='1'`, `imm_sel="011"`).
+- No PC value, no immediate value, no address, no byte-enable. `ctrl` emits selectors only.
+- No handling of `x0`. Writes to `x0` are suppressed downstream; `ctrl` asserts `reg_write` based on instruction class alone.
+- No decoding of register-index fields (`rd`, `rs1`, `rs2`) into any output, except that `instr[24:20]` participates in the decode key exactly where `## Operations` says so. Only `rs1_data`/`rs2_data` are consumed as data, and only by the branch condition.
+- **These nine selectors are a private contract between `ctrl` and its parent.** `ctrl` has no generated dependencies, so no other component is required to adopt these numeric codes and no numeric code in this contract is exported. The parent defines the mapping from these codes onto its arithmetic unit, register file and memory ports, or derives each consumer's selector directly from the instruction fields; if a future sibling emits a different numeric encoding for the same concept, the parent must adapt explicitly rather than `ctrl` or the sibling changing its interface. **No test may treat the CPU's public ports (`instr_addr`, `instr_data`, `data_*`) as a means of observing these internal selectors**, and no test in this suite may be satisfied by, or cite, end-to-end CPU behavior as evidence about `wb_sel`, `imm_sel`, `pc_src`, `mem_width` or `load_sel`.
+
+### Consistency invariants
+
+Scoping is stated per row. An invariant marked **all inputs** is asserted on every sampled vector, legal and INERT alike. An invariant marked **legal only** is asserted on legal words; its INERT exception is asserted separately on INERT words.
+
+Define `LEGAL(instr)` as above.
+
+| # | Invariant | Scope |
+|---|---|---|
+| I1 | `pc_src = "01"` ⇒ `opcode = "1100011"` ∧ `branch_taken = '1'`. | all inputs |
+| I2 | `pc_src = "10"` ⇔ `opcode = "1101111"`; `pc_src = "11"` ⇔ `opcode = "1100111"`. Both directions hold because JAL and JALR are always legal and no INERT word drives these codes. | all inputs |
+| I3 | Reverse: `mem_write = '1'` ⇒ `opcode = "0100011"`. Forward, scoped: `opcode = "0100011"` ∧ `LEGAL(instr)` ⇒ `mem_write = '1'`. **INERT exception:** an unassigned `funct3 ∈ {011…111}` inside opcode `0100011` drives `mem_write = '0'`. | reverse: all inputs; forward: legal only |
+| I4 | Reverse: `wb_sel = "10"` ⇒ `opcode = "0000011"`. Forward, scoped: `opcode = "0000011"` ∧ `LEGAL(instr)` ⇒ `wb_sel = "10"`. **INERT exception:** unassigned `funct3 ∈ {011,110,111}` inside opcode `0000011` drives `wb_sel = "00"`. | reverse: all inputs; forward: legal only |
+| I5 | `wb_sel = "01"` ⇔ `opcode ∈ {"1101111", "1100111"}`. | all inputs |
+| I6 | `reg_write = '0'` ⇔ (`opcode ∈ {"0100011","1100011"}` ∧ `LEGAL(instr)`) ∨ `¬LEGAL(instr)`. Equivalently: **for the 76 legal instructions**, `reg_write = '0'` ⇔ `opcode ∈ {"0100011","1100011"}`; **for every INERT word**, `reg_write = '0'` irrespective of `opcode`. The bare biconditional over all 2³² words is **false and must not be asserted**: unknown opcodes (`1110011` SYSTEM, `0101111` AMO, `0001011`, `1011111`, …) are INERT, assert `reg_write = '0'`, and their opcode is neither a store nor a branch. | legal only, plus the explicit INERT exception |
+| I7 | `branch_taken = '1'` ⇒ `opcode = "1100011"` ∧ the word is one of the six legal branches. | all inputs |
+| I8 | Reverse (all inputs): `imm_sel = "001"` ⇒ `opcode = "0100011"`; `"010"` ⇒ `"1100011"`; `"011"` ⇔ `{"0110111","0010111"}`; `"100"` ⇔ `"1101111"`. Forward, scoped (legal only): a legal store ⇒ `"001"`, a legal branch ⇒ `"010"`. **INERT exception:** every INERT word drives `imm_sel = "000"`, including words whose opcode is `0100011` or `1100011`. | reverse: all inputs; forward: legal only |
+| I9 | `alu_src = '1'` ⇒ `opcode ∈ {"0000011","0010011","0010111","0100011","0110111","1100111"}`. | all inputs |
+| I10 | For every input that is **not** one of the six legal conditional branches — i.e. the 70 other legal instructions and every INERT word — all nine outputs are independent of `rs1_data` and `rs2_data`. | all inputs |
+| I11 | `wb_sel ≠ "11"` and `mem_width ≠ "11"`. | all inputs |
+| I12 | `imm_sel ∉ {"101","110","111"}` and `load_sel ∉ {"101","110","111"}`. | all inputs |
+| I13 | `¬LEGAL(instr)` ⇒ the full nine-element output tuple equals the INERT tuple of `## Operations`. | all inputs |
+| I14 | `opcode = "0100011"` ∧ `LEGAL(instr)` ∧ `funct3 = 000` ⇒ `mem_width = "00"`; `funct3 = 001` ⇒ `"01"`; `funct3 = 010` ⇒ `"10"`. (Store width is a function of `funct3` alone; see Edge case 18.) | legal only |
+
+## Operations
+
+### Selector encodings
+
+**`wb_sel`**
+
+| Code | Source | Emitted by |
+|---|---|---|
+| `00` | ALU result | every `reg_write='1'` instruction except JAL, JALR, and the five loads |
+| `01` | `pc+4` (link value) | JAL, JALR |
+| `10` | load data | LB, LH, LW, LBU, LHU |
+| `11` | — | **unreachable** |
+
+**`imm_sel`**
+
+| Code | Form | Emitted by |
+|---|---|---|
+| `000` | I | OP-IMM group (all **21**, including `BINVI`), loads, JALR; also the defined value for every instruction with no immediate operand and for every INERT word |
+| `001` | S | SB, SH, SW |
+| `010` | B | BEQ, BNE, BLT, BGE, BLTU, BGEU |
+| `011` | U | LUI, AUIPC |
+| `100` | J | JAL |
+| `101`,`110`,`111` | — | **unreachable** |
+
+**`pc_src`**
+
+| Code | Next PC | Emitted by |
+|---|---|---|
+| `00` | `pc + 4` | default; also a conditional branch whose condition is false, and every INERT word |
+| `01` | branch target | a conditional branch whose condition is true |
+| `10` | JAL target | JAL (unconditional) |
+| `11` | JALR target | JALR (unconditional) |
+
+**`mem_width`**
+
+| Code | Size |
+|---|---|
+| `00` | byte |
+| `01` | halfword |
+| `10` | word |
+| `11` | **unreachable** |
+
+**`load_sel`**
+
+| Code | Load | Extension applied downstream |
+|---|---|---|
+| `000` | LB | sign |
+| `001` | LH | sign |
+| `010` | LW | none (full word) |
+| `011` | LBU | zero |
+| `100` | LHU | zero |
+| `101`,`110`,`111` | — | **unreachable** |
+
+**`mem_write`**: `'1'` for SB/SH/SW only; `'0'` for all other 73 legal instructions, including all five loads, and for every INERT word.
+
+**`branch_taken`** (evaluated over the full 32 bits of both ports, no masking, no truncation):
+
+| `funct3` | Instruction | Condition for `'1'` |
+|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` |
+| `001` | BNE | `rs1_data ≠ rs2_data` |
+| `010` | BLT | `signed(rs1_data) < signed(rs2_data)` |
+| `011` | BGE | `signed(rs1_data) ≥ signed(rs2_data)` |
+| `100` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` |
+| `101` | BGEU | `unsigned(rs1_data) ≥ unsigned(rs2_data)` |
+
+### Decode tables — all 76 instructions
+
+**Normative `funct7` enumeration for opcode `0110011` (eleven values, complete):** `0x00, 0x01, 0x04, 0x05, 0x07, 0x10, 0x14, 0x20, 0x24, 0x30, 0x34`. Any enumeration elsewhere that lists only ten values — omitting `0x34` (`BINV`) or `0x24` (`BCLR`/`BEXT`) — is superseded by this table and by the R-type decode table below.
+
+**opcode `0000011` — LOAD (class LD).** `reg_write=1, wb_sel=10, alu_src=1, imm_sel=000, pc_src=00, branch_taken=0, mem_write=0, load_sel` per table.
+
+| `funct3` | Instruction | `mem_width` | `load_sel` |
+|---|---|---|---|
+| `000` | LB | `00` | `000` |
+| `001` | LH | `01` | `001` |
+| `010` | LW | `10` | `010` |
+| `011` | unassigned | INERT | INERT |
+| `100` | LBU | `00` | `011` |
+| `101` | LHU | `01` | `100` |
+| `110`,`111` | unassigned | INERT | INERT |
+
+**opcode `0100011` — STORE (class ST).** `reg_write=0, wb_sel=00, alu_src=1, imm_sel=001, pc_src=00, branch_taken=0, mem_write=1, load_sel=000`; `mem_width` per table. The three legal rows are distinguished by `funct3` **alone**: `000` = `SB`, `001` = `SH`, `010` = `SW`. No store may be encoded with a `funct3` other than these three, and `funct3 = 000` never means `SW`.
+
+| `funct3` | Instruction | `mem_width` |
+|---|---|---|
+| `000` | SB | `00` |
+| `001` | SH | `01` |
+| `010` | SW | `10` |
+| `011`…`111` | unassigned | INERT |
+
+**opcode `1100011` — BRANCH (class BR).** `reg_write=0, wb_sel=00, alu_src=0, imm_sel=010, mem_write=0, mem_width=00, load_sel=000`. `pc_src = "01"` if the condition holds, else `"00"`.
+
+| `funct3` | Instruction | Condition |
+|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` |
+| `001` | BNE | `rs1_data ≠ rs2_data` |
+| `010` | BLT | signed `rs1_data < rs2_data` |
+| `011` | BGE | signed `rs1_data ≥ rs2_data` |
+| `100` | BLTU | unsigned `rs1_data < rs2_data` |
+| `101` | BGEU | unsigned `rs1_data ≥ rs2_data` |
+| `110`,`111` | unassigned | INERT |
+
+**opcode `0010011` — OP-IMM (class I).** `reg_write=1, wb_sel=00, alu_src=1, imm_sel=000, pc_src=00, branch_taken=0, mem_write=0, mem_width=00, load_sel=000` for every legal row below. This table contains exactly **21** legal rows.
+
+| `funct3` | `instr[31:25]` | `instr[24:20]` | Instruction |
+|---|---|---|---|
+| `000` | any | any | ADDI |
+| `001` | `0x00` | any | SLLI |
+| `001` | `0x14` | any | BSETI |
+| `001` | `0x24` | any | BCLRI |
+| `001` | `0x30` | `00000` | CLZ |
+| `001` | `0x30` | `00001` | CTZ |
+| `001` | `0x30` | `00010` | CPOP |
+| `001` | `0x30` | `00011` | **INERT** (unassigned) |
+| `001` | `0x30` | `00100` | SEXT.B |
+| `001` | `0x30` | `00101` | SEXT.H |
+| `001` | `0x30` | `00110`…`11111` | INERT |
+| `001` | **`0x34`** | any | **BINVI** (legal) |
+| `001` | other | any | INERT |
+| `010` | any | any | SLTI |
+| `011` | any | any | SLTIU |
+| `100` | any | any | XORI |
+| `101` | `0x00` | any | SRLI |
+| `101` | `0x14` | `00111` | ORC.B |
+| `101` | `0x14` | other | INERT |
+| `101` | `0x20` | any | SRAI |
+| `101` | `0x24` | any | BEXTI |
+| `101` | `0x30` | any | RORI |
+| `101` | `0x34` | `11000` | REV8 |
+| `101` | `0x34` | other | INERT |
+| `101` | other | any | INERT |
+| `110` | any | any | ORI |
+| `111` | any | any | ANDI |
+
+**opcode `0110011` — OP (class R).** `reg_write=1, wb_sel=00, alu_src=0, imm_sel=000, pc_src=00, branch_taken=0, mem_write=0, mem_width=00, load_sel=000` for every row below.
+
+| `funct7` | `funct3` | Instruction |
+|---|---|---|
+| `0x00` | `000` ADD, `001` SLL, `010` SLT, `011` SLTU, `100` XOR, `101` SRL, `110` OR, `111` AND |
+| `0x01` | `000` MUL, `001` MULH, `010` MULHSU, `011` MULHU, `100` DIV, `101` DIVU, `110` REM, `111` REMU |
+| `0x04` | `100` with `rs2 = 00000` → ZEXT.H; any other `rs2` → INERT |
+| `0x05` | `100` MIN, `101` MINU, `110` MAX, `111` MAXU; `funct3 ∈ {000,001,010,011}` → INERT |
+| `0x07` | `101` CZERO.EQZ, `111` CZERO.NEZ; other `funct3` → INERT |
+| `0x10` | `010` SH1ADD, `100` SH2ADD, `110` SH3ADD; other `funct3` → INERT |
+| `0x14` | `001` BSET; other `funct3` → INERT |
+| `0x20` | `000` SUB, `100` XNOR, `101` SRA, `110` ORN, `111` ANDN; other `funct3` → INERT |
+| `0x24` | `001` BCLR, `101` BEXT; other `funct3` → INERT |
+| `0x30` | `001` ROL, `101` ROR; other `funct3` → INERT |
+| `0x34` | `001` BINV; other `funct3` → INERT |
+| other | any | INERT |
+
+**Unconditional opcodes.** These four opcodes have no `funct3`/`funct7` refinement: every word with one of these opcodes is legal, for any `rd`, `rs1`, `rs2` and immediate field.
+
+| opcode | Instruction | Class | Tuple |
+|---|---|---|---|
+| `0110111` | LUI | U | `1, 00, 1, 011, 00, 0, 0, 00, 000` |
+| `0010111` | AUIPC | U | `1, 00, 1, 011, 00, 0, 0, 00, 000` |
+| `1101111` | JAL | J | `1, 01, 0, 100, 10, 0, 0, 00, 000` |
+| `1100111` | JALR | JR | `1, 01, 1, 000, 11, 0, 0, 00, 000` |
+
+### INERT tuple (undecodable words)
+
+Any `instr` whose `(opcode, funct3, funct7[, instr[24:20]])` key is not one of the 76 legal keys produces:
+
+```
+(reg_write='0', wb_sel="00", alu_src='0', imm_sel="000", pc_src="00",
+ branch_taken='0', mem_write='0', mem_width="00", load_sel="000")
+```
+
+This is a benign no-op decoding: no register write, no memory write, no branch, sequential PC. It applies to unknown opcodes (e.g. `1110011`, `0101111`, `0001011`, `1011111`), to unassigned `funct3`/`funct7` combinations inside known opcodes, to store `funct3 ∈ {011…111}`, to the `rs2 ≠ 0` variant of `ZEXT.H`, and to the unassigned OP-IMM refinements listed in Edge case 8. It does **not** apply to `(0010011, 001, 0x34)`, which is `BINVI` and therefore legal.
+
+The INERT tuple is normative and is the **only** exception to the class-default table. In particular it is the reason the bare biconditional `reg_write='0' ⇔ opcode ∈ {"0100011","1100011"}` is false: an INERT word with opcode `1110011` asserts `reg_write='0'` without being a store or a branch. Invariant I6 and I13 state this explicitly.
+
+### Canonical anchor set — 76 words, one per legal key
+
+Every anchor is constructed with `(funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode`, where for OP-IMM the "rs2" field is `instr[24:20]` (imm[4:0] / shamt / bit index). For stores the immediate is split: `imm[4:0]` occupies bits `[11:7]` and `imm[11:5]` bits `[31:25]`, both zero for offset `#0`, so the formula above reduces to `(rs2<<20) | (rs1<<15) | (funct3<<12) | 0x23`. For branches `rs1` is bits `[19:15]`, `rs2` is bits `[24:20]`, and the immediate fields are all zero for offset `#0`. Fixed register choices: R-type `rd=x1, rs1=x2, rs2=x3` (except `zext.h`, which requires `rs2=x0`); OP-IMM `rd=x1, rs1=x2`; loads `rd=x1, rs1=x2, imm=0`; stores `rs1=x2, rs2=x3, imm=0`; branches `rs1=x1, rs2=x2, imm=0`; U `rd=x1, imm=0`; `jal rd=x1, imm=0`; `jalr rd=x1, rs1=x2, imm=0`.
+
+**Class R — opcode `0110011` (37 words)**
+
+| Instruction | Word | Key |
+|---|---|---|
+| `add x1,x2,x3` | `0x003100B3` | f7=`0x00`, f3=`000` |
+| `sll x1,x2,x3` | `0x003110B3` | f7=`0x00`, f3=`001` |
+| `slt x1,x2,x3` | `0x003120B3` | f7=`0x00`, f3=`010` |
+| `sltu x1,x2,x3` | `0x003130B3` | f7=`0x00`, f3=`011` |
+| `xor x1,x2,x3` | `0x003140B3` | f7=`0x00`, f3=`100` |
+| `srl x1,x2,x3` | `0x003150B3` | f7=`0x00`, f3=`101` |
+| `or x1,x2,x3` | `0x003160B3` | f7=`0x00`, f3=`110` |
+| `and x1,x2,x3` | `0x003170B3` | f7=`0x00`, f3=`111` |
+| `sub x1,x2,x3` | `0x403100B3` | f7=`0x20`, f3=`000` |
+| `xnor x1,x2,x3` | `0x403140B3` | f7=`0x20`, f3=`100` |
+| `sra x1,x2,x3` | `0x403150B3` | f7=`0x20`, f3=`101` |
+| `orn x1,x2,x3` | `0x403160B3` | f7=`0x20`, f3=`110` |
+| `andn x1,x2,x3` | `0x403170B3` | f7=`0x20`, f3=`111` |
+| `mul x1,x2,x3` | `0x023100B3` | f7=`0x01`, f3=`000` |
+| `mulh x1,x2,x3` | `0x023110B3` | f7=`0x01`, f3=`001` |
+| `mulhsu x1,x2,x3` | `0x023120B3` | f7=`0x01`, f3=`010` |
+| `mulhu x1,x2,x3` | `0x023130B3` | f7=`0x01`, f3=`011` |
+| `div x1,x2,x3` | `0x023140B3` | f7=`0x01`, f3=`100` |
+| `divu x1,x2,x3` | `0x023150B3` | f7=`0x01`, f3=`101` |
+| `rem x1,x2,x3` | `0x023160B3` | f7=`0x01`, f3=`110` |
+| `remu x1,x2,x3` | `0x023170B3` | f7=`0x01`, f3=`111` |
+| `zext.h x1,x2` | `0x080140B3` | f7=`0x04`, f3=`100`, `rs2=x0` |
+| `min x1,x2,x3` | `0x0A3140B3` | f7=`0x05`, f3=`100` |
+| `minu x1,x2,x3` | `0x0A3150B3` | f7=`0x05`, f3=`101` |
+| `max x1,x2,x3` | `0x0A3160B3` | f7=`0x05`, f3=`110` |
+| `maxu x1,x2,x3` | `0x0A3170B3` | f7=`0x05`, f3=`111` |
+| `czero.eqz x1,x2,x3` | `0x0E3150B3` | f7=`0x07`, f3=`101` |
+| `czero.nez x1,x2,x3` | `0x0E3170B3` | f7=`0x07`, f3=`111` |
+| `sh1add x1,x2,x3` | `0x203120B3` | f7=`0x10`, f3=`010` |
+| `sh2add x1,x2,x3` | `0x203140B3` | f7=`0x10`, f3=`100` |
+| `sh3add x1,x2,x3` | `0x203160B3` | f7=`0x10`, f3=`110` |
+| `bset x1,x2,x3` | `0x283110B3` | f7=`0x14`, f3=`001` |
+| `bclr x1,x2,x3` | `0x483110B3` | f7=`0x24`, f3=`001` |
+| `bext x1,x2,x3` | `0x483150B3` | f7=`0x24`, f3=`101` |
+| `rol x1,x2,x3` | `0x603110B3` | f7=`0x30`, f3=`001` |
+| `ror x1,x2,x3` | `0x603150B3` | f7=`0x30`, f3=`101` |
+| `binv x1,x2,x3` | `0x683110B3` | f7=`0x34`, f3=`001` |
+
+**Class I — opcode `0010011` (21 words)**
+
+| Instruction | Word | Key |
+|---|---|---|
+| `addi x1,x2,#5` | `0x00510093` | f3=`000`, imm=`0x005` |
+| `slli x1,x2,#4` | `0x00411093` | f3=`001`, `instr[31:25]=0x00`, shamt=`00100` |
+| `bseti x1,x2,#5` | `0x28511093` | f3=`001`, `instr[31:25]=0x14`, idx=`00101` |
+| `bclri x1,x2,#2` | `0x48211093` | f3=`001`, `instr[31:25]=0x24`, idx=`00010` |
+| `clz x1,x2` | `0x60011093` | f3=`001`, `instr[31:25]=0x30`, idx=`00000` |
+| `ctz x1,x2` | `0x60111093` | idx=`00001` |
+| `cpop x1,x2` | `0x60211093` | idx=`00010` |
+| `sext.b x1,x2` | `0x60411093` | idx=`00100` |
+| `sext.h x1,x2` | `0x60511093` | idx=`00101` |
+| `binvi x1,x2,#5` | `0x68511093` | f3=`001`, `instr[31:25]=0x34`, idx=`00101` |
+| `slti x1,x2,#5` | `0x00512093` | f3=`010` |
+| `sltiu x1,x2,#5` | `0x00513093` | f3=`011` |
+| `xori x1,x2,#5` | `0x00514093` | f3=`100` |
+| `srli x1,x2,#4` | `0x00415093` | f3=`101`, `instr[31:25]=0x00`, shamt=`00100` |
+| `srai x1,x2,#4` | `0x40415093` | f3=`101`, `instr[31:25]=0x20`, shamt=`00100` |
+| `bexti x1,x2,#2` | `0x48215093` | f3=`101`, `instr[31:25]=0x24`, idx=`00010` |
+| `rori x1,x2,#4` | `0x60415093` | f3=`101`, `instr[31:25]=0x30`, shamt=`00100` |
+| `orc.b x1,x2` | `0x28715093` | f3=`101`, `instr[31:25]=0x14`, idx=`00111` |
+| `rev8 x1,x2` | `0x69815093` | f3=`101`, `instr[31:25]=0x34`, idx=`11000` |
+| `ori x1,x2,#5` | `0x00516093` | f3=`110` |
+| `andi x1,x2,#5` | `0x00517093` | f3=`111` |
+
+**Class LD (5), ST (3), BR (6), U (2), J (1), JR (1)**
+
+| Instruction | Word | Note |
+|---|---|---|
+| `lb x1,0(x2)` | `0x00010083` | f3=`000` |
+| `lh x1,0(x2)` | `0x00011083` | f3=`001` |
+| `lw x1,0(x2)` | `0x00012083` | f3=`010` |
+| `lbu x1,0(x2)` | `0x00014083` | f3=`100` |
+| `lhu x1,0(x2)` | `0x00015083` | f3=`101` |
+| `sb x3,0(x2)` | `0x00310023` | f3=`000` |
+| `sh x3,0(x2)` | `0x00311023` | f3=`001` |
+| `sw x3,0(x2)` | `0x00312023` | f3=`010` |
+| `beq x1,x2,#0` | `0x00208063` | f3=`000` |
+| `bne x1,x2,#0` | `0x00209063` | f3=`001` |
+| `blt x1,x2,#0` | `0x0020A063` | f3=`010` |
+| `bge x1,x2,#0` | `0x0020B063` | f3=`011` |
+| `bltu x1,x2,#0` | `0x0020C063` | f3=`100` |
+| `bgeu x1,x2,#0` | `0x0020D063` | f3=`101` |
+| `lui x1,#0` | `0x000000B7` | |
+| `auipc x1,#0` | `0x00000097` | |
+| `jal x1,#0` | `0x000000EF` | |
+| `jalr x1,x2,#0` | `0x000100E7` | |
+
+Total: 37 + 21 + 5 + 3 + 6 + 2 + 1 + 1 = **76**. The halt word `jal x0,#0` = `0x0000006F` shares the JAL key with `rd=0`; it is a second legal JAL word, not an additional instruction, and is used only by Edge case 14 and T8.
+
+**Corrected OP-IMM anchors (explicit).** The following seven words were previously listed with `funct3 = 000` in bits `[14:12]`, which decodes to ADDI. The corrected values above are the only valid stimuli for those instructions:
+
+| Instruction | Wrong word (decodes as ADDI) | Correct word |
+|---|---|---|
+| `clz x1,x2` | `0x60010093` | `0x60011093` |
+| `srli x1,x2,#4` | `0x00410093` | `0x00415093` |
+| `srai x1,x2,#4` | `0x40410093` | `0x40415093` |
+| `rori x1,x2,#4` | `0x60410093` | `0x60415093` |
+| `orc.b x1,x2` | `0x28710093` | `0x28715093` |
+| `rev8 x1,x2` | `0x69810093` | `0x69815093` |
+| `bclri x1,x2,#2` | `0x48210093` | `0x48211093` |
+
+**Corrected T8 register-field anchor words (explicit).** The following four words were used in `## Test strategy` T8 with mnemonics their bit fields do not support. The corrected values are the only valid stimuli for those rows:
+
+| Stimulus intent | Wrong word | What it actually encodes | Correct word |
+|---|---|---|---|
+| `sw x3,0(x1)` | `0x00308023` | `sb x3,0(x1)` — `funct3=000` | `0x0030A023` |
+| `sw x3,0(x0)` | `0x00300023` | `sb x3,0(x0)` — `funct3=000` | `0x00302023` |
+| `add x0,x2,x3` | `0x003000B3` | `add x1,x0,x3` — differs in `rs1`, `rd` unchanged | `0x00310033` |
+| `lw x0,0(x2)` | `0x00002083` | `lw x1,0(x0)` — `rd` unchanged, `rs1` changed | `0x00012003` |
+
+**Corrected T8 branch-pair anchor word (explicit).** The branch pair was previously `0x00208063` (`beq x1,x2,#0`) vs `0x00000063` (`beq x0,x0,#0`), which differs in **both** `rs1` and `rs2` and violates the single-field invariant. The corrected partner is:
+
+| Stimulus intent | Wrong word | What it actually encodes | Correct word |
+|---|---|---|---|
+| `beq x0,x2,#0` (varies only `rs1`) | `0x00000063` | `beq x0,x0,#0` — differs in `rs1` **and** `rs2` | `0x00200063` |
+
+Derivations (all with `opcode` in bits `[6:0]`, `rd` in `[11:7]`, `rs1` in `[19:15]`, `rs2` in `[24:20]`, `funct3` in `[14:12]`):
+
+```
+sw x3,0(x1)    = (3<<20) | (1<<15) | (010<<12) | 0x23 = 0x0030A023
+sw x3,0(x0)    = (3<<20) | (0<<15) | (010<<12) | 0x23 = 0x00302023
+add x0,x2,x3   = (3<<20) | (2<<15) | (000<<12) | (0<<7) | 0x33 = 0x00310033
+lw  x0,0(x2)   = (0<<20) | (2<<15) | (010<<12) | (0<<7) | 0x03 = 0x00012003
+beq x1,x2,#0   = (2<<20) | (1<<15) | (000<<12) | 0x63 = 0x00208063
+beq x0,x2,#0   = (2<<20) | (0<<15) | (000<<12) | 0x63 = 0x00200063
+```
+
+`0x00208063` and `0x00200063` differ **only** in bits `[19:15]` (`rs1`: `00001` vs `00000`); `rs2 = x2`, `funct3 = 000`, the B immediate and `opcode` are identical. By contrast `0x00000063` differs from `0x00208063` in **both** `[19:15]` (`rs1`: `1`→`0`) and `[24:20]` (`rs2`: `2`→`0`), so it is rejected as a single-field variation (Edge case 17).
+
+**Branch anchor rule (explicit).** A B-type word places `rs1` in `instr[19:15]` and `rs2` in `instr[24:20]`; the `rd` field (`instr[11:7]`) is part of the B immediate and is `00000` when the offset is `#0`. The six branch anchors encode `rs1 = x1 (00001)` and `rs2 = x2 (00010)`:
+
+```
+beq x1,x2,#0 = (2<<20) | (1<<15) | (000<<12) | 0x63
+             = 0x00200000 | 0x00008000 | 0x00000000 | 0x00000063
+             = 0x00208063
+```
+
+Swapping the two register fields would instead yield `0x00028063`, which decodes to `rs1=x5, rs2=x0` (`beq x5,x0,#0`) and is **not** a valid anchor for `beq x1,x2,#0`.
+
+## Edge cases
+
+1. **`rd = 00000` (x0) on any instruction.** `reg_write` is unchanged: `add x0,…`, `lw x0,…`, `jal x0,#0` all assert `reg_write='1'`; `sw x0,…`, `beq x0,x0,…` assert `reg_write='0'`. `ctrl` never inspects `rd`. Suppression of the write is a downstream responsibility.
+2. **`rs1`/`rs2` register-index fields.** Never decoded into any output, except `instr[24:20]` where the decode tables make it part of the key (`ZEXT.H` under `funct7=0x04`; OP-IMM `funct3=001 ∧ funct7=0x30`; OP-IMM `funct3=101 ∧ funct7 ∈ {0x14, 0x34}`). Changing only `instr[19:15]` or a non-key `instr[24:20]` of an OP/OP-IMM word changes nothing except the instruction identity itself. For branches, changing `instr[19:15]`/`instr[24:20]` changes which registers the upstream datapath compares but not any `ctrl` output; `branch_taken` depends solely on the `rs1_data`/`rs2_data` ports.
+3. **Branch operand boundaries.** The condition is evaluated on all 32 bits. Required discriminating values: `0x00000000`, `0x00000001`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`. In particular `rs1_data = 0x80000000`, `rs2_data = 0x80000000` must give BEQ taken / BNE not taken, and `rs1_data = 0x80000000` with `rs2_data = 0x00000000` must give BLT taken while BLTU is not taken.
+4. **Signed/unsigned divergence.** Pairs where the two interpretations disagree (e.g. `(-1, +1)`, `(0x80000000, 0x7FFFFFFF)`) must produce opposite results for the signed and unsigned comparators. A comparator that ignored the sign interpretation would fail here.
+5. **Equal operands.** Only BEQ/BNE react to equality; BLT/BGE/BLTU/BGEU must still produce their ordered result (BGE/BGEU taken when equal).
+6. **Unassigned `funct3` inside a known opcode.** Loads `funct3 ∈ {011,110,111}`, stores `funct3 ∈ {011…111}`, branches `funct3 ∈ {110,111}` → INERT.
+7. **Unassigned `funct7` inside opcode `0110011`.** Any `funct7` not in `{0x00,0x01,0x04,0x05,0x07,0x10,0x14,0x20,0x24,0x30,0x34}` (eleven legal values, 117 INERT values) → INERT. Also `funct7=0x04` with `rs2 ≠ 00000` → INERT.
+8. **Unassigned OP-IMM refinements.** With `funct3=001` the legal `instr[31:25]` values are exactly `0x00` (SLLI), `0x14` (BSETI), `0x24` (BCLRI), `0x30` (the Zbb unary group) and **`0x34` (BINVI)**; every other value is INERT. Within `funct7=0x30`, `instr[24:20] ∈ {00000,00001,00010,00100,00101}` selects CLZ/CTZ/CPOP/SEXT.B/SEXT.H, while `instr[24:20] ∈ {00011, 00110…11111}` is INERT. With `funct3=101`, `instr[31:25] ∈ {0x00,0x20,0x24,0x30}` is always legal (SRLI, SRAI, BEXTI, RORI, any `instr[24:20]`); `0x14` is legal only with `instr[24:20]=00111` (ORC.B); `0x34` only with `instr[24:20]=11000` (REV8); every other value is INERT. **`(funct3=001, funct7=0x34)` is BINVI for every `instr[24:20]` and must never be driven as an INERT stimulus.**
+9. **Shift-count and bit-index fields.** `instr[24:20]` participates in the decode key only for OP-IMM `funct3=001 ∧ funct7=0x30`, OP-IMM `funct3=101 ∧ funct7 ∈ {0x14,0x34}`, and OP `funct7=0x04 ∧ funct3=100` (`ZEXT.H`). For `SLLI`, `SRLI`, `SRAI`, `RORI`, `BSETI`, `BCLRI`, **`BINVI`**, `BEXTI` the entire range `00000`…`11111` is legal and yields the same tuple; `ctrl` does not decode or validate the shift amount or bit index.
+10. **Reserved selector codes.** `imm_sel` and `load_sel` never take `"101"`, `"110"`, `"111"`; `wb_sel` and `mem_width` never take `"11"`. Consumers may treat these as unreachable rather than as errors.
+11. **Unknown inputs.** If `instr`, `rs1_data`, or `rs2_data` contains `'X'` or `'Z'`, the resulting output values are unspecified, but every output is still driven (never retained, never left `'U'` after the first evaluation).
+12. **Simultaneous input changes.** When two or three inputs change in the same time step, only the settled combination is specified.
+13. **Words belonging to other extensions.** `opcode = 1110011` (SYSTEM), `0101111` (AMO), `0001011`, `1011111`, and any other opcode outside the eight listed → INERT. Execution therefore continues at `pc+4` rather than trapping or hanging.
+14. **`jal x0,#0` (halt).** Word `0x0000006F`. Produces `pc_src="10"`, `imm_sel="100"`, `reg_write='1'`, `wb_sel="01"`. The PC-stopping behavior is a consequence of the J immediate being zero downstream, not of any special case in `ctrl`.
+15. **Store versus load asymmetry.** `mem_write='1'` never coincides with `wb_sel="10"`; a load never asserts `mem_write`. `JALR` uses an immediate for its target yet writes `pc+4`, so it asserts `alu_src='1'`, `imm_sel="000"`, `wb_sel="01"`, `pc_src="11"`, `mem_write='0'`.
+16. **INERT words versus the write biconditionals (normative exception).** An INERT word asserts `reg_write='0'`, `mem_write='0'`, `wb_sel="00"`, `imm_sel="000"` **whatever its opcode is**. Therefore:
+    - a word with opcode `0100011` and `funct3 = 011` is INERT: `mem_write='0'` and `imm_sel="000"`;
+    - a word with opcode `0000011` and `funct3 = 011` is INERT: `wb_sel="00"`, not `"10"`;
+    - a word with opcode `1100011` and `funct3 = 110` is INERT: `imm_sel="000"`, not `"010"`;
+    - a word with opcode `1110011` is INERT: `reg_write='0'` although `1110011 ∉ {"0100011","1100011"}`.
+
+    Any consumer or test that assumes the bare biconditional over all 2³² words is wrong; use I6/I13 as written.
+17. **Every anchor and stimulus word must be verified field-by-field against the construction formula.** Before a word is used as a golden stimulus, recompute `(funct7<<25)|(rs2<<20)|(rs1<<15)|(funct3<<12)|(rd<<7)|opcode` (with the store, branch and OP-IMM field placements given in `## Operations`) and compare the resulting fields with the mnemonic written beside the word. **Four** error classes are forbidden:
+    - **OP-IMM `funct3` class error:** a word whose bits `[14:12]` are `000` decodes as **ADDI**, regardless of the mnemonic written beside it. The seven corrected OP-IMM anchors in `## Operations` were exactly this error.
+    - **Store `funct3` class error:** a word whose bits `[14:12]` are `000` decodes as **SB**, never as `SW`; `SW` requires `010`, `SH` requires `001`. See Edge case 18. `0x00308023` is `sb x3,0(x1)` and `0x00300023` is `sb x3,0(x0)`.
+    - **`rd`-field error:** a pair intended to vary `rd` must differ from its partner **only** in bits `[11:7]`. `0x003000B3` differs from `0x003100B3` in `rs1` (bits `[19:15]`), not in `rd`, and therefore does not test `rd`-independence at all; `0x00002083` differs from `0x00012083` in `rs1`, not in `rd`.
+    - **Branch register-field error:** a branch pair intended to vary a register-index field must differ from its partner in **exactly one** of `rs1` (bits `[19:15]`) or `rs2` (bits `[24:20]`), because a branch word has **no `rd` field** (bits `[11:7]` belong to the B immediate). The pair `0x00208063` (`beq x1,x2,#0`) vs `0x00000063` (`beq x0,x0,#0`) differs in **both** `rs1` and `rs2` and is therefore rejected as a single-field variation. The valid single-field branch pair is `0x00208063` (`beq x1,x2,#0`) vs `0x00200063` (`beq x0,x2,#0`), which differs **only** in `rs1`.
+
+    The golden model and every test must derive anchors mechanically from the fields, never by copying hex literals from prose. Where prose and encoding disagree, **the contract is defective and must be corrected in this document**; a test may not paper over the disagreement by relaxing its expected tuple, by asserting only a subset of outputs, or by re-interpreting the mnemonic.
+18. **Store width is a pure function of `funct3`; `000` is `SB`, never `SW`.** For opcode `0100011`: `funct3 = 000` → `SB` → `mem_width = "00"`; `001` → `SH` → `"01"`; `010` → `SW` → `"10"`; `011`…`111` → INERT (Edge case 6). No other field can influence `mem_width` for a legal store. Consequently the correct `sw` anchors with `rs1 = x1` / `rs1 = x0` and `rs2 = x3`, offset `#0` are `0x0030A023` and `0x00302023`, while `0x00308023` and `0x00300023` are `sb` words. Because the golden model classifies by decode key and never by label, a stimulus labelled `sw` that encodes `funct3 = 000` produces `mem_width = "00"` and contradicts both the normative STORE table and the test's own prose. Note that `reg_write` is `'0'` for all three store widths, so a mis-encoded store word can still satisfy a `reg_write`-only assertion; this is precisely why Pass criterion 5 checks the width column and not only `reg_write`. Invariant I14 makes the rule checkable.
+
+## Test strategy
+
+### Harness conventions (normative)
+
+- **No clock exists.** Each test case applies a stimulus triple `(instr, rs1_data, rs2_data)`, advances simulation by a fixed settling interval (at least two delta cycles, e.g. `await Timer(1, units="ps")`), then samples all nine outputs. Repeat for every case.
+- **Golden model.** A single pure reference function `expected(instr, rs1, rs2) -> tuple` is generated mechanically from the tables in `## Operations` (not hand-written per test). It must contain exactly **76** legal-instruction rows plus the INERT rule, must export the `LEGAL(instr)` predicate computed from the same tables, and must expose the canonical 76-word anchor set of `## Operations` (one word per legal key) used by T10 and T14(e). Every test compares the **full nine-element tuple**; partial comparison is not accepted.
+- **Stimulus provenance.** Every stimulus word in this document is a hex literal of a word derived by the construction formula of `## Operations`; the golden model never parses prose and never keys on a mnemonic. A word whose derivation does not match the label beside it is a contract defect (Edge cases 17–18) and blocks the suite until the contract text is corrected. The four corrected `rd`/store T8 words (`0x0030A023`, `0x00302023`, `0x00310033`, `0x00012003`) and the corrected branch-pair word (`0x00200063`) replace `0x00308023`, `0x00300023`, `0x003000B3`, `0x00002083` and `0x00000063` respectively.
+- **Invariant checking is split by scope**, because I3/I4/I6/I8 are scoped:
+  - *Unscoped* invariants — I1, I2, I3-reverse, I4-reverse, I5, I7, I9, I10, I11, I12, I13 — are asserted on **every** sampled vector, legal and INERT alike.
+  - *Legal-scoped* invariants — I3-forward, I4-forward, I6, I8-forward, I14 — are asserted only on vectors with `LEGAL(instr) = true`.
+  - The INERT exception is asserted explicitly on INERT vectors: `¬LEGAL(instr)` ⇒ the INERT tuple, including `reg_write='0'` for opcodes that are neither store nor branch.
+- **Evidence artifact.** One row per stimulus in a machine-readable log: `instr`, `rs1_data`, `rs2_data`, `LEGAL`, expected tuple, observed tuple, pass/fail. The suite passes only with zero mismatches and with full coverage of every selector code listed in `## Operations`.
+- **Domain assertions** run on every sampled tuple: `wb_sel ∈ {00,01,10}`, `mem_width ∈ {00,01,10}`, `imm_sel ∈ {000,001,010,011,100}`, `load_sel ∈ {000,001,010,011,100}`, and no output is `'U'`/`'Z'`/`'X'`.
+- **Component-level scope.** These tests drive `ctrl` directly and observe its nine output ports. They do **not** assert that CPU public-port tests can observe `ctrl`'s internal selectors; the selectors are a private contract between `ctrl` and its parent, and the parent owns any mapping onto other components (or derives each consumer's selector directly from the instruction fields). No test in this suite may be satisfied by, or cite, end-to-end CPU behavior as evidence about `wb_sel`, `imm_sel`, `pc_src`, `mem_width` or `load_sel`.
+
+### T1 — Opcode class separation
+
+- **Control class:** `opcode` (eight values).
+- **Causal relation:** `opcode` alone determines the class, hence seven of the nine outputs.
+- **Stimulus:** one representative legal word per opcode (`0x003100B3`, `0x00510093`, `0x00012083`, `0x00312023`, `0x00208063`, `0x000000B7`, `0x000000EF`, `0x000100E7`), operands fixed at `rs1_data = 0xFFFFFFFF`, `rs2_data = 0x00000001`.
+- **Expected:** the eight class tuples from the default table. With these operands the `beq` anchor is not taken, so its tuple is `0, 00, 0, 010, 00, 0, 0, 00, 000`.
+- **Discrimination:** the eight tuples must be pairwise distinct in at least one output; additionally, across the **whole suite** (the union of all stimuli in T1–T10, not just these eight), every code of `wb_sel`, `pc_src`, `imm_sel`, `mem_width`, `load_sel` and both values of `reg_write`, `alu_src`, `mem_write`, `branch_taken` must be witnessed at least once.
+
+### T2 — Load decode (`funct3` within opcode `0000011`)
+
+- **Control class:** `funct3` of a load.
+- **Causal relation:** with every other field held constant, `funct3` causally determines `(load_sel, mem_width)`.
+- **Stimulus:** five words differing **only** in `funct3 ∈ {000,001,010,100,101}` (`0x00010083`, `0x00011083`, `0x00012083`, `0x00014083`, `0x00015083`).
+- **Expected:** `load_sel = 000/001/010/011/100`, `mem_width = 00/01/10/00/01`, and `reg_write=1, wb_sel=10, alu_src=1, imm_sel=000, pc_src=00, mem_write=0` for all five.
+- **Discrimination:** all five `load_sel` codes must be distinct, and `mem_width` must differ between the byte and word forms; a decoder that collapsed LB→LW or LBU→LB would be caught by both columns.
+
+### T3 — Store decode (`funct3` within opcode `0100011`)
+
+- **Control class:** `funct3` of a store.
+- **Causal relation:** `funct3` determines `mem_width`; the class fixes `mem_write='1'`, `reg_write='0'`, `imm_sel="001"`.
+- **Stimulus:** three words differing only in `funct3 ∈ {000,001,010}` (`0x00310023` = `sb x3,0(x2)`, `0x00311023` = `sh x3,0(x2)`, `0x00312023` = `sw x3,0(x2)`).
+- **Expected:** `mem_width = 00/01/10` respectively, `mem_write='1'`, `reg_write='0'`, `wb_sel="00"`, `load_sel="000"`; invariant I14 holds on all three.
+- **Discrimination:** `mem_width` must change with `funct3`; a constant `"10"` fails. `reg_write` must be `'0'` for all three. **The first stimulus is `SB`, not `SW`**: a store word with `funct3 = 000` must be asserted with `mem_width = "00"` (Edge case 18). A test that labelled `0x00310023` as `sw` would contradict the normative table and must be corrected in the contract, not excused.
+
+### T4 — Branch condition truth table
+
+- **Control class:** `funct3` of opcode `1100011`, crossed with the operand pair.
+- **Causal relation:** two independent factors — `funct3` selects the comparator, `(rs1_data, rs2_data)` supplies its operands.
+- **Stimulus A (operand sweep, `instr` fixed):** for each of the six branch anchors (`0x00208063`, `0x00209063`, `0x0020A063`, `0x0020B063`, `0x0020C063`, `0x0020D063`), drive the pairs `P1=(0xFFFFFFFF,0x00000001)`, `P2=(0x80000000,0x7FFFFFFF)`, `P3=(0x00000001,0xFFFFFFFF)`, `P4=(0x80000000,0x80000000)`, `P5=(0x00000000,0x00000000)`, `P6=(0x7FFFFFFF,0x80000000)`.
+- **Expected `branch_taken`:**
+
+  | pair | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+  |---|---|---|---|---|---|---|
+  | P1 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P2 | 0 | 1 | 1 | 0 | 0 | 1 |
+  | P3 | 0 | 1 | 0 | 1 | 1 | 0 |
+  | P4 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P5 | 1 | 0 | 0 | 1 | 0 | 1 |
+  | P6 | 0 | 1 | 0 | 1 | 1 | 0 |
+
+- **Stimulus B (comparator sweep, operands fixed):** hold `P1` and vary only `funct3`; the six results must match the P1 column above.
+- **Port-swap discrimination:** for BLT/BGE/BLTU/BGEU also run `(rs2_data, rs1_data)`; the result must differ from the unswapped run for every pair with `rs1_data ≠ rs2_data`. This catches a decoder or consumer that exchanged the two operand roles. (BEQ/BNE are inherently symmetric and are exempt.)
+- **Width discrimination:** with `rs2_data = 0x00000000`, flip only bit 31 of `rs1_data` (`0x7FFFFFFF` ↔ `0x80000000`): BLT must flip (`0`→`1`) while BLTU must stay `0` (both operands are unsigned-non-negative). With `rs2_data = 0x80000000`, the same bit-31 flip must flip BLTU (`1`→`0`) and BGEU (`0`→`1`) while BLT stays `0` and BGE stays `1`. Together these prove that the unsigned pair compares the full 32-bit magnitude and that the signed pair interprets bit 31. *(The earlier claim that `rs2_data = 0xFFFFFFFF` discriminates bit 31 is false and is not used: `0x7FFFFFFF` and `0x80000000` are both unsigned-less than `0xFFFFFFFF`.)*
+- **`pc_src` coupling:** for each branch, `pc_src` must be `"01"` exactly when `branch_taken='1'`, else `"00"`; no other opcode may ever produce `"01"` (assert I1 on every vector, including INERT ones).
+
+### T5 — Write-back source selection
+
+- **Control class:** instruction class as it determines `wb_sel`.
+- **Causal relation:** class → `wb_sel`, with `reg_write` co-determined.
+- **Stimulus:** `add` (`0x003100B3`), `addi` (`0x00510093`), `lw` (`0x00012083`), `jal x1,#0` (`0x000000EF`), `jalr x1,x2,#0` (`0x000100E7`), `lui` (`0x000000B7`).
+- **Expected:** `wb_sel = 00, 00, 10, 01, 01, 00`; `reg_write='1'` for all six.
+- **Discrimination:** JAL and JALR must both be `"01"` and must differ from LW's `"10"` and from the ALU-result `"00"`; a decoder that routed the link value through the ALU result would be caught.
+
+### T6 — Immediate-form selection
+
+- **Control class:** `imm_sel`.
+- **Causal relation:** instruction class → immediate form.
+- **Stimulus:** `addi` (I), `sw` (`0x00312023`, S), `beq` (B), `lui` (U), `jal` (J), plus one word from each remaining class.
+- **Expected:** `imm_sel = 000, 001, 010, 011, 100` respectively.
+- **Discrimination:** all five codes must be observed at least once across the suite and must be pairwise distinct; no stimulus — legal or INERT — may ever yield `"101"`, `"110"`, or `"111"`.
+
+### T7 — ALU second-operand source
+
+- **Control class:** `alu_src`.
+- **Causal relation:** class → `alu_src`; within opcode `0110011` it must be `'0'` for **every** `funct7`, and within opcode `0010011` it must be `'1'` for **every** `funct3`.
+- **Stimulus:** `'0'` group — `add` `0x003100B3` (f7=`0x00`), `sub` `0x403100B3` (f7=`0x20`), `mul` `0x023100B3` (f7=`0x01`), `div` `0x023140B3` (f7=`0x01`), `sh2add` `0x203140B3` (f7=`0x10`), `rol` `0x603110B3` (f7=`0x30`), `binv` `0x683110B3` (f7=`0x34`), `bset` `0x283110B3` (f7=`0x14`), `czero.eqz` `0x0E3150B3` (f7=`0x07`), `czero.nez` `0x0E3170B3` (f7=`0x07`), `zext.h` `0x080140B3` (f7=`0x04`), `min` `0x0A3140B3` (f7=`0x05`), **`bclr` `0x483110B3` (f7=`0x24`)**, **`bext` `0x483150B3` (f7=`0x24`)**, `beq` `0x00208063`. `'1'` group — `addi` `0x00510093`, `slli` `0x00411093`, `clz` `0x60011093`, `rori` `0x60415093`, `orc.b` `0x28715093`, `rev8` `0x69815093`, `bseti` `0x28511093`, `bclri` `0x48211093`, `binvi` `0x68511093`, `bexti` `0x48215093`, `lb` `0x00010083`, `sw` `0x00312023`, `jalr` `0x000100E7`, `lui` `0x000000B7`, `auipc` `0x00000097`.
+- **Expected:** the stated `alu_src` for each; `jal` must be `'0'`.
+- **Discrimination:** sampling only `add` vs `addi` would pass a decoder that keyed on `funct3` alone; the sweep across all **eleven** `funct7` values of opcode `0110011` (`0x00, 0x01, 0x04, 0x05, 0x07, 0x10, 0x14, 0x20, 0x24, 0x30, 0x34` — including `0x07` Zicond, `0x01` M, `0x24` BCLR/BEXT and `0x34` BINV) and all eight `funct3` values of opcode `0010011` (including the `0x34` refinement under `funct3=001`, which is `BINVI`) is mandatory. The `bclr`/`bext` anchors close the previously omitted `funct7=0x24` slot, so this test alone witnesses all eleven values at the component level; coverage is **not** deferred to T14. Because `lui` asserts `alu_src='1'`, invariant I9 must include opcode `0110111`; a golden model that omitted it would fail this test on `lui`.
+
+### T8 — Register-write enable and register-field independence
+
+- **Control class:** `reg_write`.
+- **Causal relation:** instruction class → `reg_write`; the register-index fields must have no influence on `reg_write` or on any other output.
+- **Stimulus:** five pairs of words. **Each pair differs in exactly one register-index field**, and `rs1_data`/`rs2_data` are held at the same fixed values across both members of a pair:
+
+  | Pair | Varying field | Word A | Word B |
+  |---|---|---|---|
+  | R-type `rd` | `rd` | `add x1,x2,x3` = `0x003100B3` | `add x0,x2,x3` = `0x00310033` |
+  | Load `rd` | `rd` | `lw x1,0(x2)` = `0x00012083` | `lw x0,0(x2)` = `0x00012003` |
+  | J-type `rd` | `rd` | `jal x1,#0` = `0x000000EF` | `jal x0,#0` = `0x0000006F` |
+  | Store `rs1` (no `rd` field) | `rs1` | `sw x3,0(x1)` = `0x0030A023` | `sw x3,0(x0)` = `0x00302023` |
+  | Branch `rs1` (no `rd` field) | `rs1` | `beq x1,x2,#0` = `0x00208063` | `beq x0,x2,#0` = `0x00200063` |
+
+- **Mandatory derivation check.** Every word above is recomputed as `(funct7<<25)|(rs2<<20)|(rs1<<15)|(funct3<<12)|(rd<<7)|opcode` before use. In particular both store words carry `funct3 = 010` in bits `[14:12]`; a store word with `funct3 = 000` is `SB` (Edge case 18) and is **not** an acceptable substitute. The `rd`-varying pairs differ only in bits `[11:7]`; `0x003000B3` and `0x00002083` (which vary `rs1` instead) are rejected by this check (Edge case 17). The branch pair differs **only** in `rs1` (bits `[19:15]`): `0x00208063` vs `0x00000063` varies both `rs1` and `rs2` and is rejected (Edge case 17); the valid partner is `0x00200063` (`beq x0,x2,#0`).
+- **Expected:** each pair yields the **identical nine-element tuple**. `reg_write='1'` for all six `add`/`lw`/`jal` words and `'0'` for both `sw` words and both `beq` words. Over the whole legal set, `reg_write='1'` for the 67 register-writing instructions and `'0'` for the 6 legal branches and 3 legal stores. For the store pair `mem_width = "10"` in both runs (word, not byte).
+- **Operand-invariance sub-check:** repeat the branch pair with `rs1_data = 0xFFFFFFFF`, `rs2_data = 0x00000001` (BEQ not taken) and again with `rs1_data = rs2_data = 0x80000000` (BEQ taken). `branch_taken` must follow the operand ports in both runs and must be equal across each pair; no output may depend on the register-index fields (I10). Because both branch members are `beq` with the same `funct3`, the comparator is identical and only the `rs1_data`/`rs2_data` ports — not the `rs1`/`rs2` register-index fields — can change `branch_taken`.
+- **Discrimination:** if `reg_write` were derived from `rd ≠ 0`, the `x0` variants would differ and the test would fail. Assert the legal-scoped form of I6 here (67 vs 9) and the INERT form of I6 in T11/T12. Note that using `0x00308023` as a `sw` stimulus would still pass a `reg_write='0'` assertion (all stores assert it) while silently failing to exercise the word-width column and contradicting the normative store table; checking `mem_width` closes that hole. Note also that using `0x00000063` as the branch partner would pass a per-tuple equality check but would silently violate the single-field invariant and give false confidence about `rs2`-field independence; checking that the pair differs in exactly one field closes that hole.
+
+### T9 — Next-PC source
+
+- **Control class:** `pc_src`.
+- **Causal relation:** class and branch condition → `pc_src`.
+- **Stimulus:** `add` (`0x003100B3`, sequential), `beq x1,x2,#0` (`0x00208063`) with P4 (taken), the same `beq` word with P1 (not taken), `jal` (`0x000000EF`), `jalr` (`0x000100E7`).
+- **Expected:** `pc_src = 00, 01, 00, 10, 11`.
+- **Discrimination:** all four codes must be observed; the taken/not-taken pair isolates the condition's effect on `pc_src` while holding `instr` constant. Assert I1 and I2 globally, on legal and INERT vectors alike.
+
+### T10 — Memory-write exclusivity
+
+- **Control class:** `mem_write`.
+- **Causal relation:** `mem_write='1'` ⇔ the instruction is one of SB, SH, SW.
+- **Stimulus:** the **canonical 76-word anchor set** of `## Operations` (one word per legal key), operands fixed.
+- **Expected:** `mem_write='1'` for exactly SB, SH, SW; `'0'` for the other 73 legal instructions, with explicit attention to the five loads and to `jalr` (which consumes an immediate but must not write memory). Across the three stores the observed `mem_width` must be `00`, `01`, `10` in `funct3` order (I14).
+- **Discrimination:** the count must be exactly 3; any load asserting `mem_write` fails. Note that this test alone does not exercise the INERT exception; T11/T12 do.
+
+### T11 — Undecodable words → INERT
+
+All `funct3` and `instr[24:20]` literals in this section are written as **binary bit strings** (e.g. `funct3∈{000,001,010,011}` denotes the four values `000`, `001`, `010`, `011`; it is not the decimal set `{0,1,2,3}`).
+
+- **Control class:** decode-key completeness.
+- **Causal relation:** absence of a legal key → INERT tuple.
+- **Stimulus:** at minimum —
+  - opcodes `1110011`, `0101111`, `0001011`, `1011111`, `1111111`;
+  - loads with `funct3 ∈ {011,110,111}`; stores with `funct3 ∈ {011,100,101,110,111}`; branches with `funct3 ∈ {110,111}`;
+  - opcode `0110011`: every `funct7 ∉ {0x00,0x01,0x04,0x05,0x07,0x10,0x14,0x20,0x24,0x30,0x34}` (117 values, any `funct3`), plus the INERT refinements of the eleven legal values: `(0x04, rs2≠00000)`, `(0x05, funct3∈{000,001,010,011})`, `(0x07, funct3∉{101,111})`, `(0x10, funct3∉{010,100,110})`, `(0x14, funct3≠001)`, `(0x20, funct3∈{001,010,011})`, `(0x24, funct3∉{001,101})`, `(0x30, funct3∉{001,101})`, `(0x34, funct3≠001)`;
+  - opcode `0010011`: `(funct3=001, funct7 ∉ {0x00,0x14,0x24,0x30,0x34})`, `(funct3=001, funct7=0x30, instr[24:20] ∉ {00000,00001,00010,00100,00101})`, `(funct3=101, funct7=0x14, instr[24:20] ≠ 00111)`, `(funct3=101, funct7=0x34, instr[24:20] ≠ 11000)`, `(funct3=101, funct7 ∉ {0x00,0x14,0x20,0x24,0x30,0x34})`.
+- **Explicit exclusion:** `(funct3=001, funct7=0x34)` is **`BINVI`** and is therefore **legal**; it must appear in the legal sweep (T14(c)) with the OP-IMM default tuple and never in this INERT list.
+- **Expected:** the INERT tuple exactly, for every stimulus, over at least three operand pairs `(0x00000000,0x00000000)`, `(0x00000000,0xFFFFFFFF)`, `(0xFFFFFFFF,0x80000000)`. For store opcodes with `funct3 ∈ {011…111}` the expected `mem_width` is `"00"` and `mem_write` is `'0'` — this is the complement of the legal store rows and must not be confused with them.
+- **Invariant assertions:** on every INERT stimulus assert I1, I2, I3-reverse, I4-reverse, I5, I7, I9, I10, I11, I12 and **I13**. In particular assert `reg_write='0'` together with the explicit statement that this does **not** imply `opcode ∈ {"0100011","1100011"}` (the I6 INERT exception), and assert `mem_write='0'`, `wb_sel="00"`, `imm_sel="000"` for INERT words whose opcode is `0100011`, `0000011` or `1100011`.
+- **Discrimination:** INERT must be distinguishable from every legal tuple; in particular it must not coincide with any store (which shares `reg_write='0'`, `wb_sel="00"`, `pc_src="00"` but differs in `mem_write`, `imm_sel`, `alu_src`) nor with any branch (which differs in `imm_sel`). Note that for `funct7=0x05`, `funct3=100` is MIN (legal) and is **not** INERT; only `funct3∈{000,001,010,011}` is INERT.
+
+### T12 — Totality, domain closure, and operand independence
+
+- **Control class:** global invariants I1–I14.
+- **Causal relation:** outputs are a pure function of the inputs; for every input that is not a legal branch they must not depend on the operand ports.
+- **Stimulus:**
+  (a) a seeded pseudo-random walk of ≥ 1000 **legal** instruction words drawn from the 76 legal keys (so `BINVI` and the corrected OP-IMM forms are included), operands drawn from `{0x00000000, 0x00000001, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA}`;
+  (b) for each of the 70 non-branch legal instructions, the full 7×7 cross product of that operand set;
+  (c) an **INERT** set: the structured INERT stimuli of T11 plus ≥ 1000 seeded pseudo-random words filtered by `LEGAL(instr) = false`, crossed with `{0x00000000, 0x80000000, 0xFFFFFFFF}`.
+- **Expected:** every sampled tuple equals the golden model. For (a) and (b): all selectors lie in their declared domains; the legal-scoped invariants (I3-forward, I4-forward, I6, I8-forward, I14) hold; for (b) all nine outputs are constant across the entire cross product. For (c): every tuple equals the INERT tuple, all nine outputs are constant across the cross product (I10 extended to INERT words), and the unscoped invariants I1, I2, I3-reverse, I4-reverse, I5, I7, I9, I11, I12, I13 hold.
+- **Discrimination:** any retention of a previous value, any `'U'`/`'X'` leakage, any operand-dependent output on a non-branch instruction or on an INERT word, or any INERT word that fails I13, fails the suite.
+
+### T13 — Zero-latency settling
+
+- **Control class:** timing contract.
+- **Causal relation:** an input change must be reflected in all outputs within the same time step.
+- **Stimulus:** hold a fixed operand pair; apply a sequence of at least 20 instruction words back-to-back with **zero elapsed simulation time** between them (repeated delta advances only), sampling after each. The sequence must mix classes so that consecutive words differ in at least one selector, e.g. `add` → `lw` → `jal` → `beq` (taken) → `sw` → INERT word → `add`.
+- **Expected:** after each application the full tuple matches the golden model for the currently applied word; no sample may match the previously applied word's tuple unless the two words are in the same class with the same overlays.
+- **Discrimination:** a one-step retention would show up as the previous tuple; this test is the executable form of the "zero cycles" timing claim.
+
+### T14 — Exhaustive key sweep and mutation
+
+- **Control class:** completeness of the decode key space.
+- **Causal relation:** every `(opcode, funct3, funct7[, instr[24:20]])` key maps either to one of the 76 legal tuples or to INERT.
+- **Stimulus:**
+  - **(a)** `funct3` sweeps with `rd`/`rs1`/`rs2` fixed: opcode `0000011` over all 8 `funct3` (8 vectors), opcode `0100011` over all 8 `funct3` (8 vectors), opcode `1100011` over all 8 `funct3` (8 vectors) → 24 vectors.
+  - **(b)** opcode `0110011`: exhaustive `(funct3, funct7)` = 8 × 128 = 1024 vectors with `rs2 = 00000`, `rd = 00001`, `rs1 = 00010`; plus a targeted sweep of `funct7 = 0x04` over all 32 `rs2` values with `funct3 = 100` (32 vectors), which witnesses the only `rs2`-dependent key.
+  - **(c)** opcode `0010011`: exhaustive `(funct3, instr[31:25], instr[24:20])` = 8 × 128 × 32 = 32768 vectors with `rd = 00001`, `rs1 = 00010`. (`rd` and `rs1` never participate in the key and are held fixed; `instr[24:20]` must be swept because the unary and single-bit immediate forms refine on it.)
+  - **(d)** the four unconditional opcodes `0110111`, `0010111`, `1101111`, `1100111`, one word each with `rd = 00001` (4 vectors).
+  - **(e)** mutation: for each of the **76 canonical anchor words** — including the corrected OP-IMM words `0x60011093`, `0x00415093`, `0x40415093`, `0x60415093`, `0x28715093`, `0x69815093`, `0x48211093`, the corrected store anchors `0x00310023`, `0x00311023`, `0x00312023` and the branch anchors `0x00208063`…`0x0020D063` — flip each of the 32 bit positions (**76 × 32 = 2432 mutants**). Each mutant is compared against the golden model, which classifies it either as a legal key (possibly with different registers) or as INERT. Mutants of a store anchor that change only `funct3` to `001`/`010` must land on the SH/SW rows with `mem_width = 01`/`10`, and mutants that change `funct3` to `000` from `001`/`010` must land on the SB row with `mem_width = 00`.
+- **Expected:**
+  - every vector resolves either to the golden tuple of a legal instruction or to the INERT tuple; no result ever contains an out-of-domain selector code (I11, I12);
+  - the number of **distinct legal keys** discovered in (a)+(b)+(c)+(d) is exactly
+    `5 (loads) + 3 (stores) + 6 (branches) + 37 (OP) + 21 (OP-IMM) + 1 (LUI) + 1 (AUIPC) + 1 (JAL) + 1 (JALR) = 76`,
+    with the per-group breakdown `5+3+6 = 14` from (a), `37` from (b), `21` from (c), `4` from (d). The `rs2` sweep in (b) contributes **zero** new legal keys (`rs2 = 00000` already yields `ZEXT.H`; the other 31 `rs2` values are INERT), so it must not be added to the total;
+  - the three store keys discovered in (a) are exactly `funct3 ∈ {000,001,010}` with `mem_width ∈ {00,01,10}` respectively; `funct3 ∈ {011…111}` under opcode `0100011` contributes no legal key;
+  - the 21 OP-IMM keys discovered in (c) must include `(funct3=001, funct7=0x34)` = `BINVI`;
+  - the set of discovered legal keys must equal the golden table's key set exactly, and every discovered key must appear at least once.
+- **Discrimination:** this is the strongest evidence that no two instructions are merged and that no legal key is silently dropped; a single mis-decoded `funct7`/`instr[24:20]`/`rs2` refinement shows up as a mutant landing on the wrong legal tuple. A sweep that omits opcode `1100011` would report 70 legal keys instead of 76 and must fail; a sweep that omits the four unconditional opcodes would report 72; a sweep that omits `instr[24:20]` in (c) would report fewer than 21 OP-IMM keys; a sweep that treats `funct3 = 000` under opcode `0100011` as `SW` would report the right key count but the wrong `mem_width` and must fail; **a decoder that still reports INERT for `(001, 0x34)` reports 20 OP-IMM keys and a total of 75, and must fail.**
+
+### Pass criteria
+
+1. Zero tuple mismatches across T1–T14.
+2. The golden table contains exactly **76** legal rows (37 R + **21 OP-IMM including `BINVI`** + 5 LD + 3 ST + 6 BR + 2 U + 1 J + 1 JR), the INERT rule, the `LEGAL` predicate, and the canonical 76-word anchor set; every selector code in `## Operations` is witnessed at least once.
+3. All **unscoped** invariants (I1, I2, I3-reverse, I4-reverse, I5, I7, I9, I10, I11, I12, I13) hold on **every** sampled vector, legal and INERT alike. All **legal-scoped** invariants (I3-forward, I4-forward, I6, I8-forward, I14) hold on every legal vector, and the INERT exception to the bare `reg_write` biconditional is explicitly asserted on INERT vectors. In particular, I9 must hold for `lui` (opcode `0110111`), which asserts `alu_src='1'`.
+4. T14 discovers exactly 76 distinct legal keys and that set equals the golden table's key set; the OP-IMM group yields exactly 21 keys including `(001, 0x34)`, and the store group yields exactly three keys with `mem_width = 00/01/10`.
+5. Every anchor and stimulus word used reproduces `(funct7<<25)|(rs2<<20)|(rs1<<15)|(funct3<<12)|(rd<<7)|opcode` with **every** field matching its table row: the seven corrected OP-IMM words replace `0x60010093`, `0x00410093`, `0x40410093`, `0x60410093`, `0x28710093`, `0x69810093`, `0x48210093`; the four corrected `rd`/store T8 words `0x0030A023`, `0x00302023`, `0x00310033`, `0x00012003` replace `0x00308023`, `0x00300023`, `0x003000B3`, `0x00002083`; and the corrected branch-pair word `0x00200063` replaces `0x00000063`. For every store stimulus, bits `[14:12]` must equal the SB/SH/SW row (`000`/`001`/`010`) and the observed `mem_width` must be `00`/`01`/`10` respectively. **A store word carrying `funct3 = 000` that the prose calls `sw` fails this criterion even if `reg_write='0'` happens to match**, because `SB` and `SW` differ in `mem_width` (Edge case 18).
+6. Each of the five T8 pairs differs from its partner in **exactly one** register-index field and yields an identical nine-element tuple. For the branch pair this means a difference in `rs1` (bits `[19:15]`) **only** — `0x00208063` (`beq x1,x2,#0`) vs `0x00200063` (`beq x0,x2,#0`) — and **not** a difference in both `rs1` and `rs2` such as `0x00208063` vs `0x00000063`, which is rejected (Edge case 17). `branch_taken` follows the operand ports rather than the register-index fields in both operand runs.
+7. The evidence log is reproducible from a fixed seed and contains one row per stimulus, including the `LEGAL` classification and, for INERT rows, the asserted exception.

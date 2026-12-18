@@ -1,0 +1,333 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7_bit5 : in std_logic;
+        reg_write : out std_logic;
+        mem_write : out std_logic;
+        mem_read : out std_logic;
+        imm_sel : out std_logic_vector(2 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_src_a_pc : out std_logic;
+        alu_src_b_imm : out std_logic;
+        alu_src_a_zero : out std_logic;
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        is_illegal : out std_logic
+    );
+end control_unit;
+```
+
+## Responsibility
+Decode opcode, funct3 and funct7 (instr[31:25], instr[14:12], instr[6:0]) into control signals for the datapath: register write enable, memory write enable, load/store width, immediate format, ALU operation and operand selects, branch and jump flags, and write-back source.
+
+## Timing
+
+- `control_unit` is purely combinational. Each output is a function of the current values of `opcode`, `funct3`, and `funct7_bit5` only.
+- There is no clock input, no registered output, and no latency. No clock edge is required to observe a result.
+- Outputs do not depend on previous inputs or on any history.
+- Settling: after the inputs change, the outputs are valid once the simulation has settled. Simulation time does not advance while delta cycles at the current time are still pending, so a sample taken at a later simulation time (for example, `Timer(1, 'ns')` after the last input change) is taken after all combinational updates have completed. This is the only property the timing check relies on. The check does not compare the sample delay against the length of any delta cycle.
+
+## Reset
+
+`none`. The component has no state and no reset input. Its outputs are defined for every binary input combination (see Edge cases), with no reset-dependent behavior.
+
+## Behavior
+
+**Field mapping.** The inputs are extracted from the instruction as follows. This mapping is the only field-to-bit correspondence for this component.
+
+- `opcode` = `instr[6:0]`
+- `funct3` = `instr[14:12]`
+- `funct7_bit5` = `instr[30]`
+
+`funct7_bit5` is the only `funct7`-related input. It is the single bit `instr[30]`, not a 7-bit `funct7` field. Where the input is described as `funct7_bit5`, the index `[5]` is the position within the 7-bit `funct7` field, which is `instr[30]`. No input port carries `instr[31]` or `instr[29:25]`. Where other text describes `funct7` as `instr[31:25]`, this field mapping governs for this component.
+
+**Input domain.** The defined domain is all 2048 combinations of `opcode` (7 bits), `funct3` (3 bits), and `funct7_bit5` (1 bit).
+
+- No output may depend on `instr[31]` or `instr[29:25]`, because those bits do not reach this component.
+- An instruction whose only distinguishing `funct7` bits are not visible decodes as its `funct7 = 0x00` or `funct7 = 0x20` form, selected by `funct7_bit5` alone.
+- Consequence: encodings that differ from the RV32I `funct7` values only in invisible bits are not detected here. Examples are `OP` with `funct7 = 0x01` (M extension), which decodes as `ADD` when `funct7_bit5 = 0`, and `SLLI`/`SRLI` with non-zero `instr[31:25]` other than bit 30, which decode as `SLLI`/`SRLI`. Such words are not checked. They are outside the validated domain of this component, and the component does not claim to reject them.
+
+**Classification.** Each opcode is classified into exactly one of the following. Every other opcode is illegal.
+
+| Opcode (`0b`) | Class | Writes `rd` |
+|---|---|---|
+| `0110111` | LUI | yes |
+| `0010111` | AUIPC | yes |
+| `1101111` | JAL | yes |
+| `1100111` | JALR (requires `funct3 = 000`) | yes |
+| `1100011` | BRANCH (legal `funct3` only) | no |
+| `0000011` | LOAD (legal `funct3` only) | yes |
+| `0100011` | STORE (legal `funct3` only) | no |
+| `0010011` | OP-IMM (legal `funct3`/`funct7_bit5` combinations only) | yes |
+| `0110011` | OP (legal `funct3`/`funct7_bit5` combinations only) | yes |
+
+Opcodes `0001111` (FENCE) and `1110011` (SYSTEM) are classified as illegal. All other opcodes are illegal.
+
+**Scope authority for `is_illegal`.** The project profile (the CPU specification, which excludes FENCE, ECALL, EBREAK, and CSRs) is the authority for the legal set. The RV32I reference lists FENCE and SYSTEM as base-ISA instructions, but they are outside this project's required set. Treating `0001111` and `1110011` as illegal is therefore a deliberate non-support choice made by project scope. It is not a claim about the RV32I base encoding, and it is not a contradiction with the RV32I reference: this component reports them as illegal because the CPU does not implement them, not because the base ISA forbids them.
+
+**Definition of `is_illegal`.** `is_illegal = '1'` exactly when the triple `(opcode, funct3, funct7_bit5)` matches an illegal condition listed under Operations. Illegality is defined only with respect to `opcode`, `funct3`, and `funct7_bit5`. It is not a statement about the full 32-bit instruction. Invisible `funct7` bits (`instr[31]`, `instr[29:25]`) are not checked, and a word that is illegal only because of those bits is reported as legal here.
+
+**Field use.** The roles of each input inside this component are:
+
+- `funct3` is used for three purposes only:
+  1. **Legality** of JALR, BRANCH, LOAD, STORE, OP-IMM, and OP, as listed under Illegal conditions.
+  2. **ALU operation selection** for BRANCH (the six branch codes `1010`–`1111` are chosen by `funct3`), OP-IMM, and OP. These are the only cases where `funct3` selects an output of this component.
+  3. **Width and sign selection for LOAD and STORE** is performed by the consumer, not by this component. This component does not use `funct3` to select any LOAD or STORE output. Its LOAD and STORE outputs are the same for every legal `funct3`, so `funct3` affects them only through legality.
+
+  For LUI, AUIPC, and JAL, `funct3` is ignored and never causes an illegal result.
+- `funct7_bit5` is used only where the Operations table says so:
+  - OP: `ADD`/`SUB` (`funct3 = 000`) and `SRL`/`SRA` (`funct3 = 101`) select `alu_op`.
+  - OP-IMM: `SRLI`/`SRAI` (`funct3 = 101`) select `alu_op`.
+  - Legality: `SLL`/`SLLI` (`funct3 = 001`) require `funct7_bit5 = 0`. `SRL`/`SRLI`/`SRA`/`SRAI` (`funct3 = 101`) accept either value. All other OP `funct3` values require `funct7_bit5 = 0`. For OP-IMM non-shift forms, `funct7_bit5` is ignored.
+  - For every other opcode it is ignored.
+
+**Width and sign of loads and stores.** This interface has no output for access width or sign extension. The consumer obtains them directly from `funct3`. This component's outputs for LOAD and STORE are limited to `mem_read`/`mem_write`, `imm_sel`, `alu_op` (ADD), `alu_src_b_imm`, `wb_sel`, and `is_illegal`.
+
+**Output rules that hold for every input.**
+
+- `is_illegal = '1'` exactly as defined above.
+- When `is_illegal = '1'`: `reg_write = '0'`, `mem_write = '0'`, `mem_read = '0'`, `alu_src_a_pc = '0'`, `alu_src_b_imm = '0'`, `alu_src_a_zero = '0'`, `is_branch = '0'`, `is_jal = '0'`, `is_jalr = '0'`, `imm_sel = "111"`, `alu_op = "0000"`, `wb_sel = "00"`.
+- `mem_write = '1'` only for legal STORE. `mem_read = '1'` only for legal LOAD.
+- `is_branch`, `is_jal`, and `is_jalr` are mutually exclusive: at most one is `'1'`.
+- `alu_src_a_pc = '1'` and `alu_src_a_zero = '1'` are never both `'1'`.
+- `reg_write = '1'` only for legal LUI, AUIPC, JAL, JALR, LOAD, OP-IMM, and OP.
+- `wb_sel = "01"` only for legal LOAD. `wb_sel = "10"` only for legal JAL and JALR. `wb_sel = "11"` is never emitted.
+- `wb_sel` has no meaningful value for non-writing instructions. For those it is `"00"`.
+- The consumer treats `alu_op` for branches, JAL, JALR, LUI, AUIPC, LOAD, and STORE as defined in the Operations table.
+- The control unit never decides whether `rd = x0` is written. Writes to `x0` are the consumer's responsibility.
+- The control unit does not compute branch targets, jump targets, or the branch outcome. It only names the operation.
+
+**Changes relative to the previous contract.** The following rules are changed or made explicit. No other encoding or decode result is changed.
+
+1. `is_illegal` is defined over the decodable domain `(opcode, funct3, funct7_bit5)` only. Invisible `funct7` bits are explicitly not checked.
+2. The field mapping is stated as `opcode = instr[6:0]`, `funct3 = instr[14:12]`, `funct7_bit5 = instr[30]`. Any other pairing of names and bit ranges is superseded.
+3. The count of "other" opcodes is 117 (128 − 9 legal − 2 explicitly illegal), not 119.
+4. The timing justification is stated as sampling after simulation has settled, not as a comparison with delta-cycle length.
+5. The description of `funct3` use is corrected. `funct3` is used for legality, for BRANCH/OP-IMM/OP ALU selection, and never selects a LOAD or STORE output inside this component. Width and sign are the consumer's choice.
+6. The FENCE/SYSTEM illegality is stated as a deliberate project-scope choice, not as a claim about the RV32I base encoding.
+7. **Test expectation correction (no decode change).** The Run B expectation for OP was wrong in the previous Test strategy. `OP` with `funct3 = 111` and `funct7_bit5 = 0` is AND and is legal. `OP` with `funct3 = 111` and `funct7_bit5 = 1` is illegal. The decode table and illegal conditions are unchanged; only the test expectation is corrected.
+
+## Operations
+
+**Selector encodings.** These encodings are private to this component. They are the only encodings this contract defines for `imm_sel`, `alu_op`, and `wb_sel`. No other entity is required to share them, and this component has no generated dependencies. A parent that uses a different numeric encoding for its datapath selectors must define its own explicit adaptation from these codes, or derive each selector directly from the instruction fields. Such adaptation does not change this component's interface.
+
+`imm_sel` (3 bits):
+
+| Code | Meaning |
+|---|---|
+| `000` | I-type immediate |
+| `001` | S-type immediate |
+| `010` | B-type immediate |
+| `011` | U-type immediate |
+| `100` | J-type immediate |
+| `111` | no immediate (OP, and every illegal instruction) |
+| `101`, `110` | never emitted |
+
+`alu_op` (4 bits):
+
+| Code | Name | Meaning on `(A, B)` |
+|---|---|---|
+| `0000` | ADD | `A + B` |
+| `0001` | SUB | `A - B` |
+| `0010` | SLL | `A << B[4:0]` |
+| `0011` | SLT | `1` if `A < B` signed, else `0` |
+| `0100` | SLTU | `1` if `A < B` unsigned, else `0` |
+| `0101` | XOR | `A xor B` |
+| `0110` | SRL | `A >> B[4:0]` logical |
+| `0111` | SRA | `A >> B[4:0]` arithmetic |
+| `1000` | OR | `A or B` |
+| `1001` | AND | `A and B` |
+| `1010` | BEQ | branch condition: `A = B` (result bit 0 = taken) |
+| `1011` | BNE | branch condition: `A /= B` (result bit 0 = taken) |
+| `1100` | BLT | branch condition: `A < B` signed (result bit 0 = taken) |
+| `1101` | BGE | branch condition: `A >= B` signed (result bit 0 = taken) |
+| `1110` | BLTU | branch condition: `A < B` unsigned (result bit 0 = taken) |
+| `1111` | BGEU | branch condition: `A >= B` unsigned (result bit 0 = taken) |
+
+For branch codes, `A` is `rs1` and `B` is `rs2`. The consumer computes the branch target `pc + B-immediate` itself. For JAL, `alu_op = ADD` with `A = pc`, `B = J-immediate`. For JALR, `alu_op = ADD` with `A = rs1`, `B = I-immediate`; the consumer clears bit 0 of the sum.
+
+`alu_src_a_pc`, `alu_src_a_zero`, `alu_src_b_imm`: `'1'` selects `pc`, zero, and the immediate respectively. Otherwise `A` is `rs1` and `B` is `rs2`.
+
+`wb_sel` (2 bits):
+
+| Code | Meaning |
+|---|---|
+| `00` | ALU result |
+| `01` | data memory read value (LOAD) |
+| `10` | `pc + 4` (JAL, JALR) |
+| `11` | never emitted |
+
+**Instruction decode table.** Columns: `reg_write`, `mem_read`, `mem_write`, `imm_sel`, `alu_op`, `alu_src_a_pc`, `alu_src_a_zero`, `alu_src_b_imm`, `is_branch`, `is_jal`, `is_jalr`, `wb_sel`. Unlisted combinations are illegal. This table is complete for every legal row. Every output is defined by this table and the illegal conditions below, and no other output value is permitted.
+
+| Instruction | opcode | funct3 | funct7_bit5 | reg_write | mem_read | mem_write | imm_sel | alu_op | a_pc | a_zero | b_imm | is_branch | is_jal | is_jalr | wb_sel |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `0110111` | any | any | 1 | 0 | 0 | `011` | `0000` | 0 | 1 | 1 | 0 | 0 | 0 | `00` |
+| AUIPC | `0010111` | any | any | 1 | 0 | 0 | `011` | `0000` | 1 | 0 | 1 | 0 | 0 | 0 | `00` |
+| JAL | `1101111` | any | any | 1 | 0 | 0 | `100` | `0000` | 1 | 0 | 1 | 0 | 1 | 0 | `10` |
+| JALR | `1100111` | `000` | any | 1 | 0 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 1 | `10` |
+| BEQ | `1100011` | `000` | any | 0 | 0 | 0 | `010` | `1010` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| BNE | `1100011` | `001` | any | 0 | 0 | 0 | `010` | `1011` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| BLT | `1100011` | `100` | any | 0 | 0 | 0 | `010` | `1100` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| BGE | `1100011` | `101` | any | 0 | 0 | 0 | `010` | `1101` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| BLTU | `1100011` | `110` | any | 0 | 0 | 0 | `010` | `1110` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| BGEU | `1100011` | `111` | any | 0 | 0 | 0 | `010` | `1111` | 0 | 0 | 0 | 1 | 0 | 0 | `00` |
+| LB | `0000011` | `000` | any | 1 | 1 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `01` |
+| LH | `0000011` | `001` | any | 1 | 1 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `01` |
+| LW | `0000011` | `010` | any | 1 | 1 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `01` |
+| LBU | `0000011` | `100` | any | 1 | 1 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `01` |
+| LHU | `0000011` | `101` | any | 1 | 1 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `01` |
+| SB | `0100011` | `000` | any | 0 | 0 | 1 | `001` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SH | `0100011` | `001` | any | 0 | 0 | 1 | `001` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SW | `0100011` | `010` | any | 0 | 0 | 1 | `001` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| ADDI | `0010011` | `000` | any | 1 | 0 | 0 | `000` | `0000` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SLTI | `0010011` | `010` | any | 1 | 0 | 0 | `000` | `0011` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SLTIU | `0010011` | `011` | any | 1 | 0 | 0 | `000` | `0100` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| XORI | `0010011` | `100` | any | 1 | 0 | 0 | `000` | `0101` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| ORI | `0010011` | `110` | any | 1 | 0 | 0 | `000` | `1000` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| ANDI | `0010011` | `111` | any | 1 | 0 | 0 | `000` | `1001` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SLLI | `0010011` | `001` | `0` | 1 | 0 | 0 | `000` | `0010` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SRLI | `0010011` | `101` | `0` | 1 | 0 | 0 | `000` | `0110` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| SRAI | `0010011` | `101` | `1` | 1 | 0 | 0 | `000` | `0111` | 0 | 0 | 1 | 0 | 0 | 0 | `00` |
+| ADD | `0110011` | `000` | `0` | 1 | 0 | 0 | `111` | `0000` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SUB | `0110011` | `000` | `1` | 1 | 0 | 0 | `111` | `0001` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SLL | `0110011` | `001` | `0` | 1 | 0 | 0 | `111` | `0010` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SLT | `0110011` | `010` | `0` | 1 | 0 | 0 | `111` | `0011` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SLTU | `0110011` | `011` | `0` | 1 | 0 | 0 | `111` | `0100` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| XOR | `0110011` | `100` | `0` | 1 | 0 | 0 | `111` | `0101` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SRL | `0110011` | `101` | `0` | 1 | 0 | 0 | `111` | `0110` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| SRA | `0110011` | `101` | `1` | 1 | 0 | 0 | `111` | `0111` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| OR | `0110011` | `110` | `0` | 1 | 0 | 0 | `111` | `1000` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+| AND | `0110011` | `111` | `0` | 1 | 0 | 0 | `111` | `1001` | 0 | 0 | 0 | 0 | 0 | 0 | `00` |
+
+For rows where `funct7_bit5` is `any`, the same outputs apply for both values. For OP-IMM non-shift rows (ADDI through ANDI), `funct7_bit5` is part of the immediate and does not affect the outputs.
+
+**Illegal conditions (`is_illegal = '1'`).** Evaluated on the three visible inputs only.
+
+- Any opcode not in the classes above (including `0001111` and `1110011`).
+- JALR with `funct3 /= 000`.
+- BRANCH with `funct3` in `{010, 011}`.
+- LOAD with `funct3` in `{011, 110, 111}`.
+- STORE with `funct3` in `{011, 100, 101, 110, 111}`.
+- OP-IMM with `funct3 = 001` and `funct7_bit5 = 1`.
+- OP with `funct7_bit5 = 1` and `funct3` not in `{000, 101}`.
+
+## Edge cases
+
+- **Opcode neighbours.** `0010011` (OP-IMM) and `0110011` (OP) differ only in bit 5. `1100011` (BRANCH) and `0100011` (STORE) differ only in bit 6. Each must be classified by its full 7-bit value, not by a partial match.
+- **`funct7_bit5` ignored.** For LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE, and OP-IMM non-shift forms, toggling `funct7_bit5` alone changes no output. For JALR, this holds only for `funct3 = 000`. For BRANCH, LOAD, and STORE, it holds only for legal `funct3` values.
+- **`funct7_bit5` selects.** For `ADD`/`SUB` and `SRL`/`SRA` (OP) and `SRLI`/`SRAI` (OP-IMM), toggling `funct7_bit5` alone changes only `alu_op` bit 0. For OP-IMM, `ADDI` with `funct7_bit5 = 1` must not produce SUB or SRA.
+- **`funct3` ignored.** For LUI, AUIPC, and JAL, every `funct3` value produces identical outputs.
+- **Illegal shifts.** `SLLI` and OP `SLL` with `funct7_bit5 = 1` are illegal. `SRLI`/`SRAI` are never illegal regardless of `funct7_bit5`.
+- **Invisible funct7 bits.** Inputs cannot express `instr[31]` or `instr[29:25]`. Two instruction words that differ only in those bits produce identical outputs. A word that is illegal only because of those bits is not reported as illegal.
+- **Reserved `imm_sel` and `alu_op`.** `imm_sel` codes `101` and `110` and `wb_sel` code `11` never appear on any output.
+- **Non-binary inputs.** If any input bit is `U`, `X`, `Z`, `W`, `L`, `H`, or `-`, the outputs are undefined (`X`). The testbench never drives non-binary inputs for a passing check.
+- **Illegal outputs are safe.** Every illegal input (including all illegal cases among the 2048 vectors) produces the all-safe values listed in Behavior, with `imm_sel = "111"`, `alu_op = "0000"`, and `wb_sel = "00"`.
+- **Output-equivalence classes (not fault sensitivity).** This item describes which input triples are indistinguishable at the outputs. It is not a fault-injection requirement and does not ask for any single-bit fault to be applied or detected. The legal `(opcode, funct3, funct7_bit5)` triples partition into the following output-equivalence classes. Triples in the same class have identical full output vectors. Triples in different classes differ in at least one output. Every illegal triple has the all-safe vector and forms one additional class.
+  - **LUI:** all 16 triples (`funct3` any, `funct7_bit5` any) are one class.
+  - **AUIPC:** all 16 triples are one class.
+  - **JAL:** all 16 triples are one class.
+  - **JALR:** `(000, 0)` and `(000, 1)` are one class. All other JALR triples are illegal.
+  - **BRANCH:** for each legal `funct3` in `{000, 001, 100, 101, 110, 111}`, the two `funct7_bit5` values form one class. The six classes are distinct because `alu_op` differs.
+  - **LOAD:** LB, LH, LW, LBU, and LHU (`funct3` in `{000, 001, 010, 100, 101}`) all produce identical control outputs. Their `funct7_bit5` values are ignored. This is a single class of 10 triples. Width and sign are not visible to this component.
+  - **STORE:** SB, SH, and SW (`funct3` in `{000, 001, 010}`) all produce identical control outputs. This is a single class of 6 triples.
+  - **OP-IMM non-shift:** ADDI, SLTI, SLTIU, XORI, ORI, and ANDI (`funct3` in `{000, 010, 011, 100, 110, 111}`) each form a separate class over their two `funct7_bit5` values. These six classes are distinct because `alu_op` differs.
+  - **OP-IMM shifts:** `(001, 0)` is SLLI. `(101, 0)` is SRLI. `(101, 1)` is SRAI. `(001, 1)` is illegal.
+  - **OP:** ADD `(000,0)`, SUB `(000,1)`, SLL `(001,0)`, SLT `(010,0)`, SLTU `(011,0)`, XOR `(100,0)`, SRL `(101,0)`, SRA `(101,1)`, OR `(110,0)`, and AND `(111,0)` are ten distinct classes. All other OP triples are illegal.
+
+  The earlier universal statement that every legal instruction differs from every other legal instruction in at least one output is not true. The classes above are the authoritative equivalence structure.
+
+## Test strategy
+
+These checks are unit-level checks on the `control_unit` ports. CPU-level public-port tests do not observe these selectors directly. They observe the selectors only through instruction behavior (for example, the values read from `data_addr`, `data_write`, and register results). Selector-level pass/fail in this document is evidence only for `control_unit` as a unit.
+
+**1. Exhaustive reference comparison (covers the full input domain).**
+- Enumerate all `128 × 8 × 2 = 2048` triples of `(opcode, funct3, funct7_bit5)`.
+- For each, compute the expected output vector from the Instruction decode table, the illegal conditions, and the selector encodings, then compare it with the observed output vector.
+- Pass requires exact equality on all 13 declared output ports (`reg_write`, `mem_write`, `mem_read`, `imm_sel`, `alu_op`, `alu_src_a_pc`, `alu_src_b_imm`, `alu_src_a_zero`, `is_branch`, `is_jal`, `is_jalr`, `wb_sel`, `is_illegal`) for all 2048 triples. This check detects wrong selection, wrong `funct7_bit5` handling, wrong legality, and reserved-code emission.
+
+**2. Output invariants over the full sweep.**
+- For each of the 2048 triples, verify:
+  - `is_branch + is_jal + is_jalr <= 1`.
+  - Not (`alu_src_a_pc = '1'` and `alu_src_a_zero = '1'`).
+  - `mem_write = '1'` only if `opcode = 0100011` and legal.
+  - `mem_read = '1'` only if `opcode = 0000011` and legal.
+  - `reg_write = '1'` only for the legal writing classes.
+  - `imm_sel` and `wb_sel` never take a reserved code.
+  - No output is `X` or `U` for binary inputs.
+  - When `is_illegal = '1'`, every control output equals its safe value.
+
+**3. One-factor-at-a-time variation (causal relations).** Start from a legal base vector and vary exactly one input. Each row lists every output that changes between the base and the varied vector. Every output not listed must be equal in both vectors. The check is therefore complete for each row, not partial.
+
+| Base | Varied input | Complete set of changed outputs (all others unchanged) |
+|---|---|---|
+| OP `ADD` (`0110011`, `000`, `0`) | `funct7_bit5` → `1` | `alu_op` `0000` → `0001` (SUB) |
+| OP `SRL` (`0110011`, `101`, `0`) | `funct7_bit5` → `1` | `alu_op` `0110` → `0111` (SRA) |
+| OP-IMM `SRLI` (`0010011`, `101`, `0`) | `funct7_bit5` → `1` | `alu_op` `0110` → `0111` (SRAI) |
+| OP-IMM `ADDI` (`0010011`, `000`, `0`) | `funct7_bit5` → `1` | none |
+| OP-IMM `ADDI` (`0010011`, `000`, `0`) | `funct3` → `010` | `alu_op` `0000` → `0011` (SLTI) |
+| OP-IMM `XORI` (`0010011`, `100`, `0`) | `funct3` → `110` | `alu_op` `0101` → `1000` (OR) |
+| OP-IMM `ORI` (`0010011`, `110`, `0`) | `funct3` → `111` | `alu_op` `1000` → `1001` (AND) |
+| LOAD `LW` (`0000011`, `010`, `0`) | `opcode` → `0100011` | `reg_write` 1 → 0, `mem_read` 1 → 0, `mem_write` 0 → 1, `imm_sel` `000` → `001`, `wb_sel` `01` → `00` (`alu_op` `0000`, `alu_src_b_imm` 1 unchanged) |
+| LOAD `LW` (`0000011`, `010`, `0`) | `funct3` → `011` | `is_illegal` 0 → 1; all control outputs take their safe values |
+| BRANCH `BEQ` (`1100011`, `000`, `0`) | `funct3` → `100` | `alu_op` `1010` → `1100` (BLT) |
+| BRANCH `BEQ` (`1100011`, `000`, `0`) | `opcode` → `1100111` (`funct3 = 000`) | `reg_write` 0 → 1, `alu_op` `1010` → `0000`, `alu_src_b_imm` 0 → 1, `is_branch` 1 → 0, `is_jalr` 0 → 1, `imm_sel` `010` → `000`, `wb_sel` `00` → `10` (becomes JALR) |
+| JALR (`1100111`, `000`) | `funct3` → `001` | `is_illegal` 0 → 1; all control outputs take their safe values |
+| LUI (`0110111`) | `funct3` → any value | none |
+| JAL (`1101111`) | `funct7_bit5` → `1` | none |
+| OP `ADD` (`0110011`, `000`, `0`) | `opcode` → `0010011` | `alu_src_b_imm` 0 → 1, `imm_sel` `111` → `000` (`reg_write` stays 1, `alu_op` stays `0000`) |
+| OP-IMM `SLLI` (`0010011`, `001`, `0`) | `funct7_bit5` → `1` | `is_illegal` 0 → 1; all control outputs take their safe values |
+
+**4. Distinguishability checks.**
+- For OP, collect the `alu_op` value for each legal `funct3` and `funct7_bit5` combination. Verify that the mapping is exactly the one in the decode table, with ten distinct codes (`ADD`, `SUB`, `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND`).
+- For OP-IMM, verify that the nine legal non-illegal forms (`ADDI`, `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`, `SLLI`, `SRLI`, `SRAI`) map to nine distinct codes. `SRLI` and `SRAI` differ only in `alu_op` bit 0.
+- For each branch `funct3`, verify that its `alu_op` code is unique among the six branch codes.
+- For each `imm_sel` value (`I`, `S`, `B`, `U`, `J`, none), verify that at least one instruction produces it and that the corresponding instructions are the ones in the decode table.
+
+**5. Boundary and reserved-code checks.**
+- Run every opcode value from `0000000` to `1111111` under two runs, and check each opcode's legality for each run:
+  - **Run A:** `funct3 = 000`, with `funct7_bit5 = 0` and `funct7_bit5 = 1`.
+  - **Run B:** `funct3 = 111`, with `funct7_bit5 = 0` and `funct7_bit5 = 1`.
+  - Legality is evaluated per `(funct3, funct7_bit5)` pair. For OP, `funct7_bit5` is evaluated for every `funct3` value. For OP-IMM, `funct7_bit5` is evaluated only for `funct3 = 001` (SLLI). Every `funct3` value is also run with both `funct7_bit5` values (see the per-`funct3` check below), so no OP or OP-IMM legality verdict relies on a single `funct7_bit5` value.
+
+  The expected result is stated per opcode:
+
+| Opcode | Run A: `funct3 = 000`, `funct7_bit5 = 0` | Run A: `funct3 = 000`, `funct7_bit5 = 1` | Run B: `funct3 = 111`, `funct7_bit5 = 0` | Run B: `funct3 = 111`, `funct7_bit5 = 1` | Legal for at least one combination |
+|---|---|---|---|---|---|
+| `0110111` LUI | legal | legal | legal | legal | yes |
+| `0010111` AUIPC | legal | legal | legal | legal | yes |
+| `1101111` JAL | legal | legal | legal | legal | yes |
+| `1100111` JALR | legal | legal | illegal | illegal | yes (`funct3 = 000`) |
+| `1100011` BRANCH | legal (BEQ) | legal (BEQ) | legal (BGEU) | legal (BGEU) | yes |
+| `0000011` LOAD | legal (LB) | legal (LB) | illegal | illegal | yes (`funct3` in `{000, 001, 010, 100, 101}`) |
+| `0100011` STORE | legal (SB) | legal (SB) | illegal | illegal | yes (`funct3` in `{000, 001, 010}`) |
+| `0010011` OP-IMM | legal (ADDI) | legal (ADDI) | legal (ANDI) | legal (ANDI) | yes |
+| `0110011` OP | legal (ADD) | legal (SUB) | legal (AND) | illegal | yes (ADD, SUB, AND, and other listed OP triples) |
+| `0001111` FENCE | illegal | illegal | illegal | illegal | no (illegal by project scope) |
+| `1110011` SYSTEM | illegal | illegal | illegal | illegal | no (illegal by project scope) |
+| all other 117 opcodes | illegal | illegal | illegal | illegal | no |
+
+  The per-run legal sets are:
+  - **Run A (`funct3 = 000`):** exactly the nine listed opcodes (LUI, AUIPC, JAL, JALR, BRANCH, LOAD, STORE, OP-IMM, OP) are legal for `funct7_bit5 = 0`. The same nine opcodes are legal for `funct7_bit5 = 1`. The OP opcode maps to ADD when `funct7_bit5 = 0` and to SUB when `funct7_bit5 = 1`. No opcode becomes illegal because `funct7_bit5` changes.
+  - **Run B (`funct3 = 111`):** for `funct7_bit5 = 0`, exactly six opcodes are legal: LUI, AUIPC, JAL, BRANCH (BGEU), OP-IMM (ANDI), and OP (AND). For `funct7_bit5 = 1`, exactly five opcodes are legal: LUI, AUIPC, JAL, BRANCH (BGEU), and OP-IMM (ANDI). OP is illegal here because `funct7_bit5 = 1` is only allowed with `funct3` in `{000, 101}`.
+
+  The union over all runs is the nine listed opcodes, and each listed opcode is legal for at least one combination.
+- For each legal opcode, run every `funct3` value with both `funct7_bit5` values and verify that the set of legal `(funct3, funct7_bit5)` combinations matches the illegal conditions. For OP this is mandatory for every `funct3`. For OP-IMM it is mandatory for `funct3 = 001`, where `funct7_bit5 = 1` is illegal.
+
+**6. Timing check (no history dependence).**
+- The component has no clock. For each pair `(p, v)` in the pair set below, drive `p` on the inputs, then drive `v` on the inputs, then wait `Timer(1, 'ns')` and sample the outputs. The sample is taken after the last input change has settled in simulation, because simulation time does not advance while delta cycles at the current time are pending. Verify the sampled outputs equal the expected outputs of `v` from the decode table, regardless of `p`.
+- Pair set (all three subsets are required):
+  - (a) All 2047 ascending consecutive pairs `(k-1, k)` for `k = 1 .. 2047`, where `k` is the integer value of the vector `{opcode, funct3, funct7_bit5}` packed as `opcode & funct3 & funct7_bit5`.
+  - (b) All 2047 descending consecutive pairs `(k, k-1)` for `k = 2047 .. 1`.
+  - (c) 200 random pairs drawn uniformly from the full `2048 × 2048` space using a fixed seed recorded in the test log. Self-pairs `(v, v)` are permitted.
+- Pass requires every sampled output to match the expected output of `v` for all pairs in (a), (b), and (c).
+
+**7. Reset check.**
+- The component has no reset. Verify the absence of any reset port in the entity.
+- Verify that the outputs for a given vector do not change after an arbitrary preceding sequence of vectors. This is the history check in item 6.

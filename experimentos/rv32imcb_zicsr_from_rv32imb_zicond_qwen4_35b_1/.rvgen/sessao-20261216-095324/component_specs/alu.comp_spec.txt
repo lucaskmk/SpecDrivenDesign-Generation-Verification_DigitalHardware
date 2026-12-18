@@ -1,0 +1,149 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        opcode : in std_logic_vector(6 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Main combinational arithmetic/logic unit for opcode 0x13 and 0x33. Implements RV32I OP and OP-IMM (add, sub, sll, slt, sltu, xor, srl, sra, or, and, addi, slti, sltiu, xori, ori, andi, slli, srli, srai), LUI (result = U immediate) and AUIPC (result = pc + U immediate, 32-bit wraparound); Zba SH1ADD/SH2ADD/SH3ADD; Zbb ANDN, ORN, XNOR, MIN, MINU, MAX, MAXU, ZEXT.H, ROL, ROR, CLZ, CTZ, CPOP, SEXT.B, SEXT.H, RORI, ORC.B, REV8; Zbs BCLR/BCLRI, BEXT/BEXTI, BINV/BINVI, BSET/BSETI; and Zicond CZERO.EQZ/CZERO.NEZ. It instantiates alu_m and muxes its result in when opcode = 0x33 and funct7 = "0000001". Rotations use rotate_left/rotate_right so a zero amount returns the operand unchanged; CLZ/CTZ default to 32 and CPOP to 0 in a combinational for-loop so no latch is inferred.
+
+## Timing
+
+`alu` is **fully combinational**. It has no clock, no enable, no latch, and no state. The `result` output is continuously driven by the present values of `a`, `b`, `pc`, `opcode`, `funct3`, and `funct7`; there is no valid cycle, no sampling edge, and no latency beyond combinational settling. Dependent components must consume `result` only after the inputs have settled combinationally. The contract defines behavior for defined 32‑bit input patterns and defined selector triples `(opcode, funct3, funct7)`.
+
+## Reset
+
+**none.** There is no reset port and no architectural or internal state whose value could depend on reset. Because `result` is always combinationally driven from the inputs, no power‑up value is specified or required.
+
+## Behavior
+
+For every input combination the unit:
+
+1. Decodes `opcode` into one of four classes: `0x13` (OP‑IMM), `0x33` (OP), `0x37` (LUI), `0x17` (AUIPC). All four are defined; none is reserved from this component's viewpoint.
+2. Within `0x13` and `0x33`, decodes `funct3` and (where the encoding requires it) `funct7` and `b[4:0]` into one operation (see `## Operations`). Every `(opcode, funct3, funct7)` triple listed in `## Operations` is defined.
+3. For `opcode = 0x33` **and** `funct7 = "0000001"`, routes `a`, `b`, and `funct3` to the single instantiated `alu_m` and drives `result` from `alu_m.result`. For every other `opcode = 0x33` encoding, `alu_m` is not selected and `result` is produced by the base arithmetic/logic path. The mux condition is exactly `opcode = "0110011" and funct7 = "0000001"`; no other input influences whether `alu_m` is selected.
+4. For `opcode = 0x37`, drives `result = b`. For `opcode = 0x17`, drives `result = pc + b` reduced modulo 2^32.
+
+The component carries no enable: it unconditionally produces the selected operation's result for the given inputs. No exception, trap, sticky flag, or extra state is produced by any input. `result` is driven for every input combination (it is never high‑impedance and infers no latch); for `opcode` values outside `{0x13, 0x33, 0x37, 0x17}`, and for `(funct3, funct7)` combinations not listed in `## Operations`, the produced value is not architecturally defined and is outside the conformance surface.
+
+## Operations
+
+Selector = `(opcode, funct3, funct7)`. Let `sa`/`sb` denote `a`/`b` as signed 32‑bit and `ua`/`ub` as unsigned 32‑bit. `>>>` is arithmetic right shift; `>>` is logical right shift. `1 << k` denotes a 32‑bit one‑hot at bit `k` (`k = b[4:0]`, so `0..31`).
+
+### `opcode = 0x13` (OP‑IMM), `b` = sign‑extended I immediate
+
+| `funct3` | `funct7` (`instr[31:25]`) | `b[4:0]` (`instr[24:20]`) | Operation | `result` |
+|---|---|---|---|---|
+| `000` | — | — | ADDI | `a + b` (mod 2^32) |
+| `001` | `0000000` | — | SLLI | `a << b[4:0]` |
+| `001` | `0110000` | `00000` | CLZ | leading zeros of `a` (`0..32`) |
+| `001` | `0110000` | `00001` | CTZ | trailing zeros of `a` (`0..32`) |
+| `001` | `0110000` | `00010` | CPOP | population count of `a` (`0..32`) |
+| `001` | `0110000` | `00100` | SEXT.B | sign‑extend `a[7:0]` |
+| `001` | `0110000` | `00101` | SEXT.H | sign‑extend `a[15:0]` |
+| `001` | `00010100` (`0x14`) | — | BSETI | `a OR (1 << b[4:0])` |
+| `001` | `00100100` (`0x24`) | — | BCLRI | `a AND NOT (1 << b[4:0])` |
+| `001` | `00110100` (`0x34`) | — | BINVI | `a XOR (1 << b[4:0])` |
+| `010` | — | — | SLTI | `sa < sb ? 1 : 0` |
+| `011` | — | — | SLTIU | `ua < ub ? 1 : 0` |
+| `100` | — | — | XORI | `a XOR b` |
+| `101` | `0000000` | — | SRLI | `a >> b[4:0]` |
+| `101` | `0100000` (`0x20`) | — | **SRAI** | `a >>> b[4:0]` |
+| `101` | `00010100` (`0x14`) | — | ORC.B | per byte: `0xFF` if byte ≠ 0 else `0x00` |
+| `101` | `00100100` (`0x24`) | — | BEXTI | `(a >> b[4:0]) AND 1` |
+| `101` | `00110000` (`0x30`) | — | RORI | `rotate_right(a, b[4:0])` |
+| `101` | `00110100` (`0x34`) | — | REV8 | reverse byte order of `a` |
+| `110` | — | — | ORI | `a OR b` |
+| `111` | — | — | ANDI | `a AND b` |
+
+### `opcode = 0x33` (OP), `b` = `rs2`
+
+| `funct3` | `funct7` | Operation | `result` |
+|---|---|---|---|
+| `000` | `0000000` | ADD | `a + b` (mod 2^32) |
+| `000` | `0100000` | SUB | `a - b` (mod 2^32) |
+| `000` | `0000001` | MUL | `alu_m` (`funct3 = 000`) |
+| `001` | `0000000` | SLL | `a << b[4:0]` |
+| `001` | `00010100` (`0x14`) | BSET | `a OR (1 << b[4:0])` |
+| `001` | `00100100` (`0x24`) | BCLR | `a AND NOT (1 << b[4:0])` |
+| `001` | `00110000` (`0x30`) | ROL | `rotate_left(a, b[4:0])` |
+| `001` | `00110100` (`0x34`) | BINV | `a XOR (1 << b[4:0])` |
+| `010` | `0000000` | SLT | `sa < sb ? 1 : 0` |
+| `010` | `00010000` (`0x10`) | SH1ADD | `(a << 1) + b` (mod 2^32) |
+| `011` | `0000000` | SLTU | `ua < ub ? 1 : 0` |
+| `100` | `0000000` | XOR | `a XOR b` |
+| `100` | `0000100` (`0x04`) | ZEXT.H | zero‑extend `a[15:0]` (`b` unused) |
+| `100` | `0000101` (`0x05`) | MIN | `sa < sb ? sa : sb` |
+| `100` | `00010000` (`0x10`) | SH2ADD | `(a << 2) + b` (mod 2^32) |
+| `100` | `0100000` | XNOR | `NOT (a XOR b)` |
+| `101` | `0000000` | SRL | `a >> b[4:0]` |
+| `101` | `0000111` (`0x07`) | CZERO.EQZ | `b = 0 ? 0x00000000 : a` |
+| `101` | `00100100` (`0x24`) | BEXT | `(a >> b[4:0]) AND 1` |
+| `101` | `0000101` (`0x05`) | MINU | `ua < ub ? ua : ub` |
+| `101` | `00110000` (`0x30`) | ROR | `rotate_right(a, b[4:0])` |
+| `101` | `0100000` | SRA | `a >>> b[4:0]` |
+| `110` | `0000000` | OR | `a OR b` |
+| `110` | `0000101` (`0x05`) | MAX | `sa > sb ? sa : sb` |
+| `110` | `00010000` (`0x10`) | SH3ADD | `(a << 3) + b` (mod 2^32) |
+| `110` | `0100000` | ORN | `a OR (NOT b)` |
+| `111` | `0000000` | AND | `a AND b` |
+| `111` | `0000111` (`0x07`) | CZERO.NEZ | `b ≠ 0 ? 0x00000000 : a` |
+| `111` | `0000101` (`0x05`) | MAXU | `ua > ub ? ua : ub` |
+| `111` | `0100000` | ANDN | `a AND (NOT b)` |
+
+For `opcode = 0x33` and `funct7 = "0000001"`, **all** `funct3` values `000`…`111` route to the instantiated `alu_m` (MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU per `alu_m`); `alu_m` receives this component's `a`, `b`, and `funct3`, and its `result` is driven onto `result`.
+
+### `opcode = 0x37` (LUI)
+
+`result = b` (the U immediate as provided on `b`; `a`, `funct3`, `funct7`, and `pc` are not consumed).
+
+### `opcode = 0x17` (AUIPC)
+
+`result = pc + b` reduced modulo 2^32 (32‑bit wraparound; `a`, `funct3`, `funct7` are not consumed).
+
+## Edge cases
+
+- **SRAI encoding**: SRAI uses `funct3 = 101` and `funct7 = 0100000` (`0x20`), **not** `funct3 = 001`. The `funct3 = 101` group in OP‑IMM contains SRLI (`funct7 = 0x00`), SRAI (`funct7 = 0x20`), ORC.B (`funct7 = 0x14`), BEXTI (`funct7 = 0x24`), RORI (`funct7 = 0x30`), and REV8 (`funct7 = 0x34`). SLLI (`funct3 = 001`, `funct7 = 0x00`) and SRAI (`funct3 = 101`, `funct7 = 0x20`) differ in both `funct3` and `funct7`.
+- **Shift/rotate amount is `b[4:0]` only**: amounts are `0..31`; an amount of `0` returns `a` unchanged for SLLI/SRLI/SRAI/SLL/SRL/SRA/ROL/ROR/RORI (no `32 - 0` shift occurs). Amounts ≥ 32 cannot be expressed.
+- **CLZ/CTZ/CPOP extremes**: `CLZ(0x00000000) = 32`, `CLZ(0x80000000) = 0`; `CTZ(0x00000000) = 32`, `CTZ(0x00000001) = 0`; `CPOP(0x00000000) = 0`, `CPOP(0xFFFFFFFF) = 32`.
+- **Sign/zero extension ignores high bits**: SEXT.B uses `a[7]`; SEXT.H uses `a[15]`; ZEXT.H zero‑extends `a[15:0]` and does not consume `b` (the encoding mandates `rs2 = 0`, but the result depends only on `a`).
+- **BEXT/BEXTI**: result bits `[31:1]` are always zero; only bit `0` can be `1`. The result equals `a[b[4:0]]`, so a `1` is observable only when `a` actually carries the selected bit.
+- **Zbs `funct3` + `funct7` joint decode**: BCLR (`funct3 = 001`, `funct7 = 0x24`) and BEXT (`funct3 = 101`, `funct7 = 0x24`) share the same `funct7` and are separated only by `funct3`. BSET (`funct3 = 001`, `funct7 = 0x14`) and BINV (`funct3 = 001`, `funct7 = 0x34`) share `funct3` and differ in `funct7`. BEXT is therefore encoded with `funct7 = 0x24`, not with BSET's `funct7 = 0x14`.
+- **Zbs index boundary**: `b[4:0] = 0` targets bit 0; `b[4:0] = 31` targets bit 31 (`1 << 31 = 0x80000000`).
+- **Zicond condition is all 32 bits of `b`**: `b = 0x80000000` is **non‑zero** (CZERO.EQZ returns `a`, CZERO.NEZ returns `0`); only `b = 0x00000000` is the zero condition.
+- **MIN/MAX signed vs MINU/MAXU unsigned**: with `a = 0x80000000`, `b = 0x7FFFFFFF`, MIN = `0x80000000`, MAX = `0x7FFFFFFF`, MINU = `0x7FFFFFFF`, MAXU = `0x80000000` — the signed and unsigned readings diverge.
+- **AUIPC wraparound**: `pc = 0xFFFFF000`, `b = 0x00010000` yields `0x0000F000`, not a 33‑bit value.
+- **M mux gating**: `alu_m` is selected **only** when `opcode = 0x33` and `funct7 = "0000001"`. The same `a`/`b`/`funct3` with `funct7 = "0000000"` must take the base path (e.g. ADD, not MUL).
+- **No reserved selector within the required set**: every `(opcode, funct3, funct7)` triple listed above maps to a defined operation; there is no illegal‑encoding response from this component for those triples.
+
+## Test strategy
+
+Executable evidence plan. Each test states the causal input→output relation, uses source values that are pairwise distinguishable so a wrong selection/extension/slice cannot pass, and varies **one** semantic factor at a time. Expected values are normative and derived solely from this contract. An independent oracle implementing the same rules may be used for the randomized sweep; the oracle lives outside `alu`.
+
+- **TS‑1 — Opcode class routing (LUI vs AUIPC).** LUI: `opcode = 0x37`, `a = 0xDEADBEEF` (ignored), `b = 0x0000F000`, `funct3 = 111`, `funct7 = 1111111` → `result = 0x0000F000`. AUIPC: `opcode = 0x17`, `pc = 0x00010000`, `b = 0x0000F000`, `a = 0xDEADBEEF` (ignored) → `result = 0x0001F000`. The two results differ and both differ from `a`; changing only `opcode` switches pass‑through vs `pc + b`.
+- **TS‑2 — OP‑IMM base `funct3` routing.** `opcode = 0x13`, `a = 0x000000FF`, `b = 0x0000000F`. `funct3 = 000` (ADDI) → `0x0000010E`; `100` (XORI) → `0x000000F0`; `110` (ORI) → `0x000000FF`; `111` (ANDI) → `0x0000000F`. All four distinct; a wrong `funct3` yields a different word.
+- **TS‑3 — Signed vs unsigned compare.** OP‑IMM: `opcode = 0x13`, `a = 0x80000000`, `b = 0x00000001`; `funct3 = 010` (SLTI) → `0x00000001`, `011` (SLTIU) → `0x00000000`. OP: `opcode = 0x33`, `funct7 = 0000000`, same operands; `funct3 = 010` (SLT) → `0x00000001`, `011` (SLTU) → `0x00000000`. Only the signedness of the compare differs; the top‑bit operand separates the two readings.
+- **TS‑4 — OP‑IMM shift type.** `opcode = 0x13`, `a = 0x80000001`, `b = 0x00000004` (`shamt = 4`). `funct3 = 001, funct7 = 0000000` (SLLI) → `0x00000010`; `funct3 = 101, funct7 = 0000000` (SRLI) → `0x08000000`; `funct3 = 101, funct7 = 0100000` (SRAI) → `0xF8000000`. All distinct; `funct3` and `funct7` jointly select direction and fill bit. SLLI and SRLI share `funct3 = 001` vs `101` with `funct7 = 0000000`; SRAI shares `funct3 = 101` with SRLI but differs by `funct7 = 0100000`.
+- **TS‑5 — OP‑IMM Zbb unary index.** `opcode = 0x13`, `funct3 = 001`, `funct7 = 0110000`, `a = 0x00008080`; vary only `b[4:0]`: `00000` (CLZ) → `0x00000010`; `00001` (CTZ) → `0x00000007`; `00010` (CPOP) → `0x00000002`; `00100` (SEXT.B) → `0xFFFFFF80`; `00101` (SEXT.H) → `0xFFFF8080`. All distinct; `b[4:0]` indexes the unary operation.
+- **TS‑6 — OP‑IMM Zbs bit ops (two vectors separate all four).** `opcode = 0x13`. Vector A (`a[3] = 1`): `a = 0x00000008`, `b = 0x00000003` (`idx = 3`): BSETI (`001`/`0x14`) → `0x00000008`; BCLRI (`001`/`0x24`) → `0x00000000`; BINVI (`001`/`0x34`) → `0x00000000`; BEXTI (`101`/`0x24`) → `0x00000001`. Vector B (`a[3] = 0`): `a = 0x00000000`, `b = 0x00000003`: BSETI → `0x00000008`; BCLRI → `0x00000000`; BINVI → `0x00000008`; BEXTI → `0x00000000`. Together the two vectors separate BSET/BCLR/BINV/BEXT pairwise (BSET≠BINV needs `a[idx]=1`; BCLR≠BINV needs `a[idx]=0`). Add boundary `idx = 31` (`b = 0x0000001F`): BSETI with `a = 0x00000000` → `0x80000000` (confirms `1 << 31 = 0x80000000`); BEXTI with `a = 0x80000000` → `0x00000001` (confirms bit‑31 extraction; note `(0x00000000 >> 31) AND 1 = 0x00000000`, so `a` must carry bit 31 for BEXTI to observe a `1`).
+- **TS‑7 — OP‑IMM Zbb byte/rotate.** `opcode = 0x13`, `funct3 = 101`, `a = 0x00010080`, `b = 0x00000004`. `funct7 = 00110000` (RORI) → `0x00001008`; `00010100` (ORC.B) → `0x00FF00FF`; `00110100` (REV8) → `0x80000100`. All distinct; `funct7` selects among the `funct3 = 101` immediate ops. Note: this test exercises `funct7 ∈ {0x30, 0x14, 0x34}` under `funct3 = 101`; SRAI (`funct7 = 0x20`) and SRLI (`funct7 = 0x00`) are covered by TS‑4.
+- **TS‑8 — OP `funct7 = 0000000` base routing.** `opcode = 0x33`, `a = 0x0000000F`, `b = 0x00000001`. `funct3 = 000` (ADD) → `0x00000010`; `001` (SLL) → `0x0000001E`; `010` (SLT) → `0x00000000`; `011` (SLTU) → `0x00000000`; `100` (XOR) → `0x0000000E`; `101` (SRL) → `0x00000007`; `110` (OR) → `0x0000000F`; `111` (AND) → `0x00000001`. ADD/XOR/OR/AND/SLL/SRL are pairwise distinct; SLT/SLTU equality here is expected and is separated by TS‑3.
+- **TS‑9 — OP `funct7 = 0100000`.** `opcode = 0x33`, `a = 0x80000000`, `b = 0x00000004`. `funct3 = 000` (SUB) → `0x7FFFFFFC`; `100` (XNOR) → `0x7FFFFFFB`; `101` (SRA) → `0xF8000000`; `110` (ORN) → `0xFFFFFFFB`; `111` (ANDN) → `0x80000000`. All distinct; `funct3` selects among the five `funct7 = 0x20` ops.
+- **TS‑10 — M mux routing and negative control.** Positive: `opcode = 0x33`, `funct7 = 0000001`, `funct3 = 000`, `a = 0x00000007`, `b = 0xFFFFFFFD` → `result = 0xFFFFFFEB` (MUL low half, from `alu_m`). Divide case: `funct7 = 0000001`, `funct3 = 100`, `a = 0xFFFFFFF9`, `b = 0x00000002` → `0xFFFFFFFD` (DIV). Negative control: `opcode = 0x33`, `funct7 = 0000000`, `funct3 = 000`, same `a`/`b` → `0x00000004` (ADD, base path). The positive and negative results differ, proving `funct7 = 0000001` gates the mux to `alu_m` and `funct7 = 0000000` does not.
+- **TS‑11 — Zba shift‑add.** `opcode = 0x33`, `a = 0x00000003`, `b = 0x00000010`, `funct7 = 00010000`. `funct3 = 010` (SH1ADD) → `0x00000016`; `100` (SH2ADD) → `0x0000001C`; `110` (SH3ADD) → `0x00000028`. All distinct; `funct3` selects the pre‑add shift amount (1/2/3).
+- **TS‑12 — Zbb register ops.** MIN/MAX family: `opcode = 0x33`, `funct7 = 0000101`, `a = 0xFFFFFFFF`, `b = 0x00000001`; `funct3 = 100` (MIN) → `0xFFFFFFFF`, `101` (MINU) → `0x00000001`, `110` (MAX) → `0x00000001`, `111` (MAXU) → `0xFFFFFFFF` (MIN≠MINU and MAX≠MAXU expose the signed/unsigned split). ZEXT.H: `funct7 = 0000100`, `funct3 = 100`, `a = 0xFFFF8001` → `0x00008001`. ROL/ROR: `funct7 = 00110000`, `a = 0x80000001`, `b = 0x00000001`; `funct3 = 001` (ROL) → `0x00000003`, `101` (ROR) → `0xC0000000`.
+- **TS‑13 — Zbs register ops and Zicond.** Zbs (same two‑vector technique as TS‑6, `opcode = 0x33`): `a = 0x00000008`, `b = 0x00000003` → BSET (`001`/`0x14`) `0x00000008`, BCLR (`001`/`0x24`) `0x00000000`, BINV (`001`/`0x34`) `0x00000000`, BEXT (`101`/`0x24`) `0x00000001`; and `a = 0x00000000`, `b = 0x00000003` → BSET `0x00000008`, BCLR `0x00000000`, BINV `0x00000008`, BEXT `0x00000000`. Boundary `idx = 31` (`b = 0x0000001F`): BSET with `a = 0x00000000` → `0x80000000`; BEXT with `a = 0x80000000` → `0x00000001` (bit‑31 extraction; `(0x00000000 >> 31) AND 1 = 0x00000000`, so `a` must carry bit 31 for BEXT to observe a `1`). Zicond (`funct7 = 0000111`, `a = 0x12345678`): CZERO.EQZ (`101`) with `b = 0x00000000` → `0x00000000`, with `b = 0x80000000` → `0x12345678`; CZERO.NEZ (`111`) with `b = 0x00000000` → `0x12345678`, with `b = 0x00000001` → `0x00000000`.
+- **TS‑14 — AUIPC wraparound boundary.** `opcode = 0x17`, `pc = 0xFFFFF000`, `b = 0x00010000` → `0x0000F000` (mod 2^32, not a 33‑bit value). Control: `pc = 0x00000000`, `b = 0x00000000` → `0x00000000`.
+- **TS‑15 — SRAI encoding verification.** `opcode = 0x13`, `a = 0x80000001`, `b = 0x00000004`. Drive SRAI with `funct3 = 101, funct7 = 0100000` → `0xF8000000`. Negative control: `funct3 = 001, funct7 = 0100000` is **not** a defined SRAI encoding (no SRAI row exists under `funct3 = 001` in the contract); the result for this triple is outside the conformance surface. This test confirms the contract places SRAI under `funct3 = 101` exclusively.
+- **TS‑16 — Differential sweep.** Drive constrained‑random `(a, b, pc, opcode, funct3, funct7)` over `opcode ∈ {0x13, 0x33, 0x37, 0x17}` with all `funct3`/`funct7` values, weighting heavily on boundary operands (`0x00000000`, `0x00000001`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFF`) and on the M mux (`opcode = 0x33`, `funct7 = 0000001`). Compare every `result` against the independent oracle over the defined selector triples. Report the first mismatching `(a, b, pc, opcode, funct3, funct7, expected, got)`. This complements the directed vectors by exercising combinations they do not enumerate.

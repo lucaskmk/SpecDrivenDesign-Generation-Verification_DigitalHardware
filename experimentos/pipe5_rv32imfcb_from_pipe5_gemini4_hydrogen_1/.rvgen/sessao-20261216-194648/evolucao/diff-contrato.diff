@@ -1,0 +1,670 @@
+--- contrato anterior
++++ contrato novo
+@@ -8,12 +8,28 @@
+ 
+-- RV32IMB_Zicond pipeline
+-
+-Nota: A ISA obrigatória é a mesma da Etapa 2 — **RV32I** (`riscv-rv32i.md`),
+-**M** (`riscv-rv32m.md`), **B** (`Zba`, `Zbb`, `Zbs` em `riscv-rv32b.md`) e
+-**Zicond** (`riscv-zicond.md`) — 76 instruções no total — porém evoluída de
+-monociclo para **pipeline clássico de 5 estágios (`IF / ID / EX / MEM / WB`)
+-com divisor/resto iterativo multiciclo**, projetada para alta frequência (`Fmax`)
+-em FPGA sem divisão combinacional no caminho crítico.
+-Não são exigidos: FENCE, ECALL, EBREAK, CSRs, interrupções ou acessos
+-desalinhados.
++- RV32IMFCB_Zicond_Zicsr pipeline
++
++Nota: A ISA obrigatória evolui a CPU da Etapa 4 (76 instruções inteiras + M/B/Zicond)
++adicionando:
++- **Extensão `F` (`RV32F` IEEE 754-2008 binary32)** conforme `riscv-rv32f.md`
++  (26 instruções, banco `f0..f31` de 32 bits onde `f0` é gravável, CSRs `fflags`,
++  `frm`, `fcsr` e arredondamento exato `RNE`/`RTZ`/`RDN`/`RUP`/`RMM` com bits G/R/S
++  e suporte completo a subnormais e qNaN canônico `0x7FC00000`);
++- **Extensão `C` (`Zca` + `Zcf`, 16 bits, `IALIGN = 16`)** conforme `riscv-rv32c.md`
++  (27 instruções inteiras `Zca` + 4 instruções comprimidas de ponto flutuante `Zcf`:
++  `C.FLW`, `C.FSW`, `C.FLWSP`, `C.FSWSP`);
++- **Extensão `Zicsr` + M-mode mínimo** conforme `riscv-zicsr.md` (6 instruções `CSRR*`
++  + `ECALL`, `EBREAK`, `MRET`, CSRs de modo M, `mstatus.FS`, `fcsr`/`frm`/`fflags` e
++  exceções síncronas precisas).
++
++Total: **142 instruções** (`I` + `M` + `F` + `C/Zca+Zcf` + `Zba` + `Zbb` + `Zbs` + `Zicond` + `Zicsr` + M-mode)
++em **pipeline de 5 estágios (`IF / ID / EX / MEM / WB`) com unidades iterativas multiciclo**.
++
++**Atenção a NOPs/HINTs arquiteturais (NÃO geram trap de instrução ilegal):**
++- `FENCE` (`opcode = 0001111`, `funct3 = 000`, incluindo `FENCE.TSO` e HINTs com
++  `fm`/`rs1`/`rd` não nulos) deve executar como **NOP** (`pc <- pc + 4`, sem trap);
++- Codificações HINT de `RV32I` e `RV32C` (ex.: `C.NOP` com `imm /= 0`,
++  `C.ADDI`/`C.LI`/`C.LUI`/`C.SLLI`/`C.MV`/`C.ADD` com `rd = x0`, `C.SRLI`/`C.SRAI`/`C.SLLI`
++  com `shamt = 0` e `ci(12) = '0'`, `C.ADDI` com `imm = 0`) devem executar como **NOP**.
++Não são exigidos: interrupções assíncronas externas/temporizador, modos S/U, PMP ou
++ponto flutuante de precisão dupla (`D`).
+ 
+@@ -41,85 +57,87 @@
+ nem instancie ROM ou RAM dentro da CPU. Blocos internos, seus nomes e suas
+-portas são livres (incluindo hierarquia multinível até o limite de blocos
+-configurado), desde que `src/cpu.vhd` implemente exatamente esta entidade.
+-
+-O validador (`spec-riscv-test` + `spec-riscv-act` + CoreMark) fornece ROM e RAM
+-virtuais assíncronas pelas portas acima.
+-
+-## Microarquitetura obrigatória: Pipeline de 5 estágios
+-
+-Organize o datapath em 5 estágios separados por registradores de pipeline
+-(`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`):
+-
+-1. **IF (Instruction Fetch):**
+-   - `instr_addr` expõe o PC corrente do estágio `IF`.
+-   - `instr_data` entrega de forma assíncrona a instrução de 32 bits em `instr_addr`.
+-   - Na borda de subida de `clk` (quando sem stall), `IF/ID` registra `pc` e `instr_data`,
+-     e `PC` avança para `pc + 4` (salvo redirecionamento por desvio/salto).
+-2. **ID (Instruction Decode & Register Read):**
+-   - Decodifica a instrução em `IF/ID`, gera o imediato e lê `rs1`/`rs2` do banco de registradores.
+-   - **Bypass WB→ID obrigatório:** se `MEM/WB` escreve em `rd /= x0` no mesmo ciclo em que `ID`
+-     lê `rs1` ou `rs2` com o mesmo índice, `ID` deve receber o novo dado que está sendo escrito
+-     por `WB` (write-first / bypass interno).
+-   - Detecta *load-use hazard* entre `ID/EX` e `IF/ID`.
+-3. **EX (Execute, Branch/Jump & Iterative Div/Rem):**
+-   - Executa operações ALU (`RV32I`, `Zba`, `Zbb`, `Zbs`, `Zicond`), multiplicações (`MUL*`),
+-     cálculo de endereço efetivo (`rs1 + imm`), avaliação de branches e cálculo de alvo de
+-     `JAL` / `JALR` (com `JALR` zerando o bit 0 do alvo).
+-   - **Divisor/Resto iterativo multiciclo (OBRIGATÓRIO):** `DIV`, `DIVU`, `REM` e `REMU`
+-     **NÃO** devem usar operadores combinacionais `/` ou `rem` de 32 bits no estágio `EX`.
+-     Devem ser implementados por uma **unidade sequencial iterativa** (ex.: algoritmo
+-     restoring/non-restoring bit-a-bit de 32 ciclos) que opera com sinal `div_busy`/`div_done`
+-     e cumpre exatamente todos os casos especiais de `riscv-rv32m.md` (divisão por zero,
+-     overflow `0x80000000 / -1` e sinais de quociente/resto).
+-   - **Multiplicação (`MUL`, `MULH`, `MULHSU`, `MULHU`):** pode executar em 1 ciclo no estágio `EX`
+-     (ou em unidade registrada com stall de 1 ciclo), usando multiplicação padrão `numeric_std`
+-     para inferência eficiente de DSPs em FPGA.
+-4. **MEM (Memory Access):**
+-   - As portas `data_addr`, `data_write`, `data_width` e `data_write_data` são dirigidas pelo
+-     estágio `MEM` (a partir dos registradores `EX/MEM`, mantendo o caminho de memória registrado).
+-   - `data_width` é `"00"` (byte), `"01"` (halfword) e `"10"` (word).
+-   - `data_addr` é o endereço efetivo em **bytes**, sem mascarar os 2 bits baixos.
+-   - Leituras são assíncronas: `data_read_data` contém a palavra de 32 bits alinhada em
+-     `data_addr & 0xFFFFFFFC` (little-endian). O estágio `MEM` seleciona byte/halfword pelos
+-     bits `data_addr(1 downto 0)` e aplica extensão de sinal (`LB`/`LH`) ou zero (`LBU`/`LHU`),
+-     registrando o valor final em `MEM/WB`.
+-   - Para `SB`/`SH`/`SW` válidos em `MEM`, `data_write = '1'` e `data_write_data` contém o
+-     valor encaminhado de `rs2`. Para qualquer outra instrução — e para qualquer bolha/NOP —
+-     `data_write` deve ser `'0'`.
+-5. **WB (Write Back):**
+-   - Escreve em `rd` (ignorando `rd = x0`) na borda de subida de `clk` quando `reg_write = '1'`.
+-
+-## Hazards, Forwarding, Stall e Flush (obrigatórios)
+-
+-- **Forwarding para `EX`:**
+-  - Encaminhe o resultado de `EX/MEM` (quando `ex_mem.reg_write = '1'`, `ex_mem.rd /= 0` e não é load)
+-    com **prioridade máxima**, e de `MEM/WB` (quando `mem_wb.reg_write = '1'` e `mem_wb.rd /= 0`)
+-    como segunda prioridade, para **ambos** os operandos `rs1` e `rs2` no estágio `EX`.
+-  - O forwarding deve alimentar ALU, operações B/Zicond, `MUL*`, divisor iterativo, comparador
+-    de branches, endereço-base de `JALR`/load/store **e** o dado de store (`rs2` que segue para `EX/MEM`).
+-- **Load-Use Hazard (stall de 1 ciclo):**
+-  - Quando a instrução em `ID/EX` é um load (`mem_read = '1'`, `id_ex.rd /= 0`) e a instrução
+-    em `IF/ID` lê `id_ex.rd` (em `rs1` ou `rs2`, respeitando quais registradores a instrução
+-    realmente usa — ou conservadoramente quando `rs1`/`rs2` coincide):
+-    congele `PC` e `IF/ID` por 1 ciclo e injete uma bolha NOP em `ID/EX`.
+-- **Divisor iterativo ocupado (`div_busy` stall):**
+-  - Enquanto uma instrução `DIV`/`DIVU`/`REM`/`REMU` em `ID/EX` não concluiu na unidade iterativa,
+-    congele `PC`, `IF/ID` e `ID/EX`, inserindo bolha NOP em `EX/MEM` (para que instruções já em
+-    `MEM`/`WB` drenem normalmente e nenhuma instrução espúria avance).
+-  - Quando `div_done = '1'`, o resultado entra em `EX/MEM` na borda de subida e o pipeline retoma.
+-  - Atenção: nunca dispare o divisor para uma instrução que esteja sendo descartada por flush ou
+-    para uma bolha NOP!
+-- **Control Hazard (flush em branch/JAL/JALR):**
+-  - Quando uma instrução válida em `EX` toma desvio ou salto (`branch_taken`, `JAL`, `JALR`),
+-    atualize `PC` para o endereço-alvo na borda de subida e descarte (**flush** → bolha NOP)
+-    as instruções especulativas em `IF/ID` e `ID/EX` (note: o próprio `JAL`/`JALR` segue
+-    normalmente para `EX/MEM` para gravar `pc + 4` em `rd`).
+-  - Se `JAL` for resolvido já em `ID`, basta dar flush em `IF/ID` (lembrando de nunca tomar
+-    decisão de desvio em `ID` quando houver stall pendente ou instrução em `EX` dando flush).
+-- **Prioridade entre eventos de controle na borda de subida:**
+-  1. `rst = '1'` (assíncrono);
+-  2. `div_busy` stall (`EX` ocupado: congela `PC`, `IF/ID`, `ID/EX`; bolha em `EX/MEM`);
+-  3. redirecionamento de controle (`branch`/`JAL`/`JALR` tomado em `EX`: atualiza `PC`, flush em `IF/ID` e `ID/EX`);
+-  4. `load-use` stall (`ID`: congela `PC` e `IF/ID`; bolha em `ID/EX`);
+-  5. avanço normal (`PC <= PC + 4`).
++portas são livres (incluindo hierarquia multinível até o limite configurado de
++blocos), desde que `src/cpu.vhd` implemente exatamente esta entidade.
++
++O validador (`spec-riscv-test` + `spec-riscv-act` 194 ELFs + CoreMark + Quartus 25.1)
++fornece ROM e RAM virtuais assíncronas pelas portas acima.
++
++## Microarquitetura: Pipeline de 5 estágios (`IF / ID / EX / MEM / WB`)
++
++Mantenha a arquitetura de **pipeline de 5 estágios** (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`)
++com forwarding, hazards, divisor inteiro iterativo e agora descompressão `RV32C`,
++`Zicsr` e unidade de ponto flutuante `RV32F`:
++
++### 1. Busca (`IF`) e Extensão `C` (`Zca` + `Zcf`, `IALIGN = 16`)
++- `instr_addr` pode ser múltiplo de **2 bytes** (`instr_addr(0) = '0'`; `instr_addr(1)`
++  pode ser `'0'` ou `'1'`).
++- `instr_data(31 downto 0)` entrega assincronamente os 4 bytes consecutivos a partir de
++  `instr_addr`: `ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`.
++- Se `instr_data(1 downto 0) /= "11"`, a instrução é comprimida de **16 bits**
++  (`instr_data(15 downto 0)`), é expandida por um **descompressor combinacional**
++  (cobrindo `Zca` e `Zcf`) para a instrução canônica de 32 bits, e o avanço sequencial /
++  endereço de link (`C.JAL`, `C.JALR`) é **`pc + 2`**.
++- Se `instr_data(1 downto 0) = "11"`, a instrução é de **32 bits** e o avanço sequencial /
++  link (`JAL`, `JALR`) é **`pc + 4`**.
++- `mepc(0) = '0'`, com `mepc(1)` preservado (WARL para `IALIGN = 16`).
++
++### 2. Banco de Registradores FP (`f0..f31`) e Hazards de Ponto Flutuante
++- Além do banco inteiro (`x0..x31`, com `x0 = 0`), implemente um **banco de ponto
++  flutuante** `f0..f31` (32 × 32 bits, com **3 portas de leitura** `fs1`, `fs2`, `fs3`
++  para `FMADD.S`/`FMSUB.S`/`FNMSUB.S`/`FNMADD.S` e 1 porta de escrita `fd`, com
++  **bypass WB→ID**). **Atenção:** `f0` é um registrador gravável comum (NÃO é fixo em zero!).
++- **Forwarding e Load-Use para `f0..f31`:** trate dependências RAW em `fs1`, `fs2` e `fs3`
++  (inclusive dado de `FSW`/`C.FSW`/`C.FSWSP`) com forwarding `EX/MEM → EX` e `MEM/WB → EX`
++  (ou stall equivalente), e stall de 1 ciclo em *load-use* após `FLW`/`C.FLW`/`C.FLWSP`.
++  **Nunca** suprima forwarding ou escrita quando `fd = f0`!
++
++### 3. Unidade de Ponto Flutuante (`RV32F`, IEEE 754 binary32)
++- Implemente **exclusivamente em `ieee.std_logic_1164` e `ieee.numeric_std`** (sem
++  `ieee.float_pkg` e sem tipo `real`).
++- **Operações iterativas multiciclo (OBRIGATÓRIO para síntese FPGA):**
++  - `DIV`/`DIVU`/`REM`/`REMU` (inteiros) **e** `FDIV.S`/`FSQRT.S` (ponto flutuante)
++    **NÃO** devem usar `/` ou `rem` combinacionais de largura total no estágio `EX`;
++    implemente-os em unidades sequenciais iterativas com sinal `busy`/`done` que aplicam
++    **stall** em `PC`, `IF/ID` e `ID/EX` (inserindo bolha em `EX/MEM`) até a conclusão.
++  - `FADD.S`, `FSUB.S`, `FMUL.S`, `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S` podem
++    executar em 1 ciclo no estágio `EX` ou em unidade sequencial/multiciclo com stall,
++    desde que **um único arredondamento exato** ocorra em `FMADD*`/`FMSUB*`/`FNMSUB*`/`FNMADD*`
++    com bits G/R/S completos e suporte a subnormais.
++- **`fcsr` / `frm` / `fflags`:**
++  - Cada instrução FP aritmética/conversão/comparação que altera flags faz `OR` das 5 flags
++    (`NV`, `DZ`, `OF`, `UF`, `NX`) em `fflags` **somente quando a instrução é válida** (não
++    descartada por flush/trap).
++  - Modo de arredondamento: se `instr[14:12] = "111"` (`DYN`), use `frm`; se o modo efetivo
++    for inválido (`"101"`, `"110"`, ou `"111"` em `frm`), gere trap de instrução ilegal
++    (`mcause = 2`).
++  - `FSGNJ*`, `FMV.X.W`, `FMV.W.X`, `FCLASS.S`, `FLW`, `FSW`, `C.FLW*`, `C.FSW*` nunca
++    alteram `fflags` e nunca canonicalizam NaNs.
++
++### 4. CSRs, `mstatus.FS` e Exceções Precisas em Pipeline
++- **Serialização de hazards CSR / FP:** garanta consistência estrita entre instruções CSR
++  (`fsflagsi`/`frflags`/`fsrmi`/`fscsr`/`csrrw`/`csrrs`/`csrrc`/`csrrwi`/`csrrsi`/`csrrci`)
++  e instruções FP/M-mode adjacentes no pipeline (por exemplo, fazer stall em `ID` quando uma
++  instrução CSR entra enquanto há instruções válidas em `ID/EX` ou `EX/MEM`, drenando o
++  pipeline antes de ler/escrever CSRs). Isso garante que `fsflagsi zero, 0` antes de `fadd.s`
++  e `frflags t0` logo após `fadd.s` observem sempre os valores arquiteturais exatos!
++- **`mstatus.FS` (`bits[14:13]`):** `mstatus` deve manter `FS` gravável (`"00"`, `"01"`,
++  `"10"`, `"11"`). No reset assíncrono, `mstatus.FS = "01"` (Initial) ou `"00"` (Off); os
++  testes ACT4 habilitam `mstatus.FS` no boot via `csrs mstatus, 0x6000`. Quando `mstatus.FS /= "00"`
++  e uma instrução modifica `f0..f31` ou `fcsr`/`frm`/`fflags`, atualize `mstatus.FS <= "11"` (Dirty).
++  Se `mstatus.FS = "00"` (Off), instruções FP e acessos a `fcsr`/`frm`/`fflags` disparam
++  trap de instrução ilegal (`mcause = 2`).
++- **Exceções síncronas precisas e `MRET`:**
++  - `ECALL` (`mcause = 11`), `EBREAK`/`C.EBREAK` (`mcause = 3`), instrução ilegal (`mcause = 2`)
++    e desalinhamento de load/store (`mcause = 4`/`6`) devem gravar `mepc`, `mcause`, `mtval`,
++    atualizar `mstatus.MPIE`/`MIE`, redirecionar `PC` para `mtvec[31:2] || "00"` e **descartar
++    (flush) todas as instruções mais jovens**, garantindo que `data_write = '0'` e `reg_write = '0'`
++    para a instrução faltosa e todas as instruções descartadas.
++  - `minstret` só incrementa para instruções válidas concluídas (não conta bolhas nem traps).
++
++### 5. Dados (`MEM`)
++- `data_width` é `"00"` (byte), `"01"` (halfword) e `"10"` (word). `FLW`/`FSW`/`C.FLW*`/`C.FSW*`
++  usam `data_width = "10"` (word de 32 bits).
++- `data_addr` é o endereço efetivo em bytes sem mascaramento. Leituras são assíncronas em
++  `data_addr & 0xFFFFFFFC` (little-endian).
++- Para qualquer instrução que não seja store (`SB`/`SH`/`SW`/`C.SW`/`C.SWSP`/`FSW`/`C.FSW`/`C.FSWSP`)
++  — e para qualquer bolha/NOP ou instrução que sofre trap — `data_write` deve ser `'0'`.
+ 
+@@ -128,11 +146,11 @@
+ `rst` é assíncrono e ativo em nível alto. Enquanto `rst = '1'`:
+-- `PC` = `0x00000000` (`instr_addr = 0x00000000`);
+-- todos os registradores de propósito geral leem como zero;
+-- todos os registradores de pipeline (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) são limpos para bolha NOP (`reg_write = '0'`, `mem_write = '0'`, `mem_read = '0'`, `valid = '0'`);
+-- a unidade iterativa de divisão fica ociosa (`idle`, `div_busy = '0'`);
++- `PC = 0x00000000`;
++- todos os registradores `x0..x31` e `f0..f31` leem como `0x00000000`;
++- todos os registradores de pipeline (`IF/ID`, `ID/EX`, `EX/MEM`, `MEM/WB`) são limpos para bolha NOP;
++- unidades iterativas (`div` inteiro, `fdiv`/`fsqrt`) ficam ociosas (`busy = '0'`);
++- CSRs zerados (`mstatus.MIE = 0`, `mstatus.MPP = "11"`, `mstatus.FS = "01"`, `fcsr = 0`,
++  `mtvec = 0`, `mepc = 0`, `mcause = 0`, `mtval = 0`, `mscratch = 0`, `mcycle = 0`, `minstret = 0`);
+ - `data_write = '0'`, sem esperar borda de clock.
+ 
+-Programas terminam escrevendo em `tohost` (`SW` em `MEM`) e/ou entrando em `halt: j halt` (`JAL x0, 0`).
+-Note que, em pipeline, escritas espúrias de instruções especulativas após um branch/jump nunca
+-podem atingir `data_write = '1'`.
++Programas terminam escrevendo em `tohost` (`SW` em `MEM`) e/ou em `halt: j halt` (`JAL x0, 0` ou `C.J 0`).
+ 
+@@ -140,3 +158,3 @@
+ ISA base: RV32I (lui auipc jal jalr beq bne blt bge bltu bgeu lb lh lw lbu lhu sb sh sw addi slti sltiu xori ori andi slli srli srai add sub sll slt sltu xor srl sra or and).
+-RV32M (mul mulh mulhsu mulhu div divu rem remu), RV32B / Zba+Zbb+Zbs (sh1add sh2add sh3add andn orn xnor min minu max maxu zext.h rol ror clz ctz cpop sext.b sext.h rori orc.b rev8 bclr bclri bext bexti binv binvi bset bseti), and Zicond (czero.eqz czero.nez) are ALL required. Implement all 76 instructions in generated VHDL strictly as specified in the Implementation References below. The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md.
++RV32M (mul mulh mulhsu mulhu div divu rem remu), RV32F / IEEE-754 binary32 + Zcf (flw fsw fmadd.s fmsub.s fnmsub.s fnmadd.s fadd.s fsub.s fmul.s fdiv.s fsqrt.s fsgnj.s fsgnjn.s fsgnjx.s fmin.s fmax.s feq.s flt.s fle.s fcvt.w.s fcvt.wu.s fcvt.s.w fcvt.s.wu fmv.x.w fmv.w.x fclass.s c.flw c.fsw c.flwsp c.fswsp), RV32B / Zba+Zbb+Zbs (sh1add sh2add sh3add andn orn xnor min minu max maxu zext.h rol ror clz ctz cpop sext.b sext.h rori orc.b rev8 bclr bclri bext bexti binv binvi bset bseti), Zicond (czero.eqz czero.nez), RV32C / Zca (c.addi4spn c.lw c.sw c.nop c.addi c.jal c.li c.addi16sp c.lui c.srli c.srai c.andi c.sub c.xor c.or c.and c.j c.beqz c.bnez c.slli c.lwsp c.jr c.mv c.ebreak c.jalr c.add c.swsp), and Zicsr + M-mode minimal (csrrw csrrs csrrc csrrwi csrrsi csrrci ecall ebreak mret) are ALL required. Implement all 142 instructions, the 32x32-bit floating-point register file (f0..f31, where f0 is writable), fcsr/frm/fflags CSRs, IALIGN=16, and the minimal M-mode CSR/exception contract strictly as specified in the Implementation References below. The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md.
+ Microarchitecture declared in specs/cpu.md: pipeline.
+@@ -624,2 +642,433 @@
+ 
++# RV32C (Zca) Implementation Reference
++# RV32C — referência de implementação
++
++Fonte: RISC-V Unprivileged ISA, extensão "C" para instruções comprimidas de
++16 bits, versão 2.0 (RISC-V International, CC-BY-4.0).
++
++Este arquivo define o perfil RV32 da extensão `C` (`RV32IC` / `RV32IMC` /
++`RV32EC`) e complementa `riscv-rv32i.md` (ou `riscv-rv32e.md`). Instruções de
++ponto flutuante comprimidas (`C.FLW`, `C.FSW`, `C.FLWSP`, `C.FSWSP`, `C.FLD`,
++`C.FSD`, `C.FLDSP`, `C.FSDSP`) só valem se `F`/`D` também estiverem ativas;
++instruções exclusivas de RV64/RV128 (`C.LD`, `C.SD`, `C.ADDIW`, `C.SUBW`,
++`C.ADDW`) estão fora de escopo.
++
++> Status no repositório: especificação de referência pronta para novas iterações;
++> o `riscv-tests` oficial já inclui `rv32uc-p-rvc`, mas a habilitação no `rvgen`
++> exige estender `rvgen/contrato.py`, `rvgen/riscv_asm.py` e o modelo de ROM do
++> `spec-riscv-test` para suportar `instr_addr` alinhado a 2 bytes.
++
++## Impacto no contrato de busca e PC (`specs/cpu.md`)
++
++As portas de `entity cpu` permanecem **exatamente iguais**, mas duas regras de
++busca mudam com `C` ativo (`IALIGN = 16`):
++
++- `instr_addr` pode ser múltiplo de **2 bytes** (`instr_addr[0] = '0'`; o bit
++  `instr_addr[1]` pode ser `'0'` ou `'1'`).
++- A ROM virtual externa entrega em `instr_data[31:0]` os 4 bytes consecutivos
++  em little-endian a partir do endereço em bytes `instr_addr`
++  (`ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`). Assim, uma instrução de
++  32 bits iniciada em endereço `4k + 2` chega completa em `instr_data[31:0]`,
++  e uma instrução comprimida de 16 bits chega em `instr_data[15:0]`.
++- **Detecção de comprimento:**
++  - Se `instr_data[1:0] /= "11"`: instrução comprimida de **16 bits**
++    (`ci = instr_data[15:0]`). O próximo PC sequencial é **`pc + 2`**.
++  - Se `instr_data[1:0] = "11"`: instrução padrão de **32 bits**
++    (`instr_data[31:0]`). O próximo PC sequencial é **`pc + 4`**.
++- **Endereço de retorno (link):** `C.JAL` e `C.JALR` gravam **`pc + 2`** em
++  `x1`; as instruções de 32 bits `JAL` e `JALR` continuam gravando **`pc + 4`**
++  em `rd`.
++- **Laço de parada:** o validador pode encerrar com `JAL x0, 0` (`0x0000006F`)
++  ou `C.J 0` (`0xA001`).
++
++## Registradores comprimidos
++
++Campos de 3 bits (`rd'`, `rs1'`, `rs2'`) mapeiam para **`x8` a `x15`**:
++
++```text
++reg_5bits = "01" || reg_3bits   -- 000 -> x8, 001 -> x9, ..., 111 -> x15
++```
++
++Campos de 5 bits (`rd`, `rs1`, `rs2`) mapeiam normalmente para `x0..x31` (ou
++`x0..x15` em `RV32EC`).
++
++## Codificação e expansão para RV32I
++
++Toda instrução `RV32C` é equivalente a uma instrução `RV32I` canônica (exceto
++pelo incremento do PC ser `+2` em vez de `+4` no link e no fluxo sequencial).
++Os campos de `ci[15:0]` são: `op = ci[1:0]` (quadrante) e `funct3 = ci[15:13]`.
++
++### Quadrante 0 (`op = 00`)
++
++| `funct3` | Instrução | Campos em `ci[15:0]` | Equivalente RV32I | Restrição |
++|---:|---|---|---|---|
++| `000` | `C.ADDI4SPN` | `nzuimm[5:4]=ci[12:11]`, `[9:6]=ci[10:7]`, `[2]=ci[6]`, `[3]=ci[5]`, `rd'=ci[4:2]` | `addi rd', x2, nzuimm` | `nzuimm ≠ 0` (`0x0000` ilegal) |
++| `010` | `C.LW` | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rd'=ci[4:2]` | `lw rd', uimm(rs1')` | `uimm[1:0] = 00` |
++| `011` | `C.FLW` *(Zcf)* | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rd'=ci[4:2]` (`f8..f15`) | `flw fd', uimm(rs1')` | `uimm[1:0] = 00` |
++| `110` | `C.SW` | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rs2'=ci[4:2]` | `sw rs2', uimm(rs1')` | `uimm[1:0] = 00` |
++| `111` | `C.FSW` *(Zcf)* | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rs2'=ci[4:2]` (`f8..f15`) | `fsw fs2', uimm(rs1')` | `uimm[1:0] = 00` |
++
++### Quadrante 1 (`op = 01`)
++
++| `funct3` | Instrução | Discriminadores / campos em `ci[15:0]` | Equivalente RV32I |
++|---:|---|---|---|
++| `000` | `C.NOP` / `C.ADDI` | `imm[5]=ci[12]`, `rd=ci[11:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `addi rd, rd, imm` (`rd=0` é NOP) |
++| `001` | `C.JAL` *(RV32)* | `imm[11|4|9:8|10|6|7|3:1|5]=ci[12:2]`, `imm[0]=0` (sign-ext) | `jal x1, imm` *(link = `pc + 2`)* |
++| `010` | `C.LI` | `imm[5]=ci[12]`, `rd=ci[11:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `addi rd, x0, imm` (`rd ≠ 0`) |
++| `011` | `C.ADDI16SP` | `rd=x2`; `imm[9]=ci[12]`, `[4]=ci[6]`, `[6]=ci[5]`, `[8:7]=ci[4:3]`, `[5]=ci[2]`, `[3:0]=0` | `addi x2, x2, imm` (`imm ≠ 0`) |
++| `011` | `C.LUI` | `rd ≠ x0, x2`; `imm[17]=ci[12]`, `imm[16:12]=ci[6:2]`, `[11:0]=0` (sign-ext) | `lui rd, imm` (`imm ≠ 0`) |
++| `100` | `C.SRLI` | `ci[11:10]=00`, `ci[12]=0`, `rd'=ci[9:7]`, `shamt=ci[6:2]` | `srli rd', rd', shamt` |
++| `100` | `C.SRAI` | `ci[11:10]=01`, `ci[12]=0`, `rd'=ci[9:7]`, `shamt=ci[6:2]` | `srai rd', rd', shamt` |
++| `100` | `C.ANDI` | `ci[11:10]=10`, `imm[5]=ci[12]`, `rd'=ci[9:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `andi rd', rd', imm` |
++| `100` | `C.SUB` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=00`, `rs2'=ci[4:2]` | `sub rd', rd', rs2'` |
++| `100` | `C.XOR` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=01`, `rs2'=ci[4:2]` | `xor rd', rd', rs2'` |
++| `100` | `C.OR` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=10`, `rs2'=ci[4:2]` | `or rd', rd', rs2'` |
++| `100` | `C.AND` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=11`, `rs2'=ci[4:2]` | `and rd', rd', rs2'` |
++| `101` | `C.J` | mesmo imediato de `C.JAL` | `jal x0, imm` |
++| `110` | `C.BEQZ` | `imm[8|4:3]=ci[12:10]`, `rs1'=ci[9:7]`, `imm[7:6|2:1|5]=ci[6:2]`, `imm[0]=0` (sign-ext) | `beq rs1', x0, imm` |
++| `111` | `C.BNEZ` | mesmo imediato de `C.BEQZ` | `bne rs1', x0, imm` |
++
++### Quadrante 2 (`op = 10`)
++
++| `funct3` | Instrução | Discriminadores / campos em `ci[15:0]` | Equivalente RV32I |
++|---:|---|---|---|
++| `000` | `C.SLLI` | `ci[12]=0`, `rd=ci[11:7]` (`rd ≠ 0`), `shamt=ci[6:2]` | `slli rd, rd, shamt` |
++| `010` | `C.LWSP` | `uimm[5]=ci[12]`, `rd=ci[11:7]` (`rd ≠ 0`), `uimm[4:2]=ci[6:4]`, `uimm[7:6]=ci[3:2]`, `[1:0]=0` | `lw rd, uimm(x2)` |
++| `011` | `C.FLWSP` *(Zcf)* | `uimm[5]=ci[12]`, `rd=ci[11:7]` (`f0..f31`, `f0` permitido), `uimm[4:2]=ci[6:4]`, `uimm[7:6]=ci[3:2]`, `[1:0]=0` | `flw fd, uimm(x2)` |
++| `100` | `C.JR` | `ci[12]=0`, `rs1=ci[11:7]` (`rs1 ≠ 0`), `rs2=00000` | `jalr x0, 0(rs1)` |
++| `100` | `C.MV` | `ci[12]=0`, `rd=ci[11:7]` (`rd ≠ 0`), `rs2=ci[6:2]` (`rs2 ≠ 0`) | `add rd, x0, rs2` |
++| `100` | `C.EBREAK` | `ci[12]=1`, `ci[11:7]=00000`, `ci[6:2]=00000` (`0x9002`) | `ebreak` *(só com M-mode/traps)* |
++| `100` | `C.JALR` | `ci[12]=1`, `rs1=ci[11:7]` (`rs1 ≠ 0`), `rs2=00000` | `jalr x1, 0(rs1)` *(link = `pc + 2`)* |
++| `100` | `C.ADD` | `ci[12]=1`, `rd=ci[11:7]` (`rd ≠ 0`), `rs2=ci[6:2]` (`rs2 ≠ 0`) | `add rd, rd, rs2` |
++| `110` | `C.SWSP` | `uimm[5:2]=ci[12:9]`, `uimm[7:6]=ci[8:7]`, `[1:0]=0`, `rs2=ci[6:2]` | `sw rs2, uimm(x2)` |
++| `111` | `C.FSWSP` *(Zcf)* | `uimm[5:2]=ci[12:9]`, `uimm[7:6]=ci[8:7]`, `[1:0]=0`, `rs2=ci[6:2]` (`f0..f31`) | `fsw fs2, uimm(x2)` |
++
++## Casos especiais obrigatórios
++
++- **`C.JALR` / `C.JAL` salvam `pc + 2`, não `pc + 4`!** Se o expansor apenas
++  traduzir `C.JALR` para `JALR` e o datapath sempre escrever `pc + 4` no link,
++  o retorno de função falhará. O datapath deve usar `pc + (2 se comprimida senão 4)`.
++- **Mistura de 16 e 32 bits:** uma instrução de 32 bits em `pc = 0x00000002`
++  (logo após uma comprimida em `0x00000000`) deve avançar para `0x00000006`.
++- **`C.LUI` estende o sinal de `ci[12]`** para os bits `[31:18]`, diferente do
++  `LUI` de 32 bits que já traz os 20 bits explícitos.
++- **`C.ADDI16SP` vs. `C.LUI`:** ambos têm `op = 01`, `funct3 = 011`; o que
++  os separa é `rd = x2` (`00010`).
++- **Imediatos embaralhados de `C.J`/`C.JAL` e `C.BEQZ`/`C.BNEZ`:** confira cada
++  bit na tabela; `imm[0]` é sempre `0`.
++- **Alvo de `C.JR` / `C.JALR`:** zera o bit 0 (`rs1 & 0xFFFFFFFE`), mas **não**
++  zera o bit 1 (alvos múltiplos de 2 são válidos).
++- **HINTs:** codificações com `rd = x0` (ex.: `C.ADDI x0, nzimm`, `C.LI x0, imm`,
++  `C.SLLI x0, shamt`, `C.MV x0, rs2`, `C.ADD x0, rs2`) executam como NOP (pois
++  escrita em `x0` já é ignorada).
++
++## Exemplos para conferir
++
++| Codificação `ci` | Instrução | Expansão / efeito |
++|---|---|---|
++| `0x0001` | `C.NOP` | `addi x0, x0, 0`; `pc <- pc + 2` |
++| `0x0505` | `C.ADDI x10, 1` | `addi x10, x10, 1`; `pc <- pc + 2` |
++| `0x157D` | `C.ADDI x10, -1` | `addi x10, x10, -1` (`ci[12]=1`, `ci[6:2]=11111`) |
++| `0x6105` | `C.ADDI16SP +32` | `addi x2, x2, 32` (`ci[2]=1 -> imm[5]=1`) |
++| `0x717D` | `C.ADDI16SP -16` | `addi x2, x2, -16` (`ci[12]=1`, `ci[6:2]=11111`) |
++| `0x6505` | `C.LUI x10, 1` | `lui x10, 0x00001` (`x10 = 0x00001000`) |
++| `0x757D` | `C.LUI x10, 0xFFFFF` | `lui x10, 0xFFFFF` (`x10 = 0xFFFFF000`) |
++| `0xA001` | `C.J 0` | `jal x0, 0` (laço de parada de 16 bits) |
++| `0x8082` | `C.JR x1` | `jalr x0, 0(x1)` (retorno `ret`) |
++| `0x9502` | `C.JALR x10` | `x1 <- pc + 2`; `pc <- x10 & 0xFFFFFFFE` |
++
++## Notas para VHDL (`numeric_std`)
++
++- A forma mais limpa e modular é criar um **descompressor puramente combinacional**
++  (`instr_data(15 downto 0) -> instr_32, is_compressed`) na entrada da busca:
++  o resto do decodificador e da ALU continua operando sobre instruções de 32 bits,
++  recebendo apenas o sinal `is_compressed` para selecionar `pc + 2` vs `pc + 4`
++  no próximo PC e no valor de link de `JAL`/`JALR`.
++- Use `resize(signed(...), 32)` para todos os imediatos com sinal (`C.ADDI`,
++  `C.LI`, `C.LUI`, `C.ADDI16SP`, `C.ANDI`, `C.J`, `C.JAL`, `C.BEQZ`, `C.BNEZ`).
++- Nunca confunda os 3 bits `rd'`/`rs1'`/`rs2'` com `x0..x7`: prefixe sempre
++  `"01" & campo` para obter `x8..x15`.
++
++# Zicsr + M-mode Implementation Reference
++# Zicsr + M-mode mínimo — referência de implementação
++
++Fonte: RISC-V Unprivileged ISA (`Zicsr` v2.0) e RISC-V Privileged Architecture
++v1.12, perfil **Machine-mode only (M-only)** (RISC-V International, CC-BY-4.0).
++
++Este arquivo estende `riscv-rv32i.md` (ou `riscv-rv32e.md`) adicionando acesso
++a registradores de controle e estado (CSRs), instruções de sistema (`ECALL`,
++`EBREAK`, `MRET`) e tratamento síncrono de exceções em modo M. Interrupções
++externas/temporizador assíncronas e modos S/U ficam fora de escopo deste perfil
++mínimo (podendo ser acrescentados depois com portas de interrupção).
++
++> Status no repositório: especificação de referência pronta para novas iterações;
++> o `riscv-tests` oficial já inclui `rv32mi`, mas a habilitação no `rvgen` exige
++> cadastrar o perfil em `rvgen/contrato.py`, `rvgen/riscv_asm.py` e no
++> `spec-riscv-test`.
++
++## Codificação (`opcode = 0x73`, `1110011` = SYSTEM)
++
++### Instruções `Zicsr` (6 instruções)
++
++Campo de endereço do CSR: `csr = instr[31:20]` (12 bits sem sinal).
++Imediato sem sinal das formas `I`: `zimm = 27'b0 || instr[19:15]`.
++
++| Instrução | `funct3` | Leitura do CSR | Escrita no CSR |
++|---|---:|---|---|
++| `CSRRW` | `0x1` | lê para `rd` (omitida se `rd = x0`) | escreve `rs1` |
++| `CSRRS` | `0x2` | lê para `rd` | `CSR <- CSR OR rs1` (omitida se `rs1 = x0`) |
++| `CSRRC` | `0x3` | lê para `rd` | `CSR <- CSR AND (NOT rs1)` (omitida se `rs1 = x0`) |
++| `CSRRWI` | `0x5` | lê para `rd` (omitida se `rd = x0`) | escreve `zimm` |
++| `CSRRSI` | `0x6` | lê para `rd` | `CSR <- CSR OR zimm` (omitida se `zimm = 0`) |
++| `CSRRCI` | `0x7` | lê para `rd` | `CSR <- CSR AND (NOT zimm)` (omitida se `zimm = 0`) |
++
++### Instruções de sistema e trap (`funct3 = 0x0`, `rs1 = 0`, `rd = 0`)
++
++| Instrução | Palavra exata (`instr[31:0]`) | `funct12` | Efeito |
++|---|---:|---:|---|
++| `ECALL` | `0x00000073` | `0x000` | dispara trap síncrono com `mcause = 11` |
++| `EBREAK` | `0x00100073` | `0x001` | dispara trap síncrono com `mcause = 3` |
++| `MRET` | `0x30200073` | `0x302` | retorna do trap: `pc <- mepc`, `MIE <- MPIE`, `MPIE <- 1` |
++
++## Mapa mínimo de CSRs (modo M)
++
++Endereços com `csr[11:10] = "11"` são **somente leitura** (MRO/RO): qualquer
++tentativa efetiva de escrita neles deve disparar exceção de instrução ilegal
++(`mcause = 2`).
++
++| Endereço | Nome | Acesso | Semântica e campos obrigatórios |
++|---:|---|---|---|
++| `0x001` | `fflags` | URW | Flags cumulativas IEEE-754 (`bits[4:0]` = `NV, DZ, OF, UF, NX`); bits `[31:5] = 0`. Espelho dos bits `[4:0]` de `fcsr`. |
++| `0x002` | `frm` | URW | Modo de arredondamento dinâmico (`bits[2:0]`); bits `[31:3] = 0`. Espelho dos bits `[7:5]` de `fcsr`. |
++| `0x003` | `fcsr` | URW | `bits[7:5] = frm`, `bits[4:0] = fflags`, bits `[31:8] = 0`. |
++| `0x300` | `mstatus` | MRW | `MIE = bit 3`, `MPIE = bit 7`, `MPP = bits[12:11]` (fixo `"11"` em M-only), `FS = bits[14:13]` (WARL, aceita `"00"`, `"01"`, `"10"`, `"11"`; quando `F` modifica estado FP, passa para `"11"` se `FS /= "00"`). Demais bits retornam `0` (WARL). |
++| `0x301` | `misa` | MRW (WARL) | `MXL = bits[31:30] = "01"` (32 bits) + bits das extensões ativas (`I`=bit 8, `E`=bit 4, `M`=bit 12, `A`=bit 0, `C`=bit 2, `F`=bit 5). Escritas podem ser ignoradas. |
++| `0x305` | `mtvec` | MRW | `BASE = mtvec[31:2] || "00"`, `MODE = mtvec[1:0]`. Para exceções síncronas, o PC de trap é sempre `BASE`. |
++| `0x340` | `mscratch` | MRW | Registrador de 32 bits de uso livre em modo M. |
++| `0x341` | `mepc` | MRW | Endereço da instrução que causou o trap. `mepc[0] = 0`; sem extensão `C`, `mepc[1:0] = "00"` (WARL). |
++| `0x342` | `mcause` | MRW | Bit 31 = `0` (exceção síncrona); bits `[30:0]` = código da causa. |
++| `0x343` | `mtval` | MRW | Valor auxiliar do trap (endereço desalinhado, palavra da instrução ilegal ou `0`). |
++| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | MRW | Contador de 64 bits de ciclos de clock (incrementa 1 por borda de subida fora de reset; escrita explícita vence o incremento no mesmo ciclo). |
++| `0xB02` / `0xB82` | `minstret` / `minstreth` | MRW | Contador de 64 bits de instruções concluídas (não conta instruções que sofreram trap). |
++| `0xC00` / `0xC80` | `cycle` / `cycleh` | RO | Espelho somente leitura de `mcycle` / `mcycleh`. |
++| `0xC02` / `0xC82` | `instret` / `instreth` | RO | Espelho somente leitura de `minstret` / `minstreth`. |
++| `0xF14` | `mhartid` | MRO | Constante `0x00000000`. |
++
++## Códigos de exceção síncrona (`mcause`)
++
++| Código | Causa | `mtval` sugerido |
++|---:|---|---|
++| `0` | Instruction address misaligned (alvo de salto/branch com bit 1 = 1 quando sem `C`) | endereço-alvo |
++| `2` | Illegal instruction (opcode desconhecido, escrita em CSR RO, CSR inexistente) | `instr_data` |
++| `3` | Breakpoint (`EBREAK`) | `pc` (ou `0`) |
++| `4` | Load address misaligned (ex.: `LH` com bit 0 = 1, `LW` com bits `[1:0] /= "00"`) | `data_addr` |
++| `6` | Store/AMO address misaligned (ex.: `SH` com bit 0 = 1, `SW` com bits `[1:0] /= "00"`) | `data_addr` |
++| `11` | Environment call from M-mode (`ECALL`) | `0` |
++
++## Regras gerais de atomicidade e traps
++
++- **Atomicidade de CSR:** leitura e escrita acontecem na mesma instrução: `rd`
++  recebe o valor **anterior** do CSR; se `rd = rs1`, o valor lido de `rs1` antes
++  da borda é usado na escrita do CSR.
++- **Efeitos colaterais suprimidos:** em `CSRRS`/`CSRRC` com `rs1 = x0` (ou
++  `CSRRSI`/`CSRRCI` com `zimm = 0`), **nenhuma escrita** ocorre — portanto ler
++  um CSR somente leitura (`cycle`, `mhartid`) com `CSRRS rd, csr, x0` é legal e
++  **não** gera trap.
++- **Entrada em trap síncrono:** na borda de subida da instrução que falha:
++  1. `mepc <- pc` (endereço da instrução que causou a exceção);
++  2. `mcause <- código da exceção` (bit 31 = `0`);
++  3. `mtval <- valor auxiliar`;
++  4. `mstatus.MPIE <- mstatus.MIE`, `mstatus.MIE <- 0`, `mstatus.MPP <- "11"`;
++  5. `pc <- mtvec[31:2] || "00"`;
++  6. **Nenhuma escrita** em `rd` nem na RAM (`data_write = '0'`) ocorre nesse ciclo.
++- **Saída de trap (`MRET`):** `pc <- mepc`, `mstatus.MIE <- mstatus.MPIE`,
++  `mstatus.MPIE <- 1`, `mstatus.MPP <- "11"`.
++- **Reset assíncrono (`rst = '1'`):** `pc = 0`, `mstatus.MIE = 0`, `mstatus.MPP = "11"`,
++  `mcause = 0`, `mepc = 0`, `mtvec = 0`, `mscratch = 0`, `mtval = 0`,
++  `mcycle = 0`, `minstret = 0`.
++
++## Exemplos para conferir
++
++| Sequência | Resultado esperado |
++|---|---|
++| `CSRRW x1, mscratch, x2` (com `mscratch = 0x11`, `x2 = 0x22`) | `x1 = 0x00000011`, `mscratch = 0x00000022` |
++| `CSRRS x3, mhartid, x0` | `x3 = 0x00000000`, sem trap (escrita omitida) |
++| `CSRRWI x0, mhartid, 1` | trap com `mcause = 2` (escrita em CSR RO) |
++| `ECALL` em `pc = 0x00000020` com `mtvec = 0x00000100` | `mepc = 0x00000020`, `mcause = 11`, próximo `pc = 0x00000100` |
++| `MRET` após somar `4` em `mepc` (`mepc = 0x00000024`) | próximo `pc = 0x00000024`, `MIE` restaurado |
++
++## Notas para VHDL (`numeric_std`)
++
++- Mantenha a unidade de CSR em um bloco próprio (`csr_unit`) com leitura
++  combinacional para o `rd` e atualização síncrona na borda de subida de `clk`
++  (com reset assíncrono em `rst = '1'`).
++- Prioridade na escrita do `pc`: **trap síncrono > `MRET` > `JAL`/`JALR` > branch tomada > `pc + 4`**.
++- Quando um trap é detectado (inclusive desalinhamento de store), garanta
++  combinacionalmente que `data_write <= '0'` e `reg_write <= '0'` para impedir
++  efeitos colaterais parciais na RAM ou no banco de registradores.
++- Em `mcycle`/`minstret` de 64 bits, use `unsigned(63 downto 0)` internamente e
++  exponha `bits(31 downto 0)` e `bits(63 downto 32)` nos endereços baixo e alto.
++
++# RV32F (IEEE 754 binary32) Implementation Reference
++# RV32F — referência de implementação
++
++Fonte: RISC-V Unprivileged ISA, extensão "F" para ponto flutuante de precisão
++simples (IEEE 754-2008 binary32), versão 2.2 (RISC-V International, CC-BY-4.0).
++
++Este arquivo define as 26 instruções do perfil `RV32F` e complementa
++`riscv-rv32i.md` (e `riscv-zicsr.md`, necessário para acesso completo a `fcsr`,
++`fflags` e `frm`). Instruções de precisão dupla (`D`) e conversões de 64 bits
++(`.L`/`.LU`) estão fora de escopo.
++
++> Status no repositório: especificação de referência pronta para novas iterações;
++> o `riscv-tests` oficial já inclui `rv32uf`, mas a habilitação no `rvgen` exige
++> cadastrar o perfil em `rvgen/contrato.py`, `rvgen/riscv_asm.py`, `Zicsr`
++> mínimo e o `spec-riscv-test`. Por causa da complexidade aritmética de `FDIV.S`,
++> `FSQRT.S` e `FMADD.S`, recomenda-se microarquitetura **multiciclo** ou
++> **pipeline** para síntese FPGA.
++
++## Estado arquitetural adicional
++
++- **Banco de ponto flutuante:** 32 registradores `f0` a `f31`, de 32 bits cada
++  (`FLEN = 32`). **Atenção:** diferente de `x0`, o registrador **`f0` é um
++  registrador comum gravável** (não é fixo em zero!). No reset assíncrono
++  (`rst = '1'`), todos os `f0..f31` zeram (`0x00000000`).
++- **CSRs de ponto flutuante** (via `Zicsr`, zerados no reset):
++  - `0x001` `fflags` (bits `[4:0]`): `NV` (bit 4, Invalid), `DZ` (bit 3, Divide
++    by Zero), `OF` (bit 2, Overflow), `UF` (bit 1, Underflow), `NX` (bit 0, Inexact).
++    Flags são **cumulativas** (operações fazem `OR` nas flags; só escritas em
++    CSR as limpam).
++  - `0x002` `frm` (bits `[2:0]`): modo de arredondamento dinâmico.
++  - `0x003` `fcsr` (`bits[7:5] = frm`, `bits[4:0] = fflags`, bits `[31:8] = 0`).
++
++### Modos de arredondamento (`rm = instr[14:12]` ou `frm`)
++
++| Código | Mnemônico | Regra IEEE 754-2008 |
++|---:|---|---|
++| `000` | `RNE` | Round to Nearest, ties to Even |
++| `001` | `RTZ` | Round towards Zero (truncamento) |
++| `010` | `RDN` | Round Down (para `-∞`) |
++| `011` | `RUP` | Round Up (para `+∞`) |
++| `100` | `RMM` | Round to Nearest, ties to Max Magnitude |
++| `111` | `DYN` | Usa `frm` (inválido dentro do próprio `frm`) |
++
++## Formato IEEE 754 binary32
++
++```text
++bit 31 = sinal (s)    bits [30:23] = expoente enviesado (e, bias = 127)
++bits [22:0] = fração (f)
++```
++
++- `e = 0, f = 0`: `+0.0` (`0x00000000`) ou `-0.0` (`0x80000000`).
++- `e = 0, f ≠ 0`: número **subnormal** `(-1)^s × 0.f × 2^(-126)`.
++- `1 ≤ e ≤ 254`: número **normal** `(-1)^s × 1.f × 2^(e - 127)`.
++- `e = 255, f = 0`: `+∞` (`0x7F800000`) ou `-∞` (`0xFF800000`).
++- `e = 255, f ≠ 0`: **NaN** (`f[22] = 1` → quiet NaN / `qNaN`; `f[22] = 0` → signaling NaN / `sNaN`).
++- **qNaN canônico obrigatório do RISC-V:** **`0x7FC00000`** (`s = 0`, `e = 255`, `f = 0x400000`). Toda operação aritmética que gera um NaN deve produzir exatamente `0x7FC00000` (sem propagar payload).
++
++## Codificação (26 instruções em RV32F)
++
++### Loads e stores (`FLW`, `FSW`)
++
++| Instrução | Formato | `opcode` | `funct3` | Efeito |
++|---|---|---:|---:|---|
++| `FLW` | I-type | `0x07` (`0000111`) | `0x2` | `f[rd] <- mem[x[rs1] + I]` (32 bits, sem flags) |
++| `FSW` | S-type | `0x27` (`0100111`) | `0x2` | `mem[x[rs1] + S] <- f[rs2]` (32 bits, sem flags) |
++
++### Fused Multiply-Add (formato R4-type: `rs3[31:27] | fmt[26:25]=00 | rs2 | rs1 | rm | rd | opcode`)
++
++Executam com **um único arredondamento** ao final (produto exato antes da soma):
++
++| Instrução | `opcode` | Operação em `f[rd]` |
++|---|---:|---|
++| `FMADD.S` | `0x43` (`1000011`) | `+(f[rs1] × f[rs2]) + f[rs3]` |
++| `FMSUB.S` | `0x47` (`1000111`) | `+(f[rs1] × f[rs2]) - f[rs3]` |
++| `FNMSUB.S` | `0x4B` (`1001011`) | `-(f[rs1] × f[rs2]) + f[rs3]` |
++| `FNMADD.S` | `0x4F` (`1001111`) | `-(f[rs1] × f[rs2]) - f[rs3]` |
++
++### Operações `OP-FP` (`opcode = 0x53`, `1010011`; `fmt = instr[26:25] = 00`)
++
++| Instrução | `funct7` | `rs2` | `funct3` | Destino | Operação |
++|---|---:|---:|---:|---|---|
++| `FADD.S` | `0x00` | `rs2` | `rm` | `f[rd]` | `f[rs1] + f[rs2]` |
++| `FSUB.S` | `0x04` | `rs2` | `rm` | `f[rd]` | `f[rs1] - f[rs2]` |
++| `FMUL.S` | `0x08` | `rs2` | `rm` | `f[rd]` | `f[rs1] × f[rs2]` |
++| `FDIV.S` | `0x0C` | `rs2` | `rm` | `f[rd]` | `f[rs1] / f[rs2]` |
++| `FSQRT.S` | `0x2C` | `0x00` | `rm` | `f[rd]` | `sqrt(f[rs1])` |
++| `FSGNJ.S` | `0x10` | `rs2` | `0x0` | `f[rd]` | sinal de `f[rs2]`, magnitude de `f[rs1]` |
++| `FSGNJN.S` | `0x10` | `rs2` | `0x1` | `f[rd]` | sinal invertido de `f[rs2]`, magnitude de `f[rs1]` |
++| `FSGNJX.S` | `0x10` | `rs2` | `0x2` | `f[rd]` | sinal `s1 XOR s2`, magnitude de `f[rs1]` |
++| `FMIN.S` | `0x14` | `rs2` | `0x0` | `f[rd]` | menor entre `f[rs1]` e `f[rs2]` (IEEE 754-2008 `minNum`) |
++| `FMAX.S` | `0x14` | `rs2` | `0x1` | `f[rd]` | maior entre `f[rs1]` e `f[rs2]` (IEEE 754-2008 `maxNum`) |
++| `FEQ.S` | `0x50` | `rs2` | `0x2` | **`x[rd]`** | `1` se `f[rs1] == f[rs2]`, senão `0` (`-0.0 == +0.0`) |
++| `FLT.S` | `0x50` | `rs2` | `0x1` | **`x[rd]`** | `1` se `f[rs1] < f[rs2]`, senão `0` |
++| `FLE.S` | `0x50` | `rs2` | `0x0` | **`x[rd]`** | `1` se `f[rs1] <= f[rs2]`, senão `0` |
++| `FCVT.W.S` | `0x60` | `0x00` | `rm` | **`x[rd]`** | converte float para inteiro signed de 32 bits |
++| `FCVT.WU.S` | `0x60` | `0x01` | `rm` | **`x[rd]`** | converte float para inteiro unsigned de 32 bits |
++| `FCVT.S.W` | `0x68` | `0x00` | `rm` | `f[rd]` | converte inteiro signed `x[rs1]` para float |
++| `FCVT.S.WU` | `0x68` | `0x01` | `rm` | `f[rd]` | converte inteiro unsigned `x[rs1]` para float |
++| `FMV.X.W` | `0x70` | `0x00` | `0x0` | **`x[rd]`** | cópia bruta de 32 bits `f[rs1] -> x[rd]` (sem flags) |
++| `FMV.W.X` | `0x78` | `0x00` | `0x0` | `f[rd]` | cópia bruta de 32 bits `x[rs1] -> f[rd]` (sem flags) |
++| `FCLASS.S` | `0x70` | `0x00` | `0x1` | **`x[rd]`** | máscara one-hot de 10 bits classificando `f[rs1]` |
++
++### Máscara de `FCLASS.S` (exatamente 1 bit ligado em `x[rd][9:0]`)
++
++| Bit | Classe | Bit | Classe |
++|---:|---|---:|---|
++| `0` | `-∞` | `5` | `+subnormal` |
++| `1` | `-normal` | `6` | `+normal` |
++| `2` | `-subnormal` | `7` | `+∞` |
++| `3` | `-0.0` | `8` | `sNaN` |
++| `4` | `+0.0` | `9` | `qNaN` |
++
++## Casos especiais obrigatórios
++
++- **Sinal de zero e `FMIN`/`FMAX`:** `-0.0` é considerado menor que `+0.0` em
++  `FMIN.S`/`FMAX.S` (mas `FEQ.S(-0.0, +0.0) = 1` e `FLT.S(-0.0, +0.0) = 0`).
++- **NaNs em `FMIN`/`FMAX`:** se apenas um operando for NaN, devolve o outro
++  operando (o numérico); se ambos forem NaN, devolve `0x7FC00000`. Seta `NV`
++  somente se houver `sNaN`.
++- **NaNs em comparações:** se qualquer operando for NaN, `FEQ`/`FLT`/`FLE`
++  retornam `0`. `FEQ.S` seta `NV` só para `sNaN`; `FLT.S` e `FLE.S` setam `NV`
++  para **qualquer** NaN (`qNaN` ou `sNaN`).
++- **Saturação em `FCVT.W.S` / `FCVT.WU.S` (seta `NV`, não `OF`):**
++  - `NaN` ou `> máximo` → `0x7FFFFFFF` (`.W`) ou `0xFFFFFFFF` (`.WU`).
++  - `< mínimo` ou `-∞` → `0x80000000` (`.W`) ou `0x00000000` (`.WU`).
++- **`FSGNJ*`, `FMV.*`, `FLW`, `FSW`, `FCLASS.S`:** nunca alteram `fflags` e
++  nunca canonicalizam NaNs.
++- **Arredondamento com guard/round/sticky (GRS):** `FADD`, `FSUB`, `FMUL`,
++  `FDIV`, `FSQRT`, `FMADD*` e `FCVT*` devem preservar bits de guarda,
++  arredondamento e *sticky* para atender `RNE`/`RTZ`/`RDN`/`RUP`/`RMM` e setar
++  `NX` (inexact) com exatidão.
++- **Subnormais:** não devem ser truncados a zero (*flush-to-zero* viola a ISA).
++- **`FMA` com `0 × ∞ + NaN`:** seta `NV` e retorna `0x7FC00000` mesmo se `rs3`
++  for `qNaN`.
++
++## Exemplos para conferir (`rm = RNE`)
++
++| Instrução | Operandos | Resultado | `fflags` |
++|---|---|---|---|
++| `FADD.S` | `0x3F800000` (1.0) + `0x40000000` (2.0) | `0x40400000` (3.0) | `0x00` |
++| `FDIV.S` | `0x3F800000` (1.0) / `0x00000000` (+0.0) | `0x7F800000` (+∞) | `0x08` (`DZ`) |
++| `FSQRT.S` | `0xBF800000` (-1.0) | `0x7FC00000` (`qNaN`) | `0x10` (`NV`) |
++| `FMIN.S` | `0x80000000` (-0.0), `0x00000000` (+0.0) | `0x80000000` (-0.0) | `0x00` |
++| `FMIN.S` | `0x7FC00001` (`qNaN`), `0x3F800000` (1.0) | `0x3F800000` (1.0) | `0x00` |
++| `FCVT.W.S` | `0x7FC00000` (`qNaN`) | `0x7FFFFFFF` | `0x10` (`NV`) |
++| `FCVT.WU.S` | `0xBF800000` (-1.0) | `0x00000000` | `0x10` (`NV`) |
++| `FCLASS.S` | `0x80000000` (-0.0) | `0x00000008` (bit 3) | `0x00` |
++| `FSGNJN.S` | `0x3F800000` (+1.0), `0x3F800000` (+1.0) | `0xBF800000` (-1.0) | `0x00` |
++
++## Notas para VHDL (`numeric_std`)
++
++- **Não use `ieee.float_pkg` nem tipos `real`:** a regra 1 de `specs/vhdl.md`
++  restringe o código a `ieee.std_logic_1164` e `ieee.numeric_std` (e `real` não
++  é sintetizável). Implemente unpack → operação inteira em significandos com
++  bits `G/R/S` → normalização → arredondamento → pack.
++- Separe a FPU em blocos dedicados (ex.: `fp_regfile`, `fpu_add_mul`, `fpu_div_sqrt`,
++  `fpu_conv_cmp`) para que os testbenches Cocotb consigam validar cada subbloco
++  isoladamente contra o `struct`/`math` do Python.
++- Lembre-se de distinguir `f[rd]` de `x[rd]` (e `f[rs1]` de `x[rs1]`): um erro
++  frequente é escrever o resultado de `FEQ`/`FLT`/`FLE`/`FCLASS`/`FCVT.W.S`/`FMV.X.W`
++  no banco `f` em vez do banco `x` (ou permitir que `f0` fique preso em zero).
++
+ # Essential VHDL Generation Specification

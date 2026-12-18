@@ -1,0 +1,423 @@
+# Component semantic contract: control_unit
+
+## Public interface
+```vhdl
+entity control_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        mem_write : out std_logic;
+        mem_read : out std_logic;
+        alu_src_a_pc : out std_logic;
+        alu_src_b_imm : out std_logic;
+        alu_op : out std_logic_vector(3 downto 0);
+        result_sel : out std_logic_vector(1 downto 0);
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        is_branch : out std_logic;
+        data_width : out std_logic_vector(1 downto 0)
+    );
+end control_unit;
+```
+
+## Responsibility
+Main decoder. From opcode, funct3 and funct7 (instr[30]) it produces: reg_write, mem_write (only for SB/SH/SW), mem_read, ALU operand selects (rs2 or imm as operand B; rs1 or pc as operand A for auipc, with lui handled by a zero or pass-through path), a result source select (alu, load data, pc+4, imm for lui), alu_op, is_jal, is_jalr, is_branch, branch_funct3, and data_width (00 byte, 01 half, 10 word, taken from funct3[1:0]). ALU control follows the canonical table: funct3 selects the operation, instr[30] selects SUB for OP and SRA/SRL for shifts. For OP-IMM only shifts use instr[30]. All outputs have defaults so no latches are inferred.
+
+## Timing
+
+- `control_unit` is purely combinational. It has no clock, no state and no memory of earlier inputs. After `instr` changes and the simulator settles, all outputs reflect the new `instr`.
+- Every output is a function only of `instr(6 downto 0)` (opcode), `instr(14 downto 12)` (funct3) and `instr(30)`.
+  - `instr(30)` matters only for OP funct3 `000` and `101`, and for OP-IMM funct3 `101`. Everywhere else it is ignored.
+  - For JAL, LUI and AUIPC, funct3 is ignored, because those bits are immediate bits.
+  - `data_width` uses `instr(13 downto 12)`, which are funct3 bits.
+- **Field use (component rule, not RV32I).**
+  - `control_unit` ignores every other bit of `instr`: `rd`, `rs1`, `rs2`, `instr(31)`, `instr(29 downto 25)` and all immediate bits.
+  - For canonical words the result equals the reference decode.
+  - For non-canonical words, behavior is defined only by this contract (Group N, see Behavior). The same holds at CPU level: "only `instr(30)` selects an operation" and "unsupported encodings are no-ops" are component choices, never RV32I requirements.
+- `mem_write` depends only on `instr`. It does not depend on `rst`, because this component has no reset input.
+- Inputs are driven with `'0'` or `'1'` only. Behavior for `'X'`, `'U'` or other metavalues is not specified and must not be tested.
+- The component does not know the PC or any data address, and it makes no statement about alignment.
+- **System-level fetch-address precondition (single rule, not checked here).**
+  - The only precondition on a fetch address is **4-alignment**: `pc(1 downto 0) = "00"`.
+  - The PC is a 32-bit unsigned value and all PC arithmetic is modulo 2^32. "Non-negative" has no meaning for it and is not a precondition.
+  - No test needs to place the PC "high enough" to keep targets non-negative. A harness assertion on fetch addresses checks 4-alignment only.
+  - Wrap-around is allowed, and wrapped addresses are still 4-aligned. Examples:
+    - `0x00000004 + (-16) = 0xFFFFFFF4`
+    - a forward wrap to `0xFFFFFFFC`
+    - a sequential wrap from `0xFFFFFFFC` to `0x00000000`
+  - JAL and branch offsets in test programs are multiples of 4.
+  - The JALR target is `(rs1 + I) & 0xFFFFFFFE`. The parent clears only bit 0, so it does not guarantee 4-alignment.
+    - Test programs must produce `rs1 + I` with bit 1 equal to `0`.
+    - A JALR whose masked target has bit 1 set is outside the system contract. No test may rely on it, and `control_unit` makes no claim about it.
+  - Data accesses are naturally aligned. This is also a precondition on the programs.
+  - A CPU-level test that wraps the PC observes `instr_addr`. Its ROM model returns a defined word at the wrapped address.
+
+## Reset
+
+`none`. The component has no reset input and no reset behavior. Its outputs are defined for every `instr` value at all times, including while the CPU is in reset.
+
+**Reset gating: one definite, mandatory rule.**
+- The external CPU contract requires only that, while `rst = '1'`, the PC is `0x00000000` and all registers read as zero, without waiting for a clock edge. It does not require `data_write = '0'` during reset.
+  - No validator-facing test may assert `data_write` during reset.
+- `control_unit` gates nothing. Its `mem_write` is `'1'` for any SB, SH or SW word, regardless of reset.
+- The `cpu` parent **always** drives `data_write = mem_write AND NOT rst`.
+  - The gating is combinational and needs no clock edge.
+  - It is **mandatory** for this implementation.
+  - Any wording such as "optionally gated", "may quiet the data bus" or "T1b is optional" is void. T1b is a **required** test, in Group I.
+  - The gating is a fact about the parent implementation. It is neither a CPU-contract obligation nor a `control_unit` behavior.
+- Any test of this gating (for example a store at ROM[0] while `rst='1'`, expecting `data_write='0'`) is **Group I**, labeled "implementation-specific, cpu parent".
+  - It runs on the CPU public ports only.
+  - It is reported separately from conformance and is never attributed to `control_unit` or to any dependency.
+  - It is never run on this component.
+- Register-file write enable and PC update during reset are the parent's responsibility.
+
+## Behavior
+
+**Rules stated explicitly by this contract.**
+- **Reset gating.** The parent always gates `data_write` with `NOT rst`. This is mandatory and tested as Group I (see Reset).
+- **PC precondition.** The only fetch-address precondition is 4-alignment. The T9 wrap tests are valid.
+- **Group N** contains every behavior that is a component choice rather than RV32I behavior: N1 to N5, N6 (unrecognized opcodes) and N7 (reserved funct3 in LOAD, STORE and BRANCH). Group C is only the canonical words listed below.
+- **JALR alignment.** The parent clears only bit 0. A 4-aligned target is a program precondition.
+- **JAL and BRANCH** use ALU operand A = **PC** and operand B = **immediate**. BRANCH is never "A=rs1, B=rs2 for the ALU". The `rs1`/`rs2` comparison belongs to the parent's `branch_unit`.
+- **Register fields in test layouts.** See "Register fields in test layouts" in Test strategy.
+
+**Scope.**
+- `control_unit` produces exactly these 11 outputs: `reg_write`, `mem_write`, `mem_read`, `alu_src_a_pc`, `alu_src_b_imm`, `alu_op`, `result_sel`, `is_jal`, `is_jalr`, `is_branch` and `data_width`.
+- `branch_funct3` is **not** an output. Any mention of it as an output, including in the fixed Responsibility text, is superseded by this section and by the port list.
+- The parent reads the branch condition from `instr(14 downto 12)`. This component only gates recognition through `is_branch`.
+- It produces no immediate-format select. The parent derives the format (I, S, B, J, U) from the opcode. `alu_src_b_imm='1'` only says that operand B is an immediate.
+- Any Responsibility wording suggesting a zero-operand or pass-through path for LUI is superseded. LUI uses `result_sel="11"` only.
+
+**Summary of rules.**
+1. LUI has one description only: `result_sel="11"`, with the ALU result unused. There is no zero-operand path and no ALU pass-through path.
+2. ALU operand selects are exactly those in the tables below.
+   - For JAL and BRANCH, operand A is the **PC** and operand B is the **immediate**, so the ALU result is `pc + imm`.
+   - "Unused" is allowed only for the LUI ALU result and the store data path. Store data is `rs2` and does not pass through the ALU. The ALU still computes the store address from `rs1` and the S immediate.
+3. The three selects (`alu_src_a_pc`, `alu_src_b_imm`, `result_sel`) give 7 distinct tuples for the 9 classes.
+4. An ADDI word that exercises `instr(30)=1` must have immediate bit 10 set (`0x400`–`0x7FF` or `0xC00`–`0xFFF`, for example `-1024 = 0xC00`). `-0x7C0 = 0x840` has bit 10 equal to 0 and does not exercise it.
+5. Words outside the RV32I reference encoding are non-canonical. Their behavior is defined only by this component, and they are always tested and reported in Group N, never as conformance.
+
+**Inactive value set.**
+
+| Output | Inactive value |
+|---|---|
+| `reg_write`, `mem_write`, `mem_read`, `alu_src_a_pc`, `alu_src_b_imm`, `is_jal`, `is_jalr`, `is_branch` | `'0'` |
+| `alu_op` | `"0000"` (ADD) |
+| `result_sel` | `"00"` |
+| `data_width` | `"00"` |
+
+Any word not listed as recognized below produces the inactive value set on all outputs. All outputs have default assignments, so no latches are inferred.
+
+**Output meanings.**
+
+| Output | Meaning |
+|---|---|
+| `reg_write` | `'1'` if the instruction writes a destination register. It ignores whether `rd` is `x0`; the register file ignores writes to `x0`. |
+| `mem_write` | `'1'` only for SB, SH and SW. Not gated by reset. |
+| `mem_read` | `'1'` only for LB, LH, LW, LBU and LHU. |
+| `alu_src_a_pc` | `'1'` selects the PC as ALU operand A. `'0'` selects `rs1`. |
+| `alu_src_b_imm` | `'1'` selects the immediate as ALU operand B. `'0'` selects `rs2`. |
+| `alu_op` | ALU operation code (see Operations). Private encoding. |
+| `result_sel` | Source of the value written to `rd` (see Operations). Private encoding. |
+| `is_jal`, `is_jalr`, `is_branch` | `'1'` only for JAL, JALR and recognized conditional branches, respectively. |
+| `data_width` | For recognized loads and stores it equals `instr(13 downto 12)`. For all other words it is `"00"`. |
+
+**Private encodings and parent adaptation.**
+- The `alu_op` and `result_sel` encodings are private to `control_unit`, which has no generated dependencies. No other entity is required to share these numeric codes.
+- If the parent connects them to an entity whose selector encoding differs (for example the `alu`), the parent must do one of the following. Neither entity's interface changes.
+  - Define an explicit mapping, by operation name, from each `control_unit` code in the Operations tables to that entity's code.
+  - Derive that entity's selector directly from `instr` fields (opcode, funct3, `instr(30)`), following the same rules as the Operations tables.
+- The parent must never wire a `control_unit` code to a differently encoded entity without such an adaptation.
+- The adaptation is verified only through CPU public-port behavior (`instr_addr`, `data_*` and program results). Those tests do not directly observe the internal selectors.
+
+**Recognized instructions.** Opcodes are `instr(6:0)`.
+
+| Class | opcode | Recognized funct3 | reg_write | mem_write | mem_read | a_pc | b_imm | result_sel | alu_op | jal/jalr/branch | data_width |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| OP | `0110011` | all 8 | 1 | 0 | 0 | 0 | 0 | `00` | per Operations | 0 | `00` |
+| OP-IMM | `0010011` | all 8 | 1 | 0 | 0 | 0 | 1 | `00` | per Operations | 0 | `00` |
+| LOAD | `0000011` | `000`,`001`,`010`,`100`,`101` | 1 | 0 | 1 | 0 | 1 | `01` | ADD | 0 | `instr(13:12)` |
+| STORE | `0100011` | `000`,`001`,`010` | 0 | 1 | 0 | 0 | 1 | `00` | ADD | 0 | `instr(13:12)` |
+| BRANCH | `1100011` | `000`,`001`,`100`,`101`,`110`,`111` | 0 | 0 | 0 | 1 | 1 | `00` | ADD | `is_branch=1` | `00` |
+| JAL | `1101111` | ignored (immediate bits) | 1 | 0 | 0 | 1 | 1 | `10` | ADD | `is_jal=1` | `00` |
+| JALR | `1100111` | any; `000` is canonical, `/=000` is N5 and decoded as JALR | 1 | 0 | 0 | 0 | 1 | `10` | ADD | `is_jalr=1` | `00` |
+| LUI | `0110111` | ignored (immediate bits) | 1 | 0 | 0 | 0 | 1 | `11` | ADD | 0 | `00` |
+| AUIPC | `0010111` | ignored (immediate bits) | 1 | 0 | 0 | 1 | 1 | `00` | ADD | 0 | `00` |
+
+**ALU operand and result usage per class.**
+
+| Class | ALU A | ALU B | ALU result used as |
+|---|---|---|---|
+| OP | `rs1` | `rs2` | value written to `rd` |
+| OP-IMM | `rs1` | I immediate | value written to `rd` |
+| LOAD | `rs1` | I immediate | data address |
+| STORE | `rs1` | S immediate | data address (store data is `rs2`, not via the ALU) |
+| BRANCH | **pc** | B immediate | branch target `pc + B` (the `rs1`/`rs2` comparison is in `branch_unit`) |
+| JAL | **pc** | J immediate | jump target `pc + J` |
+| JALR | `rs1` | I immediate | `rs1 + I`; the parent clears only bit 0 to form the target |
+| LUI | `rs1` (fixed `a_pc='0'`) | U immediate (fixed `b_imm='1'`) | **unused**; it does not reach `rd` |
+| AUIPC | **pc** | U immediate | value written to `rd` |
+
+**LUI path.** `result_sel="11"` selects the U-type immediate directly as the value written to `rd`. The fixed outputs `alu_src_a_pc='0'`, `alu_src_b_imm='1'` and `alu_op="0000"` have no effect on the written value.
+
+**Canonical and non-canonical encodings.** Every word is classified in exactly one group.
+
+- **Group C (canonical).** The word is a valid RV32I-profile encoding of the reference and is not in Group N. Group C is the only conformance-relevant group:
+  - OP with funct3 `000` or `101` and `instr(31:25)` in {`0x00`, `0x20`}.
+  - OP with the other funct3 values and `instr(31:25)=0x00`.
+  - OP-IMM non-shift forms (`000`,`010`,`011`,`100`,`110`,`111`), where `instr(31:25)` are immediate bits. ADDI with `instr(30)=1` (immediate bit 10 set) is therefore canonical.
+  - SLLI with `instr(31:25)=0x00`.
+  - OP-IMM `101` with `instr(31:25)` in {`0x00`, `0x20`}.
+  - LOAD funct3 `000`,`001`,`010`,`100`,`101`.
+  - STORE funct3 `000`,`001`,`010`.
+  - BRANCH funct3 `000`,`001`,`100`,`101`,`110`,`111`.
+  - JAL, LUI and AUIPC with any `instr(14:12)`.
+  - JALR with funct3 `000`.
+- **Group N (non-canonical, component-defined).** Behavior is defined by this contract only. A Group N result is not evidence about RV32I conformance, and official RV32I programs never contain these words.
+  - **N1.** OP with `instr(31:25)` not in {`0x00`, `0x20`}. This includes `instr(25)=1` (the M-extension pattern); no M decoding exists. Behavior: decoded from funct3 and `instr(30)` only.
+  - **N2.** OP with `instr(30)=1` and funct3 other than `000` and `101` (`funct7=0x20` on SLL, SLT, SLTU, XOR, OR, AND). Behavior: `instr(30)` is ignored, so the result equals that of `instr(30)=0`.
+  - **N3.** SLLI (`001`) with `instr(31:25) /= 0x00`, including `instr(30)=1`. Behavior: SLL.
+  - **N4.** OP-IMM `101` with `instr(31:25)` not in {`0x00`, `0x20`}. Behavior: `instr(30)` selects SRL or SRA.
+  - **N5.** JALR with funct3 `/= 000`. Behavior: treated as JALR.
+  - **N6 (unrecognized opcodes).** Any opcode not in the table, including FENCE `0001111`, SYSTEM `1110011`, the all-zero and all-ones words, and any word with `instr(1:0) /= "11"`. Behavior: inactive value set. At CPU level this means a no-op (no register write, no memory write, next PC `pc + 4`). That no-op is a component choice, not RV32I.
+  - **N7 (reserved funct3).** LOAD with funct3 `011`, `110` or `111`; STORE with funct3 `011` or `100`–`111`; BRANCH with funct3 `010` or `011`. Behavior: inactive value set, with no decoded width and `is_branch='0'`. At CPU level this is also a no-op.
+
+**Invariants** (checked on every swept word, in all groups):
+- `mem_read` and `mem_write` are never both `'1'`.
+- At most one of `is_jal`, `is_jalr` and `is_branch` is `'1'`.
+- `mem_read = '1'` implies `reg_write = '1'` and `result_sel = "01"`.
+- `mem_write = '1'` implies `reg_write = '0'`.
+- `is_branch = '1'` implies `reg_write = '0'`.
+- `result_sel = "10"` if and only if `is_jal` or `is_jalr` is `'1'`.
+- `result_sel = "11"` if and only if the word is LUI.
+- `data_width /= "00"` only for LH, LHU, LW, SH and SW.
+
+## Operations
+
+**`alu_op` encoding (4 bits, private to `control_unit`).**
+
+| Code | Operation |
+|---|---|
+| `0000` | ADD |
+| `0001` | SUB |
+| `0010` | SLL |
+| `0011` | SLT (signed) |
+| `0100` | SLTU (unsigned) |
+| `0101` | XOR |
+| `0110` | SRL (logical right) |
+| `0111` | SRA (arithmetic right) |
+| `1000` | OR |
+| `1001` | AND |
+| `1010`–`1111` | Never produced |
+
+**`alu_op` for OP (`0110011`).**
+
+| funct3 | `alu_op` |
+|---|---|
+| `000` | `instr(30)=0` → ADD; `instr(30)=1` → SUB |
+| `001` | SLL |
+| `010` | SLT |
+| `011` | SLTU |
+| `100` | XOR |
+| `101` | `instr(30)=0` → SRL; `instr(30)=1` → SRA |
+| `110` | OR |
+| `111` | AND |
+
+- For funct3 `001`, `010`, `011`, `100`, `110` and `111`, `instr(30)` is ignored. The `instr(30)=1` words are N2 (Group N).
+- OP has 16 (funct3, `instr(30)`) combinations but only 10 distinct (funct3, effective `instr(30)`) pairs. These map to the 10 codes `0000`–`1001`. The 10 canonical pairs are Group C. The other 6 combinations are N2.
+
+**`alu_op` for OP-IMM (`0010011`).** Only the right shifts use `instr(30)`.
+
+| funct3 | `alu_op` |
+|---|---|
+| `000` | ADD always, including when `instr(30)=1` (ADDI with immediate bit 10 set, for example `0xC00` or `0xFFF`) |
+| `001` | SLL, `instr(30)` ignored (`instr(30)=1` is N3) |
+| `010` | SLT |
+| `011` | SLTU |
+| `100` | XOR |
+| `101` | `instr(30)=0` → SRL; `instr(30)=1` → SRA |
+| `110` | OR |
+| `111` | AND |
+
+**`alu_op` for all other recognized classes** is ADD (`0000`). This includes JALR (the ALU computes `rs1 + I`), JAL, BRANCH, AUIPC, LOAD, STORE and LUI (where the ALU result is unused). Unrecognized words (N6, N7) also give `0000`.
+
+**`result_sel` encoding (2 bits, private to `control_unit`).**
+
+| Code | Value written to `rd` |
+|---|---|
+| `00` | ALU result |
+| `01` | Load data |
+| `10` | PC + 4 |
+| `11` | U-type immediate, selected directly (LUI only) |
+
+`result_sel` is `"00"` for every word that does not write a register and for every unrecognized word.
+
+**`data_width` encoding.**
+
+| Code | Width |
+|---|---|
+| `00` | byte |
+| `01` | half word |
+| `10` | word |
+| `11` | Never produced |
+
+**Mapping to other encodings.** The codes above are private. A parent that uses an entity with different selector codes must map by operation name or derive that entity's selector from `instr` (see Behavior, "Private encodings and parent adaptation"). Numeric equality between entities is never assumed.
+
+## Edge cases
+
+- **ADDI vs SUB.** `instr(30)=1` with OP funct3 `000` gives SUB. The same bit with OP-IMM funct3 `000` gives ADD. The OP-IMM word needs immediate bit 10 set (`0xC00`–`0xFFF`) and is canonical (Group C). `0x840` (`-0x7C0`) leaves `instr(30)=0` and does not exercise this case.
+- **Shifts.** `instr(30)` selects SRL or SRA for funct3 `101` in both OP and OP-IMM. SLL/SLLI (`001`) with `instr(30)=1` still gives SLL. The OP form is N2 and the SLLI form is N3, both Group N.
+- **Non-canonical OP words (Group N).**
+  - OP with funct3 other than `000` or `101` and `instr(30)=1` gives the same outputs as with `instr(30)=0` (N2).
+  - `funct7` bits other than bit 30 are ignored. For example, `instr(25)=1` on OP gives the same outputs as `instr(25)=0` (N1).
+  - These are rules of this component, not RV32I requirements.
+- **Load/store widths.** LBU (`100`) gives `data_width="00"` and LHU (`101`) gives `"01"`. The width is always `instr(13:12)` for recognized loads and stores.
+- **Reserved load/store/branch funct3 (N7).**
+  - LOAD `011`, `110`, `111` and STORE `011`, `100`–`111` give all-inactive outputs, not a decoded width.
+  - BRANCH `010` and `011` give all-inactive outputs, so `is_branch='0'`.
+  - A CPU-level branch sweep over all 8 funct3 values is split. The six legal values are Group C and `010` and `011` are Group N (N7).
+- **JAL, LUI, AUIPC.** `instr(14:12)` is part of the immediate. Any value gives the same outputs. These words are canonical (Group C).
+- **JALR funct3 (N5).** The canonical form has funct3 `000` (Group C). Other funct3 values give the same outputs as `000` and are Group N. A CPU-level JALR sweep over funct3 `0`..`7` (T9) is split: `000` is Group C and `001`–`111` is Group N.
+- **JALR target alignment.**
+  - `control_unit` outputs `is_jalr='1'`, `alu_src_a_pc='0'`, `alu_src_b_imm='1'` and `alu_op="0000"`. It says nothing about the target value.
+  - The parent computes `(rs1 + I) & 0xFFFFFFFE`. Clearing bit 0 does not make the target 4-aligned, because bit 1 can still be set.
+  - A 4-aligned target is a precondition on the test programs. A JALR with bit 1 of `rs1 + I` set is outside the system contract.
+- **LUI.** `result_sel="11"` is the only mechanism that delivers the U immediate to `rd`. `alu_op`, `alu_src_a_pc` and `alu_src_b_imm` are fixed values with no effect on the written value.
+- **JAL and BRANCH ALU select.** Both set `alu_src_a_pc='1'` and `alu_src_b_imm='1'`, so the ALU computes `pc + immediate`. For BRANCH, `rs1` and `rs2` are compared in `branch_unit`, not through the ALU. Neither is a "none/none" operand case.
+- **Non-memory instructions.** `data_width="00"` even if `instr(13:12)` is nonzero (for example SLTI).
+- **Unrecognized words (N6).** Words with `instr(1:0) /= "11"`, the all-zero word and the all-ones word give the inactive set, because `0000000` and `1111111` are not recognized opcodes. FENCE and SYSTEM words are also N6.
+- **Same-class opcodes differing by one bit** (for example `0110011` vs `0110111`, `0010011` vs `0010111`, `1100011` vs `1100111`) decode as different classes.
+- **Do-not-care fields.** `rd=x0` does not change `reg_write`.
+- **Alignment and wrap.**
+  - `control_unit` decodes bits only and makes no claim about the PC, offsets or data addresses.
+  - The only fetch-address precondition is 4-alignment, with arithmetic modulo 2^32. "Non-negative" is meaningless for the PC.
+  - Wrap-around is permitted: to `0xFFFFFFF4`, to `0xFFFFFFFC`, and sequentially from `0xFFFFFFFC` to `0`.
+  - A PC with bit 1 set, a JALR target with bit 1 set, or a misaligned data access is outside the system contract.
+- **Store during reset.** If the word on `instr` is a store while `rst='1'`, `control_unit` still outputs `mem_write='1'`. The CPU's `data_write` is always masked by the parent (Reset, Group I).
+
+## Test strategy
+
+All tests of `control_unit` are Cocotb tests driven directly on its ports. They drive `instr`, wait for settling (a `Timer` delay), and compare every output against an independent reference table built from this contract. No clock is used. Each failure reports the instruction word, the output name and the group.
+- These tests observe the private selectors `alu_op` and `result_sel` of this component only.
+- CPU public-port tests do not directly observe these selectors. They observe only their effect on `instr_addr`, `data_*` and program results.
+- No test of this component needs a PC, a data address, an operand value or a RAM/ROM model.
+
+**Reporting groups.** Every test word is classified by the predicate in Behavior and reported in exactly one group. Groups are never merged in the report.
+- **Group C (canonical):** the only source of the conformance verdict.
+- **Group N (N1 to N7):** component-defined behavior. It is reported separately whether it arises in `control_unit` sweeps or in CPU-level sweeps. A failure here is not evidence against RV32I conformance.
+- **Group I (implementation-specific, cpu parent):** the reset gating of `data_write`. It is never run on this component.
+
+**Pass criterion (CPU level).**
+- The conformance verdict uses Group C words only.
+- A sweep that mixes groups is split. Its canonical subset counts toward conformance and the remainder is reported as Group N. The following are reported separately and listed explicitly in the report:
+  - **T3:** OP `instr(30)=1` over funct3 other than `000`/`101` (N2), SLLI with `instr(31:25) /= 0` including `instr(30)=1` (N3), and the non-canonical `funct7` group (N1, N4). The canonical OP pairs and canonical shifts stay in Group C.
+  - **T8:** branch funct3 `010` and `011` (N7). The six legal funct3 values stay in Group C.
+  - **T9:** JALR funct3 `001`–`111` (N5). Funct3 `000` with 4-aligned targets stays in Group C. The PC wrap checks observe only 4-alignment.
+  - **T2:** the check that the other opcodes (outside the 37 RV32I-profile instructions) are no-ops (N6). The per-class decode checks stay in Group C.
+  - **T11, T12, T15:** the reserved-funct3 and contract-defined groups (N7 or N6).
+  - The "only `instr(30)` selects the operation" field-use rule, which is a component choice.
+  - **Group I (T1b):** reset gating. It is required, but it is not RV32I conformance.
+- None of the Group N or Group I items is counted as required RV32I behavior.
+
+**1. Exhaustive control-field sweep.**
+- For each of the 128 values of `instr(6:0)`, each of the 8 funct3 values and `instr(30) ∈ {0,1}`, build a word. That is 2048 words per filler.
+- Run the sweep with two fillers. Both have `rd=0b10101`, `rs1=0b01010`, `rs2=0b11001` and `instr(31)=0`.
+  - **F1:** `instr(29:25)=0b00000`. OP and shift OP-IMM words have canonical `funct7` wherever the rest of the word is canonical.
+  - **F2:** `instr(29:25)=0b01101`. OP and shift OP-IMM words are non-canonical (N1, N3, N4).
+- Classify each word by the predicate and report it in Group C or in its N class. Under both fillers this includes N2, N3, N5, N6 (every unrecognized opcode) and N7 (every reserved funct3 in LOAD/STORE/BRANCH).
+- Check all 11 outputs against the reference.
+- The sweep covers every recognized class, every unrecognized opcode, every reserved funct3, every `alu_op` row and the `data_width` slice rule.
+
+**2. `alu_op` selection.**
+- Group C, OP: check the 10 codes. `000/0` gives ADD, `000/1` gives SUB, `101/0` gives SRL and `101/1` gives SRA, with `funct7=0x00` or `0x20`.
+- Group N (N2), OP: for funct3 `001`, `010`, `011`, `100`, `110` and `111`, outputs with `instr(30)=1` (`funct7=0x20`) must equal those with `instr(30)=0`.
+- Group C, OP-IMM: funct3 `000` gives ADD for both values of `instr(30)`. The `instr(30)=1` word must be a real ADDI with immediate bit 10 set, for example `0xC00` or `0xFFF`. Funct3 `101` follows `instr(30)` with canonical `funct7`.
+- Group N (N3), OP-IMM: SLLI with `instr(30)=1` gives SLL.
+- At funct3 `000` and `instr(30)=1`, OP gives SUB (`0001`) and OP-IMM gives ADD (`0000`). Only the opcode differs.
+
+**3. Operand and result source routing.**
+- Check `alu_src_a_pc`, `alu_src_b_imm` and `result_sel` per class using the Behavior tables, including JAL and BRANCH with `alu_src_a_pc='1'` and `alu_src_b_imm='1'`.
+- The three selects give 7 distinct tuples for the 9 classes. Classes sharing a tuple are separated by other outputs:
+
+| Tuple (a_pc, b_imm, result_sel) | Classes | Separated by |
+|---|---|---|
+| (0,0,`00`) | OP | alone |
+| (0,1,`00`) | OP-IMM, STORE | `reg_write`, `mem_write` |
+| (1,1,`00`) | AUIPC, BRANCH | `reg_write`, `is_branch` |
+| (0,1,`01`) | LOAD | alone |
+| (1,1,`10`) | JAL | alone (`is_jal`) |
+| (0,1,`10`) | JALR | alone (`is_jalr`) |
+| (0,1,`11`) | LUI | alone |
+
+- Check that `result_sel="11"` occurs only for LUI, together with `alu_src_a_pc='0'`, `alu_src_b_imm='1'` and `alu_op="0000"`. Do not assert any ALU pass-through or zero-operand behavior for LUI.
+- Check `result_sel="00"` for STORE, BRANCH and unrecognized opcodes.
+
+**4. Memory and control flags.**
+- `mem_read` is `'1'` only for the five load funct3 values.
+- `mem_write` is `'1'` only for the three store funct3 values.
+- `is_branch` is `'1'` only for the six branch funct3 values.
+- `is_jal` and `is_jalr` are `'1'` only for their opcodes.
+- Verify the Behavior invariants on all swept words, in every group.
+- `mem_write` for a store word depends on nothing but `instr`.
+
+**5. `data_width` slicing.**
+- For LOAD and STORE, check the legal funct3 set (Group C): `000`→`00`, `001`→`01`, `010`→`10`, `100`→`00`, `101`→`01`.
+- Reserved funct3 values (N7) give `"00"` with all other outputs inactive.
+- Non-memory classes give `"00"` even when `instr(13:12)="10"` (for example SLTI).
+
+**6. Ignored-field independence (one factor at a time).**
+- For one representative word per recognized class, and for each ignored field (`rd`, `rs1`, `rs2`, `instr(31)`, `instr(29:25)`), flip all bits of that field on its own. Outputs must be unchanged.
+  - Flipping `instr(31)` or `instr(29:25)` on OP, or on shift OP-IMM, makes the word non-canonical. Report those cases in Group N (N1, N3, N4).
+  - Flipping them on non-shift OP-IMM changes only immediate bits, and the word stays canonical.
+- Include the immediate bit groups `instr(24:20)` and `instr(11:7)` where they are not `rs2`/`rd` for that class.
+- For JAL, LUI and AUIPC, sweep all 8 values of `instr(14:12)` and require identical outputs (Group C).
+- For JALR, sweep all 8 funct3 values and require identical outputs. Funct3 `000` is Group C. Funct3 `001`–`111` is Group N (N5).
+- Examples: `rd=x0` still gives `reg_write='1'` for ADDI and LUI. `instr(25)=1` on OP still gives the base decode (Group N, N1).
+
+**7. Boundary words.** All of these are decode checks and are reported in the group given.
+- `0x00000013` (NOP, ADDI, Group C) and `0x0000006F` (`jal x0,0`, Group C). The latter gives `is_jal='1'`, `reg_write='1'`, `result_sel="10"`, `alu_src_a_pc='1'` and `alu_src_b_imm='1'`.
+- `0x00000000` and `0xFFFFFFFF` (N6): inactive set.
+- Opcodes with `instr(1:0)` of `00`, `01` and `10` for all recognized opcode patterns in bits 6:2 (N6): inactive set.
+- FENCE (`0x0000000F`) and ECALL (`0x00000073`) (N6): inactive set. These are decode checks only and do not imply that a CPU program may use them.
+
+**8. Combinational behavior.**
+- Apply a random sequence of 1000 words, including repeats and back-to-back class changes, with no clock.
+- Check the outputs after every change and report each word in its group.
+- Include the same word applied twice with other words between, and require identical outputs.
+
+**9. Interface scope.**
+- Confirm the entity has exactly the 11 outputs listed in Behavior and no `branch_funct3`, `rst` or clock port.
+- The reference table must not contain a `branch_funct3` column.
+- The branch condition (from `instr(14:12)`) and the adaptation of `alu_op` and `result_sel` to other entities' encodings are tested only in the parent's tests, through CPU public-port behavior. Those tests use programs that exercise every ALU operation and every result source, and compare register and memory results. They do not observe the selectors directly. The adaptation is by explicit mapping or by derivation from `instr` fields, never by assuming equal numeric codes.
+- The JALR bit-0 masking is also a parent behavior. It is tested only at CPU level, and `control_unit` tests do not assert any target alignment.
+
+**10. Parent-level notes (not tested on this component).** These keep CPU-level tests built on this contract valid.
+- **Reset gating (Group I).**
+  - The parent always performs `data_write = mem_write AND NOT rst` (see Reset). It is mandatory, and T1b is a required Group I test.
+  - T1b runs on the CPU public ports, for example a store at ROM[0] while `rst='1'`, expecting `data_write='0'`. It is labeled "implementation-specific, cpu parent". It is never attributed to `control_unit`, whose `mem_write` is ungated, and it is excluded from the conformance verdict.
+  - The CPU-contract reset checks are only: PC equal to `0x00000000` and registers reading zero while `rst='1'`. Validator-facing tests never assert `data_write` during reset.
+- **Register fields in test layouts (T2 Layout B correction).**
+  - The fields are `rd=instr(11:7)`, `rs1=instr(19:15)` and `rs2=instr(24:20)`.
+  - A layout that sets all of `instr(31:7)` to one except `instr(21:20)` and `instr(8:7)` gives `rs2=instr(24:20)=11100=x28` and `rd=instr(11:7)=11100=x28`. Only `rs1=instr(19:15)=11111=x31`. Fixing `instr(21:20)=00` and `instr(8:7)=00` limits `rs2` and `rd` to multiples of 4, with a maximum of `0b11100` (x28).
+  - The claim "`rd`, `rs1` and `rs2` are all x31" is invalid. A layout must name the three registers separately (here `rd=x28`, `rs1=x31`, `rs2=x28`).
+  - A claim that a branch compares equal operands (BEQ or BGEU taken) holds only if every compared register holds the same value.
+    - With `rs1=x31` and `rs2=x28`, both x31 and x28 must be preset to the same value (for example `0x00002000`). Presetting only x31 does not make the operands equal.
+    - Alternatively, use one register in both fields, for example x28 in `rs1` and `rs2`.
+- **Operand-source tables.**
+  - A CPU-level table of ALU operand sources follows the Behavior tables:
+    - JAL: A = `pc`, B = J immediate.
+    - BRANCH: A = `pc`, B = B immediate, with `rs1` and `rs2` compared by `branch_unit`.
+  - "None" or "unused" is allowed only for the LUI ALU result and the STORE data path. It is never allowed for JAL or BRANCH.
+  - The table must agree with the wiring rule "A is pc when `alu_src_a_pc='1'`".
+- **Alignment and wrap.**
+  - CPU-level programs keep PCs 4-aligned, with JAL and branch offsets that are multiples of 4 and data accesses naturally aligned.
+  - JALR: the parent clears only bit 0 of `rs1 + I`. Test programs must choose `rs1` and `I` so that `rs1 + I` has bit 1 equal to `0`. This is a program precondition, not a parent guarantee.
+  - The only fetch-address assertion is 4-alignment. There is no "non-negative PC" requirement in T5, T9 or the alignment preconditions, and no test places the PC "high enough" for that purpose.
+  - Tests that wrap the PC modulo 2^32 (T9) observe `instr_addr`, and the ROM model returns a defined word at the wrapped address. Examples are `0x00000004` with offset `-16` to `0xFFFFFFF4`, a wrap to `0xFFFFFFFC`, and a sequential wrap from `0xFFFFFFFC` to `0x00000000`.
+- **Non-canonical words in CPU-level sweeps (Group N).**
+  - A sweep that varies OP `instr(30)` over funct3 other than `000` and `101` (N2), JALR funct3 over `001`–`111` (N5), SLLI with `instr(31:25) /= 0` (N3), non-canonical `funct7` on OP and OP-IMM `101` (N1, N4), unrecognized opcodes (N6) or reserved funct3 (N7) is Group N. This holds in T2, T3, T8 and T9 as well.
+  - A sweep that covers all (funct3, `instr(30)`) combinations on OP is split. The 10 canonical pairs are Group C and the other 6 are Group N.
+  - Only the canonical subset (JALR funct3 `000`, canonical `funct7`, legal funct3) is used for conformance.
+- **Sweep hygiene.**
+  - A CPU-level program must not use a register as both the sweep destination and a later source in the same sweep. Destinations such as `x30` and `x31` must be excluded from the swept sources, or a separate scratch register must be used.
+  - ALU operand pairs must be checked for result collisions before use. The pair `rs1=0x80F00F35`, `rs2=imm=0x00000043` gives `AND = SLT = 1` and must not be used where pairwise-distinct results are required.

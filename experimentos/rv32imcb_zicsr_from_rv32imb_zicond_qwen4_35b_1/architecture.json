@@ -1,0 +1,691 @@
+{
+  "design": "rv32imb_zicond_qwen4_35b_1",
+  "microarquitetura": "monociclo",
+  "isa": "rv32imcb_zicond_zicsr",
+  "top": "cpu",
+  "origem": "modelo",
+  "blocks": [
+    {
+      "name": "regfile",
+      "file": "src/regfile.vhd",
+      "responsibility": "Architectural register file: 32 x 32-bit registers x0..x31. Two asynchronous read ports (rs1_addr, rs2_addr) and one synchronous write port (rd_addr, rd_write, rd_data) committed on the rising edge of clk. x0 is hardwired to zero: any write with rd_addr = \"00000\" is discarded and both read ports always return x\"00000000\" for address 0. While rst = '1' the read ports are forced to zero combinationally (no clock edge needed), so every register reads as zero during reset.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "rs1_addr : in std_logic_vector(4 downto 0)",
+        "rs2_addr : in std_logic_vector(4 downto 0)",
+        "rd_addr : in std_logic_vector(4 downto 0)",
+        "rd_write : in std_logic",
+        "rd_data : in std_logic_vector(31 downto 0)",
+        "rs1_data : out std_logic_vector(31 downto 0)",
+        "rs2_data : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolating the stateful element in its own block keeps the single driver rule trivially satisfied and makes the two hardest conformance rules (x0 never changes, reset reads zero without a clock edge) locally verifiable with a tiny directed testbench. Reads are asynchronous so the whole datapath stays combinational, which is what the monociclo contract requires (one instruction per rising edge).",
+      "depends_on": []
+    },
+    {
+      "name": "imm_gen",
+      "file": "src/imm_gen.vhd",
+      "responsibility": "Pure combinational immediate extractor. From the raw 32-bit instruction word it produces all five immediate forms in parallel, each already sign-extended to 32 bits using resize(signed(...)): imm_i from instr(31 downto 20); imm_s from instr(31 downto 25) & instr(11 downto 7); imm_b from instr(31), instr(7), instr(30 downto 25), instr(11 downto 8) with implicit bit 0 = '0'; imm_u from instr(31 downto 12) & 12 zeros (no sign extension); imm_j from instr(31), instr(19 downto 12), instr(20), instr(30 downto 21) with implicit bit 0 = '0'.",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "imm_i : out std_logic_vector(31 downto 0)",
+        "imm_s : out std_logic_vector(31 downto 0)",
+        "imm_b : out std_logic_vector(31 downto 0)",
+        "imm_u : out std_logic_vector(31 downto 0)",
+        "imm_j : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The B and J layouts are the most common source of off-by-one-bit bugs, so concentrating every bit-permutation and every sign extension in one leaf block makes them checkable against the immediate bit table in isolation. Computing all five forms once and letting the decoder select avoids duplicating extraction logic in the ALU, the PC logic and the load/store unit, saving area and removing three copies of the same risk.",
+      "depends_on": []
+    },
+    {
+      "name": "alu_m",
+      "file": "src/alu_m.vhd",
+      "responsibility": "RV32M multiply/divide unit, fully combinational. funct3 = 000 MUL (low 32 bits of the 32x32 product), 001 MULH (bits 63:32 of signed(a) * signed(b)), 010 MULHSU (a sign-extended, b zero-extended, bits 63:32), 011 MULHU (bits 63:32 of unsigned * unsigned), 100 DIV, 101 DIVU, 110 REM, 111 REMU. Division and remainder special cases are resolved BEFORE any arithmetic: divisor = 0 gives DIV/DIVU = 0xFFFFFFFF and REM/REMU = a; the overflow case a = 0x80000000 with b = 0xFFFFFFFF gives DIV = 0x80000000 and REM = 0x00000000. Truncation is toward zero with the remainder taking the sign of the dividend.",
+      "ports": [
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "MULH/MULHSU/MULHU need 64-bit (and 66-bit) intermediate products while DIV/REM need guarded division; keeping them in a separate leaf keeps the wide signed/unsigned resizes out of the main ALU and makes the twelve documented special-case vectors directly unit-testable. Guarding divisor-zero and overflow before calling / and rem is mandatory because VHDL division by zero aborts the simulation.",
+      "depends_on": []
+    },
+    {
+      "name": "load_store",
+      "file": "src/load_store.vhd",
+      "responsibility": "Data-access unit. Computes the effective address in bytes without masking the low bits: rs1 + imm_i for loads and rs1 + imm_s for stores, driven onto data_addr. For loads it selects the field from the 32-bit data_read_data word using data_addr(1:0) - byte offsets 00/01/10/11 select bits 7:0/15:8/23:16/31:24, halfword offset 00 uses bits 15:0 and offset 10 uses bits 31:16 - and applies sign extension for LB/LH (resize(signed(...))) or zero extension for LBU/LHU and LW. For stores it asserts mem_write, sets data_width to \"00\"/\"01\"/\"10\" and passes rs2 through data_write_data. For every non-store instruction data_write is '0'.",
+      "ports": [
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "rs2_data : in std_logic_vector(31 downto 0)",
+        "imm_i : in std_logic_vector(31 downto 0)",
+        "imm_s : in std_logic_vector(31 downto 0)",
+        "opcode : in std_logic_vector(6 downto 0)",
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)",
+        "data_addr : out std_logic_vector(31 downto 0)",
+        "data_write : out std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "load_data : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The little-endian byte/halfword selection and the sign-versus-zero extension rule are the contract points most likely to be probed by the validator, so they are isolated in one block with a single output (load_data) feeding the writeback mux. Keeping data_addr unmasked here, and only here, guarantees the bus always exposes the true byte address while the selection logic stays local.",
+      "depends_on": []
+    },
+    {
+      "name": "c_expand",
+      "file": "src/c_expand.vhd",
+      "responsibility": "Pure combinational decompressor and compressed-encoding classifier. It takes the raw 32-bit fetch word, decides the instruction length from instr_fetch(1:0), and when the word is 16 bits long (instr_fetch(1:0) /= \"11\") it rebuilds the canonical 32-bit RV32I instruction in instr32 and asserts illegal for reserved encodings; otherwise it passes instr_fetch through unchanged and clears illegal. Quadrant 0: funct3=000 -> addi rd', x2, nzuimm (nzuimm = 0 is illegal); funct3=010 -> lw rd', uimm(rs1'); funct3=110 -> sw rs2', uimm(rs1'); funct3 in {001,011,100,101,111} -> illegal. Quadrant 1: funct3=000 -> addi rd, rd, imm (rd = x0 is a HINT, executed as addi x0,x0,0); 001 -> jal x1, imm; 010 -> addi rd, x0, imm (rd = x0 is a HINT); 011 -> addi x2, x2, imm when rd field = x2 and imm /= 0, otherwise lui rd, imm with ci(12) sign-replicated into bits 31:18 (rd = x0 or x2 with imm = 0 is illegal); 100 -> srli/srai/andi by ci(11:10), or sub/xor/or/and by ci(6:5), ci(11:10)=11 illegal; 101 -> jal x0, imm; 110 -> beq rs1', x0, imm; 111 -> bne rs1', x0, imm. Quadrant 2: funct3=000 -> slli rd, rd, shamt (ci(12)=1 illegal, rd = x0 a HINT); 010 -> lw rd, uimm(x2) (rd = x0 illegal); 100 -> jalr x0, 0(rs1) when ci(12)=0 and rs1 /= 0, jalr x1, 0(rs1) when ci(12)=1 and rs1 /= 0, add rd, x0, rs2 when ci(12)=0 and rd /= 0 and rs2 /= 0, add rd, rd, rs2 when ci(12)=1 and rd /= 0 and rs2 /= 0, ebreak (0x00100073) when ci(12)=1 and rd = x0 and ci(6:2) = 00000, and the remaining ci(12)=1 patterns with rd = x0 and ci(6:2) /= 00000 illegal; 110 -> sw rs2, uimm(x2); funct3 in {001,011,101,111} -> illegal. Every 3-bit register field is prefixed with \"01\" to map to x8..x15. When illegal is asserted, instr32 is driven with a benign addi x0,x0,0 so the downstream decoder sees a legal NOP and the trap is raised solely by the illegal flag.",
+      "ports": [
+        "instr_fetch : in std_logic_vector(31 downto 0)",
+        "instr32 : out std_logic_vector(31 downto 0)",
+        "is_compr : out std_logic",
+        "illegal : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Expanding at the very front of the machine is the decomposition that maximises reuse: imm_gen, ctrl, alu, alu_m and load_store all keep their 32-bit contracts and their existing tests, and the only new global signal is is_compr, which the PC unit needs anyway for pc+2 versus pc+4 and for the C.JAL/C.JALR link value. Keeping the HINT-to-NOP and reserved-encoding rules inside this one block makes the architectural-NOP requirement a single, unit-testable predicate instead of a rule scattered across the decoder.",
+      "depends_on": []
+    },
+    {
+      "name": "ctrl",
+      "file": "src/ctrl.vhd",
+      "responsibility": "Pure combinational instruction decoder for the canonical 32-bit instruction word. Decodes opcode(6:0), funct3(2:0), funct7(6:0) and, where the encoding requires it, instr[24:20], and emits every non-arithmetic control signal: reg_write, wb_sel (00 = ALU result, 01 = sequential successor / link, 10 = load data, 11 = CSR read data), alu_src (0 = rs2, 1 = immediate), imm_sel (I/S/B/U/J), pc_src (00 = sequential, 01 = taken branch, 10 = JAL, 11 = JALR), branch_taken, mem_write, mem_width, load_sel, plus illegal, sys_op (0000 none, 0001 CSRRW, 0010 CSRRS, 0011 CSRRC, 0100 CSRRWI, 0101 CSRRSI, 0110 CSRRCI, 0111 ECALL, 1000 EBREAK, 1001 MRET, 1010 FENCE/NOP) and csr_addr. It distinguishes funct7 = 0x00, 0x01, 0x04, 0x05, 0x07, 0x10, 0x14, 0x20, 0x24, 0x30 and 0x34 before looking at funct3, so Zicond is never confused with SRL/AND and the Zbb/Zbs unary OP-IMM forms are separated by instr[24:20]. For SYSTEM it refines on funct3 and, for funct3 = 000, on funct12 = instr[31:20] (0x000 ECALL, 0x001 EBREAK, 0x302 MRET, anything else illegal) and on rs1 = rd = 0. Every word that is not one of the legal keys of the new ISA drives the no-effect tuple with illegal = '1'.",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "rs2_data : in std_logic_vector(31 downto 0)",
+        "reg_write : out std_logic",
+        "wb_sel : out std_logic_vector(1 downto 0)",
+        "alu_src : out std_logic",
+        "imm_sel : out std_logic_vector(2 downto 0)",
+        "pc_src : out std_logic_vector(1 downto 0)",
+        "branch_taken : out std_logic",
+        "mem_write : out std_logic",
+        "mem_width : out std_logic_vector(1 downto 0)",
+        "load_sel : out std_logic_vector(2 downto 0)",
+        "illegal : out std_logic",
+        "sys_op : out std_logic_vector(3 downto 0)",
+        "csr_addr : out std_logic_vector(11 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Keeping one decoder as the single source of truth for legality avoids the classic failure mode where two blocks disagree about whether a word is illegal (for example a compressed word that expands to a legal form, or a CSR write to a read-only CSR). The CSR bank itself stays out of ctrl: ctrl only emits the address and the operation code, so the register semantics remain testable in a separate block. Reusing the existing pc_src encoding for pc_logic removes the old JAL/JALR bit-swapping adaptation, which is now pure overhead.",
+      "depends_on": []
+    },
+    {
+      "name": "csr_file",
+      "file": "src/csr_file.vhd",
+      "responsibility": "Machine-mode CSR bank. Combinational read: csr_rdata is the current contents of the CSR selected by csr_addr, with cycle/cycleh and instret/instreth mirroring mcycle/mcycleh and minstret/minstreth, mhartid constant zero, misa constant (MXL = 01 in bits 31:30, I = bit 8, M = bit 12, C = bit 2, all other listed extension bits zero), and mstatus returning MIE (bit 3), MPIE (bit 7) and MPP = \"11\" (bits 12:11) with every other bit zero. Synchronous write on the rising edge of clk, driven by sys_op: CSRRW writes rs1_data, CSRRS writes old OR rs1_data and is omitted when the rs1 field is x0, CSRRC writes old AND NOT rs1_data and is omitted when the rs1 field is x0, CSRRWI/CSRRSI/CSRRCI use the 5-bit zimm with the same omission rules; the value presented to rd is always the pre-write contents. Trap entry (trap_en = '1') sets mepc <= trap_pc with bit 0 forced to '0', mcause <= trap_cause with bit 31 = '0', mtval <= trap_val, mstatus.MPIE <= mstatus.MIE, mstatus.MIE <= '0', mstatus.MPP <= \"11\". MRET sets mstatus.MIE <= mstatus.MPIE, mstatus.MPIE <= '1', mstatus.MPP <= \"11\". mcycle increments by one on every rising edge with rst = '0' and an explicit write in the same cycle wins over the increment; minstret increments when instret_inc = '1'. Writes to mepc force bit 0 to '0' (WARL for IALIGN = 16). While rst = '1' every CSR is asynchronously cleared to its reset value (mstatus.MIE = 0, mstatus.MPP = \"11\", mtvec = 0, mepc = 0, mcause = 0, mtval = 0, mscratch = 0, mcycle = 0, minstret = 0) without waiting for a clock edge.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "csr_addr : in std_logic_vector(11 downto 0)",
+        "csr_rdata : out std_logic_vector(31 downto 0)",
+        "sys_op : in std_logic_vector(3 downto 0)",
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "zimm : in std_logic_vector(4 downto 0)",
+        "trap_en : in std_logic",
+        "trap_pc : in std_logic_vector(31 downto 0)",
+        "trap_cause : in std_logic_vector(31 downto 0)",
+        "trap_val : in std_logic_vector(31 downto 0)",
+        "mret : in std_logic",
+        "instret_inc : in std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolating the CSR bank makes the trickiest new semantics - read-before-write atomicity, the CSRRS/CSRRC write-omission rule that keeps reads of read-only CSRs legal, the WARL masking of mepc, and the write-beats-increment rule for mcycle - a single unit-testable component with a small port list. It also keeps all sequential state except the PC inside one block, which makes the reset contract easy to verify.",
+      "depends_on": []
+    },
+    {
+      "name": "trap_ctrl",
+      "file": "src/trap_ctrl.vhd",
+      "responsibility": "Pure combinational exception aggregator. It ORs the illegal-instruction sources (the compressed-encoding illegal flag from c_expand and the decode illegal flag from ctrl) and adds the three synchronous causes that are not decode failures: ECALL (sys_op = 0111, cause 11, mtval = 0), EBREAK (sys_op = 1000, cause 3, mtval = pc), and address misalignment computed from the canonical opcode/funct3 together with the effective address: a load is misaligned when opcode = 0x03 and (funct3 = 001 with data_addr(0) = '1', or funct3 = 010 with data_addr(1:0) /= \"00\") giving cause 4; a store is misaligned when opcode = 0x23 and the same test on data_addr gives cause 6. Cause priority is fixed: ECALL, then EBREAK, then illegal instruction (cause 2, mtval = the raw fetch word), then load misaligned, then store misaligned. trap is '1' iff any cause is active; cause is the 32-bit code with bit 31 = '0'; mtval is the auxiliary value of the selected cause. It emits no side effects of its own.",
+      "ports": [
+        "illegal : in std_logic",
+        "ecall : in std_logic",
+        "ebreak : in std_logic",
+        "opcode : in std_logic_vector(6 downto 0)",
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "pc : in std_logic_vector(31 downto 0)",
+        "instr_fetch : in std_logic_vector(31 downto 0)",
+        "data_addr : in std_logic_vector(31 downto 0)",
+        "trap : out std_logic",
+        "cause : out std_logic_vector(31 downto 0)",
+        "mtval : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Exception causes come from three different places (the decompressor, the decoder and the data unit), so a dedicated aggregator gives one place to state the cause priority and one place to test it. Putting misalignment here rather than in load_store keeps the frozen data unit untouched and lets the same data_addr be reused for both the load and the store rule. Because trap is a pure combinational output, the parent can use it to suppress data_write and the register write in the very same cycle, which is exactly what the contract demands.",
+      "depends_on": []
+    },
+    {
+      "name": "pc_logic",
+      "file": "src/pc_logic.vhd",
+      "responsibility": "Combinational next-PC selector. Computes pc_seq = pc + 2 when is_compr = '1' else pc + 4 (modulo 2^32), the JAL target pc + imm_j, the JALR target (rs1_data + imm_i) AND 0xFFFFFFFE, the taken-branch target pc + imm_b, the trap vector trap_vec(31:2) & \"00\" and the return address mepc, and muxes next_pc with the priority trap > MRET > JAL > JALR > taken branch > pc_seq. All additions are modulo 2^32 with no saturation; the immediates arrive already sign-extended and are not re-encoded here. With trap = '0', mret = '0' and pc_src = \"00\", next_pc equals pc_seq exactly and no immediate or rs1_data value may influence it.",
+      "ports": [
+        "pc : in std_logic_vector(31 downto 0)",
+        "imm_i : in std_logic_vector(31 downto 0)",
+        "imm_b : in std_logic_vector(31 downto 0)",
+        "imm_j : in std_logic_vector(31 downto 0)",
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "pc_src : in std_logic_vector(1 downto 0)",
+        "is_compr : in std_logic",
+        "trap : in std_logic",
+        "trap_vec : in std_logic_vector(31 downto 0)",
+        "mepc : in std_logic_vector(31 downto 0)",
+        "mret : in std_logic",
+        "pc_seq : out std_logic_vector(31 downto 0)",
+        "next_pc : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The PC is the only place where instruction length, control transfer and trap redirection all meet, so keeping them in one combinational selector makes the priority order explicit and unit-testable. Exporting pc_seq instead of a hardwired pc_plus4 is what makes the C.JAL/C.JALR link value correct without any special case in the write-back path, and adopting ctrl's pc_src encoding directly deletes the old adaptation logic that existed only to reconcile two private encodings.",
+      "depends_on": []
+    },
+    {
+      "name": "alu",
+      "file": "src/alu.vhd",
+      "responsibility": "Main combinational arithmetic/logic unit for opcode 0x13 and 0x33. Implements RV32I OP and OP-IMM (add, sub, sll, slt, sltu, xor, srl, sra, or, and, addi, slti, sltiu, xori, ori, andi, slli, srli, srai), LUI (result = U immediate) and AUIPC (result = pc + U immediate, 32-bit wraparound); Zba SH1ADD/SH2ADD/SH3ADD; Zbb ANDN, ORN, XNOR, MIN, MINU, MAX, MAXU, ZEXT.H, ROL, ROR, CLZ, CTZ, CPOP, SEXT.B, SEXT.H, RORI, ORC.B, REV8; Zbs BCLR/BCLRI, BEXT/BEXTI, BINV/BINVI, BSET/BSETI; and Zicond CZERO.EQZ/CZERO.NEZ. It instantiates alu_m and muxes its result in when opcode = 0x33 and funct7 = \"0000001\". Rotations use rotate_left/rotate_right so a zero amount returns the operand unchanged; CLZ/CTZ default to 32 and CPOP to 0 in a combinational for-loop so no latch is inferred.",
+      "ports": [
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "pc : in std_logic_vector(31 downto 0)",
+        "opcode : in std_logic_vector(6 downto 0)",
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "funct7 : in std_logic_vector(6 downto 0)",
+        "result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Grouping every register-to-register and immediate operation in one combinational block matches the single-cycle contract (the result must be valid in the same cycle) and lets the whole 76-instruction result table be checked with one block-level testbench. Delegating the M encodings to alu_m keeps this block's decode tree readable and confines the wide multiplies to a smaller, faster-converging simulation region.",
+      "depends_on": [
+        "alu_m"
+      ]
+    },
+    {
+      "name": "cpu",
+      "file": "src/cpu.vhd",
+      "responsibility": "Top level. Exposes exactly the contract bus (clk, rst, instr_addr, instr_data, data_addr, data_write, data_width, data_write_data, data_read_data) and instantiates regfile, imm_gen, c_expand, ctrl, alu, alu_m, load_store, trap_ctrl, csr_file and pc_logic. Drives instr_addr from the PC register, which is loaded with pc_logic.next_pc on the rising edge of clk and forced to 0x00000000 by the asynchronous active-high rst. Feeds the raw fetch word to c_expand and routes the canonical instr32 to every decoder and to the register-file address fields. Routes rs1/rs2 to the ALU (selecting rs2 or the chosen immediate via alu_src), routes the ALU result, the sequential successor, the load data or the CSR read data to rd_data through wb_sel, and connects the load/store unit directly to the external data bus. Contains no arithmetic, no decode table, no immediate extraction and no memory-access logic; its only interconnect elements are the second-operand mux, the write-back mux, the trap qualification of data_write and the register write, and the wiring of the CSR and trap blocks.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "instr_addr : out std_logic_vector(31 downto 0)",
+        "instr_data : in std_logic_vector(31 downto 0)",
+        "data_addr : out std_logic_vector(31 downto 0)",
+        "data_write : out std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The contract fixes the entity and forbids ROM, RAM, generics or a second top-level entity, so all new functionality must arrive as children plus glue. Expanding at the front and qualifying the side effects at the back keeps the parent free of decode tables: it only wires the decompressor output into the existing datapath, adds one write-back source, and ANDs the trap term into the two side-effect controls, which is precisely the minimal set of changes the new specification demands.",
+      "depends_on": [
+        "regfile",
+        "imm_gen",
+        "c_expand",
+        "ctrl",
+        "alu",
+        "alu_m",
+        "load_store",
+        "trap_ctrl",
+        "csr_file",
+        "pc_logic"
+      ]
+    }
+  ],
+  "notes": "Monociclo: every block except regfile and the PC register inside cpu is purely combinational, so one instruction completes per rising edge of clk. Only ieee.std_logic_1164 and ieee.numeric_std are used; all sign extensions go through resize(signed(...)) and all width changes through explicit signed/unsigned/std_logic_vector conversions. Every combinational process assigns a default to all outputs before the decode case, so no latch is inferred. x0 is suppressed inside regfile (write ignored, reads return zero) rather than in the writeback mux, so rd = x0 can never corrupt state. During rst = '1' the PC register is cleared asynchronously and regfile read ports are gated combinationally to zero, satisfying the requirement that registers read as zero without waiting for a clock edge. data_addr is never masked: it is always the full byte address rs1 + I or rs1 + S, and the low two bits are used only inside load_store to pick the byte/halfword field of the 32-bit data_read_data word. data_write is '0' for every instruction except SB/SH/SW. Division and remainder special cases (divisor zero, and 0x80000000 / -1) are resolved in alu_m before any / or rem operator is evaluated, because VHDL division by zero aborts the simulation. FENCE, ECALL, EBREAK, CSRs, interrupts and unaligned accesses are out of scope and are not decoded. Programs terminate on JAL x0,0, whose zero J immediate makes pc_logic reproduce the same PC on successive edges.",
+  "instructions": [
+    {
+      "mnemonic": "lui",
+      "description": "rd = U-type immediate (instr[31:12] << 12); no PC contribution, no trap."
+    },
+    {
+      "mnemonic": "auipc",
+      "description": "rd = pc + (instr[31:12] << 12), where pc is the current instruction address (pc+2 or pc+4 by length)."
+    },
+    {
+      "mnemonic": "jal",
+      "description": "rd = pc + (2 if 16-bit else 4); next pc = pc + sign-extended J immediate (bit0 forced 0); JAL x0,0 is the halt loop."
+    },
+    {
+      "mnemonic": "jalr",
+      "description": "rd = pc + (2 or 4); next pc = (rs1 + I) with bit 0 cleared and bit 1 preserved."
+    },
+    {
+      "mnemonic": "beq",
+      "description": "If rs1 == rs2 then pc = pc + B immediate else pc = pc + (2 or 4); no register write."
+    },
+    {
+      "mnemonic": "bne",
+      "description": "If rs1 != rs2 then pc = pc + B immediate else sequential pc."
+    },
+    {
+      "mnemonic": "blt",
+      "description": "Signed compare: if signed(rs1) < signed(rs2) branch by B, else sequential."
+    },
+    {
+      "mnemonic": "bge",
+      "description": "Signed compare: if signed(rs1) >= signed(rs2) branch by B, else sequential."
+    },
+    {
+      "mnemonic": "bltu",
+      "description": "Unsigned compare: if unsigned(rs1) < unsigned(rs2) branch by B, else sequential."
+    },
+    {
+      "mnemonic": "bgeu",
+      "description": "Unsigned compare: if unsigned(rs1) >= unsigned(rs2) branch by B, else sequential."
+    },
+    {
+      "mnemonic": "lb",
+      "description": "Load byte at rs1+I; select byte by addr[1:0] from data_read_data and sign-extend to 32 bits."
+    },
+    {
+      "mnemonic": "lh",
+      "description": "Load halfword at rs1+I; select half by addr[1] and sign-extend to 32 bits."
+    },
+    {
+      "mnemonic": "lw",
+      "description": "Load word at rs1+I; rd = data_read_data (full 32 bits)."
+    },
+    {
+      "mnemonic": "lbu",
+      "description": "Load byte at rs1+I; select byte by addr[1:0] and zero-extend to 32 bits."
+    },
+    {
+      "mnemonic": "lhu",
+      "description": "Load halfword at rs1+I; select half by addr[1] and zero-extend to 32 bits."
+    },
+    {
+      "mnemonic": "sb",
+      "description": "Store low 8 bits of rs2 at rs1+S; data_width = \"00\", data_write = '1'."
+    },
+    {
+      "mnemonic": "sh",
+      "description": "Store low 16 bits of rs2 at rs1+S; data_width = \"01\", data_write = '1'."
+    },
+    {
+      "mnemonic": "sw",
+      "description": "Store 32 bits of rs2 at rs1+S; data_width = \"10\", data_write = '1'."
+    },
+    {
+      "mnemonic": "addi",
+      "description": "rd = rs1 + sign-extended I immediate (instr[31:20])."
+    },
+    {
+      "mnemonic": "slti",
+      "description": "rd = 1 if signed(rs1) < signed(I) else 0."
+    },
+    {
+      "mnemonic": "sltiu",
+      "description": "rd = 1 if unsigned(rs1) < unsigned(I) else 0."
+    },
+    {
+      "mnemonic": "xori",
+      "description": "rd = rs1 XOR sign-extended I immediate."
+    },
+    {
+      "mnemonic": "ori",
+      "description": "rd = rs1 OR sign-extended I immediate."
+    },
+    {
+      "mnemonic": "andi",
+      "description": "rd = rs1 AND sign-extended I immediate."
+    },
+    {
+      "mnemonic": "slli",
+      "description": "rd = rs1 << shamt where shamt = instr[24:20] (funct7 = 0x00)."
+    },
+    {
+      "mnemonic": "srli",
+      "description": "Logical right shift: rd = rs1 >> shamt, shamt = instr[24:20], instr[30] = 0."
+    },
+    {
+      "mnemonic": "srai",
+      "description": "Arithmetic right shift: rd = signed(rs1) >> shamt, shamt = instr[24:20], instr[30] = 1."
+    },
+    {
+      "mnemonic": "add",
+      "description": "rd = rs1 + rs2 (modular 32-bit sum, no overflow trap)."
+    },
+    {
+      "mnemonic": "sub",
+      "description": "rd = rs1 - rs2 (modular 32-bit difference)."
+    },
+    {
+      "mnemonic": "sll",
+      "description": "rd = rs1 << rs2[4:0] (logical left shift)."
+    },
+    {
+      "mnemonic": "slt",
+      "description": "rd = 1 if signed(rs1) < signed(rs2) else 0."
+    },
+    {
+      "mnemonic": "sltu",
+      "description": "rd = 1 if unsigned(rs1) < unsigned(rs2) else 0."
+    },
+    {
+      "mnemonic": "xor",
+      "description": "rd = rs1 XOR rs2."
+    },
+    {
+      "mnemonic": "srl",
+      "description": "rd = rs1 >> rs2[4:0] (logical right shift)."
+    },
+    {
+      "mnemonic": "sra",
+      "description": "rd = signed(rs1) >> rs2[4:0] (arithmetic right shift, sign preserved)."
+    },
+    {
+      "mnemonic": "or",
+      "description": "rd = rs1 OR rs2."
+    },
+    {
+      "mnemonic": "and",
+      "description": "rd = rs1 AND rs2."
+    },
+    {
+      "mnemonic": "mul",
+      "description": "rd = low 32 bits of the 64-bit product rs1 * rs2 (funct7 = 0x01, funct3 = 0)."
+    },
+    {
+      "mnemonic": "mulh",
+      "description": "rd = bits [63:32] of signed(rs1) * signed(rs2)."
+    },
+    {
+      "mnemonic": "mulhsu",
+      "description": "rd = bits [63:32] of signed(rs1) * unsigned(rs2) (rs1 signed, rs2 unsigned)."
+    },
+    {
+      "mnemonic": "mulhu",
+      "description": "rd = bits [63:32] of unsigned(rs1) * unsigned(rs2)."
+    },
+    {
+      "mnemonic": "div",
+      "description": "Signed quotient truncated toward zero; divisor 0 yields 0xFFFFFFFF; overflow (0x80000000 / -1) yields 0x80000000; no trap."
+    },
+    {
+      "mnemonic": "divu",
+      "description": "Unsigned quotient; divisor 0 yields 0xFFFFFFFF; no trap."
+    },
+    {
+      "mnemonic": "rem",
+      "description": "Signed remainder with the sign of the dividend; divisor 0 yields rs1; overflow (0x80000000 rem -1) yields 0."
+    },
+    {
+      "mnemonic": "remu",
+      "description": "Unsigned remainder; divisor 0 yields rs1."
+    },
+    {
+      "mnemonic": "sh1add",
+      "description": "rd = (rs1 << 1) + rs2, high bits of the shift discarded before the modular add (funct7 = 0x10, funct3 = 0x2)."
+    },
+    {
+      "mnemonic": "sh2add",
+      "description": "rd = (rs1 << 2) + rs2 (funct7 = 0x10, funct3 = 0x4)."
+    },
+    {
+      "mnemonic": "sh3add",
+      "description": "rd = (rs1 << 3) + rs2 (funct7 = 0x10, funct3 = 0x6)."
+    },
+    {
+      "mnemonic": "andn",
+      "description": "rd = rs1 AND (NOT rs2) (funct7 = 0x20, funct3 = 0x7)."
+    },
+    {
+      "mnemonic": "orn",
+      "description": "rd = rs1 OR (NOT rs2) (funct7 = 0x20, funct3 = 0x6)."
+    },
+    {
+      "mnemonic": "xnor",
+      "description": "rd = NOT (rs1 XOR rs2) (funct7 = 0x20, funct3 = 0x4)."
+    },
+    {
+      "mnemonic": "min",
+      "description": "rd = signed minimum of rs1 and rs2 (funct7 = 0x05, funct3 = 0x4)."
+    },
+    {
+      "mnemonic": "minu",
+      "description": "rd = unsigned minimum of rs1 and rs2 (funct7 = 0x05, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "max",
+      "description": "rd = signed maximum of rs1 and rs2 (funct7 = 0x05, funct3 = 0x6)."
+    },
+    {
+      "mnemonic": "maxu",
+      "description": "rd = unsigned maximum of rs1 and rs2 (funct7 = 0x05, funct3 = 0x7)."
+    },
+    {
+      "mnemonic": "zext.h",
+      "description": "rd = zero-extended rs1[15:0] (opcode 0x33, funct7 = 0x04, rs2 = 0, funct3 = 0x4)."
+    },
+    {
+      "mnemonic": "rol",
+      "description": "rd = rotate_left(rs1, rs2[4:0]); shamt 0 returns rs1 unchanged (funct7 = 0x30, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "ror",
+      "description": "rd = rotate_right(rs1, rs2[4:0]); shamt 0 returns rs1 unchanged (funct7 = 0x30, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "clz",
+      "description": "rd = number of leading zero bits of rs1 (0..32); CLZ(0) = 32 (OP-IMM, funct7 = 0x30, instr[24:20] = 0)."
+    },
+    {
+      "mnemonic": "ctz",
+      "description": "rd = number of trailing zero bits of rs1 (0..32); CTZ(0) = 32 (instr[24:20] = 1)."
+    },
+    {
+      "mnemonic": "cpop",
+      "description": "rd = population count (number of 1 bits) of rs1 (0..32) (instr[24:20] = 2)."
+    },
+    {
+      "mnemonic": "sext.b",
+      "description": "rd = sign-extended rs1[7:0] (instr[24:20] = 4)."
+    },
+    {
+      "mnemonic": "sext.h",
+      "description": "rd = sign-extended rs1[15:0] (instr[24:20] = 5)."
+    },
+    {
+      "mnemonic": "rori",
+      "description": "rd = rotate_right(rs1, shamt) with shamt = instr[24:20] (funct7 = 0x30, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "orc.b",
+      "description": "Per byte of rs1: 0xFF if the byte is non-zero else 0x00 (funct7 = 0x14, instr[24:20] = 7)."
+    },
+    {
+      "mnemonic": "rev8",
+      "description": "rd = rs1 with the order of its 4 bytes reversed (imm = 0x698, funct7 = 0x34, instr[24:20] = 0x18)."
+    },
+    {
+      "mnemonic": "bclr",
+      "description": "rd = rs1 AND NOT (1 << rs2[4:0]) (funct7 = 0x24, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "bclri",
+      "description": "rd = rs1 AND NOT (1 << idx) with idx = instr[24:20] (OP-IMM, funct7 = 0x24, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "bext",
+      "description": "rd = (rs1 >> rs2[4:0]) AND 1; result bits [31:1] are zero (funct7 = 0x24, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "bexti",
+      "description": "rd = (rs1 >> idx) AND 1 with idx = instr[24:20] (OP-IMM, funct7 = 0x24, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "binv",
+      "description": "rd = rs1 XOR (1 << rs2[4:0]) (funct7 = 0x34, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "binvi",
+      "description": "rd = rs1 XOR (1 << idx) with idx = instr[24:20] (OP-IMM, funct7 = 0x34, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "bset",
+      "description": "rd = rs1 OR (1 << rs2[4:0]) (funct7 = 0x14, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "bseti",
+      "description": "rd = rs1 OR (1 << idx) with idx = instr[24:20] (OP-IMM, funct7 = 0x14, funct3 = 0x1)."
+    },
+    {
+      "mnemonic": "czero.eqz",
+      "description": "rd = 0 if rs2 == 0 else rs1; condition tests all 32 bits of rs2 (funct7 = 0x07, funct3 = 0x5)."
+    },
+    {
+      "mnemonic": "czero.nez",
+      "description": "rd = 0 if rs2 != 0 else rs1 (funct7 = 0x07, funct3 = 0x7)."
+    },
+    {
+      "mnemonic": "c.addi4spn",
+      "description": "16-bit: addi rd', x2, nzuimm built from ci[10:7], ci[6], ci[5], ci[12:11]; nzuimm = 0 is illegal."
+    },
+    {
+      "mnemonic": "c.lw",
+      "description": "16-bit: lw rd', uimm(rs1') with uimm from ci[12:10], ci[6], ci[5]; pc advances by 2."
+    },
+    {
+      "mnemonic": "c.sw",
+      "description": "16-bit: sw rs2', uimm(rs1') with uimm from ci[12:10], ci[6], ci[5]; data_width = \"10\"."
+    },
+    {
+      "mnemonic": "c.nop",
+      "description": "16-bit addi x0, x0, 0; executes as a NOP (pc = pc + 2), never traps."
+    },
+    {
+      "mnemonic": "c.addi",
+      "description": "16-bit: addi rd, rd, sign-extended imm from ci[12] and ci[6:2]; rd = x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.jal",
+      "description": "16-bit: jal x1, imm with link value pc + 2 and target pc + sign-extended imm from ci[12:2]."
+    },
+    {
+      "mnemonic": "c.li",
+      "description": "16-bit: addi rd, x0, sign-extended imm from ci[12] and ci[6:2]; rd = x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.addi16sp",
+      "description": "16-bit: addi x2, x2, imm with imm[9]=ci[12], imm[4]=ci[6], imm[6]=ci[5], imm[8:7]=ci[4:3], imm[5]=ci[2], low bits 0; imm = 0 is illegal."
+    },
+    {
+      "mnemonic": "c.lui",
+      "description": "16-bit: lui rd, imm with imm[17]=ci[12] sign-extended to [31:18], imm[16:12]=ci[6:2], low 12 bits 0; rd = x0 or x2 is reserved."
+    },
+    {
+      "mnemonic": "c.srli",
+      "description": "16-bit: srli rd', rd', shamt = ci[6:2] with ci[12] = 0 and ci[11:10] = 00."
+    },
+    {
+      "mnemonic": "c.srai",
+      "description": "16-bit: srai rd', rd', shamt = ci[6:2] with ci[12] = 0 and ci[11:10] = 01."
+    },
+    {
+      "mnemonic": "c.andi",
+      "description": "16-bit: andi rd', rd', sign-extended imm from ci[12] and ci[6:2] with ci[11:10] = 10."
+    },
+    {
+      "mnemonic": "c.sub",
+      "description": "16-bit: sub rd', rd', rs2' with ci[12:10] = 011 and ci[6:5] = 00."
+    },
+    {
+      "mnemonic": "c.xor",
+      "description": "16-bit: xor rd', rd', rs2' with ci[12:10] = 011 and ci[6:5] = 01."
+    },
+    {
+      "mnemonic": "c.or",
+      "description": "16-bit: or rd', rd', rs2' with ci[12:10] = 011 and ci[6:5] = 10."
+    },
+    {
+      "mnemonic": "c.and",
+      "description": "16-bit: and rd', rd', rs2' with ci[12:10] = 011 and ci[6:5] = 11."
+    },
+    {
+      "mnemonic": "c.j",
+      "description": "16-bit: jal x0, imm; target pc + sign-extended imm from ci[12:2]; C.J 0 (0xA001) is the halt loop."
+    },
+    {
+      "mnemonic": "c.beqz",
+      "description": "16-bit: beq rs1', x0, imm with imm from ci[12:10], ci[6:2] (bit0 = 0, sign-extended)."
+    },
+    {
+      "mnemonic": "c.bnez",
+      "description": "16-bit: bne rs1', x0, imm with imm from ci[12:10], ci[6:2] (bit0 = 0, sign-extended)."
+    },
+    {
+      "mnemonic": "c.slli",
+      "description": "16-bit: slli rd, rd, shamt = ci[6:2] with ci[12] = 0; rd = x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.lwsp",
+      "description": "16-bit: lw rd, uimm(x2) with uimm[5]=ci[12], uimm[4:2]=ci[6:4], uimm[7:6]=ci[3:2]; rd = x0 is reserved."
+    },
+    {
+      "mnemonic": "c.jr",
+      "description": "16-bit: jalr x0, 0(rs1) with rs1 = ci[11:7] (non-zero); target clears bit 0 only."
+    },
+    {
+      "mnemonic": "c.mv",
+      "description": "16-bit: add rd, x0, rs2 with rd = ci[11:7] and rs2 = ci[6:2], both non-zero; rd = x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.ebreak",
+      "description": "16-bit encoding 0x9002: breakpoint trap with mcause = 3, mepc = pc, pc = mtvec base."
+    },
+    {
+      "mnemonic": "c.jalr",
+      "description": "16-bit: jalr x1, 0(rs1) with link value pc + 2 and target rs1 with bit 0 cleared."
+    },
+    {
+      "mnemonic": "c.add",
+      "description": "16-bit: add rd, rd, rs2 with rd = ci[11:7] and rs2 = ci[6:2], both non-zero; rd = x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.swsp",
+      "description": "16-bit: sw rs2, uimm(x2) with uimm[5:2]=ci[12:9], uimm[7:6]=ci[8:7], rs2 = ci[6:2]; data_width = \"10\"."
+    },
+    {
+      "mnemonic": "csrrw",
+      "description": "rd = old CSR value (read suppressed if rd = x0); CSR = rs1; atomic read-before-write in one cycle."
+    },
+    {
+      "mnemonic": "csrrs",
+      "description": "rd = old CSR value; CSR = CSR OR rs1, write suppressed when rs1 = x0 (so reads of RO CSRs never trap)."
+    },
+    {
+      "mnemonic": "csrrc",
+      "description": "rd = old CSR value; CSR = CSR AND (NOT rs1), write suppressed when rs1 = x0."
+    },
+    {
+      "mnemonic": "csrrwi",
+      "description": "rd = old CSR value (suppressed if rd = x0); CSR = zimm = zero-extended instr[19:15]."
+    },
+    {
+      "mnemonic": "csrrsi",
+      "description": "rd = old CSR value; CSR = CSR OR zimm, write suppressed when zimm = 0."
+    },
+    {
+      "mnemonic": "csrrci",
+      "description": "rd = old CSR value; CSR = CSR AND (NOT zimm), write suppressed when zimm = 0."
+    },
+    {
+      "mnemonic": "ecall",
+      "description": "Synchronous trap from M-mode: mepc = pc, mcause = 11, mtval = 0, MPIE = MIE, MIE = 0, MPP = \"11\", pc = mtvec[31:2] & 0xFFFFFFFC; no rd or memory side effects."
+    },
+    {
+      "mnemonic": "ebreak",
+      "description": "Breakpoint trap: mepc = pc, mcause = 3, mtval = pc, MPIE = MIE, MIE = 0, MPP = \"11\", pc = mtvec base; no side effects."
+    },
+    {
+      "mnemonic": "mret",
+      "description": "Return from trap: pc = mepc, MIE = MPIE, MPIE = 1, MPP = \"11\"; highest priority after a synchronous trap."
+    }
+  ],
+  "evolucao": {
+    "de": "experimentos/rv32imb_zicond_qwen4_35b_1",
+    "sessao": "sessao-20261215-231613",
+    "isa_anterior": "rv32imb_zicond"
+  }
+}

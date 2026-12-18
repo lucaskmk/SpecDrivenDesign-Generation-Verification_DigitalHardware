@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -144,19 +145,54 @@ _SCHEMA_PLANO = {
 }
 
 
+def _extrair_bloco_port(texto: str) -> str:
+    """Se ``texto`` vier como ``entity x is port ( ... ); end x;``, devolve só o miolo de ``port(...)``."""
+    m = re.search(r"(?i)\bport\s*\(", texto)
+    if not m:
+        return texto
+    inicio = m.end()
+    profundidade = 1
+    for idx in range(inicio, len(texto)):
+        ch = texto[idx]
+        if ch == "(":
+            profundidade += 1
+        elif ch == ")":
+            profundidade -= 1
+            if profundidade == 0:
+                return texto[inicio:idx]
+    return texto
+
+
 def _portas(valor: object) -> list[str] | None:
-    """Portas do plano: lista ou um texto só separado por `;` (as duas formas aparecem)."""
+    """Portas do plano: lista, texto separado por `;` ou bloco `entity ... port(...); end ...;`."""
     if valor is None:
         return None
-    itens = valor.split(";") if isinstance(valor, str) else valor
+    if isinstance(valor, str):
+        miolo = _extrair_bloco_port(valor)
+        itens = miolo.split(";")
+    else:
+        itens = valor
     if not isinstance(itens, list):
         raise ValueError
-    return [" ".join(str(p).split()) for p in itens if str(p).strip()]
+    saida: list[str] = []
+    for p in itens:
+        texto = " ".join(str(p).split()).rstrip(";").strip()
+        if texto:
+            saida.append(texto)
+    return saida
 
 
 def _mesmas_portas(a: list[str], b: list[str]) -> bool:
-    normal = lambda portas: [" ".join(p.lower().split()) for p in portas]  # noqa: E731
-    return normal(a) == normal(b)
+    def _norm(portas: list[str]) -> list[str]:
+        out = []
+        for p in portas:
+            s = " ".join(p.lower().split())
+            s = re.sub(r"\s*:\s*", " : ", s)
+            s = re.sub(r"\s*\(\s*", "(", s)
+            s = re.sub(r"\s*\)", ")", s)
+            out.append(s)
+        return out
+    return _norm(a) == _norm(b)
 
 
 def _lista(valor: object) -> list[str] | None:
@@ -203,7 +239,11 @@ def aplicar_plano(arq: dict, bruto: object, max_blocos: int = 8
                                           "ou dependências; use change")
                 bloco = dict(antigo)
             else:
-                if acao == "new":
+                if nome == ct.TOP:
+                    if acao == "new":
+                        return None, {}, [], f"`{ct.TOP}` é o topo de sempre: keep ou change, de `{ct.TOP}`"
+                    de = [ct.TOP]
+                elif acao == "new":
                     de = []
                 elif de is None:
                     de = [nome]
@@ -225,8 +265,6 @@ def aplicar_plano(arq: dict, bruto: object, max_blocos: int = 8
                                             (base or {}).get("design_rationale", "")).strip(),
                 }
             if nome == ct.TOP:
-                if acao == "new" or (de not in (None, [ct.TOP])):
-                    return None, {}, [], f"`{ct.TOP}` é o topo de sempre: keep ou change, de `{ct.TOP}`"
                 bloco["ports"] = list(antigos[ct.TOP]["ports"])   # portas do contrato
             acoes[nome] = {"acao": acao, "de": [nome] if acao == "keep" else de,
                            "mudanca": str(item.get("change", "")).strip() or
@@ -261,7 +299,10 @@ def aplicar_plano(arq: dict, bruto: object, max_blocos: int = 8
 
 
 def _planejar_evolucao(agente: Agente, arq: dict, isa_antiga: str, base: dict, diff: str,
-                       max_blocos: int) -> tuple[dict, dict[str, dict], list[str], str]:
+                       max_blocos: int,
+                       microarquitetura_antiga: str | None = None
+                       ) -> tuple[dict, dict[str, dict], list[str], str]:
+    micro_antiga = microarquitetura_antiga or agente.microarquitetura
     novas = [i for i in ct.instrucoes_da_isa(agente.isa) if i not in ct.instrucoes_da_isa(isa_antiga)]
     blocos = "\n".join(
         f"- {b['name']} ({b['file']}): {b['responsibility']}\n"
@@ -269,14 +310,24 @@ def _planejar_evolucao(agente: Agente, arq: dict, isa_antiga: str, base: dict, d
         f"  depends on: {', '.join(b.get('depends_on', [])) or 'none'}" for b in arq["blocks"])
     contratos = "\n\n".join(f"## {b['name']}\n{agente._ler_especificacao(b)}"
                             for b in arq["blocks"])
+    mudou_micro = micro_antiga != agente.microarquitetura
+    nota_micro = (
+        f"Microarchitecture change: {micro_antiga} -> {agente.microarquitetura}. "
+        "Keep purely combinational leaf blocks (`keep`) ONLY if their contract and ports remain "
+        "unchanged; change or split sequential/top-level blocks and add new pipeline/hazard/control "
+        "blocks as needed so every block can be verified cleanly.\n\n"
+        if mudou_micro else ""
+    )
     mensagens = [
         {"role": "system", "content": agente.contrato},
         {"role": "user", "content": (
             f"This project already contains a CPU that was generated and APPROVED by the "
             f"official judge for the PREVIOUS specification ({isa_antiga.upper()}, "
-            f"{agente.microarquitetura}). The specification has changed. Your job is to "
+            f"{micro_antiga}). The specification has changed (now {agente.isa.upper()}, "
+            f"{agente.microarquitetura}). Your job is to "
             "understand the project and design the target decomposition for the NEW "
             "specification, as a hardware designer would; nothing is modified yet.\n\n"
+            f"{nota_micro}"
             "Before planning, every existing test was run again on the approved CPU (baseline):\n"
             f"```json\n{json.dumps(base, ensure_ascii=False, indent=1)}\n```\n\n"
             f"Instructions required now that were not required before: {', '.join(novas) or 'none'}\n\n"
@@ -401,6 +452,32 @@ def _evoluir_especificacao(agente: Agente, bloco: dict, arq: dict, mudanca: str,
     raise ErroGeracao(f"o modelo não atualizou o contrato de {bloco['file']}")
 
 
+def _descartar_testes_microarquitetura(agente: Agente, bloco: dict) -> int:
+    """Quando a microarquitetura muda (ex.: monociclo -> pipeline), testes antigos de blocos
+    alterados assumem timing da microarquitetura anterior e sao arquivados fora da suite ativa."""
+    destino = agente.sessao / "evolucao" / "testes_microarquitetura_anterior" / bloco["name"]
+    destino.mkdir(parents=True, exist_ok=True)
+    movidos = 0
+    smoke = agente._caminho_teste(bloco)
+    if smoke.exists():
+        shutil.move(str(smoke), destino / smoke.name)
+        movidos += 1
+    snapshot = agente._caminho_snapshot_teste(smoke)
+    if snapshot.exists():
+        snapshot.unlink()
+    casos_dir = agente.sessao / "testes_casos" / bloco["name"] / "publicos"
+    if casos_dir.is_dir():
+        for caso in sorted(casos_dir.glob("*.py")):
+            shutil.move(str(caso), destino / caso.name)
+            movidos += 1
+    reg_dir = agente.sessao / "regressoes"
+    if reg_dir.is_dir():
+        for reg in sorted(reg_dir.glob(f"test_{bloco['name']}*.py")):
+            shutil.move(str(reg), destino / reg.name)
+            movidos += 1
+    return movidos
+
+
 def _arquivar_testes(agente: Agente, bloco: dict) -> int:
     """Testes do bloco (mesmo nome) viram casos de regressão; smoke e expansão recomeçam."""
     destino = agente.sessao / "testes_casos" / bloco["name"] / "publicos"
@@ -443,6 +520,8 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
     sessao_o = sessao_aprovada(origem)
     inicio_o = next(e for e in _eventos(sessao_o) if e.get("evento") == "inicio")
     isa_antiga = str(inicio_o.get("isa", "rv32i"))
+    micro_antiga = str(inicio_o.get("microarquitetura", "monociclo"))
+    mudou_micro = micro_antiga != agente.microarquitetura
     try:
         rel_origem = origem.relative_to(REPO_ROOT.resolve()).as_posix()
     except ValueError:
@@ -454,6 +533,7 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
     agente._log({"evento": "inicio", "modo": "evoluir", "pasta": str(agente.pasta),
                  "evoluido_de": rel_origem, "sessao_origem": sessao_o.name,
                  "isa_anterior": isa_antiga, "isa": agente.isa,
+                 "microarquitetura_anterior": micro_antiga,
                  "provedor": agente.cliente.provedor, "modelo": agente.cliente.modelo,
                  "executor": agente.executor.nome, "iteracoes": agente.iteracoes,
                  "tentativas_revisao_semantica": agente.tentativas_revisao_semantica,
@@ -463,22 +543,29 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
                  "microarquitetura": agente.microarquitetura,
                  "testes_componentes": True, "testes_internos": agente.testes_internos,
                  "regressoes_componentes": agente.regressoes_componentes,
-                 "gates_componentes": True, "specs": ct.descrever_pasta_specs()})
-    agente.relatar(f"evoluindo {rel_origem} ({isa_antiga.upper()}, sessão {sessao_o.name}) "
-                   f"para {agente.isa.upper()}")
+                 "gates_componentes": True,
+                 "roteamento_modelos": agente.roteamento_modelos() or None,
+                 "specs": ct.descrever_pasta_specs()})
+    agente.relatar(f"evoluindo {rel_origem} ({isa_antiga.upper()} {micro_antiga}, sessão {sessao_o.name}) "
+                   f"para {agente.isa.upper()} {agente.microarquitetura}")
 
     # 0. entender: tudo roda antes de qualquer mudança
+    agente._log_etapa("linha_de_base", "inicio", isa=isa_antiga)
     base = _linha_de_base(agente, arq, isa_antiga)
+    agente._log_etapa("linha_de_base", "fim", isa=isa_antiga)
     diff = _diff_contrato(
         (agente.sessao / "evolucao" / "contrato-anterior.txt").read_text(encoding="utf-8"),
         agente.contrato)
     (agente.sessao / "evolucao" / "diff-contrato.diff").write_text(diff + "\n", encoding="utf-8")
 
     # 1. planejar a decomposição-alvo
+    agente._log_etapa("planejamento", "inicio", modo="evoluir")
     arq, acoes, removidos, entendimento = _planejar_evolucao(
-        agente, arq, isa_antiga, base, diff, max_blocos)
+        agente, arq, isa_antiga, base, diff, max_blocos,
+        microarquitetura_antiga=micro_antiga)
     arq.update(isa=agente.isa, evolucao={"de": rel_origem, "sessao": sessao_o.name,
-                                         "isa_anterior": isa_antiga})
+                                         "isa_anterior": isa_antiga,
+                                         "microarquitetura_anterior": micro_antiga})
     _gravar_plano(agente, rel_origem, isa_antiga, base, entendimento, acoes, removidos)
     mantidos = {n for n, a in acoes.items() if a["acao"] == "keep"}
     # a expansão de testes dos blocos mantidos já terminou na origem
@@ -512,8 +599,11 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
     arq["instructions"] = agente._inventariar_instrucoes()
     (agente.pasta / "architecture.json").write_text(
         json.dumps(arq, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    agente._log_etapa("planejamento", "fim", modo="evoluir", blocos=len(arq["blocks"]))
 
     # 2. contratos dos blocos que mudam ou nascem
+    agente._log_etapa("contratos", "inicio", modo="evoluir",
+                      quantidade=sum(1 for b in arq["blocks"] if acoes[b["name"]]["acao"] != "keep"))
     agente.relatar("[2] contratos dos blocos que mudam ...")
     for bloco in arq["blocks"]:
         a = acoes[bloco["name"]]
@@ -526,26 +616,39 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
             _evoluir_especificacao(agente, bloco, arq, a["mudanca"], diff,
                                    spec_antiga.get(a["de"][0], ""), anteriores_txt)
         agente._validar_especificacao_por_agente(bloco, arq)
+    agente._log_etapa("contratos", "fim", modo="evoluir")
 
     # 3. VHDL e testes, na ordem da arquitetura
     usados = 0
     base_casos = agente.max_casos_teste
     for k, bloco in enumerate(arq["blocks"], start=1):
         a = acoes[bloco["name"]]
+        agente._log_etapa("componente", "inicio", bloco=bloco["name"],
+                          indice=k, total=len(arq["blocks"]), acao_plano=a["acao"])
         if a["acao"] == "keep":
             agente.relatar(f"[3] {k}/{len(arq['blocks'])} {bloco['name']}: mantido; "
                            "rodando os testes dele de novo ...")
             usados = agente._testar_componentes(arq, usados, [bloco], reutilizar_testes=True)
         else:
             herdados = 0
+            arquivados_incomp = 0
             if a["de"] == [bloco["name"]]:
-                herdados = _arquivar_testes(agente, bloco)
+                portas_mudaram = (
+                    bloco["name"] in antigos
+                    and not _mesmas_portas(bloco["ports"], antigos[bloco["name"]]["ports"])
+                )
+                if mudou_micro or portas_mudaram:
+                    arquivados_incomp = _descartar_testes_microarquitetura(agente, bloco)
+                else:
+                    herdados = _arquivar_testes(agente, bloco)
             origem_vhdl = "\n\n".join(f"-- previous {d}.vhd\n{vhdl_antigo[d]}"
                                       for d in a["de"] if d in vhdl_antigo) or None
             agente.relatar(f"[3] {k}/{len(arq['blocks'])} {bloco['name']}: {a['acao']}"
                            + (f" (de {', '.join(a['de'])})" if a["de"] not in ([bloco['name']], [])
                               else "")
                            + (f"; {herdados} teste(s) antigo(s) viram regressão" if herdados else "")
+                           + (f"; {arquivados_incomp} teste(s) antigos incompatíveis arquivados"
+                              if arquivados_incomp else "")
                            + " ...")
             agente._escrever_bloco(bloco, arq, k, len(arq["blocks"]), anterior=origem_vhdl)
             # os casos herdados não consomem o orçamento de casos novos
@@ -555,6 +658,8 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
             finally:
                 agente.max_casos_teste = base_casos
         agente._congelar_bloco(bloco)
+        agente._log_etapa("componente", "fim", bloco=bloco["name"],
+                          indice=k, total=len(arq["blocks"]), acao_plano=a["acao"])
 
     # 4. juiz na ISA nova, com o laço de correção de sempre
     ultima, etapa, iteracoes = agente._corrigir(arq, usados)
@@ -564,11 +669,17 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
     final = ultima if etapa == "suite" else agente._validar("final", agente.isa, None)
     p = placar_de(final)
     atingido = p.veredito == "aprovado"
+    veredito, atingido, act_resumo = agente._aplicar_camada_act(p, atingido, arq)
+    veredito, atingido, quartus_resumo, act_pos_q = agente._aplicar_camada_quartus(
+        veredito, atingido, arq, report_inicial_existente=agente.quartus_relatorio_inicial)
+    if act_pos_q is not None:
+        act_resumo = {**(act_resumo or {}), **act_pos_q}
     resultado = Resultado(
-        veredito=p.veredito or "desconhecido", objetivo_atingido=atingido, placar=p,
+        veredito=veredito, objetivo_atingido=atingido, placar=p,
         iteracoes=iteracoes, chamadas=agente._chamadas, tokens_entrada=agente._tokens[0],
         tokens_saida=agente._tokens[1], segundos=round(time.monotonic() - inicio, 1),
-        sessao=agente.sessao, relatorio=final.json_path, totais_sessao=agente._totais_da_sessao())
+        sessao=agente.sessao, relatorio=final.json_path, totais_sessao=agente._totais_da_sessao(),
+        act=act_resumo, quartus=quartus_resumo)
     resumo = {"veredito": resultado.veredito, "objetivo_atingido": atingido, "placar": p.texto(),
               "iteracoes": iteracoes, "chamadas": resultado.chamadas,
               "tokens_entrada": resultado.tokens_entrada, "tokens_saida": resultado.tokens_saida,
@@ -582,6 +693,10 @@ def evoluir(agente: Agente, origem: Path) -> Resultado:
                            "congelados": sorted(mantidos), "linha_de_base": base},
               "relatorio": final.json_path.relative_to(agente.pasta).as_posix(),
               "sessao": resultado.totais_sessao}
+    if act_resumo is not None:
+        resumo["act"] = act_resumo
+    if quartus_resumo is not None:
+        resumo["quartus"] = quartus_resumo
     (agente.sessao / "resultado.json").write_text(
         json.dumps(resumo, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     agente._log({"evento": "fim", **resumo})

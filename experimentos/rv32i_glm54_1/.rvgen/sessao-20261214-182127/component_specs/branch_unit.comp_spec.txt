@@ -1,0 +1,233 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        imm_i : in std_logic_vector(31 downto 0);
+        imm_b : in std_logic_vector(31 downto 0);
+        imm_j : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        branch : in std_logic;
+        jal : in std_logic;
+        jalr : in std_logic;
+        next_pc : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+Combinational next-PC logic: evaluates beq/bne/blt/bge/bltu/bgeu by comparing rs1_data and rs2_data, forms the branch target (pc+B), jal target (pc+J) and jalr target ((rs1+I) & 0xFFFFFFFE), and applies the priority jal/jalr > taken branch > pc+4.
+
+## Timing
+
+- `branch_unit` is purely combinational and clockless: the entity has no clock
+  port and no state.
+- `next_pc` is at all times a pure function of the current values of
+  `pc`, `rs1_data`, `rs2_data`, `imm_i`, `imm_b`, `imm_j`, `funct3`, `branch`,
+  `jal`, and `jalr`. There is no latency requirement other than combinational
+  propagation: after any input change, `next_pc` must settle to the value
+  defined by this contract without any clock edge.
+- `next_pc` must never retain a previous value after inputs change (no
+  storage-like behavior of any kind).
+- The surrounding CPU samples `next_pc` at a rising clock edge; the value
+  sampled there is the value defined here for the inputs present at that edge.
+
+## Reset
+
+none. The entity has no reset port and holds no state; there is nothing to
+reset. `next_pc` is fully defined by the inputs at every instant.
+
+## Behavior
+
+`next_pc` is selected by a fixed priority order over the control inputs:
+
+1. **JAL** — if `jal = '1'`: `next_pc = (pc + imm_j) mod 2^32`.
+2. **JALR** — else if `jalr = '1'`:
+   `next_pc = ((rs1_data + imm_i) mod 2^32) and 0xFFFFFFFE` (bit 0 forced to
+   `'0'`; bits 31:1 unchanged).
+3. **Taken branch** — else if `branch = '1'` and the branch condition selected
+   by `funct3` (see Operations) evaluates to true:
+   `next_pc = (pc + imm_b) mod 2^32`.
+4. **Sequential** — otherwise: `next_pc = (pc + 4) mod 2^32`.
+
+General rules:
+
+- All additions and subtractions are modulo `2^32` (natural 32-bit wraparound);
+  no overflow flag or exception exists.
+- Bit-0 clearing applies **only** to the JALR target. The JAL target
+  (`pc + imm_j`) and the branch target (`pc + imm_b`) are plain 32-bit sums with
+  no masking; the ISA guarantees `imm_j(0) = '0'` and `imm_b(0) = '0'` at the
+  input, and this unit performs no correction of those bits.
+- Inputs not consumed by the active priority level are don't-cares: changing
+  them must not change `next_pc`. Specifically:
+  - When `jal = '1'`: `jalr`, `branch`, `funct3`, `rs1_data`, `rs2_data`,
+    `imm_i`, `imm_b` have no effect.
+  - When `jalr = '1'` and `jal = '0'`: `branch`, `funct3`, `rs2_data`,
+    `imm_b`, `imm_j` have no effect.
+  - When a branch is being evaluated (`jal = '0'`, `jalr = '0'`,
+    `branch = '1'`): `imm_i`, `imm_j` have no effect.
+  - When `jal = '0'`, `jalr = '0'`, `branch = '0'`: only `pc` affects
+    `next_pc`; `funct3`, `rs1_data`, `rs2_data`, `imm_i`, `imm_b`, `imm_j`
+    have no effect.
+- Control inputs are active-high: `'1'` = active, `'0'` = inactive.
+
+## Operations
+
+### Control selector encoding
+
+| `jal` | `jalr` | `branch` | Selected operation |
+|:-----:|:------:|:--------:|---|
+| `'1'` | any | any | JAL target: `pc + imm_j` |
+| `'0'` | `'1'` | any | JALR target: `(rs1_data + imm_i) & 0xFFFFFFFE` |
+| `'0'` | `'0'` | `'1'` | Conditional branch: `pc + imm_b` if condition true, else `pc + 4` |
+| `'0'` | `'0'` | `'0'` | Sequential: `pc + 4` |
+
+Tie-break: when `jal = '1'` and `jalr = '1'` simultaneously, JAL wins and
+`next_pc = pc + imm_j`.
+
+### Branch condition selector (`funct3`)
+
+Evaluated only when `branch = '1'`, `jal = '0'`, and `jalr = '0'`. "Taken"
+means `next_pc = pc + imm_b`; "not taken" means `next_pc = pc + 4`.
+
+| `funct3` | Mnemonic | Taken when | Not taken when |
+|:-------:|----------|---|---|
+| `000` | beq | `rs1_data = rs2_data` (32-bit equality) | `rs1_data /= rs2_data` |
+| `001` | bne | `rs1_data /= rs2_data` | `rs1_data = rs2_data` |
+| `010` | — (not a legal RV32I branch) | never taken | always |
+| `011` | — (not a legal RV32I branch) | never taken | always |
+| `100` | blt | signed `rs1_data < rs2_data` (two's complement) | signed `rs1_data >= rs2_data` |
+| `101` | bge | signed `rs1_data >= rs2_data` | signed `rs1_data < rs2_data` |
+| `110` | bltu | unsigned `rs1_data < rs2_data` | unsigned `rs1_data >= rs2_data` |
+| `111` | bgeu | unsigned `rs1_data >= rs2_data` | unsigned `rs1_data < rs2_data` |
+
+Signed comparisons interpret both operands as 32-bit two's complement integers;
+unsigned comparisons interpret both operands as unsigned 32-bit integers.
+`beq`/`bne` compare the full 32-bit operand values bitwise.
+
+### Target formations
+
+| Target | Value |
+|---|---|
+| JAL | `(pc + imm_j) mod 2^32` |
+| Branch | `(pc + imm_b) mod 2^32` |
+| JALR | `((rs1_data + imm_i) mod 2^32) & 0xFFFFFFFE` |
+| Sequential | `(pc + 4) mod 2^32` |
+
+## Edge cases
+
+- **Simultaneous `jal` and `jalr`:** JAL has priority; `next_pc = pc + imm_j`.
+- **Illegal `funct3` (`010`, `011`) with `branch = '1'`:** the condition is
+  defined as false for every operand pair; `next_pc = pc + 4`.
+- **Equal operands** (`rs1_data = rs2_data`): beq taken, bge taken, bgeu
+  taken; bne, blt, bltu not taken.
+- **Signed/unsigned divergence:** e.g., `rs1_data = 0xFFFFFFFF` (−1),
+  `rs2_data = 0x00000001` (+1): blt taken, bge not taken, bltu not taken,
+  bgeu taken. The mirrored pair (`0x00000001`, `0xFFFFFFFF`) gives the
+  opposite outcomes for all four ordered comparisons.
+- **Negative immediates:** `imm_b`, `imm_j`, `imm_i` arrive already
+  sign-extended to 32 bits; backward targets are produced by plain modulo-`2^32`
+  addition of these values (e.g., `pc = 0x00001000`, `imm_b = 0xFFFFFF9C`
+  gives target `0x00000F9C`).
+- **Wraparound:** e.g., `pc = 0xFFFFFFF8`, `imm_j = 0x00000010` gives
+  `next_pc = 0x00000008`; `rs1_data = 0xFFFFFFFE`, `imm_i = 0x00000005` gives
+  JALR target `0x00000002` (sum wraps to `0x00000003`, bit 0 cleared).
+- **Odd JALR sum:** bit 0 of `rs1_data + imm_i` is always cleared; e.g.,
+  `rs1_data = 0x00001235`, `imm_i = 0x00000004` gives `0x00001238`.
+- **`rs1_data = 0x00000000`** (x0 as base): JALR target is
+  `imm_i & 0xFFFFFFFE`.
+- **`branch = '0'`:** `funct3`, `rs1_data`, `rs2_data`, `imm_b` are don't-cares.
+- **All controls `'0'`:** `next_pc = pc + 4` regardless of every other input.
+- **Metavalue inputs** (`'U'`, `'X'`, `'Z'`, `'-'`): behavior is not specified
+  by this contract; tests drive only `'0'`/`'1'` values.
+
+## Test strategy
+
+All tests are combinational: drive inputs, `await Timer(1, "ns")` to allow
+settling, then sample `next_pc` (no clock is used). Every expected value below
+is a hand-computed constant; the testbench must additionally cross-check each
+expectation against a Python reference (`% 2**32` arithmetic, two's-complement
+and unsigned comparisons) to guard against typos in the constants.
+
+**Distinguishability requirement (applies to every test):** in each stimulus,
+the four candidate results — `pc + 4`, `pc + imm_b`, `pc + imm_j`, and the
+JALR target — must be pairwise distinct constants, so that a wrong routing or
+selection cannot accidentally produce the expected value.
+
+**T1 — Sequential default and don't-care independence.**
+`jal='0'`, `jalr='0'`, `branch='0'`. For `pc` in
+{`0x00000000`, `0x0000000C`, `0xFFFFFFFC`}: assert `next_pc = pc + 4`
+(the last wraps to `0x00000000`). Then, holding the controls at `'0'`, sweep
+`funct3` over all 8 values and toggle `rs1_data`, `rs2_data`, `imm_i`,
+`imm_b`, `imm_j` through several values each (one input at a time); assert
+`next_pc` never changes. Causal relation proven: with all controls inactive,
+only `pc` determines `next_pc`.
+
+**T2 — Branch condition matrix (selector sweep, one factor at a time).**
+Fix `pc = 0x00001000`, `imm_b = 0xFFFFFF9C` (taken target `0x00000F9C`,
+not-taken `0x00001004` — distinct). `branch='1'`, `jal='0'`, `jalr='0'`.
+Operand classes, each swept against all six legal `funct3` values
+(hold operands, vary `funct3`; then hold `funct3`, vary operand class):
+
+| Class | `rs1_data` | `rs2_data` | Taken for | Not taken for |
+|---|---|---|---|---|
+| Equal | `0xDEADBEEF` | `0xDEADBEEF` | `000`, `101`, `111` | `001`, `100`, `110` |
+| Signed-less / unsigned-greater | `0xFFFFFFFF` | `0x00000001` | `001`, `100`, `111` | `000`, `101`, `110` |
+| Signed-greater / unsigned-less | `0x00000001` | `0xFFFFFFFF` | `001`, `101`, `110` | `000`, `100`, `111` |
+| Both-orders-agree | `0x00000005` | `0x00000007` | `001`, `100`, `110` | `000`, `101`, `111` |
+
+Assert `next_pc = 0x00000F9C` when taken and `0x00001004` when not taken. The
+signed/unsigned classes use values whose signed and unsigned orderings differ,
+so a swapped or wrongly-typed comparison cannot pass.
+
+**T3 — Illegal `funct3`.** `branch='1'`, `funct3` in {`010`, `011`}, with both
+an equal pair and the `0xFFFFFFFF`/`0x00000001` pair: assert
+`next_pc = pc + 4` in all four cases.
+
+**T4 — Branch target formation (vary `imm_b` only).** `branch='1'`,
+`funct3='000'`, `rs1_data = rs2_data` (always taken). Assert
+`next_pc = (pc + imm_b) mod 2^32` for: `pc=0x00000100`,
+`imm_b=0x00000010` → `0x00000110`; `pc=0x00000100`, `imm_b=0xFFFFFFFC` →
+`0x000000FC`; `pc=0x00000000`, `imm_b=0xFFFFFFFC` → `0xFFFFFFFC`.
+
+**T5 — JAL target and independence.** `jal='1'`, `jalr='0'`, `branch='0'`.
+Assert `next_pc = pc + imm_j` for: `pc=0x00002000`, `imm_j=0x00000100` →
+`0x00002100`; `imm_j=0xFFFFFFF8` → `0x00001FF8`; `pc=0xFFFFFFF8`,
+`imm_j=0x00000010` → `0x00000008` (wrap). Then, with `jal='1'` held, assert
+`next_pc` is unchanged while toggling, one at a time: `jalr='1'`,
+`branch='1'` with a true condition, `funct3`, `rs1_data`, `rs2_data`,
+`imm_i`, `imm_b`.
+
+**T6 — JALR target and independence.** `jal='0'`, `jalr='1'`, `branch='0'`.
+Assert `next_pc` for: `rs1=0x00001234`, `imm_i=0x00000004` → `0x00001238`;
+odd sum `rs1=0x00001235`, `imm_i=0x00000004` → `0x00001238` (bit-0 clear
+proven); `rs1=0x00000000`, `imm_i=0x0000002B` → `0x0000002A`; negative
+`imm_i`: `rs1=0x00001000`, `imm_i=0xFFFFFFFC` → `0x00000FFC`; wrap:
+`rs1=0xFFFFFFFE`, `imm_i=0x00000005` → `0x00000002`. Then, with `jalr='1'`
+held, assert `next_pc` unchanged while toggling, one at a time: `branch='1'`
+with a true condition, `funct3`, `rs2_data`, `imm_b`, `imm_j`.
+
+**T7 — Priority (vary one control at a time).** Baseline:
+`pc=0x00003000`, `imm_j=0x00000100` (JAL target `0x00003100`),
+`rs1_data=0x00004000`, `imm_i=0x00000010` (JALR target `0x00004010`),
+`imm_b=0xFFFFFF00` (branch target `0x00002F00`), `funct3='000'`,
+`rs2_data=0x00004000` (condition true); `pc+4 = 0x00003004`. All four
+candidates distinct. Assert:
+`jal=1, jalr=1, branch=1` → `0x00003100` (JAL wins over JALR and branch);
+`jal=0, jalr=1, branch=1` → `0x00004010` (JALR wins over taken branch);
+`jal=0, jalr=0, branch=1` → `0x00002F00` (taken branch);
+`jal=0, jalr=0, branch=1` with `rs2_data` changed to `0x00000001`
+(condition false, one factor changed) → `0x00003004`;
+`jal=0, jalr=0, branch=0` → `0x00003004`.
+
+**T8 — Settling and no-retention.** With `branch='1'`, `funct3='000'`,
+equal operands (taken, `next_pc = 0x00000F9C`), change only `funct3` to
+`'001'`; after `Timer(1, "ns")` assert `next_pc = 0x00001004` with no clock
+edge applied. Then restore `funct3='000'` and assert `next_pc` returns to
+`0x00000F9C`. This proves the output tracks inputs combinationally and never
+retains a stale value.
+</br>

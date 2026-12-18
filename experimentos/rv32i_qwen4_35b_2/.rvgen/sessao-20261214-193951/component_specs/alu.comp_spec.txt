@@ -1,0 +1,230 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        op_a : in std_logic_vector(31 downto 0);
+        op_b : in std_logic_vector(31 downto 0);
+        alu_sel : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        cmp_lt_s : out std_logic;
+        cmp_lt_u : out std_logic
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit execution unit: add, sub, sll, srl, sra, slt, sltu, xor, or, and plus pass-through codes for the U-type/PC paths. Also produces the two comparison flags cmp_lt_s (signed a<b) and cmp_lt_u (unsigned a<b) used by both branches and slt/sltu. All arithmetic wraps naturally at 32 bits.
+
+## Timing
+
+- The component is **purely combinational**. It has no clock port, no enable port, and no state-holding element. It cannot be clocked, pipelined, or stalled.
+- For any stable input triple `(op_a, op_b, alu_sel)`, the outputs `result`, `cmp_lt_s`, `cmp_lt_u` reach and hold the values defined in this contract. The contract specifies **no minimum or maximum propagation delay** and no clock-to-output relationship.
+- The contract guarantees the **settled** value only. It does **not** guarantee glitch-free intermediate values while `op_a`, `op_b`, or `alu_sel` are transitioning. Dependent components must therefore sample outputs only after all three inputs have been stable for the remainder of the current simulation time step.
+- Verification harnesses must allow at least one simulation delta (recommended: `await Timer(1, "ns")`) after driving inputs and before sampling outputs.
+- Once all three inputs are driven with `'0'`/`'1'`, `result` is fully driven on all 32 bits and both flags are driven on their single bit. The outputs are never high-impedance and never unresolved.
+- The component is **stateless**: two observations of the same input triple, at any point in the simulation and in any order, produce identical outputs. There is no accumulation, no history, and no warm-up.
+
+## Reset
+
+**none.**
+
+The component holds no state, so there is nothing to initialize or clear. No reset port exists in the interface and none is implied. Before any input is driven, output values are undefined; the contract applies only from the moment all three inputs are driven with defined logic values. Dependent components must not rely on any power-on output value.
+
+## Behavior
+
+`alu` is a memoryless function of three inputs:
+
+```
+(result, cmp_lt_s, cmp_lt_u) = f(op_a, op_b, alu_sel)
+```
+
+- `op_a` and `op_b` are 32-bit operands. Neither is masked, truncated, sign-extended, or zero-extended by the component except where an operation definition explicitly consumes only part of an operand (the shift amount).
+- `alu_sel` is a 4-bit selector that chooses one of the operations in `## Operations`. All 16 codes are defined; none is a "don't care".
+- `result` is the 32-bit outcome of the selected operation. All arithmetic wraps naturally modulo 2^32. There is **no carry-out, no borrow-out, no overflow flag, and no saturation**. The only observable outputs are `result`, `cmp_lt_s`, and `cmp_lt_u`.
+- `cmp_lt_s` and `cmp_lt_u` are **independent of `alu_sel`**. They are a pure function of `(op_a, op_b)` and are valid for every selector code, including reserved codes. This is normative: a dependent unit that needs only a comparison must not have to know which operation is selected.
+  - `cmp_lt_s = '1'` if and only if `signed(op_a) < signed(op_b)`, where each operand is interpreted as a 32-bit two's complement value. Otherwise `'0'`.
+  - `cmp_lt_u = '1'` if and only if `unsigned(op_a) < unsigned(op_b)`, where each operand is interpreted as a 32-bit unsigned value. Otherwise `'0'`.
+  - Equality of either interpretation yields `'0'` on the corresponding flag. There is no "greater than or equal" or "not equal" output.
+- For the `SLT` and `SLTU` codes, `result` is exactly the corresponding flag packed into bit 0 with all other bits zero. The packed result and the flag must agree for the same inputs.
+- Every operation is defined for **all** 2^64 operand pairs; no operand value is illegal, reserved, or special-cased. In particular the shift codes consume only `op_b(4 downto 0)` and the sign-fill of `SRA` depends only on `op_a(31)`.
+- Behavior for non-logical values (`'U'`, `'X'`, `'Z'`, `'W'`) on any input is **unspecified**. Dependent components must drive only `'0'` and `'1'`.
+
+## Operations
+
+Selector encoding, complete and exhaustive over all 16 codes. Let `shamt` denote the unsigned value of `op_b(4 downto 0)`, i.e. `shamt ∈ [0, 31]`.
+
+| `alu_sel` | Code name | `result` | RV32I operations served |
+|---|---|---|---|
+| `0000` | `ADD` | `(op_a + op_b) mod 2^32` | `add`, `addi` |
+| `0001` | `SUB` | `(op_a - op_b) mod 2^32` | `sub` |
+| `0010` | `SLL` | `op_a` shifted left by `shamt`; bits shifted past bit 31 are discarded | `sll`, `slli` |
+| `0011` | `SRL` | `op_a` shifted right by `shamt`; vacated bits filled with `'0'` | `srl`, `srli` |
+| `0100` | `SRA` | `op_a` shifted right by `shamt`; vacated bits filled with a copy of `op_a(31)` | `sra`, `srai` |
+| `0101` | `SLT` | `x"00000001"` if `signed(op_a) < signed(op_b)` else `x"00000000"` | `slt`, `slti` |
+| `0110` | `SLTU` | `x"00000001"` if `unsigned(op_a) < unsigned(op_b)` else `x"00000000"` | `sltu`, `sltiu` |
+| `0111` | `XOR` | bitwise exclusive OR of `op_a` and `op_b` | `xor`, `xori` |
+| `1000` | `OR` | bitwise inclusive OR of `op_a` and `op_b` | `or`, `ori` |
+| `1001` | `AND` | bitwise AND of `op_a` and `op_b` | `and`, `andi` |
+| `1010` | `LUI` | `op_b` verbatim, all 32 bits, unmasked | `lui` |
+| `1011` | `AUIPC` | `(op_a + op_b) mod 2^32` | `auipc` |
+| `1100` | reserved | `x"00000000"` | — |
+| `1101` | reserved | `x"00000000"` | — |
+| `1110` | reserved | `x"00000000"` | — |
+| `1111` | reserved | `x"00000000"` | — |
+
+Normative notes on the encoding:
+
+- `ADD` and `AUIPC` are arithmetically identical and **must produce identical `result` for identical inputs**. They are distinct codes so that the U-type/PC path is explicitly selectable and independently observable.
+- `LUI` passes `op_b` through **without masking the low 12 bits and without regard to `op_a`**. The component does not know or enforce that `op_b` is a U-type immediate.
+- For `SLL`, `SRL`, and `SRA`, only `op_b(4 downto 0)` is consumed. `op_b(31 downto 5)` is a don't care and must not influence `result`.
+- `SRA` fills every vacated bit with `op_a(31)`. Consequently `SRA` and `SRL` differ **only** when `op_a(31) = '1'`; when `op_a(31) = '0'` the two codes are indistinguishable and both fill with `'0'`. This is a consequence of the fill rule, not an exception to it.
+- `SUB` produces no borrow indication. `ADD` and `AUIPC` produce no carry indication.
+- Codes `1100` through `1111` are reserved. **No dependent component may select them.** They are defined as all-zero `result` so that an erroneous selection is observable rather than silently aliasing a real operation. The comparison flags retain their normal `(op_a, op_b)`-only semantics under reserved codes.
+- A single code serves both the register and immediate forms of an operation (for example `ADD` serves `add` and `addi`); there are no separate immediate codes.
+- **Encoding scope.** The four-bit `alu_sel` encoding above is a private contract of `alu` and its parent. It is not an ISA encoding and must not be assumed to match the numeric encoding used by any other component. Any parent that instantiates `alu` must derive `alu_sel` from its own instruction fields (`opcode`, `funct3`, `funct7`) and map them onto these codes explicitly, in one place, without altering the `alu` interface. Conversely, no consumer may infer a meaning for `alu_sel` from another block's selector values.
+
+## Edge cases
+
+The bullets below restate the normative rules. Where an earlier revision of this contract quoted an incorrect value for `SRA` applied to a non-negative operand, the value given here supersedes it: `SRA` fills with `op_a(31)`, so for `op_a(31) = '0'` the result equals the `SRL` result.
+
+- **Wrap-around, no flags.** `ADD` and `AUIPC` wrap modulo 2^32 with no observable carry: `x"FFFFFFFF" + x"00000001" = x"00000000"`; `x"7FFFFFFF" + x"00000001" = x"80000000"`; `x"80000000" + x"80000000" = x"00000000"`; `x"FFFFFFFF" + x"FFFFFFFF" = x"FFFFFFFE"`. `SUB` wraps with no borrow: `x"00000000" - x"00000001" = x"FFFFFFFF"`; `x"80000000" - x"00000001" = x"7FFFFFFF"`; `x"7FFFFFFF" - x"FFFFFFFF" = x"80000000"`.
+- **Signed and unsigned comparison disagree.** The two flags must be evaluated independently and must not be derived from one another. At `op_a = x"7FFFFFFF"`, `op_b = x"80000000"`: `cmp_lt_s = '0'`, `cmp_lt_u = '1'`. At the mirrored pair `op_a = x"80000000"`, `op_b = x"7FFFFFFF"`: `cmp_lt_s = '1'`, `cmp_lt_u = '0'`. At `op_a = x"FFFFFFFF"`, `op_b = x"00000001"`: `cmp_lt_s = '1'`, `cmp_lt_u = '0'`.
+- **Comparison equality.** `op_a = op_b` yields `cmp_lt_s = '0'` and `cmp_lt_u = '0'` for every value of `op_a`, including `x"00000000"` and `x"FFFFFFFF"`.
+- **Shift amount boundaries.** `shamt = 0` is the identity for all three shift codes. `shamt = 31` is legal and must not be treated as "no shift" or as an error. Bits shifted out are discarded, never saturated or sticky: `x"80000001" sll 31 = x"80000000"`; `x"80000001" srl 31 = x"00000001"`; `x"80000001" sra 31 = x"FFFFFFFF"`.
+- **`SRA` vs `SRL` on a negative operand.** `x"80000000" sra 1 = x"C0000000"` while `x"80000000" srl 1 = x"40000000"`. `x"FFFFFFFF" sra 1 = x"FFFFFFFF"` while `x"FFFFFFFF" srl 1 = x"7FFFFFFF"`.
+- **`SRA` on a non-negative operand** is identical to `SRL`, because the fill value is `op_a(31) = '0'`. With `op_a = x"7FFFFFFF"`: `sra 31 = x"00000000"` and `srl 31 = x"00000000"`. Equivalently, `floor(sa(x"7FFFFFFF") / 2**31) mod 2**32 = 0`. Any expectation of `x"7FFFFFFF"` for `x"7FFFFFFF" sra 31` is wrong: that value would require filling with `'1'` regardless of the sign bit.
+- **Shift amount field isolation.** `op_b(31 downto 5)` must have no effect. With `op_a = x"12345678"` and `op_b(4 downto 0) = 3`, the results for `op_b = x"00000003"`, `x"00000023"`, `x"00000103"`, and `x"FFFFFFF3"` must be identical.
+- **`LUI` fidelity.** `op_b = x"00000FFF"` must yield `x"00000FFF"`, proving the low 12 bits are not masked. `op_b = x"FFFFFFFF"` must yield `x"FFFFFFFF"`, proving no sign or zero handling is applied. `op_a` must be irrelevant.
+- **`AUIPC` wrap.** `op_a = x"FFFFFFF0"`, `op_b = x"00000020"` yields `x"00000010"`.
+- **Reserved codes.** `alu_sel ∈ {1100, 1101, 1110, 1111}` yields `result = x"00000000"` regardless of operands, while the flags still reflect `(op_a, op_b)`.
+- **All-zero and all-one operands** are legal for every code and must not be special-cased.
+
+## Test strategy
+
+### Harness (normative for every case below)
+
+Each case is a directed vector driven onto the `alu` ports of a dedicated component-level harness. These vectors exercise `alu` directly through its own interface; they are not CPU public-port tests, and no claim is made here that a CPU-level test observes an individual `alu_sel` code. Procedure per vector:
+
+1. Drive `op_a`, `op_b`, `alu_sel` with the specified 32-bit / 32-bit / 4-bit values.
+2. Allow combinational settling (`await Timer(1, "ns")`).
+3. Sample `result`, `cmp_lt_s`, `cmp_lt_u`.
+4. Compare against an **independent golden model computed in the test**, not against a second instance of the component.
+
+Golden model, defined once and reused by every case:
+
+```
+sa(x) = x            if x[31] == '0'  else x - 2**32
+ua(x) = x            (unsigned interpretation)
+ADD/SUB/AUIPC: (ua(a) +/- ua(b)) mod 2**32
+shamt = ua(b) & 0x1F
+SLL: (ua(a) * 2**shamt) mod 2**32
+SRL: ua(a) >> shamt
+SRA: floor(sa(a) / 2**shamt) mod 2**32
+SLT: 1 if sa(a) < sa(b) else 0
+SLTU: 1 if ua(a) < ua(b) else 0
+XOR/OR/AND: bitwise
+LUI: ua(b)
+reserved: 0
+cmp_lt_s = 1 if sa(a) < sa(b) else 0
+cmp_lt_u = 1 if ua(a) < ua(b) else 0
+```
+
+Every case below states its **control class** (the single semantic factor varied), the **causal input-to-output relation** under test, and the **distinguishing source values** that make a wrong selection, wrong slice, or wrong extension observable.
+
+---
+
+**T1 — Flag independence from selector.**
+Control class: `alu_sel`. Relation: `cmp_lt_s` and `cmp_lt_u` depend only on `(op_a, op_b)`.
+Fix `op_a = x"80000000"`, `op_b = x"7FFFFFFF"` and sweep `alu_sel` over all 16 codes. Assert `cmp_lt_s = '1'` and `cmp_lt_u = '0'` for **every** code. Repeat with the mirrored pair `op_a = x"7FFFFFFF"`, `op_b = x"80000000"` and assert `cmp_lt_s = '0'`, `cmp_lt_u = '1'` for every code.
+Distinguishing values: the two pairs are exact mirrors, so an implementation that ties the flags to the selected operation, or that swaps the signed and unsigned interpretations, fails at least one direction.
+
+**T2 — Signed vs unsigned comparison boundary.**
+Control class: operand sign region. Relation: `cmp_lt_s` uses two's complement ordering; `cmp_lt_u` uses unsigned ordering.
+Drive each pair below and assert both flags against the golden model:
+
+| `op_a` | `op_b` | `cmp_lt_s` | `cmp_lt_u` |
+|---|---|---|---|
+| `x"7FFFFFFF"` | `x"80000000"` | `0` | `1` |
+| `x"80000000"` | `x"7FFFFFFF"` | `1` | `0` |
+| `x"FFFFFFFF"` | `x"00000001"` | `1` | `0` |
+| `x"00000001"` | `x"FFFFFFFF"` | `0` | `1` |
+| `x"40000000"` | `x"C0000000"` | `0` | `1` |
+| `x"C0000000"` | `x"40000000"` | `1` | `0` |
+| `x"80000000"` | `x"FFFFFFFF"` | `1` | `1` |
+| `x"FFFFFFFF"` | `x"80000000"` | `0` | `0` |
+| `x"00000000"` | `x"00000000"` | `0` | `0` |
+| `x"00000000"` | `x"00000001"` | `1` | `1` |
+| `x"00000001"` | `x"00000000"` | `0` | `0` |
+
+Vary one factor at a time: rows 1–2 and rows 3–4 and rows 5–6 are mirror pairs in which only the operand order changes.
+
+**T3 — `SLT`/`SLTU` result packing.**
+Control class: `alu_sel ∈ {0101, 0110}`. Relation: `result` is the corresponding flag in bit 0 with bits 31:1 zero.
+For every pair in T2, drive `alu_sel = 0101` and assert `result ∈ {x"00000000", x"00000001"}`, `result(31 downto 1) = 0`, and `result(0) = cmp_lt_s`. Drive `alu_sel = 0110` and assert the same with `cmp_lt_u`.
+Distinguishing values: the T2 pairs where the two flags differ force `SLT` and `SLTU` to produce different `result` values on identical operands, so a swapped decode cannot pass.
+
+**T4 — Wrap-around arithmetic.**
+Control class: carry/borrow across bit 31. Relation: `result = (op_a ± op_b) mod 2^32`, with no auxiliary output.
+`ADD`: `(x"FFFFFFFF", x"00000001") → x"00000000"`; `(x"7FFFFFFF", x"00000001") → x"80000000"`; `(x"80000000", x"80000000") → x"00000000"`; `(x"FFFFFFFF", x"FFFFFFFF") → x"FFFFFFFE"`; `(x"00000000", x"00000000") → x"00000000"`; `(x"12345678", x"00000001") → x"12345679"`.
+`SUB`: `(x"00000000", x"00000001") → x"FFFFFFFF"`; `(x"80000000", x"00000001") → x"7FFFFFFF"`; `(x"7FFFFFFF", x"FFFFFFFF") → x"80000000"`; `(x"12345678", x"12345678") → x"00000000"`.
+Vary one factor at a time: within each group only the operand pair changes; the selector is held fixed.
+
+**T5 — Shift amount field isolation.**
+Control class: `op_b(31 downto 5)` don't-care. Relation: only `op_b(4 downto 0)` affects shift results.
+Fix `op_a = x"12345678"` and `op_b(4 downto 0) = 3`. Drive `op_b` over `x"00000003"`, `x"00000023"`, `x"00000103"`, `x"FFFFFFF3"`. For `alu_sel ∈ {0010, 0011, 0100}` assert the `result` is byte-identical across all four `op_b` values and equals the golden model for `shamt = 3`.
+Distinguishing values: `x"FFFFFFF3"` sets every ignored bit, so an implementation that uses the full `op_b` as a shift count fails immediately.
+
+**T6 — Shift amount boundaries.**
+Control class: `shamt ∈ {0, 1, 30, 31}`. Relation: shift semantics at the extremes of the 5-bit field.
+Fix `op_a = x"80000001"` (bit 31 and bit 0 set, all others clear, so left and right shifts move distinguishable sources). Assert:
+
+| `alu_sel` | `shamt=0` | `shamt=1` | `shamt=30` | `shamt=31` |
+|---|---|---|---|---|
+| `0010` SLL | `x"80000001"` | `x"00000002"` | `x"40000000"` | `x"80000000"` |
+| `0011` SRL | `x"80000001"` | `x"40000000"` | `x"00000002"` | `x"00000001"` |
+| `0100` SRA | `x"80000001"` | `x"C0000000"` | `x"FFFFFFFE"` | `x"FFFFFFFF"` |
+
+Repeat with `op_a = x"7FFFFFFF"` (`alu_sel = 0100`, `shamt = 31` → `x"00000000"`; `alu_sel = 0011`, `shamt = 31` → `x"00000000"`; `alu_sel = 0100`, `shamt = 1` → `x"3FFFFFFF"`) and `op_a = x"FFFFFFFF"` (`alu_sel = 0100`, `shamt = 4` → `x"FFFFFFFF"`; `alu_sel = 0011`, `shamt = 4` → `x"0FFFFFFF"`).
+Note that for `op_a = x"7FFFFFFF"` the `SRA` and `SRL` expectations coincide at every `shamt`, because `op_a(31) = '0'`; this vector must not be read as evidence that the two codes share a fill value — T7 supplies that discrimination.
+Vary one factor at a time: within each row only `shamt` changes.
+
+**T7 — `SRA` vs `SRL` discrimination.**
+Control class: `op_a(31)`. Relation: fill value is the sign bit for `SRA`, `'0'` for `SRL`.
+`op_a = x"80000000"`, `shamt = 1`: `alu_sel = 0100` → `x"C0000000"`; `alu_sel = 0011` → `x"40000000"`.
+`op_a = x"FFFFFFFF"`, `shamt = 1`: `alu_sel = 0100` → `x"FFFFFFFF"`; `alu_sel = 0011` → `x"7FFFFFFF"`.
+Distinguishing values: both pairs produce different results for the two selectors on identical operands, so a shared fill value fails.
+
+**T8 — Bitwise operation decode.**
+Control class: `alu_sel ∈ {0111, 1000, 1001}`. Relation: each code selects a distinct bitwise function.
+Drive `op_a = x"F0F0F0F0"`, `op_b = x"0FF00FF0"` and assert `0111 → x"FF00FF00"`, `1000 → x"FFF0FFF0"`, `1001 → x"00F000F0"`. All three expected values differ, so any permutation of the three codes fails.
+Repeat with `op_a = x"00000000"`, `op_b = x"FFFFFFFF"` and assert `0111 → x"FFFFFFFF"`, `1000 → x"FFFFFFFF"`, `1001 → x"00000000"`. Note that `XOR` and `OR` coincide on this second vector, so the first vector is the discriminating one and must not be omitted.
+
+**T9 — `LUI` pass-through fidelity.**
+Control class: `alu_sel = 1010`. Relation: `result = op_b` verbatim; `op_a` is irrelevant.
+Fix `op_a = x"DEADBEEF"` and drive `op_b` over `x"00000FFF"`, `x"12345000"`, `x"FFFFF000"`, `x"FFFFFFFF"`, `x"00000000"`. Assert `result` equals `op_b` exactly in every case.
+Then hold `op_b = x"00001234"` and vary `op_a` over `x"00000000"`, `x"DEADBEEF"`, `x"FFFFFFFF"`; assert `result` is unchanged at `x"00001234"`.
+Distinguishing values: `x"00000FFF"` proves the low 12 bits are not masked; `x"FFFFFFFF"` proves no sign handling; the `op_a` sweep proves the code is a pass-through and not an addition.
+
+**T10 — `AUIPC` addition and `ADD` equivalence.**
+Control class: `alu_sel ∈ {1011, 0000}`. Relation: `AUIPC` computes `op_a + op_b` modulo 2^32 and agrees with `ADD`.
+Drive `op_a = x"00001000"`, `op_b = x"000002B6"` → `x"000012B6"`. Drive `op_a = x"FFFFFFF0"`, `op_b = x"00000020"` → `x"00000010"`. Drive `op_a = x"00000000"`, `op_b = x"80000000"` → `x"80000000"`.
+For each of these operand pairs, also drive `alu_sel = 0000` and assert the `result` is identical to the `alu_sel = 1011` result.
+Then hold `op_b = x"00001234"` and vary `op_a` over `x"00000000"`, `x"00001000"`, `x"FFFFFFFF"`; assert `result` changes accordingly, distinguishing `AUIPC` from `LUI`.
+
+**T11 — Reserved codes.**
+Control class: `alu_sel ∈ {1100, 1101, 1110, 1111}`. Relation: reserved codes yield `result = x"00000000"` and do not disturb the flag path.
+For each reserved code, drive `(op_a, op_b) = (x"FFFFFFFF", x"FFFFFFFF")` and assert `result = x"00000000"`, `cmp_lt_s = '0'`, `cmp_lt_u = '0'`. Then drive `(x"00000001", x"00000002")` and assert `result = x"00000000"`, `cmp_lt_s = '1'`, `cmp_lt_u = '1'`.
+Distinguishing values: the second vector proves a reserved code neither aliases to a real operation nor suppresses the comparison flags.
+
+**T12 — Statelessness and determinism.**
+Control class: observation order. Relation: outputs are a pure function of the current inputs.
+Drive a fixed pseudo-random sequence of 256 triples `(op_a, op_b, alu_sel)` and record all outputs. Return the driving to the idle state, then re-drive the same sequence in reverse order and assert each triple reproduces its originally recorded outputs. Then drive one triple twice consecutively and assert the two observations are identical.
+
+**T13 — Exhaustive selector and operand cross product.**
+Control class: full `(alu_sel, op_a, op_b)` space over a reduced operand set. Relation: every code and every operand region produces the golden-model value.
+Sweep `alu_sel` over all 16 codes crossed with `op_a, op_b ∈ {x"00000000", x"00000001", x"12345678", x"7FFFFFFF", x"80000000", x"80000001", x"FFFFFFFF"}` — 16 × 49 = 784 vectors. Assert `result`, `cmp_lt_s`, and `cmp_lt_u` against the golden model for every vector.
+This set is chosen so that each operand is distinctive: `x"00000000"` and `x"FFFFFFFF"` bound the unsigned range, `x"7FFFFFFF"` and `x"80000000"` bound the signed range, `x"80000001"` has both endpoint bits set to separate shift sources, and `x"12345678"` has an alternating interior pattern that exposes any bit-position error in the bitwise and shift paths. Because `x"7FFFFFFF"` appears in the operand set, this sweep independently confirms the corrected `SRA` value `x"00000000"` for `shamt = 31`.
+
+**Pass criteria.** All thirteen groups must pass with zero mismatches. Any single-vector mismatch is a contract violation and must be reported with the full input triple, the observed outputs, and the golden-model outputs.

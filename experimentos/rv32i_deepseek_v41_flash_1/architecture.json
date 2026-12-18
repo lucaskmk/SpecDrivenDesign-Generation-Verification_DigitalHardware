@@ -1,0 +1,290 @@
+{
+  "design": "rv32i_deepseek_v41_flash_1",
+  "microarquitetura": "monociclo",
+  "isa": "rv32i",
+  "top": "cpu",
+  "origem": "modelo",
+  "blocks": [
+    {
+      "name": "imm_gen",
+      "file": "src/imm_gen.vhd",
+      "responsibility": "Combinational immediate decoder. Extracts and sign-extends the I, S, B, U and J immediates from the 32-bit instruction word exactly per the RV32I bit map (B and J keep bit 0 implicit and are sign-extended from instr[31]; U is not sign-extended).",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "imm_i : out std_logic_vector(31 downto 0)",
+        "imm_s : out std_logic_vector(31 downto 0)",
+        "imm_b : out std_logic_vector(31 downto 0)",
+        "imm_u : out std_logic_vector(31 downto 0)",
+        "imm_j : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolating immediate assembly in a pure combinational leaf keeps the tricky bit-scatter logic (B and J) in one small, independently reviewable place, so the top level only performs a 5-way mux. Area is negligible (a few slices) and it removes a whole class of decode bugs from the datapath.",
+      "depends_on": []
+    },
+    {
+      "name": "alu",
+      "file": "src/alu.vhd",
+      "responsibility": "32-bit combinational arithmetic/logic unit. Implements add, sub, sll, slt, sltu, xor, srl, sra, or and and, selected by a 4-bit alu_op. Shift amounts use only the low 5 bits of operand b; comparisons use signed/unsigned interpretations of the 32-bit operands.",
+      "ports": [
+        "alu_op : in std_logic_vector(3 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "y : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "A single shared ALU serves OP, OP-IMM, LUI/AUIPC (add with a zero or pc operand) and effective-address generation, which is the area-optimal choice for a single-cycle machine. Keeping it purely combinational and opcode-agnostic makes it directly testable against the RV32I operation table.",
+      "depends_on": []
+    },
+    {
+      "name": "regfile",
+      "file": "src/regfile.vhd",
+      "responsibility": "32 x 32-bit register file with two asynchronous read ports and one synchronous write port. x0 always reads as zero and writes to x0 are discarded. While rst is high, both read ports return zero without waiting for a clock edge.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "we : in std_logic",
+        "rs1_addr : in std_logic_vector(4 downto 0)",
+        "rs2_addr : in std_logic_vector(4 downto 0)",
+        "rd_addr : in std_logic_vector(4 downto 0)",
+        "rd_data : in std_logic_vector(31 downto 0)",
+        "rs1_data : out std_logic_vector(31 downto 0)",
+        "rs2_data : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Asynchronous reads match the single-cycle timing model (operands must be valid in the same cycle the instruction is fetched) and the asynchronous-reset requirement is met by gating the read outputs with rst. The x0 guard is applied on both the read and write paths so no external logic can corrupt it.",
+      "depends_on": []
+    },
+    {
+      "name": "control_unit",
+      "file": "src/control_unit.vhd",
+      "responsibility": "Pure combinational main decoder. From opcode, funct3 and funct7 it produces reg_write, alu_src_a (rs1 vs pc), alu_src_b (rs2 vs immediate), alu_op, imm_sel (I/S/B/U/J), wb_sel (ALU / load / pc+4), mem_read, mem_write, branch, jump (JAL) and jalr. Illegal or unimplemented encodings decode to all-zero control, i.e. a harmless no-op.",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "reg_write : out std_logic",
+        "alu_src_a : out std_logic",
+        "alu_src_b : out std_logic",
+        "alu_op : out std_logic_vector(3 downto 0)",
+        "imm_sel : out std_logic_vector(2 downto 0)",
+        "wb_sel : out std_logic_vector(1 downto 0)",
+        "mem_read : out std_logic",
+        "mem_write : out std_logic",
+        "branch : out std_logic",
+        "jump : out std_logic",
+        "jalr : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Centralising decode in one leaf block keeps the datapath structural and makes the instruction inventory auditable in a single table. Default assignments on every output prevent latch inference, and the fully-combinational style keeps the critical path to one LUT level plus the ALU.",
+      "depends_on": []
+    },
+    {
+      "name": "branch_unit",
+      "file": "src/branch_unit.vhd",
+      "responsibility": "Combinational branch-condition evaluator. Given funct3 and the two register operands it asserts taken for beq, bne, blt, bge (signed) and bltu, bgeu (unsigned); it is only consulted when the control unit asserts branch.",
+      "ports": [
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "rs1_data : in std_logic_vector(31 downto 0)",
+        "rs2_data : in std_logic_vector(31 downto 0)",
+        "taken : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Separating the six comparison predicates from the PC mux keeps the top level free of signed/unsigned comparison logic and lets the branch semantics be verified in isolation. It is a handful of LUTs and sits off the load/store path, so it costs no timing.",
+      "depends_on": []
+    },
+    {
+      "name": "load_store_unit",
+      "file": "src/load_store_unit.vhd",
+      "responsibility": "Byte-lane handling for loads and stores. Drives data_width (00 byte, 01 halfword, 10 word) from funct3, forwards rs2 unchanged on data_write_data for SB/SH/SW, and for LB/LH/LBU/LHU selects the correct byte or halfword from the little-endian data_read_data word using addr(1 downto 0), applying sign extension only for LB and LH.",
+      "ports": [
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "addr : in std_logic_vector(31 downto 0)",
+        "store_data : in std_logic_vector(31 downto 0)",
+        "mem_read_data : in std_logic_vector(31 downto 0)",
+        "mem_read : in std_logic",
+        "mem_write : in std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "load_data : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The little-endian byte/halfword extraction and the sign- versus zero-extension rule are the most error-prone part of the memory interface; concentrating them in one block makes them verifiable against the bus contract while keeping the top level a plain mux. It is purely combinational and adds no state.",
+      "depends_on": []
+    },
+    {
+      "name": "cpu",
+      "file": "src/cpu.vhd",
+      "responsibility": "Top level of the single-cycle RV32I core and the only externally visible entity. Holds the program counter, the next-PC selection (JAL/JALR, taken branch, else pc+4), the operand and writeback multiplexers, and instantiates imm_gen, alu, regfile, control_unit, branch_unit and load_store_unit. Exposes instr_addr/instr_data and the data bus ports exactly as specified, and implements the JAL x0,0 halt loop.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "instr_addr : out std_logic_vector(31 downto 0)",
+        "instr_data : in std_logic_vector(31 downto 0)",
+        "data_addr : out std_logic_vector(31 downto 0)",
+        "data_write : out std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Keeping the top level structural (PC register, three muxes and wiring) means every functional decision lives in a small leaf block that can be reasoned about and tested independently, while the entity matches the mandated contract byte for byte. instr_addr is driven directly by the PC register so the fetch address is always the current instruction address, and the asynchronous reset forces PC to 0x00000000 and all registers to read zero immediately.",
+      "depends_on": [
+        "imm_gen",
+        "alu",
+        "regfile",
+        "control_unit",
+        "branch_unit",
+        "load_store_unit"
+      ]
+    }
+  ],
+  "notes": "Single-cycle RV32I, no generics, one entity per file, VHDL-2008 with only ieee.std_logic_1164 and ieee.numeric_std. Data flow per cycle: instr_data -> control_unit/imm_gen/regfile -> operand muxes -> alu -> (load_store_unit for loads) -> writeback mux -> regfile; the same ALU result is the effective byte address for loads (rs1+I) and stores (rs1+S), and data_addr is that unmasked address. Next-PC priority is JAL/JALR, then a taken branch, then pc+4; JALR clears bit 0 of the target. data_write is '0' for every non-store instruction, and data_write_data carries rs2 unchanged for SB/SH/SW with data_width selecting the low 8/16/32 bits. Reset is asynchronous and active high: PC = 0x00000000 and all registers read zero without a clock edge. Programs terminate on the JAL x0,0 self-loop, which keeps instr_addr constant across successive rising edges. RV32M, FENCE, ECALL, EBREAK, CSRs, interrupts and misaligned accesses are intentionally not implemented.",
+  "instructions": [
+    {
+      "mnemonic": "lui",
+      "description": "U-type: write rd with instr[31:12] concatenated with 12 zero bits; no sign extension."
+    },
+    {
+      "mnemonic": "auipc",
+      "description": "U-type: write rd with pc plus the U-immediate (instr[31:12] concatenated with 12 zero bits)."
+    },
+    {
+      "mnemonic": "jal",
+      "description": "J-type: write rd with pc+4 and set next PC to pc plus the sign-extended J-immediate."
+    },
+    {
+      "mnemonic": "jalr",
+      "description": "I-type: write rd with pc+4 and set next PC to (rs1 + sign-extended I-immediate) with bit 0 cleared."
+    },
+    {
+      "mnemonic": "beq",
+      "description": "Branch if rs1 equals rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "bne",
+      "description": "Branch if rs1 is not equal to rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "blt",
+      "description": "Branch if signed rs1 is less than signed rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "bge",
+      "description": "Branch if signed rs1 is greater than or equal to signed rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "bltu",
+      "description": "Branch if unsigned rs1 is less than unsigned rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "bgeu",
+      "description": "Branch if unsigned rs1 is greater than or equal to unsigned rs2: next PC is pc plus sign-extended B-immediate; otherwise pc+4; no rd write."
+    },
+    {
+      "mnemonic": "lb",
+      "description": "Load byte from address rs1 + sign-extended I-immediate, select byte using address bits 1:0, sign-extend to 32 bits, and write rd."
+    },
+    {
+      "mnemonic": "lh",
+      "description": "Load halfword from address rs1 + sign-extended I-immediate, select halfword using address bit 1, sign-extend to 32 bits, and write rd."
+    },
+    {
+      "mnemonic": "lw",
+      "description": "Load 32-bit word from address rs1 + sign-extended I-immediate and write it to rd."
+    },
+    {
+      "mnemonic": "lbu",
+      "description": "Load byte from address rs1 + sign-extended I-immediate, select byte using address bits 1:0, zero-extend to 32 bits, and write rd."
+    },
+    {
+      "mnemonic": "lhu",
+      "description": "Load halfword from address rs1 + sign-extended I-immediate, select halfword using address bit 1, zero-extend to 32 bits, and write rd."
+    },
+    {
+      "mnemonic": "sb",
+      "description": "Store the low 8 bits of rs2 at address rs1 + sign-extended S-immediate; assert data_write with data_width \"00\" during the instruction cycle."
+    },
+    {
+      "mnemonic": "sh",
+      "description": "Store the low 16 bits of rs2 at address rs1 + sign-extended S-immediate; assert data_write with data_width \"01\" during the instruction cycle."
+    },
+    {
+      "mnemonic": "sw",
+      "description": "Store all 32 bits of rs2 at address rs1 + sign-extended S-immediate; assert data_write with data_width \"10\" during the instruction cycle."
+    },
+    {
+      "mnemonic": "addi",
+      "description": "I-type: write rd with rs1 plus the sign-extended I-immediate."
+    },
+    {
+      "mnemonic": "slti",
+      "description": "I-type: write 1 to rd if signed rs1 is less than signed sign-extended I-immediate, else 0."
+    },
+    {
+      "mnemonic": "sltiu",
+      "description": "I-type: write 1 to rd if unsigned rs1 is less than unsigned sign-extended I-immediate, else 0."
+    },
+    {
+      "mnemonic": "xori",
+      "description": "I-type: write rd with rs1 XOR the sign-extended I-immediate."
+    },
+    {
+      "mnemonic": "ori",
+      "description": "I-type: write rd with rs1 OR the sign-extended I-immediate."
+    },
+    {
+      "mnemonic": "andi",
+      "description": "I-type: write rd with rs1 AND the sign-extended I-immediate."
+    },
+    {
+      "mnemonic": "slli",
+      "description": "I-type shift: write rd with rs1 shifted left by shamt = instr[24:20], using funct3=001 and funct7=0000000."
+    },
+    {
+      "mnemonic": "srli",
+      "description": "I-type shift: write rd with rs1 logically shifted right by shamt = instr[24:20], selected by funct3=101 and instr[30]=0."
+    },
+    {
+      "mnemonic": "srai",
+      "description": "I-type shift: write rd with rs1 arithmetically shifted right by shamt = instr[24:20], selected by funct3=101 and instr[30]=1."
+    },
+    {
+      "mnemonic": "add",
+      "description": "R-type: write rd with rs1 plus rs2, selected by funct3=000 and funct7=0000000."
+    },
+    {
+      "mnemonic": "sub",
+      "description": "R-type: write rd with rs1 minus rs2, selected by funct3=000 and funct7=0100000."
+    },
+    {
+      "mnemonic": "sll",
+      "description": "R-type: write rd with rs1 shifted left by rs2[4:0], selected by funct3=001 and funct7=0000000."
+    },
+    {
+      "mnemonic": "slt",
+      "description": "R-type: write 1 to rd if signed rs1 is less than signed rs2, else 0; selected by funct3=010 and funct7=0000000."
+    },
+    {
+      "mnemonic": "sltu",
+      "description": "R-type: write 1 to rd if unsigned rs1 is less than unsigned rs2, else 0; selected by funct3=011 and funct7=0000000."
+    },
+    {
+      "mnemonic": "xor",
+      "description": "R-type: write rd with rs1 XOR rs2, selected by funct3=100 and funct7=0000000."
+    },
+    {
+      "mnemonic": "srl",
+      "description": "R-type: write rd with rs1 logically shifted right by rs2[4:0], selected by funct3=101 and funct7=0000000."
+    },
+    {
+      "mnemonic": "sra",
+      "description": "R-type: write rd with rs1 arithmetically shifted right by rs2[4:0], selected by funct3=101 and funct7=0100000."
+    },
+    {
+      "mnemonic": "or",
+      "description": "R-type: write rd with rs1 OR rs2, selected by funct3=110 and funct7=0000000."
+    },
+    {
+      "mnemonic": "and",
+      "description": "R-type: write rd with rs1 AND rs2, selected by funct3=111 and funct7=0000000."
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+# Component semantic contract: pc_reg
+
+## Public interface
+```vhdl
+entity pc_reg is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        next_pc : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0)
+    );
+end pc_reg;
+```
+
+## Responsibility
+Holds the program counter; updates on rising clock edge with next_pc; asynchronous reset to 0x00000000.
+
+## Timing
+- In normal operation (`rst = '0'`), `pc` changes only at a rising edge of `clk` (a `0` → `1` transition).
+- At each such rising edge, the entire 32-bit value present on `next_pc` at that edge becomes the new value of `pc`. `next_pc` is observed only at rising edges; changes to `next_pc` between rising edges have no effect on `pc`.
+- Between rising edges, and while `clk` is stable at either level, `pc` holds its current value regardless of `next_pc`.
+- `pc` always carries a defined 32-bit value; there is no undefined output state.
+- `pc_reg` performs no arithmetic or transformation on `next_pc`: it does not add 4, does not mask or align any bits, and does not sign-extend. The value held is bit-for-bit equal to the `next_pc` value present at the capturing rising edge.
+
+## Reset
+- `rst` is asynchronous and active-high (level-sensitive). While `rst = '1'`, `pc` is forced to `0x00000000` immediately, without waiting for any clock edge.
+- Reset has priority over the clock: rising edges of `clk` occurring while `rst = '1'` do not change `pc`; `pc` remains `0x00000000`.
+- `next_pc` is ignored while `rst = '1'`.
+- When `rst` returns to `'0'`, no load occurs by itself; the first rising edge of `clk` after `rst` is deasserted loads `next_pc` into `pc`.
+- The reset value is exactly `0x00000000` (all 32 bits zero).
+
+## Behavior
+- `pc` always exposes the current program counter, i.e. the address of the instruction the parent CPU is currently executing.
+- Single state transition: on a rising edge of `clk` with `rst = '0'`, `pc ← next_pc` as a full 32-bit copy; otherwise `pc` holds its value.
+- The only data paths are `next_pc` → (clocked) → `pc`, plus the reset override to the constant `0x00000000`. There is no other source, no incrementer, and no selector inside this component.
+- A self-loop is representable: if `next_pc` equals the current `pc`, then after the rising edge `pc` is unchanged. This is the mechanism by which a `JAL x0, 0` halt loop keeps the same PC on successive edges.
+
+## Operations
+none (no encoded selector exists; the single clocked load of `next_pc` is defined under `## Behavior` and is overridden by reset).
+
+## Edge cases
+- `rst` asserted asynchronously at any point within a clock cycle (mid-low or mid-high phase): `pc` becomes `0x00000000` before the next rising edge.
+- Clock edges occurring during `rst = '1'`: ignored; `pc` stays `0x00000000`.
+- `next_pc = 0x00000000` loaded by a clock edge while `rst = '0'`: `pc` becomes `0x00000000` as a normal load; this is causally distinct from reset even though the value is the same.
+- `next_pc = 0xFFFFFFFF`: stored verbatim; `pc = 0xFFFFFFFF`.
+- `next_pc` with bit 0 set or with non-zero low bits (e.g. `0x00000001`, `0x00000003`, `0xFFFFFFFE`): stored verbatim; `pc_reg` does not clear bit 0 and does not align to a 4-byte boundary. Any `JALR` target alignment is the responsibility of the producer of `next_pc`, not of `pc_reg`.
+- `next_pc` changing multiple times between two rising edges: only the value at the rising edge is captured; intermediate values never appear on `pc`.
+- Back-to-back rising edges with different `next_pc` values: `pc` updates on every edge and may change every cycle.
+- Self-loop: `next_pc = pc` across several consecutive edges leaves `pc` constant (the halt-loop condition).
+- Width boundary: exactly 32 bits are transferred; there is no truncation, no carry, and no overflow concept, because the component does not compute.
+- During `rst = '1'`, any value on `next_pc` (including `0xFFFFFFFF`) is ignored and `pc` reads `0x00000000`.
+
+## Test strategy
+Executable evidence plan for GHDL + cocotb. Use a clock of known period (e.g. 10 ns). Drive `next_pc` and `rst` away from the rising edge (e.g. shortly after the falling edge) so the value present at the rising edge is unambiguous. Sample `pc` just before a rising edge for hold checks and just after the edge plus a small settle time for load checks. Every assertion is an exact 32-bit equality `pc == expected` with no masking.
+
+Control classes and causal input-to-output relations:
+
+1. Reset override (control class: `rst = '1'`). Causal relation: `rst = '1'` ⇒ `pc = 0x00000000`, independent of `clk` and `next_pc`. Evidence: with `next_pc = 0xDEADBEEF`, assert `rst` asynchronously mid-cycle (not at a clock edge) and check `pc == 0x00000000` before the next rising edge. Then run several full clock periods with `rst = '1'` while changing `next_pc`; `pc` must stay `0x00000000`. Deassert `rst` mid-cycle; `pc` must remain `0x00000000` until the next rising edge, at which point with `next_pc = 0x00000010` assert `pc == 0x00000010`.
+2. Hold without a rising edge (control class: `rst = '0'`, no `0` → `1` transition). Causal relation: no rising edge ⇒ `pc` unchanged even if `next_pc` changes. Evidence: with `rst = '0'` and a known `pc` (e.g. `0x00000010`), change `next_pc` several times while `clk` is held low and again while `clk` is held high; in both phases `pc` must remain `0x00000010`. Only after a full `0` → `1` edge does `pc` update.
+3. Verbatim clocked load (control class: rising edge with `rst = '0'`). Causal relation: at the rising edge, `pc ← next_pc` bit-for-bit. Evidence: apply one distinguishable `next_pc` per rising edge, chosen so each value differs from `0x00000000`, from the previous `pc`, and from `pc + 4`: e.g. `0x00000004`, `0x12345678`, `0xFFFFFFFF`, `0x00000000`, `0x00000001`, `0xFFFFFFFE`, `0x9ABCDEF0`. After each edge assert `pc` equals that exact value. This catches a wrong source: a constant-0 output, an incrementer (`pc + 4`), a hold-previous behavior, sign extension, or bit-0 masking all fail — `0x00000001` and `0xFFFFFFFE` prove no alignment/masking, `0xFFFFFFFF` proves no sign extension or truncation, `0x00000000` after a nonzero value proves a genuine load to zero rather than reset, and `0x12345678` / `0x9ABCDEF0` prove the source is `next_pc` and not `pc + 4` or a constant.
+4. Self-loop / halt (control class: `next_pc == pc`). Causal relation: `next_pc = pc` at an edge ⇒ `pc` unchanged after that edge. Evidence: load `pc = 0x00000020` (drive `next_pc = 0x00000020` at an edge), then drive `next_pc = 0x00000020` for three consecutive rising edges and assert `pc == 0x00000020` after each edge. This is the observable signature of the `JAL x0, 0` stop loop.
+5. Reset-zero versus loaded-zero distinction. Causal relation: `pc = 0` from reset is immediate and edge-independent; `pc = 0` from a load occurs only at a rising edge. Evidence: from reset (`pc = 0`), first load a nonzero value (`next_pc = 0x00000008` at an edge ⇒ `pc == 0x00000008`), then load `next_pc = 0x00000000` at the next edge; sample just before that edge (`pc == 0x00000008`) and just after (`pc == 0x00000000`). This proves zero can be a loaded value, not only the reset value.
+6. One-factor-at-a-time variation: run the class-3 load sequence with `rst` held `'0'` throughout (varying only the clock edge / `next_pc`) to isolate the load; then repeat with `rst` pulsed `'1'` between loads (varying only reset) to show reset dominates and re-zeroes. Never change `next_pc` and `rst` at the same edge. For each `next_pc` value in class 3, keep `rst = '0'` and change only `next_pc` across edges.

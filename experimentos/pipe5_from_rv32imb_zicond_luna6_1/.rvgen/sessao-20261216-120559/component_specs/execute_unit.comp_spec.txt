@@ -1,0 +1,277 @@
+# Component semantic contract: execute_unit
+
+## Public interface
+```vhdl
+entity execute_unit is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        valid : in std_logic;
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        div_result : in std_logic_vector(31 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        reg_write : out std_logic;
+        is_load : out std_logic;
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        mem_addr : out std_logic_vector(31 downto 0);
+        store_data : out std_logic_vector(31 downto 0);
+        div_request : out std_logic;
+        div_signed : out std_logic;
+        div_remainder : out std_logic;
+        div_dividend : out std_logic_vector(31 downto 0);
+        div_divisor : out std_logic_vector(31 downto 0);
+        redirect : out std_logic;
+        redirect_target : out std_logic_vector(31 downto 0)
+    );
+end execute_unit;
+```
+
+## Responsibility
+Execute valid ID/EX instructions in EX, including RV32I, M multiplication, Zba/Zbb/Zbs, and Zicond operations; compute load/store addresses and store data; evaluate branches; generate JAL/JALR targets and link values; identify DIV/REM requests and select their completed result.
+
+## Timing
+
+`execute_unit` is purely combinational. Its outputs depend only on the current `instr`, `pc`, `valid`, `rs1_data`, `rs2_data`, and `div_result` inputs after combinational propagation. It has no clock, transaction history, or stored state.
+
+`rs1_data` and `rs2_data` are the operands supplied to EX, including any forwarding performed by the surrounding pipeline. This component does not perform hazard detection, forwarding, stalling, or flushing. Downstream pipeline logic samples its outputs.
+
+## Reset
+
+None. The component has no reset input and no reset behavior.
+
+## Behavior
+
+Instruction fields are `opcode = instr[6:0]`, `rd = instr[11:7]`, `funct3 = instr[14:12]`, `rs1 = instr[19:15]`, `rs2 = instr[24:20]`, and `funct7 = instr[31:25]`. Immediates are formed as follows:
+
+- I: sign extension of `instr[31:20]`.
+- S: sign extension of `instr[31:25] || instr[11:7]`.
+- B: sign extension of `instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0`.
+- U: `instr[31:12] || 12'b0`, without sign extension.
+- J: sign extension of `instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0`.
+
+Only a valid instruction with a supported encoding is recognized. For recognized instructions:
+
+- `rd_addr` is always `instr[11:7]`. Register-writing instructions assert `reg_write`, including when `rd_addr` is x0; the downstream register file ignores writes to x0.
+- `result` is the value specified for that instruction in **Operations**. In particular, for every recognized branch—taken or not taken—`result` is `0x00000000`.
+- `is_load` is asserted only for a recognized load. Loads also assert `reg_write`.
+- `mem_write` is asserted only for a recognized store. Stores do not assert `reg_write`.
+- `mem_addr` is the effective byte address for a recognized load or store, preserving its low address bits; it is zero for other instructions.
+- `store_data` is the unshifted `rs2_data` for a recognized store; it is zero otherwise.
+- `mem_width` is `"00"` for byte accesses, `"01"` for halfword accesses, and `"10"` for word accesses. It defaults to `"10"` for non-memory instructions.
+- `redirect` is asserted for JAL, JALR, and taken branches. `redirect_target` is the selected target when `redirect = '1'`; otherwise it is `pc + 4`.
+- `div_request` is asserted for a recognized DIV, DIVU, REM, or REMU. For these instructions, `div_dividend` and `div_divisor` carry the raw `rs1_data` and `rs2_data` bit patterns. `div_signed` is asserted for DIV and REM; `div_remainder` is asserted for REM and REMU. These controls and operands are zero for all other instructions. `div_request` is a combinational request level for the current valid EX instruction, not a completion pulse.
+- The component does not perform division or remainder arithmetic. For a division or remainder instruction, it selects the supplied `div_result` unchanged as `result`.
+
+When `valid = '0'`, or when the instruction encoding is unrecognized or unsupported, the component performs no operation. The outputs are: `reg_write`, `is_load`, `mem_write`, `redirect`, and `div_request` low; `result`, `mem_addr`, `store_data`, `div_dividend`, and `div_divisor` zero; `mem_width` equal to `"10"`; and `redirect_target = pc + 4`. `rd_addr` always reflects `instr[11:7]`, including for invalid instructions and bubbles. All arithmetic addresses, targets, and results wrap modulo 2³².
+
+Loads use `rs1_data + I`; stores use `rs1_data + S`. Store data is not shifted or masked. The downstream memory stage uses `mem_width` and the effective address to perform the access. This component does not receive memory read data and does not select or extend load data.
+
+This component has no generated dependencies. Its instruction decoding is defined by the instruction fields and encodings below; no numeric selector encoding for another component is part of this contract.
+
+## Operations
+
+All hexadecimal values below are field values. An instruction is recognized only when `valid = '1'` and all listed selector fields match.
+
+**RV32I register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Result |
+|---|---:|---:|---|
+| ADD | `0x0` | `0x00` | `rs1_data + rs2_data` |
+| SUB | `0x0` | `0x20` | `rs1_data - rs2_data` |
+| SLL | `0x1` | `0x00` | Logical left shift by `rs2_data[4:0]` |
+| SLT | `0x2` | `0x00` | 1 if signed `rs1_data < rs2_data`, else 0 |
+| SLTU | `0x3` | `0x00` | 1 if unsigned `rs1_data < rs2_data`, else 0 |
+| XOR | `0x4` | `0x00` | Bitwise XOR |
+| SRL | `0x5` | `0x00` | Logical right shift by `rs2_data[4:0]` |
+| SRA | `0x5` | `0x20` | Arithmetic right shift by `rs2_data[4:0]` |
+| OR | `0x6` | `0x00` | Bitwise OR |
+| AND | `0x7` | `0x00` | Bitwise AND |
+
+**RV32M instructions — opcode `0x33`, `funct7 = 0x01`:**
+
+| Instruction | `funct3` | Result or divider controls |
+|---|---:|---|
+| MUL | `0x0` | Low 32 bits of the product |
+| MULH | `0x1` | High 32 bits of signed × signed product |
+| MULHSU | `0x2` | High 32 bits of signed `rs1_data` × unsigned `rs2_data` product |
+| MULHU | `0x3` | High 32 bits of unsigned × unsigned product |
+| DIV | `0x4` | `result = div_result`; request signed quotient |
+| DIVU | `0x5` | `result = div_result`; request unsigned quotient |
+| REM | `0x6` | `result = div_result`; request signed remainder |
+| REMU | `0x7` | `result = div_result`; request unsigned remainder |
+
+All four division/remainder instructions assert `reg_write`. DIV and REM assert `div_signed`; REM and REMU assert `div_remainder`.
+
+**Other RV32 register-register instructions — opcode `0x33`:**
+
+| Instruction | `funct3` | `funct7` | Additional condition | Result |
+|---|---:|---:|---|---|
+| SH1ADD | `0x2` | `0x10` | — | `(rs1_data << 1) + rs2_data` |
+| SH2ADD | `0x4` | `0x10` | — | `(rs1_data << 2) + rs2_data` |
+| SH3ADD | `0x6` | `0x10` | — | `(rs1_data << 3) + rs2_data` |
+| ANDN | `0x7` | `0x20` | — | `rs1_data AND NOT rs2_data` |
+| ORN | `0x6` | `0x20` | — | `rs1_data OR NOT rs2_data` |
+| XNOR | `0x4` | `0x20` | — | `NOT (rs1_data XOR rs2_data)` |
+| MIN | `0x4` | `0x05` | — | Signed minimum |
+| MINU | `0x5` | `0x05` | — | Unsigned minimum |
+| MAX | `0x6` | `0x05` | — | Signed maximum |
+| MAXU | `0x7` | `0x05` | — | Unsigned maximum |
+| ZEXT.H | `0x4` | `0x04` | `rs2 = 0x00` | Zero-extend `rs1_data[15:0]` |
+| ROL | `0x1` | `0x30` | — | Rotate left by `rs2_data[4:0]` |
+| ROR | `0x5` | `0x30` | — | Rotate right by `rs2_data[4:0]` |
+| CZERO.EQZ | `0x5` | `0x07` | — | Zero if `rs2_data = 0`, else `rs1_data` |
+| CZERO.NEZ | `0x7` | `0x07` | — | Zero if `rs2_data ≠ 0`, else `rs1_data` |
+
+**RV32I immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector | Result |
+|---|---:|---|---|
+| ADDI | `0x0` | — | `rs1_data + I` |
+| SLTI | `0x2` | — | 1 if signed `rs1_data < I`, else 0 |
+| SLTIU | `0x3` | — | 1 if unsigned `rs1_data < I`, else 0 |
+| XORI | `0x4` | — | `rs1_data XOR I` |
+| ORI | `0x6` | — | `rs1_data OR I` |
+| ANDI | `0x7` | — | `rs1_data AND I` |
+| SLLI | `0x1` | `instr[31:25] = 0x00` | Logical left shift by `instr[24:20]` |
+| SRLI | `0x5` | `instr[31:25] = 0x00` | Logical right shift by `instr[24:20]` |
+| SRAI | `0x5` | `instr[31:25] = 0x20` | Arithmetic right shift by `instr[24:20]` |
+
+**Zbb immediate instructions — opcode `0x13`:**
+
+| Instruction | `funct3` | Selector |
+|---|---:|---|
+| CLZ | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x00` |
+| CTZ | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x01` |
+| CPOP | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x02` |
+| SEXT.B | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x04` |
+| SEXT.H | `0x1` | `instr[31:25] = 0x30`, `instr[24:20] = 0x05` |
+| RORI | `0x5` | `instr[31:25] = 0x30`; amount is `instr[24:20]` |
+| ORC.B | `0x5` | `instr[31:25] = 0x14`, `instr[24:20] = 0x07` |
+| REV8 | `0x5` | `instr[31:25] = 0x34`, `instr[24:20] = 0x18` |
+
+These produce, respectively: the count of leading zero bits, trailing zero bits, or one bits in `rs1_data` (each in the range 0–32); sign extension of `rs1_data[7:0]` or `rs1_data[15:0]`; rotation right by the encoded amount; independent replacement of each nonzero byte with `0xFF` and each zero byte with `0x00`; and reversal of the four bytes.
+
+**Zbs bit instructions:**
+
+| Instruction | Opcode | `funct3` | `instr[31:25]` | Bit index |
+|---|---:|---:|---:|---|
+| BCLR | `0x33` | `0x1` | `0x24` | `rs2_data[4:0]` |
+| BEXT | `0x33` | `0x5` | `0x24` | `rs2_data[4:0]` |
+| BINV | `0x33` | `0x1` | `0x34` | `rs2_data[4:0]` |
+| BSET | `0x33` | `0x1` | `0x14` | `rs2_data[4:0]` |
+| BCLRI | `0x13` | `0x1` | `0x24` | `instr[24:20]` |
+| BEXTI | `0x13` | `0x5` | `0x24` | `instr[24:20]` |
+| BINVI | `0x13` | `0x1` | `0x34` | `instr[24:20]` |
+| BSETI | `0x13` | `0x1` | `0x14` | `instr[24:20]` |
+
+BCLR/BCLRI clear only the indexed bit; BEXT/BEXTI return that bit as 0 or 1; BINV/BINVI invert only that bit; and BSET/BSETI set only that bit.
+
+**Control transfers:**
+
+| Instruction | Opcode and selector | Behavior |
+|---|---|---|
+| JAL | opcode `0x6F` | Write `pc + 4`; assert `redirect`; target `pc + J` |
+| JALR | opcode `0x67`, `funct3 = 0x0` | Write `pc + 4`; assert `redirect`; target `(rs1_data + I)` with bit 0 cleared |
+| BEQ | opcode `0x63`, `funct3 = 0x0` | Redirect to `pc + B` if operands are equal |
+| BNE | opcode `0x63`, `funct3 = 0x1` | Redirect to `pc + B` if operands differ |
+| BLT | opcode `0x63`, `funct3 = 0x4` | Redirect to `pc + B` if signed `rs1_data < rs2_data` |
+| BGE | opcode `0x63`, `funct3 = 0x5` | Redirect to `pc + B` if signed `rs1_data ≥ rs2_data` |
+| BLTU | opcode `0x63`, `funct3 = 0x6` | Redirect to `pc + B` if unsigned `rs1_data < rs2_data` |
+| BGEU | opcode `0x63`, `funct3 = 0x7` | Redirect to `pc + B` if unsigned `rs1_data ≥ rs2_data` |
+
+JAL and JALR assert `reg_write`, and their `result` is `pc + 4`. Branches never write a register. For both taken and not-taken branches, `result` is zero. A not-taken branch has `redirect = '0'` and `redirect_target = pc + 4`.
+
+**Upper-immediate instructions:**
+
+| Instruction | Opcode | Result |
+|---|---:|---|
+| LUI | `0x37` | `U` |
+| AUIPC | `0x17` | `pc + U` |
+
+**Loads — opcode `0x03`:**
+
+| Instruction | `funct3` | Width | EX behavior |
+|---|---:|---|---|
+| LB | `0x0` | `"00"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LH | `0x1` | `"01"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LW | `0x2` | `"10"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LBU | `0x4` | `"00"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+| LHU | `0x5` | `"01"` | Assert `is_load` and `reg_write`; `mem_addr = rs1_data + I` |
+
+For loads, `result` is the effective address. Byte/halfword selection and sign or zero extension are performed downstream, not by this component.
+
+**Stores — opcode `0x23`:**
+
+| Instruction | `funct3` | Width | EX behavior |
+|---|---:|---|---|
+| SB | `0x0` | `"00"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+| SH | `0x1` | `"01"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+| SW | `0x2` | `"10"` | Assert `mem_write`; `mem_addr = rs1_data + S`; `store_data = rs2_data` |
+
+Stores do not write a register. For a recognized store, `result` is the effective address.
+
+## Edge cases
+
+- `pc + 4`, effective addresses, branch/jump targets, and integer arithmetic wrap modulo 2³².
+- `JALR` clears only target bit 0; it does not clear bit 1.
+- Shift and rotate amounts use only five bits. A shift or rotation by zero returns the unshifted source.
+- SH1ADD, SH2ADD, and SH3ADD discard shifted-out high bits before addition.
+- `CLZ(0) = 32`, `CTZ(0) = 32`, `CPOP(0) = 0`, and `CPOP(0xFFFFFFFF) = 32`.
+- SEXT.B and SEXT.H use only the low byte or halfword and extend its sign bit. ZEXT.H uses only the low halfword and zero-extends it.
+- Signed and unsigned comparisons, minimum, and maximum interpret the same bit patterns according to their respective signedness.
+- MUL returns the low 32 product bits regardless of operand signedness. The high-product operations use the signedness stated in **Operations**.
+- Division and remainder arithmetic is not performed by this component. It asserts the specified request controls and returns `div_result` unchanged as `result`. The external iterative divider is responsible for the ISA results, including divisor-zero results (DIV/DIVU = `0xFFFFFFFF`; REM/REMU = dividend) and signed overflow (DIV of `0x80000000` by `0xFFFFFFFF` = `0x80000000`; REM of those operands = `0`).
+- CZERO.EQZ and CZERO.NEZ test all 32 bits of `rs2_data`; `0x80000000` is nonzero.
+- BEXT and BEXTI return only 0 or 1. ORC.B operates independently on each byte. REV8 maps `0x12345678` to `0x78563412`.
+- Loads and stores preserve the low bits of their byte effective address. Load-data lane selection and extension are outside this component.
+- `JAL x0, 0` asserts redirect to `pc`; the downstream pipeline handles the resulting control flush.
+- An invalid instruction, reserved selector combination, or invalid bubble must not assert register write, load, store, redirect, or division request controls. Unsupported encodings are not partially executed.
+
+## Test strategy
+
+For every vector, drive all inputs, allow combinational propagation, and assert **all outputs**, including inactive controls and defaults. Build instruction words from the specified opcode and fields. Unless a case explicitly changes an input, hold other inputs constant. Use nonzero, distinguishable bit patterns to expose incorrect operand or field selection.
+
+1. **Validity, defaults, and decode**
+   - Test `valid = '0'` with representative encodings of every instruction class, including division, stores, and redirects. Assert the invalid defaults for every output and verify `rd_addr` follows `instr[11:7]`.
+   - With `valid = '1'`, test unsupported opcodes and reserved `funct3`/`funct7` combinations. Assert no side effects and the specified defaults.
+   - Test every selector row in **Operations**. For register-register rows, vary `funct7` and `funct3` independently; for immediate bit-operation rows, vary the specified selector fields and verify noncanonical encodings are rejected.
+   - For register-writing instructions, vary only `rd` and verify `rd_addr` follows it and the result is unchanged. Include `rd = 0` and verify `reg_write` still reflects the instruction. Verify branches and stores do not assert `reg_write`.
+
+2. **Arithmetic, logic, and immediate operations**
+   - Test ADD, SUB, ADDI, SLTI, SLTIU, XOR/XORI, OR/ORI, and AND/ANDI with positive and negative immediates, equal and unequal operands, and values near `0xFFFFFFFF`. Check sign extension, comparison signedness, and modulo-2³² results.
+   - Test SLL, SRL, SRA, SLLI, SRLI, and SRAI using `0x80000003` and amounts 0, 1, and 31. Check logical versus arithmetic fill and five-bit shift amounts.
+   - Test ANDN, ORN, and XNOR with nonsymmetric operands and verify each selector independently.
+
+3. **Multiplication and division request interface**
+   - Test MUL, MULH, MULHSU, and MULHU with `0x80000000 × 0x80000000`, `0xFFFFFFFF × 0xFFFFFFFF`, and `0xFFFFFFFF × 0x00000002`. Verify low or high product bits and distinguish signed, mixed-signed, and unsigned products.
+   - For DIV, DIVU, REM, and REMU, verify `div_request`, `div_signed`, `div_remainder`, `div_dividend`, and `div_divisor` exactly match the instruction and operands. Change only the M selector to verify each control combination.
+   - Drive distinct `div_result` values for each division/remainder instruction and verify `result` passes through unchanged and `reg_write` is asserted. Supply expected zero-divisor and overflow results and verify pass-through; do not expect this component to calculate them.
+
+4. **Bit manipulation and conditional operations**
+   - Test SH1ADD, SH2ADD, and SH3ADD using `rs1_data = 0xE0000001` and `rs2_data = 0x12345678`, checking wraparound.
+   - Test MIN, MINU, MAX, and MAXU with `0x80000000` and `0x7FFFFFFF`, then reverse the operands.
+   - Test ZEXT.H, SEXT.B, and SEXT.H with `0xA1B2C380` and `0x12345680`. For ZEXT.H, change only `rs2` from zero to nonzero and verify the noncanonical encoding is rejected.
+   - Test CLZ, CTZ, and CPOP with zero, all ones, a single high bit, a single low bit, and `0x00100000`.
+   - Test ROL, ROR, and RORI with `0x80000001` and amounts 0, 1, and 31.
+   - Test ORC.B with `0x00010080` and `0x12003400`; test REV8 with `0x12345678` and `0xA1B2C3D4`.
+   - Test every register and immediate form of BCLR, BEXT, BINV, and BSET with `rs1_data = 0x80000005` and indices 0, 2, and 31. Verify only the indexed bit changes, or that extraction returns only 0 or 1.
+   - Test CZERO.EQZ and CZERO.NEZ with `rs1_data = 0xA5C39E71` and `rs2_data` equal to zero, one, and `0x80000000`; repeat with `rs1_data = 0`.
+
+5. **Control transfers and branches**
+   - Test JAL with positive and negative J immediates; verify redirect, `pc + J`, `pc + 4` result, and register write. Include `rd = 0` and JAL x0, 0.
+   - Test JALR with base-plus-immediate targets having bit 0 set and bit 1 set; verify only bit 0 is cleared and the link result is `pc + 4`.
+   - For every branch selector, test equal operands, unequal operands with opposite sign bits, and values whose signed and unsigned ordering differs. Verify redirect and target only when taken, verify branches never assert `reg_write`, and verify `result` is zero for both taken and not-taken branches.
+   - Test positive and negative B immediates and wraparound of `pc + B`.
+
+6. **Loads, stores, and outputs unrelated to memory data**
+   - For every load selector, verify `is_load`, `reg_write`, `mem_width`, and `mem_addr = rs1_data + I`. Vary the base and I immediate independently, including low address bits and 32-bit wraparound. Verify `result` is the effective address and that load-data selection is outside this component.
+   - For SB, SH, and SW, verify `mem_write`, width, unmasked byte address `rs1_data + S`, raw `store_data = rs2_data`, `reg_write = 0`, and `result` equal to the effective address. Vary the immediate and `funct3` independently.
+   - For all non-load instructions, verify `is_load = 0`; for all non-store instructions, verify `mem_write = 0` and `store_data = 0`; for all non-memory instructions, verify `mem_addr = 0` and `mem_width = "10"`.
+
+7. **Combinational independence and boundaries**
+   - For representative instructions in every output-producing class, vary one relevant input at a time and verify mathematically dependent outputs change while unrelated controls remain unchanged. Include changes to `pc`, operands, `div_result`, immediates, and instruction selectors.
+   - Use values near `0xFFFFFFFF` to verify modulo-2³² arithmetic for results, sequential targets, relative targets, and effective addresses.
+   - Repeat identical valid and invalid input vectors after unrelated vectors and assert identical outputs, demonstrating that the component has no hidden state.

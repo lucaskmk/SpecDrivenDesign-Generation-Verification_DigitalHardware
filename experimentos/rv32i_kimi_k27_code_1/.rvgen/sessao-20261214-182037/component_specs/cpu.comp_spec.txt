@@ -1,0 +1,417 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top-level single-cycle RV32I core. Instantiates and wires the PC, register file, immediate generator, ALU, branch unit, load/store unit and control unit; multiplexes next PC and write-back data; and exposes the contract instruction/data bus ports.
+
+## Timing
+
+`clk` is the single global clock. All state changes occur on the rising edge of `clk`:
+
+- The program counter is updated to the next-PC value computed for the current instruction.
+- The register file writes the selected result into `rd` when the current instruction has a destination register.
+- The external data-memory subsystem samples `data_write`, `data_addr`, `data_width`, and `data_write_data` on the rising edge to perform stores.
+
+Between rising edges, all outputs are combinational functions of the current state and the current inputs. `instr_addr` always reflects the current PC. `data_addr`, `data_write`, `data_width`, and `data_write_data` reflect the current instruction. `instr_data` and `data_read_data` are asynchronous read data supplied by the external memory.
+
+Falling edges of `clk` have no effect on state.
+
+## Reset
+
+`rst` is asynchronous and active high. While `rst = '1'`:
+
+- `instr_addr` is `0x00000000`.
+- All register-file reads return `0x00000000`.
+- `data_write` is `'0'`.
+- `data_width` is `"00"`.
+- `data_write_data` is `0x00000000`.
+- `data_addr` is `0x00000000`.
+
+When `rst` transitions from `'1'` to `'0'`, the PC remains `0x00000000` and the registers remain at their reset-defined values until the first rising edge of `clk`. At that edge, the core fetches the instruction at address `0x00000000` and begins normal execution. Reset has priority over the clocked update.
+
+## Behavior
+
+### Instruction fetch
+
+`instr_addr` exposes the current 32-bit PC. `instr_data` is the 32-bit instruction word read asynchronously from the external instruction memory at that address. Instructions are 32-bit aligned; the low two bits of `instr_addr` are always `"00"`.
+
+### Instruction fields
+
+For the current `instr_data`, the fields are:
+
+| Field | Bits |
+|---|---|
+| `opcode` | `instr_data(6 downto 0)` |
+| `rd` | `instr_data(11 downto 7)` |
+| `funct3` | `instr_data(14 downto 12)` |
+| `rs1` | `instr_data(19 downto 15)` |
+| `rs2` | `instr_data(24 downto 20)` |
+| `funct7` | `instr_data(31 downto 25)` |
+
+### Register file
+
+The core provides 32 registers `x0`–`x31`. Register `x0` always reads as `0x00000000` and writes to `x0` are ignored. Two registers are read asynchronously each cycle according to `rs1` and `rs2`. A register selected by `rd` is written on the rising edge of `clk` only when the decoded instruction writes a result.
+
+### Immediates
+
+The immediate generator extracts one of the five RV32I immediate formats from `instr_data`:
+
+| Immediate | Source |
+|---|---|
+| I | sign-extend `instr_data(31 downto 20)` |
+| S | sign-extend `{instr_data(31 downto 25), instr_data(11 downto 7)}` |
+| B | sign-extend `{instr_data(31), instr_data(7), instr_data(30 downto 25), instr_data(11 downto 8), 1'b0}` |
+| U | `{instr_data(31 downto 12), 12'b0}` |
+| J | sign-extend `{instr_data(31), instr_data(19 downto 12), instr_data(20), instr_data(30 downto 21), 1'b0}` |
+
+### ALU and operand selection
+
+The ALU performs the operation selected by the decoded instruction. Its first operand is one of:
+
+- the value of register `rs1`,
+- the current PC,
+- the constant zero.
+
+Its second operand is one of:
+
+- the value of register `rs2`,
+- the immediate selected for the instruction,
+- the constant `4`.
+
+All arithmetic is modulo `2³²`. Shift amounts use only the five least-significant bits of the shift source.
+
+### Branches and jumps
+
+The next PC is selected with the following priority:
+
+1. **Unconditional jump:** `JAL` uses `pc + J`; `JALR` uses `(rs1 + I) AND 0xFFFFFFFE`.
+2. **Taken branch:** a branch instruction uses `pc + B` when its condition is true.
+3. **Sequential:** otherwise `pc + 4`.
+
+`JAL` and `JALR` write `pc + 4` into `rd`. Branches and stores do not write `rd`.
+
+### Memory interface
+
+For load and store instructions, the effective byte address is `rs1 + immediate`, computed modulo `2³²`. The low two bits are not masked.
+
+For stores:
+
+- `data_write` is `'1'`.
+- `data_width` is `"00"` for byte, `"01"` for halfword, `"10"` for word.
+- `data_write_data` is the value of `rs2`. The external memory uses the low 8, 16, or 32 bits according to `data_width`.
+
+For loads:
+
+- `data_write` is `'0'`.
+- `data_addr` is the effective address.
+- `data_read_data` is the 32-bit little-endian word located at the word-aligned address `data_addr(31 downto 2) & "00"`.
+- The core selects the requested byte or halfword using the low address bits and sign-extends for `LB` and `LH`, zero-extends for `LBU` and `LHU`, and returns the full word for `LW`.
+
+For instructions that are neither load nor store, `data_write` is `'0'`, `data_width` is `"00"`, and `data_write_data` is `0x00000000`.
+
+### Write-back source
+
+The value written to `rd`, when an instruction has `rd`, comes from one of:
+
+- the ALU result,
+- the load result,
+- the link address `pc + 4`.
+
+### Halt
+
+The program-ending instruction is `JAL x0, 0` (encoding `0x0000006F`). Because it jumps to its own address, the PC remains unchanged on successive rising edges. The external validator detects this as the halt condition.
+
+## Operations
+
+### `data_width` encoding
+
+| `data_width` | Width |
+|---|---|
+| `"00"` | Byte |
+| `"01"` | Halfword |
+| `"10"` | Word |
+| `"11"` | Unused by RV32I loads/stores |
+
+### RV32I instruction encodings and effects
+
+| Instruction | `opcode` | `funct3` | `funct7` | Effect |
+|---|---|---|---|---|
+| `LUI` | `0110111` | `000` | any | `rd = U` |
+| `AUIPC` | `0010111` | `000` | any | `rd = pc + U` |
+| `JAL` | `1101111` | any | any | `rd = pc + 4`; next `pc = pc + J` |
+| `JALR` | `1100111` | `000` | any | `rd = pc + 4`; next `pc = (rs1 + I) & 0xFFFFFFFE` |
+| `BEQ` | `1100011` | `000` | any | next `pc = pc + B` if `rs1 == rs2` |
+| `BNE` | `1100011` | `001` | any | next `pc = pc + B` if `rs1 != rs2` |
+| `BLT` | `1100011` | `100` | any | next `pc = pc + B` if `signed(rs1) < signed(rs2)` |
+| `BGE` | `1100011` | `101` | any | next `pc = pc + B` if `signed(rs1) >= signed(rs2)` |
+| `BLTU` | `1100011` | `110` | any | next `pc = pc + B` if `unsigned(rs1) < unsigned(rs2)` |
+| `BGEU` | `1100011` | `111` | any | next `pc = pc + B` if `unsigned(rs1) >= unsigned(rs2)` |
+| `LB` | `0000011` | `000` | any | `rd = sign-extend byte at rs1 + I` |
+| `LH` | `0000011` | `001` | any | `rd = sign-extend halfword at rs1 + I` |
+| `LW` | `0000011` | `010` | any | `rd = word at rs1 + I` |
+| `LBU` | `0000011` | `100` | any | `rd = zero-extend byte at rs1 + I` |
+| `LHU` | `0000011` | `101` | any | `rd = zero-extend halfword at rs1 + I` |
+| `SB` | `0100011` | `000` | any | store byte from `rs2` at `rs1 + S` |
+| `SH` | `0100011` | `001` | any | store halfword from `rs2` at `rs1 + S` |
+| `SW` | `0100011` | `010` | any | store word from `rs2` at `rs1 + S` |
+| `ADDI` | `0010011` | `000` | any | `rd = rs1 + I` |
+| `SLTI` | `0010011` | `010` | any | `rd = signed(rs1) < I` |
+| `SLTIU` | `0010011` | `011` | any | `rd = unsigned(rs1) < I` |
+| `XORI` | `0010011` | `100` | any | `rd = rs1 XOR I` |
+| `ORI` | `0010011` | `110` | any | `rd = rs1 OR I` |
+| `ANDI` | `0010011` | `111` | any | `rd = rs1 AND I` |
+| `SLLI` | `0010011` | `001` | `0000000` | `rd = rs1 << shamt` |
+| `SRLI` | `0010011` | `101` | `0000000` | `rd = rs1 >> shamt` logical |
+| `SRAI` | `0010011` | `101` | `0100000` | `rd = rs1 >> shamt` arithmetic |
+| `ADD` | `0110011` | `000` | `0000000` | `rd = rs1 + rs2` |
+| `SUB` | `0110011` | `000` | `0100000` | `rd = rs1 - rs2` |
+| `SLL` | `0110011` | `001` | `0000000` | `rd = rs1 << rs2[4:0]` |
+| `SLT` | `0110011` | `010` | `0000000` | `rd = signed(rs1) < signed(rs2)` |
+| `SLTU` | `0110011` | `011` | `0000000` | `rd = unsigned(rs1) < unsigned(rs2)` |
+| `XOR` | `0110011` | `100` | `0000000` | `rd = rs1 XOR rs2` |
+| `SRL` | `0110011` | `101` | `0000000` | `rd = rs1 >> rs2[4:0]` logical |
+| `SRA` | `0110011` | `101` | `0100000` | `rd = rs1 >> rs2[4:0]` arithmetic |
+| `OR` | `0110011` | `110` | `0000000` | `rd = rs1 OR rs2` |
+| `AND` | `0110011` | `111` | `0000000` | `rd = rs1 AND rs2` |
+
+### Branch conditions
+
+| Instruction | Condition for taking the branch |
+|---|---|
+| `BEQ` | `rs1 == rs2` |
+| `BNE` | `rs1 != rs2` |
+| `BLT` | `signed(rs1) < signed(rs2)` |
+| `BGE` | `signed(rs1) >= signed(rs2)` |
+| `BLTU` | `unsigned(rs1) < unsigned(rs2)` |
+| `BGEU` | `unsigned(rs1) >= unsigned(rs2)` |
+
+### Load/store `funct3` encoding
+
+| `funct3` | Load | Store |
+|---|---|---|
+| `000` | `LB` | `SB` |
+| `001` | `LH` | `SH` |
+| `010` | `LW` | `SW` |
+| `100` | `LBU` | — |
+| `101` | `LHU` | — |
+
+### Little-endian byte/halfword selection
+
+For a 32-bit `data_read_data` word:
+
+| `data_addr(1 downto 0)` | Byte selected |
+|---|---|
+| `00` | `data_read_data(7 downto 0)` |
+| `01` | `data_read_data(15 downto 8)` |
+| `10` | `data_read_data(23 downto 16)` |
+| `11` | `data_read_data(31 downto 24)` |
+
+| `data_addr(1)` | Halfword selected |
+|---|---|
+| `0` | `data_read_data(15 downto 0)` |
+| `1` | `data_read_data(31 downto 16)` |
+
+## Edge cases
+
+- **Reset during a store:** while `rst = '1'`, `data_write` is `'0'`, so no external memory write occurs.
+- **`x0` as destination:** writes to `x0` are discarded; `x0` always reads as zero.
+- **Halt loop:** `JAL x0, 0` keeps the PC at the same address indefinitely.
+- **Address wrap:** effective addresses are computed modulo `2³²`; for example, `rs1 = 0xFFFFFFFF` and `imm = 1` yield `data_addr = 0x00000000`.
+- **Shift amount masking:** only the low five bits of the shift amount are used; a shift by 32 behaves as a shift by 0.
+- **Arithmetic right shift:** vacated bits are filled with `rs1(31)`; shifting `0x80000000` right by 31 yields `0xFFFFFFFF`.
+- **Sign/zero extension boundary:** a byte value `0x80` loaded with `LB` yields `0xFFFFFF80`; with `LBU` it yields `0x00000080`. A halfword `0x8000` loaded with `LH` yields `0xFFFF8000`; with `LHU` it yields `0x00008000`.
+- **JALR target clearing:** the target address has bit 0 forced to `'0'`.
+- **All-zero instruction:** `ADDI x0, x0, 0` performs no state change except advancing the PC by 4.
+- **Unsupported instructions:** any encoding outside the RV32I table above has undefined behavior; the validator uses only the listed instructions.
+
+## Test strategy
+
+The evidence plan below is executable as a set of assembly programs run on the core. Each program is loaded at address `0x00000000`, begins execution out of reset, and halts with `jal x0, 0`. For every test, the causal input-to-output relation is stated, source values are chosen to be distinguishable in every bit position, and only one semantic factor is varied.
+
+### Class 1 — Reset behavior
+
+| # | Control class | Causal relation | Stimulus | Expected observation |
+|---|---|---|---|---|
+| 1.1 | Reset value | `rst = '1'` forces PC and register reads to zero | Assert `rst`; hold `clk` low; apply arbitrary `instr_data` and `data_read_data` | `instr_addr = 0x00000000`, `data_write = '0'`, `data_width = "00"`, `data_write_data = 0x00000000` |
+| 1.2 | Reset dominance over clock | `rst = '1'` inhibits PC update and register writes | Keep `rst` asserted; apply rising `clk` edge while `instr_data` encodes `addi x1,x0,1` | `instr_addr` remains `0x00000000`; after deasserting reset and reading `x1`, `x1 = 0x00000000` |
+
+### Class 2 — PC sequencing and halt
+
+| # | Control class | Causal relation | Program | Expected final state |
+|---|---|---|---|---|
+| 2.1 | Sequential PC | Each non-taken instruction advances PC by 4 | `addi x1,x0,1` at 0x0; `addi x2,x0,2` at 0x4; `jal x0,0` at 0x8 | `x1 = 1`, `x2 = 2`, final `instr_addr = 0x00000008` |
+| 2.2 | Halt stability | `JAL x0,0` leaves PC unchanged | Place `jal x0,0` at 0x10 and start PC at 0x10 | `instr_addr` remains `0x00000010` over multiple clock edges |
+
+### Class 3 — Register `x0` zero behavior
+
+| # | Control class | Causal relation | Initial state / program | Expected result |
+|---|---|---|---|---|
+| 3.1 | Special index read | Reading `x0` returns zero regardless of writes | `addi x0,x0,0xFFFF`; `addi x1,x0,0` | `x1 = 0x00000000` |
+| 3.2 | Special index write | Writes to `x0` are ignored | `lui x0,0xFFFFF`; `addi x1,x0,0` | `x1 = 0x00000000` |
+
+### Class 4 — ALU operation selection
+
+Initial register state: `x1 = 0xF0000001`, `x2 = 0x00000003`. Each program executes one target instruction into `x3` and halts.
+
+| Instruction | Control class | Causal relation | Expected `x3` |
+|---|---|---|---|
+| `add x3,x1,x2` | ALU operation select `ADD` | `rd = rs1 + rs2` | `0xF0000004` |
+| `sub x3,x1,x2` | ALU operation select `SUB` | `rd = rs1 - rs2` | `0xEFFFFFFE` |
+| `sll x3,x1,x2` | ALU operation select `SLL` | `rd = rs1 << rs2[4:0]` | `0x80000008` |
+| `slt x3,x1,x2` | ALU operation select `SLT` | signed less-than | `0x00000001` |
+| `sltu x3,x1,x2` | ALU operation select `SLTU` | unsigned less-than | `0x00000000` |
+| `xor x3,x1,x2` | ALU operation select `XOR` | bitwise XOR | `0xF0000002` |
+| `srl x3,x1,x2` | ALU operation select `SRL` | logical right shift | `0x1E000000` |
+| `sra x3,x1,x2` | ALU operation select `SRA` | arithmetic right shift | `0xFE000000` |
+| `or x3,x1,x2` | ALU operation select `OR` | bitwise OR | `0xF0000003` |
+| `and x3,x1,x2` | ALU operation select `AND` | bitwise AND | `0x00000001` |
+
+Immediate versions use `x1 = 0xF0000001` and immediate `3`:
+
+| Instruction | Expected `x3` |
+|---|---|
+| `addi x3,x1,3` | `0xF0000004` |
+| `slti x3,x1,3` | `0x00000001` |
+| `sltiu x3,x1,3` | `0x00000000` |
+| `xori x3,x1,3` | `0xF0000002` |
+| `ori x3,x1,3` | `0xF0000003` |
+| `andi x3,x1,3` | `0x00000001` |
+| `slli x3,x1,3` | `0x80000008` |
+| `srli x3,x1,3` | `0x1E000000` |
+| `srai x3,x1,3` | `0xFE000000` |
+
+### Class 5 — ALU boundary cases
+
+| # | Control class | Causal relation | Program / initial state | Expected result |
+|---|---|---|---|---|
+| 5.1 | Addition wrap | `0x7FFFFFFF + 1` wraps to `0x80000000` | `x1 = 0x7FFFFFFF`; `addi x2,x1,1` | `x2 = 0x80000000` |
+| 5.2 | Subtraction wrap | `0x00000000 - 1` wraps to `0xFFFFFFFF` | `addi x2,x0,-1` | `x2 = 0xFFFFFFFF` |
+| 5.3 | Shift amount zero | Shift by 0 returns source | `x1 = 0x12345678`; `slli x2,x1,0` | `x2 = 0x12345678` |
+| 5.4 | Shift amount 31 | Single bit moves to/from MSB | `x1 = 0x00000001`; `slli x2,x1,31` | `x2 = 0x80000000` |
+| 5.5 | Shift amount modulo 32 | Only low 5 bits used | `x1 = 0x12345678`; `slli x2,x1,32` | `x2 = 0x12345678` |
+| 5.6 | Signed comparison extremes | `0x80000000 < 0x7FFFFFFF` signed | `x1 = 0x80000000`, `x2 = 0x7FFFFFFF`; `slt x3,x1,x2` | `x3 = 1` |
+| 5.7 | Unsigned comparison extremes | `0x80000000 > 0x7FFFFFFF` unsigned | `sltu x3,x1,x2` | `x3 = 0` |
+
+### Class 6 — Immediate format selection
+
+Each test uses one instruction that exercises a distinct immediate format.
+
+| Instruction | Control class | Causal relation | Program | Expected result |
+|---|---|---|---|---|
+| `addi x2,x0,-1` | I-immediate select | sign-extend `instr[31:20]` | `addi x2,x0,-1` | `x2 = 0xFFFFFFFF` |
+| `sw x2, -4(x3)` | S-immediate select | sign-extend split field | `x3 = 0x00001004`; store to `0x00001000` | `data_addr = 0x00001000` |
+| `beq x0,x0, +8` | B-immediate select | sign-extend with LSB zero | branch at 0x0 to 0x8 | target PC = 0x00000008 |
+| `lui x2,0x12345` | U-immediate select | upper 20 bits, low 12 zero | `lui x2,0x12345` | `x2 = 0x12345000` |
+| `jal x2, +20` | J-immediate select | sign-extend with LSB zero | `jal x2,20` at 0x0 | link `x2 = 4`, target PC = 0x00000014 |
+
+### Class 7 — Branch condition selection
+
+Initial state: `x1 = 0x12345678`, `x2 = 0x12345678`, `x3 = 0x00000000`, `x4 = 0xFFFFFFFF`, `x5 = 0x80000000`, `x6 = 0x7FFFFFFF`. Each program sets `x10 = 1` if the branch is taken, else `x10 = 0`.
+
+| Instruction | Control class | Causal relation | Operands | Expected `x10` |
+|---|---|---|---|---|
+| `beq x1,x2,taken` | BEQ select | equality | equal | `1` |
+| `beq x1,x3,taken` | BEQ select | equality | different | `0` |
+| `bne x1,x2,taken` | BNE select | inequality | equal | `0` |
+| `bne x1,x3,taken` | BNE select | inequality | different | `1` |
+| `blt x4,x3,taken` | BLT select | signed `<` | `-1 < 0` | `1` |
+| `blt x3,x4,taken` | BLT select | signed `<` | `0 < -1` | `0` |
+| `bge x3,x4,taken` | BGE select | signed `>=` | `0 >= -1` | `1` |
+| `bge x5,x6,taken` | BGE select | signed `>=` | min >= max | `0` |
+| `bltu x3,x4,taken` | BLTU select | unsigned `<` | `0 < 0xFFFFFFFF` | `1` |
+| `bltu x4,x3,taken` | BLTU select | unsigned `<` | max < 0 | `0` |
+| `bgeu x4,x3,taken` | BGEU select | unsigned `>=` | max >= 0 | `1` |
+| `bgeu x3,x4,taken` | BGEU select | unsigned `>=` | 0 >= max | `0` |
+
+### Class 8 — Jump and link
+
+| # | Control class | Causal relation | Program | Expected result |
+|---|---|---|---|---|
+| 8.1 | JAL target | `pc + J` becomes next PC; `rd = pc + 4` | `jal x1, 0x20` at 0x0 | `x1 = 0x00000004`, next PC = 0x00000020 |
+| 8.2 | JALR target | `(rs1 + I) & ~1` becomes next PC; `rd = pc + 4` | `x2 = 0x00001001`; `jalr x1,x2,0` at 0x4 | `x1 = 0x00000008`, next PC = 0x00001000 |
+| 8.3 | Link write-back source | `rd` receives PC+4 not ALU result | `jal x3, 0x10` at 0x0 | `x3 = 0x00000004` |
+
+### Class 9 — Load byte/halfword selection and extension
+
+Initial memory: word at `0x00001000` = `0xFEDCBA98` (little-endian bytes `98`, `BA`, `DC`, `FE`). Initial `x1 = 0x00001000`.
+
+| Instruction | Control class | Causal relation | Expected `x2` |
+|---|---|---|---|
+| `lb x2,0(x1)` | Byte select offset `00` + sign-extend | `x2 = 0xFFFFFF98` |
+| `lb x2,1(x1)` | Byte select offset `01` + sign-extend | `x2 = 0xFFFFFFBA` |
+| `lb x2,2(x1)` | Byte select offset `10` + sign-extend | `x2 = 0xFFFFFFDC` |
+| `lb x2,3(x1)` | Byte select offset `11` + sign-extend | `x2 = 0xFFFFFFFE` |
+| `lbu x2,0(x1)` | Byte select offset `00` + zero-extend | `x2 = 0x00000098` |
+| `lbu x2,3(x1)` | Byte select offset `11` + zero-extend | `x2 = 0x000000FE` |
+| `lh x2,0(x1)` | Halfword select low + sign-extend | `x2 = 0xFFFFBA98` |
+| `lh x2,2(x1)` | Halfword select high + sign-extend | `x2 = 0xFFFFFEDC` |
+| `lhu x2,0(x1)` | Halfword select low + zero-extend | `x2 = 0x0000BA98` |
+| `lhu x2,2(x1)` | Halfword select high + zero-extend | `x2 = 0x0000FEDC` |
+| `lw x2,0(x1)` | Word select ignores low bits | `x2 = 0xFEDCBA98` |
+
+### Class 10 — Store width encoding and data routing
+
+Initial: `x1 = 0x00001000`, `x2 = 0xAABBCCDD`. Each program executes one store and halts.
+
+| Instruction | Control class | Causal relation | Expected bus outputs |
+|---|---|---|---|
+| `sb x2,0(x1)` | Store byte width select | `data_write = '1'`, `data_width = "00"`, `data_addr = 0x00001000`, `data_write_data = 0xAABBCCDD` |
+| `sh x2,0(x1)` | Store halfword width select | `data_write = '1'`, `data_width = "01"`, `data_addr = 0x00001000`, `data_write_data = 0xAABBCCDD` |
+| `sw x2,0(x1)` | Store word width select | `data_write = '1'`, `data_width = "10"`, `data_addr = 0x00001000`, `data_write_data = 0xAABBCCDD` |
+
+After each store, a subsequent `lw` from the same address must return:
+- `sb`: word with low byte replaced (e.g., `0xXXXXXXDD` depending on prior memory),
+- `sh`: word with low halfword replaced (e.g., `0xXXXXCCDD`),
+- `sw`: `0xAABBCCDD`.
+
+### Class 11 — Write-back source selection
+
+| # | Control class | Causal relation | Program | Expected `x3` |
+|---|---|---|---|---|
+| 11.1 | ALU result write-back | `rd` receives ALU output | `x1=5`, `x2=7`; `add x3,x1,x2` | `12` |
+| 11.2 | Memory read write-back | `rd` receives load result | memory at `0x1000 = 0xCAFEBABE`; `x1=0x1000`; `lw x3,0(x1)` | `0xCAFEBABE` |
+| 11.3 | Link address write-back | `rd` receives PC+4 | `jal x3,0x20` at 0x10 | `0x00000014` |
+
+### Class 12 — Next-PC priority
+
+| # | Control class | Causal relation | Program | Expected next PC |
+|---|---|---|---|---|
+| 12.1 | JAL priority over sequential | `JAL` target replaces `pc+4` | `jal x0,0x40` at 0x0 | `0x00000040` |
+| 12.2 | Branch taken target | Taken branch replaces `pc+4` | `beq x0,x0,+8` at 0x0 | `0x00000008` |
+| 12.3 | Branch not taken | `pc+4` used when condition false | `bne x0,x0,+8` at 0x0 | `0x00000004` |
+| 12.4 | JALR target | `JALR` target replaces `pc+4` | `x1=0x100`; `jalr x0,x1,0` at 0x0 | `0x00000100` |
+
+### Class 13 — Address computation and wrap
+
+| # | Control class | Causal relation | Initial state / instruction | Expected `data_addr` |
+|---|---|---|---|---|
+| 13.1 | Positive offset | `rs1 + imm` | `x1=0x00001000`; `lw x2,0x24(x1)` | `0x00001024` |
+| 13.2 | Negative offset | sign-extended immediate | `x1=0x00001000`; `lw x2,-8(x1)` | `0x00000FF8` |
+| 13.3 | Address wrap | modulo `2³²` | `x1=0xFFFFFFF0`; `lw x2,0x20(x1)` | `0x00000010` |
+
+### Pass criteria
+
+A test run passes when, for every program:
+
+- The final value of every checked register equals the expected value.
+- The final `instr_addr` equals the halt address and remains stable.
+- For store tests, the data-interface outputs match the expected `data_write`, `data_width`, `data_addr`, and `data_write_data` during the store cycle.
+- For load tests, the loaded register value matches the expected sign- or zero-extended byte/halfword/word.
+
+Any deviation in a selected operation, a routed operand, a sign-extension choice, a byte/halfword offset, a branch condition, a jump target, or a write-back source fails the test.

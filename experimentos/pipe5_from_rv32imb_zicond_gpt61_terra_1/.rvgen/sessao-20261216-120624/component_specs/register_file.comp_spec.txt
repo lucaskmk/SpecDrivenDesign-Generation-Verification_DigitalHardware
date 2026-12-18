@@ -1,0 +1,81 @@
+# Component semantic contract: register_file
+
+## Public interface
+```vhdl
+entity register_file is
+    port(
+        clk          : in  std_logic;
+        rst          : in  std_logic;
+        rs1_index    : in  std_logic_vector(4 downto 0);
+        rs2_index    : in  std_logic_vector(4 downto 0);
+        rd_index     : in  std_logic_vector(4 downto 0);
+        write_enable : in  std_logic;
+        write_data   : in  std_logic_vector(31 downto 0);
+        rs1_data     : out std_logic_vector(31 downto 0);
+        rs2_data     : out std_logic_vector(31 downto 0)
+    );
+end entity register_file;
+```
+
+## Responsibility
+Provide 32 32-bit registers with two asynchronous read ports, one rising-edge write port, asynchronous active-high reset, and hardwired x0.
+
+## Timing
+
+- Both read ports are asynchronous. After a read index or its selected register value changes, the corresponding output reflects the selected value after combinational settling, without a clock edge.
+- An enabled write takes effect on the rising edge of `clk`, using `rd_index`, `write_enable`, and `write_data` present at that edge. A falling edge does not write.
+- Before the rising edge, reads return stored values, not pending write data. After the edge and settling, read ports selecting the written register return its updated value.
+- The register file does not implement WB-to-ID bypass internally. The CPU must provide the required bypass externally.
+
+## Reset
+
+- `rst` is asynchronous and active high. While `rst = '1'`, all registers read as zero without waiting for a clock edge.
+- Reset clears the stored registers and takes priority over writes, including at a coincident rising edge. Writes during reset have no effect.
+- Deasserting reset does not itself write a register; registers remain zero until subsequently written.
+- Before the first reset, register contents other than x0 are unspecified.
+
+## Behavior
+
+- The component provides registers x0 through x31, each 32 bits wide.
+- `rs1_index` independently selects the complete value reported on `rs1_data`; `rs2_index` independently selects the complete value reported on `rs2_data`.
+- An enabled write uses `rd_index` as its destination and `write_data` as its complete 32-bit value.
+- x0 always reads as `0x00000000`; writes to x0 are ignored.
+- A write to x1–x31 changes only the selected register. A disabled write changes no register.
+- In the pipeline, WB supplies the write inputs. Pipeline validity, stalls, flushes, and the external WB-to-ID bypass are controlled outside this component; there is no implicit write suppression for them.
+
+## Operations
+
+For binary-valued inputs:
+
+- Each five-bit index is an unsigned binary register number: `00000` selects x0, `00001` selects x1, through `11111` selecting x31.
+- `write_enable = '1'` enables a write on a rising edge; `write_enable = '0'` disables it. If enabled across multiple rising edges, the write is performed at each edge.
+- `rst = '1'` asserts reset; `rst = '0'` permits normal operation.
+- There is no opcode. Behavior for non-binary index, enable, reset, or clock values is unspecified.
+
+## Edge cases
+
+- Both read ports may select the same register and must then return the same value.
+- If either or both read ports select the nonzero destination of an enabled write, they return the old stored value before the rising edge and the new value after it settles.
+- Changing `rd_index`, `write_data`, or `write_enable` without a rising edge does not modify a register or bypass write data to either read output.
+- Writes to x0 have no effect, including when either or both read ports select x0.
+- All binary indices from 0 through 31 are valid; there is no out-of-range binary index.
+- Register values are not sign-extended, truncated, or otherwise transformed.
+- The CPU’s external WB-to-ID bypass must independently supply the WB value to each matching ID source when WB writes a nonzero destination. It must not forward a disabled write or a write to x0, and reset must still make architectural register reads zero.
+
+## Test strategy
+
+Use stable binary inputs around sampled edges and wait for signal settling before checking outputs. At the register-file interface, use x0 and representative nonzero indices such as x1, x15, and x31; do not enumerate all registers or form a Cartesian product of read indices.
+
+1. **Asynchronous reset:** Populate representative registers with distinct nonzero values. Assert reset between clock edges and, without generating an edge, check x0 and the populated indices on both ports for zero. Keep reset asserted across a rising edge with an enabled nonzero write. Deassert reset between edges and verify that the cleared values persist. Also assert reset coincident with a rising edge requesting a write and check that reset wins.
+
+2. **Index decoding and independent reads:** Write distinct values to representative nonzero indices. Without clock edges, use selected same-index and different-index read combinations, including x0. Change one read index at a time and check that the other output remains unchanged.
+
+3. **Write destination and preservation:** Starting with distinguishable sampled values, write a new value to a representative nonzero destination. Check that it changes and that the other sampled registers retain their values. Repeat with `write_enable = '0'` and check that the sampled values do not change. Hold an enabled write across multiple rising edges and verify the value sampled at each edge is stored.
+
+4. **x0 boundary:** Attempt an enabled nonzero write to x0. After the rising edge, check that x0 reads zero on both ports and that representative nonzero registers retain their values.
+
+5. **Write timing and read collisions:** Select a nonzero destination on both read ports and present enabled write data distinct from its old value. Check the old value before the rising edge and the new value after settling. Repeat with only one port selecting the destination and the other selecting a distinguishable register. Change write data, destination, and enable individually without a rising edge, and exercise a falling edge; check that no sampled stored value changes and no write data is bypassed.
+
+6. **Full-width data:** Write and read representative patterns including `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x00000001`, and alternating bits. Require exact 32-bit equality on each read port.
+
+7. **Pipeline integration:** Test the external WB-to-ID bypass through architectural effects visible on the CPU’s public ports, not by observing internal ID values, register-file outputs, or selectors. Run programs that place a producer in WB while a consumer is in ID, with either source and then both sources matching the nonzero destination; store the consumer’s result and check the observed address, width, and data. For example, in an unstalled sequence, place two independent instructions between an `addi` producer and an `add` consumer using its destination for both sources. Include nonmatching sources, instructions that do not write a register, and writes to x0. Check reset effects and use observable stores to verify that bubbles and flushed instructions cause no unintended writes and that valid WB writes complete during a pipeline stall. The component-level collision test separately establishes the register file’s old-value behavior.

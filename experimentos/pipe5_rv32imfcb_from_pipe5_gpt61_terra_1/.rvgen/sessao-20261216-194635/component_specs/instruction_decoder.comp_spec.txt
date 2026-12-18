@@ -1,0 +1,215 @@
+# Component semantic contract: instruction_decoder
+
+## Public interface
+```vhdl
+entity instruction_decoder is
+    port(
+        valid : in std_logic;
+        instr : in std_logic_vector(31 downto 0);
+        rs1_index, rs2_index, rs3_index, rd_index : out std_logic_vector(4 downto 0);
+        src1_kind, src2_kind, src3_kind, dst_kind : out std_logic_vector(1 downto 0);
+        immediate : out std_logic_vector(31 downto 0);
+        operation : out std_logic_vector(7 downto 0);
+        mem_read, mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_unsigned, uses_rm, serializing, illegal : out std_logic
+    );
+end instruction_decoder;
+```
+
+## Responsibility
+Decode the expanded instruction into immediate, execution class, typed source-use information for up to three operands, typed destination, memory controls, rounding-mode use, serialization requirements and illegal-instruction indication. Recognize FENCE funct3=000 as a NOP. Check all required opcode, format and selector restrictions.
+
+## Timing
+
+The decoder is purely combinational. Outputs reflect the current inputs after settling. It has no clock, handshake, retained state, or generated dependencies.
+
+## Reset
+
+None.
+
+## Behavior
+
+The input is an **expanded canonical 32-bit instruction**. Decompression, compressed-encoding legality, and instruction-length tracking are upstream responsibilities. A valid illegal compressed encoding must reach the trap path, for example through an illegal canonical sentinel; it must not be converted into a bubble. The original instruction and length must be retained elsewhere for trap reporting and `pc + 2` link/advance behavior.
+
+For binary `instr`, the field outputs always reproduce their fields, even for a bubble or illegal instruction:
+
+- `rs1_index = instr(19 downto 15)`, `rs2_index = instr(24 downto 20)`
+- `rs3_index = instr(31 downto 27)`, `rd_index = instr(11 downto 7)`
+
+Kinds encode semantic register use and destination, not merely field presence:
+
+| Kind | Meaning |
+|---|---|
+| `"00"` | none |
+| `"01"` | integer register `x` |
+| `"10"` | floating-point register `f` |
+| `"11"` | reserved; never emitted |
+
+A used source remains marked when its index is zero. A destination remains marked when `rd=0`: consumers suppress writes to `x0`, but **not** to `f0`. Selector fields and CSR immediates are not register sources. The operation codes below identify the exact operation, including integer DIV/REM and iterative FP DIV/SQRT; there is no separate `is_div` output.
+
+For supported instructions, `mem_read` and `mem_write` identify loads and stores and are mutually exclusive. Width is `"00"` byte, `"01"` halfword, `"10"` word. `load_unsigned` is asserted only for LBU and LHU. Non-memory instructions have width `"00"` and `load_unsigned='0'`. Memory alignment is checked downstream.
+
+`uses_rm='1'` only for FP operations whose `funct3` is a rounding mode. `serializing='1'` for CSR instructions, ECALL, EBREAK, and MRET; downstream control must serialize them sufficiently to preserve CSR, FP-state, and precise-trap ordering.
+
+Immediate selection:
+
+| Class | `immediate` |
+|---|---|
+| Integer and FP loads, JALR, OP-IMM | I |
+| Integer and FP stores | S |
+| Branches | B |
+| LUI, AUIPC | U |
+| JAL | J |
+| CSR immediate forms | zero-extended `instr(19 downto 15)` |
+| All other supported operations | zero |
+
+All OP-IMM operations output the complete sign-extended I immediate, including selector or shift bits.
+
+| Type | Construction |
+|---|---|
+| I | Sign-extend `instr(31 downto 20)` to 32 bits |
+| S | Sign-extend `instr(31 downto 25) & instr(11 downto 7)` |
+| B | Sign-extend `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` |
+| U | `instr(31 downto 12) & 12'b0` |
+| J | Sign-extend `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` |
+
+If `valid` is anything other than `'1'`, emit a bubble: operation `00`, all kinds `"00"`, zero immediate and memory controls, `uses_rm='0'`, `serializing='0'`, and `illegal='0'`. Raw indices remain visible.
+
+For a binary instruction with `valid='1'`, any encoding not permitted below is illegal: emit the same inactive controls and zero immediate, but assert `illegal='1'`. An illegal instruction is not a NOP. For `valid='1'` with non-binary instruction bits, behavior is unspecified.
+
+## Operations
+
+Numbers below are hexadecimal. `f3` is `instr(14 downto 12)`, `f7` is `instr(31 downto 25)`, and `rs2` in selector restrictions means bits `24:20`. Fields not explicitly restricted may take any binary value. Each supported operation emits the shown unique `operation` code and `illegal='0'`; `00` is reserved for bubbles and illegal instructions.
+
+### Integer non-OP instructions
+
+| Opcode | Selector | Operation and code | Sources | Destination | Memory |
+|---:|---|---|---|---|---|
+| `37` | — | LUI `02` | none | x | none |
+| `17` | — | AUIPC `03` | none | x | none |
+| `6F` | — | JAL `04` | none | x | none |
+| `67` | `f3=0` | JALR `05` | rs1 x | x | none |
+| `63` | `f3=0/1/4/5/6/7` | BEQ `06` / BNE `07` / BLT `08` / BGE `09` / BLTU `0A` / BGEU `0B` | rs1 x, rs2 x | none | none |
+| `03` | `f3=0/1/2/4/5` | LB `0C` / LH `0D` / LW `0E` / LBU `0F` / LHU `10` | rs1 x | x | read: byte / half / word / unsigned byte / unsigned half |
+| `23` | `f3=0/1/2` | SB `11` / SH `12` / SW `13` | rs1 x, rs2 x | none | write: byte / half / word |
+| `0F` | `f3=0` | NOP `01` | none | none | none |
+
+FENCE accepts every value of its remaining fields, including FENCE.TSO and encodings with nonzero `fm`, `rs1`, or `rd`. Other `0F` selectors are illegal. Integer architectural HINTs are legal; they may retain their ordinary arithmetic decode and must have their specified NOP architectural effect. In particular, an `rd=x0` arithmetic encoding is not illegal merely because `rd=0`.
+
+### Integer OP: opcode `33`
+
+All entries use rs1 x, use rs2 x except ZEXT.H, have destination x, zero immediate, and no memory controls.
+
+| `f7` | `f3` | Restriction | Operation and code |
+|---:|---:|---|---|
+| `00` | `0/1/2/3/4/5/6/7` | — | ADD `20` / SLL `21` / SLT `22` / SLTU `23` / XOR `24` / SRL `25` / OR `26` / AND `27` |
+| `20` | `0/4/5/6/7` | — | SUB `28` / XNOR `29` / SRA `2A` / ORN `2B` / ANDN `2C` |
+| `01` | `0/1/2/3/4/5/6/7` | — | MUL `2D` / MULH `2E` / MULHSU `2F` / MULHU `30` / DIV `31` / DIVU `32` / REM `33` / REMU `34` |
+| `10` | `2/4/6` | — | SH1ADD `35` / SH2ADD `36` / SH3ADD `37` |
+| `05` | `4/5/6/7` | — | MIN `38` / MINU `39` / MAX `3A` / MAXU `3B` |
+| `04` | `4` | `rs2=00` | ZEXT.H `3C` |
+| `30` | `1/5` | — | ROL `3D` / ROR `3E` |
+| `24` | `1/5` | — | BCLR `3F` / BEXT `40` |
+| `34` | `1` | — | BINV `41` |
+| `14` | `1` | — | BSET `42` |
+| `07` | `5/7` | — | CZERO.EQZ `43` / CZERO.NEZ `44` |
+
+### Integer OP-IMM: opcode `13`
+
+All entries use rs1 x, have no rs2 source, have destination x, select the full I immediate, and have no memory controls.
+
+| `f3` | `f7` | Bits `24:20` | Operation and code |
+|---:|---:|---|---|
+| `0/2/3/4/6/7` | any | any | ADDI `50` / SLTI `51` / SLTIU `52` / XORI `53` / ORI `54` / ANDI `55` |
+| `1` | `00` | any | SLLI `56` |
+| `5` | `00/20` | any | SRLI `57` / SRAI `58` |
+| `1` | `30` | `00/01/02/04/05` | CLZ `59` / CTZ `5A` / CPOP `5B` / SEXT.B `5C` / SEXT.H `5D` |
+| `5` | `30` | any | RORI `5E` |
+| `5` | `14` | `07` | ORC.B `5F` |
+| `5` | `34` | `18` | REV8 `60` |
+| `1` | `24` | any | BCLRI `61` |
+| `5` | `24` | any | BEXTI `62` |
+| `1` | `34` | any | BINVI `63` |
+| `1` | `14` | any | BSETI `64` |
+
+### RV32F
+
+FP loads and stores require `f3=2`:
+
+| Opcode | Operation and code | Sources | Destination | Memory |
+|---:|---|---|---|---|
+| `07` | FLW `70` | rs1 x | f | read word |
+| `27` | FSW `71` | rs1 x, rs2 f | none | write word |
+
+Fused operations use `rs1`, `rs2`, and `rs3` as f sources, have an f destination, and require `instr(26 downto 25)="00"`. They use rounding mode and have zero immediate and no memory controls.
+
+| Opcode | Operation and code |
+|---:|---|
+| `43` | FMADD.S `72` |
+| `47` | FMSUB.S `73` |
+| `4B` | FNMSUB.S `74` |
+| `4F` | FNMADD.S `75` |
+
+For opcode `53`, only the following entries are legal. All have zero immediate and no memory controls. `rm` means `uses_rm='1'`; otherwise it is `'0'`.
+
+| `f7` | Selector | Operation and code | Sources | Destination | Rounding |
+|---:|---|---|---|---|---|
+| `00/04/08/0C` | `f3=rm` | FADD.S `76` / FSUB.S `77` / FMUL.S `78` / FDIV.S `79` | rs1 f, rs2 f | f | rm |
+| `2C` | `rs2=00`, `f3=rm` | FSQRT.S `7A` | rs1 f | f | rm |
+| `10` | `f3=0/1/2` | FSGNJ.S `7B` / FSGNJN.S `7C` / FSGNJX.S `7D` | rs1 f, rs2 f | f | none |
+| `14` | `f3=0/1` | FMIN.S `7E` / FMAX.S `7F` | rs1 f, rs2 f | f | none |
+| `50` | `f3=2/1/0` | FEQ.S `80` / FLT.S `81` / FLE.S `82` | rs1 f, rs2 f | x | none |
+| `60` | `rs2=00/01`, `f3=rm` | FCVT.W.S `83` / FCVT.WU.S `84` | rs1 f | x | rm |
+| `68` | `rs2=00/01`, `f3=rm` | FCVT.S.W `85` / FCVT.S.WU `86` | rs1 x | f | rm |
+| `70` | `rs2=00`, `f3=0/1` | FMV.X.W `87` / FCLASS.S `88` | rs1 f | x | none |
+| `78` | `rs2=00`, `f3=0` | FMV.W.X `89` | rs1 x | f | none |
+
+For every `rm` entry, static `f3=000` through `100` and dynamic `111` are legal; `101` and `110` are illegal. Dynamic mode must be resolved against `frm` downstream: `frm=101`, `110`, or `111` causes an illegal-instruction trap. The instruction bits must remain available downstream for that resolution.
+
+### CSR and system: opcode `73`
+
+CSR operations have destination x, no memory controls, and `serializing='1'`. Register forms use rs1 x, including `rs1=x0`; immediate forms have no register source and output zero-extended `zimm` as their immediate.
+
+| `f3` | Operation and code | CSR write condition |
+|---:|---|---|
+| `1` | CSRRW `A0` | always |
+| `2` | CSRRS `A1` | encoded rs1 index nonzero |
+| `3` | CSRRC `A2` | encoded rs1 index nonzero |
+| `5` | CSRRWI `A3` | always |
+| `6` | CSRRSI `A4` | zimm nonzero |
+| `7` | CSRRCI `A5` | zimm nonzero |
+
+CSR address is `instr(31 downto 20)`. Only `001`, `002`, `003`, `300`, `301`, `305`, `340`, `341`, `342`, `343`, `B00`, `B80`, `B02`, `B82`, `C00`, `C80`, `C02`, `C82`, and `F14` are supported. An effective write to an address with CSR bits `11:10="11"` is illegal; read-only CSRRS/CSRRC forms with a zero encoded source are legal. CSRRW/CSRRWI omit the CSR read when `rd=x0`, but still write. The exact operation and original fields must remain available for these read/write rules.
+
+| Exact instruction | Operation and code | Effects signaled |
+|---|---|---|
+| `00000073` | ECALL `A6` | synchronous trap, cause 11 |
+| `00100073` | EBREAK `A7` | synchronous trap, cause 3 |
+| `30200073` | MRET `A8` | trap return |
+
+These three have no register sources or destination, no memory controls, zero immediate, and `serializing='1'`. They are legal decodes, not `illegal` encodings.
+
+## Edge cases
+
+- The decoder has no `frm` or `mstatus.FS` input. Downstream logic must trap FP instructions and accesses to CSRs `001`–`003` when FS is Off, and must check dynamic rounding mode. These state-dependent checks must suppress faulting side effects.
+- FP arithmetic, conversions, comparisons, and min/max may update `fflags`; sign injection, moves, classification, FLW, and FSW do not. The exact operation code enables downstream handling. FP destination or FP-CSR modifications require the downstream FS Dirty update.
+- FMA’s third source is `instr(31 downto 27)`, including `f0`. FSW’s second source is f, not x. FP comparisons and float-to-integer conversions write x; integer-to-float conversions and FMV.W.X read x and write f.
+- A branch or store has no destination despite its raw `rd_index`. ZEXT.H requires encoded `rs2=0` but does not read it. Similarly, FSQRT, conversion, move, and classification selector fields are not sources.
+- B and J immediates have bit 0 clear; U immediates have bits `11:0` clear. Negative limits must be correctly sign-extended.
+- `mem_width="00"` alone does not identify a byte access. Consumers must also inspect `mem_read` or `mem_write`.
+- Expanded compressed HINTs must remain legal NOPs. Reserved compressed encodings must not become legal through expansion. C.JAL/C.JALR link length and the original illegal instruction for `mtval` are tracked outside this decoder.
+- Consumers must gate execution, memory writes, register writes, flag updates, and iterative-unit launches with pipeline validity and flush/trap control; decode alone does not perform those actions.
+
+## Test strategy
+
+Use a Cocotb independent reference for the tables and immediate definitions. Drive inputs without a clock, allow settling, and compare **every output**, including raw indices and operation codes.
+
+1. Test every supported entry and representative illegal encodings with `valid='1'`, then with every other `std_logic` value for `valid`. Verify bubble defaults and unchanged raw indices; verify illegal differs from a bubble only as specified.
+2. Sweep all opcodes and `f3` values. For `33` and `13`, sweep all `f7`, `f3`, and bits `24:20`, including unrestricted immediates, ZEXT.H, unary selectors, M, B, and Zicond. Vary unrestricted register fields independently through `0..31`.
+3. Independently reconstruct I/S/B/U/J and CSR zimm immediates. Toggle each source bit and test zero, all-one, positive and negative boundaries. Confirm full I immediates for shift and bit-manipulation encodings and zero immediates for OP, FP arithmetic, system, bubbles, and illegal instructions.
+4. Test every integer and FP load/store selector, including illegal widths, exact kinds, width, unsigned-load flag, and `f0` load/store operands. Confirm no other operation asserts memory controls.
+5. Sweep FP `f7`, `f3`, and `rs2` selectors; sweep fused opcodes, all formats, and all rounding encodings. Verify three-source routing, fixed selectors, conversion directions, `f0`, static reserved rounding modes, and acceptance of DYN. At integration, test valid and invalid `frm`, FS Off, flag ordering, and FP dependencies including FSW and FMA rs3.
+6. Test all six CSR forms for each supported and representative unsupported address, including RO writes, zero and nonzero encoded sources, `rd=x0`, and `rd=rs1`. Check exact ECALL, EBREAK, and MRET words and reject neighboring encodings. Verify serialization with adjacent FP and CSR operations in pipeline integration.
+7. Test FENCE with varied `fm`, `rs1`, and `rd`, FENCE.TSO, and illegal `0F` selectors. Test integer HINTs and upstream-expanded compressed HINTs versus reserved compressed encodings; verify compressed link length and trap propagation at integration.
+8. Alternate load, store, DIV, FP DIV/SQRT, branch, CSR, NOP, illegal, and bubble inputs without a clock. Check that every control and immediate is replaced or deasserted after settling.

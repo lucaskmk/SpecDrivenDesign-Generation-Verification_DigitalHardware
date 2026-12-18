@@ -1,0 +1,159 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Compare rs1 and rs2 for the six branch conditions (BEQ, BNE, BLT, BGE, BLTU, BGEU) selected by funct3 and output a taken flag.
+
+## Timing
+
+- `branch_unit` is purely combinational. It has no clock input and no internal state.
+- `taken` is a function of `rs1_data`, `rs2_data`, and `funct3` only. It changes no later than the moment any of these inputs changes.
+- There is no latency. For a given input vector, `taken` has the same value regardless of earlier vectors or elapsed time.
+- Tests apply inputs, allow one settling step (for example, a 1 ns `Timer`), and then sample `taken`. Tests must not wait for a clock edge.
+- The parent must not register `taken`. Pipelining or registering the branch decision is outside this component and is not allowed by this contract.
+
+## Reset
+
+This component has no reset input, no state, and no reset value for `taken`.
+
+- While `rst = '1'`, `taken` is still computed from its inputs. It is not forced to any value.
+- **Why a `taken` value during reset is harmless (parent mechanism):** the CPU contract requires the PC to read `0x00000000` while `rst = '1'`, without waiting for a clock edge. The parent uses `taken` only through `branch_taken = taken AND is_branch` to select the next PC. The PC reset overrides the next-PC mux, so `taken` has no effect on the PC while reset is asserted. This is the only reset-related claim made here that the CPU contract supports.
+- **Write-path restriction (parent requirement, not verified by this component):** the parent must not route `taken` or `branch_taken` into register write enables, `data_write`, or `data_write_data`. This contract does not define how the parent suppresses stores or register updates during reset. The CPU contract does not currently state that obligation, so this component makes no claim about it and its tests do not depend on it.
+
+## Behavior
+
+Let `a = rs1_data` and `b = rs2_data`, both 32-bit values. `taken` is a single bit:
+
+- `taken = '1'` if and only if the condition selected by `funct3` holds for `(a, b)`.
+- `taken = '0'` otherwise, including for reserved `funct3` encodings.
+
+Interpretation rules:
+
+- Equality conditions (BEQ, BNE) compare the 32-bit patterns exactly.
+- Signed conditions (BLT, BGE) interpret `a` and `b` as 32-bit two's-complement integers, range −2³¹ to 2³¹−1.
+- Unsigned conditions (BLTU, BGEU) interpret `a` and `b` as 32-bit unsigned integers, range 0 to 2³²−1.
+- Signed and unsigned conditions on the same bit patterns may differ. Each follows its own interpretation.
+- `rs1_data` is always the left operand and `rs2_data` is always the right operand. Swapping them changes the result for BLT, BGE, BLTU, and BGEU, and leaves BEQ and BNE unchanged.
+- `taken` never depends on any value other than `rs1_data`, `rs2_data`, and `funct3`.
+
+Scope rules:
+
+- `branch_unit` does not know the opcode and does not check that the instruction is a branch. `taken` is `'1'` for any word whose `funct3` and operands satisfy the condition (for example, an ADDI with `funct3 = 000` and equal operands).
+- **Branch-taken gating (explicit parent obligation):** the signal used for next-PC selection is `branch_taken = taken AND is_branch`, where `is_branch` comes from the control decode. The top level performs this AND. `branch_unit` does not.
+- **Comparator ownership:** `branch_unit` is the only source of the branch condition. The top level must not implement a second comparator for branch decisions.
+- **Target ownership:** `branch_unit` computes no branch, JAL, or JALR target. The CPU contract defines the results that must be produced: `pc + B` for a taken branch, `pc + J` for JAL, and `(rs1 + I) & 0xFFFFFFFE` for JALR. Which adder or unit the top level uses for those sums is a choice of the approved architecture, not a requirement of this component or of the CPU contract. None of these sums is computed here.
+- For defined inputs (`'0'` and `'1'` only), `taken` is never `'X'`, `'U'`, `'Z'`, or any other non-`'0'`/`'1'` value.
+- The behavior for inputs containing metavalues (`'U'`, `'X'`, `'Z'`, `'-'`, `'W'`, `'L'`, `'H'`) is unspecified. Conforming tests drive only `'0'` and `'1'`.
+
+## Operations
+
+`funct3` is the only selector. Its encoding is the RV32I `instr[14:12]` encoding, used without remapping.
+
+| `funct3` | Mnemonic | `taken` = `'1'` when |
+|---|---|---|
+| `000` | BEQ | `a = b` (bit-pattern equality) |
+| `001` | BNE | `a /= b` |
+| `010` | reserved | never; `taken = '0'` |
+| `011` | reserved | never; `taken = '0'` |
+| `100` | BLT | `signed(a) < signed(b)` |
+| `101` | BGE | `signed(a) >= signed(b)` |
+| `110` | BLTU | `unsigned(a) < unsigned(b)` |
+| `111` | BGEU | `unsigned(a) >= unsigned(b)` |
+
+Bit decoding (the table above is authoritative; these rules are derived from it):
+
+- `funct3(2)` selects the group. `0` = equality group. `1` = ordering group.
+- Equality group (`funct3(2) = 0`):
+  - `funct3(1) = 0` selects BEQ/BNE. `funct3(0)` selects the form: `0` = BEQ, `1` = BNE.
+  - `funct3(1) = 1` selects the reserved encodings `010` and `011`. These always give `taken = '0'`.
+- Ordering group (`funct3(2) = 1`):
+  - `funct3(1)` selects the interpretation: `0` = signed (BLT, BGE), `1` = unsigned (BLTU, BGEU).
+  - `funct3(0)` selects the negated form: `0` = BLT/BLTU, `1` = BGE/BGEU.
+
+Selector contract:
+
+- The `funct3` port is this component's own port. The parent drives it with the branch instruction's `instr[14:12]` without remapping.
+- This component has no generated dependencies, and no direct dependency shares or requires a selector encoding. If another component uses a different branch-type selector encoding, the parent must perform the explicit adaptation. This component's port does not change.
+- The `funct3` and `taken` signals are component-level observations. CPU-level tests do not observe them directly.
+
+## Edge cases
+
+1. **Identical operands** (`a = b`): BEQ, BGE, BGEU → `'1'`. BNE, BLT, BLTU → `'0'`. Reserved encodings → `'0'`.
+2. **Sign boundary, signed and unsigned disagree** (`a = 0x80000000`, `b = 0x00000001`): BLT → `'1'`, BGE → `'0'`, BLTU → `'0'`, BGEU → `'1'`.
+3. **Maximum positive versus minimum negative** (`a = 0x7FFFFFFF`, `b = 0x80000000`): BLT → `'0'`, BGE → `'1'`, BLTU → `'1'`, BGEU → `'0'`.
+4. **Zero versus all ones** (`a = 0x00000000`, `b = 0xFFFFFFFF`): BLT → `'0'`, BGE → `'1'`, BLTU → `'1'`, BGEU → `'0'`.
+5. **All ones versus zero** (`a = 0xFFFFFFFF`, `b = 0x00000000`): BLT → `'1'`, BGE → `'0'`, BLTU → `'0'`, BGEU → `'1'`.
+6. **Both operands at the signed minimum** (`a = b = 0x80000000`): BEQ → `'1'`, BGE → `'1'`, BLT → `'0'`.
+7. **Adjacent values across the sign boundary** (`a = 0x7FFFFFFF`, `b = 0x7FFFFFFE`): BGE, BGEU, BNE → `'1'`. BLT, BLTU, BEQ → `'0'`.
+8. **Single-bit difference** (`a` and `b` differ only in bit 0, or only in bit 31): BEQ → `'0'`, BNE → `'1'`.
+9. **Reserved encodings with unequal operands** (`funct3 ∈ {010, 011}`, any operands): `'0'`, including pairs where the ordering or equality conditions are true.
+10. **Opcode independence (parent-level):** a non-branch word with `funct3 = 000` and equal operands gives `taken = '1'`. The top level must not use this value for control flow unless `is_branch = '1'`. This is enforced by the parent's gating (see Behavior). It is not checked on the `branch_unit` port.
+11. **Reserved branch words are not CPU conformance cases.** A B-type word with `funct3 ∈ {010, 011}` is not a valid RV32I instruction, and the CPU contract does not define its behavior. Conformance programs must not issue such words. The `'0'` result for reserved encodings is checked only at this component's port (test step 5).
+
+## Test strategy
+
+The component is combinational with three inputs. Expected values come from the Operations table and the Behavior interpretation rules, never from the DUT.
+
+**Control classes** (membership is exhaustive and disjoint for P1–P12)
+
+- `F_valid` = {000, 001, 100, 101, 110, 111}
+- `F_reserved` = {010, 011}
+- `R_eq`: operands equal. Pairs P1, P2, P3.
+- `R_lt_nosplit`: `a < b` under both signed and unsigned interpretation. Pair P4.
+- `R_gt_nosplit`: `a > b` under both signed and unsigned interpretation. Pair P9.
+- `R_split`: operands unequal and exactly one operand has bit 31 set. Equivalently, the signed and unsigned orderings disagree. Pairs P5, P6, P7, P8, P10, P11, P12.
+
+**Operand pairs** (each tested in both orders)
+
+| Pair | `a` (`rs1_data`) | `b` (`rs2_data`) | Class | Signed `a` vs `b` | Unsigned `a` vs `b` |
+|---|---|---|---|---|---|
+| P1 | `0x00000000` | `0x00000000` | `R_eq` | = | = |
+| P2 | `0x00000001` | `0x00000001` | `R_eq` | = | = |
+| P3 | `0x80000000` | `0x80000000` | `R_eq` | = | = |
+| P4 | `0x00000000` | `0x00000001` | `R_lt_nosplit` | < | < |
+| P5 | `0x80000000` | `0x00000001` | `R_split` | < | > |
+| P6 | `0x7FFFFFFF` | `0x80000000` | `R_split` | > | < |
+| P7 | `0x00000000` | `0xFFFFFFFF` | `R_split` | > | < |
+| P8 | `0xFFFFFFFF` | `0x00000000` | `R_split` | < | > |
+| P9 | `0x7FFFFFFF` | `0x7FFFFFFE` | `R_gt_nosplit` | > | > |
+| P10 | `0x00000001` | `0xFFFFFFFE` | `R_split` | > | < |
+| P11 | `0xDEADBEEF` | `0x12345678` | `R_split` | < | > |
+| P12 | `0x12345678` | `0xDEADBEEF` | `R_split` | > | < |
+
+Membership check: every pair P1–P12 belongs to exactly one class. `R_split` is exactly {P5, P6, P7, P8, P10, P11, P12}, the unequal pairs where bit 31 differs between `a` and `b`.
+
+**Test steps**
+
+1. **Exhaustive funct3 sweep.** For each pair P1–P12, apply all eight `funct3` values (000 through 111) and compare `taken` with the reference. 12 × 8 = 96 vectors.
+2. **Operand sweep per valid selector.** For each `funct3` in `F_valid`, apply pairs P1–P12 and compare. 6 × 12 = 72 vectors.
+3. **Operand-order variation.** For each pair P1–P12 and each `funct3` in 000–111, apply `(a, b)` and `(b, a)`. Compare each result with the reference for its own order. 12 × 8 × 2 = 192 vectors. This checks that `rs1_data` is the left operand.
+4. **Signedness isolation.** Use only the `R_split` pairs P5, P6, P7, P8, P10, P11, P12. Apply BLT, BGE, BLTU, and BGEU in both orders. BLT and BGE follow the signed interpretation. BLTU and BGEU follow the unsigned interpretation. P4 and P9 are excluded because signed and unsigned orderings agree for them. They are covered in steps 1–3.
+5. **Reserved-encoding check (component port only).** Apply P1–P12 with `funct3 ∈ {010, 011}`. 12 × 2 = 24 vectors. Every result must be `'0'`. P1 and P3 are included because a reserved encoding that falls through to BEQ would return `'1'` there. P4 catches fall-through to BNE or BLT. This check is component-level only. It is not a CPU conformance test (see Edge case 11).
+6. **Single-factor perturbation.** Starting from P2 with BEQ (`taken = '1'`), flip exactly one bit of `rs1_data` (32 vectors), exactly one bit of `rs2_data` (32 vectors), or exactly one bit of `funct3` (3 vectors). Compare each result with the reference. This confirms that each input bit is observed.
+7. **Sign-bit perturbation.** Starting from P4 `(0x00000000, 0x00000001)` with BLT (`taken = '1'`):
+   - Set bit 31 of `rs1_data` only. Result is P5 `(0x80000000, 0x00000001)`. Signed `0x80000000` is −2³¹, which is less than `1`. Expected BLT → `'1'`. BGE → `'0'`.
+   - Set bit 31 of `rs2_data` only. Result is `(0x00000000, 0x80000001)`. Expected BLT → `'0'`, because signed `0 > −2³¹+1`.
+   - Each result must equal the signed reference for its operands.
+8. **Settling and statelessness.** Apply vector V1 and sample after one settling step. Apply vector V2 and sample. Reapply V1 and sample again. The first and last results for V1 must match. This shows there is no dependence on previous inputs or on time.
+9. **Randomized regression.** With a fixed seed, generate at least 10 000 random `(rs1_data, rs2_data, funct3)` vectors. Draw `funct3` uniformly from all eight values and operands uniformly from the 32-bit space. Add at least 1 000 vectors whose operands are biased toward boundary values (`0x00000000`, `0x00000001`, `0x7FFFFFFE`, `0x7FFFFFFF`, `0x80000000`, `0x80000001`, `0xFFFFFFFE`, `0xFFFFFFFF`). Compare every result with an independent Python reference model that implements the Operations table. Any mismatch fails the suite.
+10. **Output format.** On every sampled vector with defined inputs, `taken` must resolve to `'0'` or `'1'`.
+
+**Scope of observation**
+
+- Steps 1–10 apply to the `branch_unit` entity in isolation, through its own ports.
+- CPU-level branch conformance is observed only through the PC sequence and data-memory traffic of the public CPU ports. CPU-level tests do not directly observe `funct3`, `taken`, or `branch_taken`.
+- The parent gating `branch_taken = taken AND is_branch` is verified at the CPU level by the PC sequence of a non-branch word with `funct3 = 000` and equal operands. That word must not change the PC.
+- Reset behavior at the CPU level (PC and write suppression) is outside this component's test strategy. It is governed by the CPU contract and is not verified by any `branch_unit` test.
+
+**Pass criteria:** every check in steps 1–10 matches the reference. Any single mismatch, any metavalue on `taken` for defined inputs, or any dependence on previous inputs or time fails the component.

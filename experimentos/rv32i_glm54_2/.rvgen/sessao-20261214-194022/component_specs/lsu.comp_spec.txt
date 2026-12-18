@@ -1,0 +1,114 @@
+# Component semantic contract: lsu
+
+## Public interface
+```vhdl
+entity lsu is
+    port(
+        funct3 : in std_logic_vector(2 downto 0);
+        load_en : in std_logic;
+        store_en : in std_logic;
+        addr_low : in std_logic_vector(1 downto 0);
+        read_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        write_data : out std_logic_vector(31 downto 0)
+    );
+end lsu;
+```
+
+## Responsibility
+Load/store unit: generates data_write ('1' only for stores), data_width (00 byte, 01 half, 10 word), passes rs2 as data_write_data, and performs little-endian byte/halfword lane selection on data_read_data with sign extension for LB/LH and zero extension for LBU/LHU.
+
+## Timing
+
+`lsu` is purely combinational. It has no clock port and no internal state.
+
+- Every output is a function of the current input values only; no output depends on any earlier input value.
+- There are no cycle boundaries: an input change propagates to the outputs after the combinational settling delay, and the outputs are stable for as long as the inputs are stable.
+- Input changes may occur at any time and in any order; only the final settled input values determine the outputs.
+- Tests must allow combinational settling (e.g., a small timer delay or delta-cycle wait) between driving inputs and sampling outputs.
+
+## Reset
+
+none. There is no reset port and no state to reset. All outputs are defined for every legal input combination from the moment inputs are driven.
+
+## Behavior
+
+Each output is defined as an independent function of the inputs; no priority arbitration is required because the upstream decoder guarantees `load_en` and `store_en` are mutually exclusive.
+
+- `data_write` — `'1'` if and only if `store_en = '1'`; `'0'` in every other case, including when `funct3` encodes a store but `store_en = '0'`.
+- `data_width` — when `load_en = '1'` or `store_en = '1'`, determined by `funct3` per the Operations tables (`"00"` byte, `"01"` halfword, `"10"` word). When both enables are `'0'`, `data_width = "00"`. The value `"11"` is never produced.
+- `write_data` — always equals `rs2_data`, all 32 bits, regardless of `load_en`, `store_en`, `funct3`, or `addr_low`. No slicing or masking is applied; the consumer uses the low 8, 16, or 32 bits according to `data_width`.
+- `load_data` — when `load_en = '1'`: the slice of `read_data` selected by `funct3` and `addr_low` per the Operations tables, sign-extended for `LB`/`LH` and zero-extended for `LBU`/`LHU`; `LW` passes `read_data` through unchanged. When `load_en = '0'`: `x"00000000"`, independent of `funct3`, `addr_low`, and `read_data`.
+
+Lane selection is little-endian over the aligned word presented on `read_data`:
+
+- Byte lane: selected by `addr_low` (both bits).
+- Halfword lane: selected by `addr_low(1)` only; `addr_low(0)` has no effect.
+- Word: `addr_low` has no effect.
+
+## Operations
+
+Load operations (`load_en = '1'`):
+
+| `funct3` | Op | `data_width` | Slice of `read_data` | Extension to 32 bits |
+|---|---|---|---|---|
+| `000` | LB | `00` | byte at `addr_low` | sign |
+| `001` | LH | `01` | halfword at `addr_low(1)` | sign |
+| `010` | LW | `10` | full 32-bit word | none (pass-through) |
+| `100` | LBU | `00` | byte at `addr_low` | zero |
+| `101` | LHU | `01` | halfword at `addr_low(1)` | zero |
+
+Store operations (`store_en = '1'`):
+
+| `funct3` | Op | `data_width` | `write_data` |
+|---|---|---|---|
+| `000` | SB | `00` | `rs2_data` (consumer uses low 8 bits) |
+| `001` | SH | `01` | `rs2_data` (consumer uses low 16 bits) |
+| `010` | SW | `10` | `rs2_data` (all 32 bits) |
+
+Byte lane map (little-endian):
+
+| `addr_low` | `read_data` bits selected |
+|---|---|
+| `00` | 7 downto 0 |
+| `01` | 15 downto 8 |
+| `10` | 23 downto 16 |
+| `11` | 31 downto 24 |
+
+Halfword lane map:
+
+| `addr_low(1)` | `read_data` bits selected |
+|---|---|
+| `0` | 15 downto 0 |
+| `1` | 31 downto 16 |
+
+`data_width` output encoding: `"00"` = byte, `"01"` = halfword, `"10"` = word.
+
+## Edge cases
+
+- Both enables `'0'`: `data_write = '0'`, `data_width = "00"`, `load_data = x"00000000"`, `write_data = rs2_data`.
+- `funct3` ∈ {`011`, `110`, `111`} while an enable is asserted: illegal input, outside this contract; the upstream decoder never produces it and tests must not drive it.
+- `load_en = '1'` and `store_en = '1'` simultaneously: illegal input; upstream guarantees exclusivity. Each output remains defined by its individual rule above if it ever occurs.
+- Alignment is guaranteed upstream: `addr_low` is `00` for word accesses and `00`/`10` for halfword accesses. The selection rules above are total over all `addr_low` values anyway, so no input produces undefined output.
+- Sign-extension boundaries: byte `0x80`–`0xFF` extend to `0xFFFFFFxx` under LB but `0x000000xx` under LBU; byte `0x7F` stays `0x0000007F` under both. Halfword `0x8000` becomes `0xFFFF8000` under LH and `0x00008000` under LHU; `0x7FFF` stays `0x00007FFF` under both.
+- `read_data` is a don't-care for `load_data` whenever `load_en = '0'`.
+- Inputs are assumed to be `'0'`/`'1'`; no metavalue semantics are defined.
+
+## Test strategy
+
+All tests are table-driven combinational checks driven directly on the `lsu` ports: drive the input vector, wait one settling interval, then assert **all four outputs** (`load_data`, `data_write`, `data_width`, `write_data`) against expected values on every vector, so cross-coupling between outputs is caught; each item below calls out the discriminating expectations for its vector class. Where a wrong selection, routing, or extension could coincide with a correct result, source values are chosen pairwise distinguishable.
+
+Legality constraint on every driven vector, per Edge cases: `funct3` ∈ {`011`, `110`, `111`} is never driven while `load_en = '1'` or `store_en = '1'`, and `load_en = '1'` together with `store_en = '1'` is never driven at all. Full 8-value `funct3` sweeps appear only in the neither-enable class (`load_en = '0'` and `store_en = '0'`); sweeps with an enable asserted are restricted to that enable's legal encodings (`000/001/010/100/101` for loads, `000/001/010` for stores).
+
+1. **`data_write` routing.** Control classes: neither enable, load-only, store-only. Causal relation: `data_write = store_en`. Vary one factor at a time: (a) fix `load_en = '0'` and `store_en = '0'` (neither-enable class), sweep `funct3` over all 8 values → `data_write` stays `'0'` (proves `funct3` alone never asserts a write; the full sweep is legal here because no enable is asserted); (b) fix `store_en = '1'` and `load_en = '0'`, sweep `funct3` over `000/001/010` (the legal store encodings) → `data_write` stays `'1'`.
+2. **`data_width` decode.** Causal relation: `funct3` → width code per the Operations tables. With `store_en = '1'` and `load_en = '0'`, sweep `funct3` over `000/001/010` → `"00"/"01"/"10"`. With `load_en = '1'` and `store_en = '0'`, sweep `funct3` over `000/001/010/100/101` → `"00"/"01"/"10"/"00"/"01"` (the `100`/`101` vectors prove the width code ignores `funct3(2)`); the LB-vs-LBU distinction is instead proven by `load_data` in items 4–5. With both enables `'0'`, sweep `funct3` over all 8 values → `data_width` constant `"00"` (legal: no enable asserted).
+3. **`write_data` pass-through.** Causal relation: `write_data = rs2_data`, unmasked. Use `rs2_data ∈ {0x11223344, 0x80FF7F01, 0xDEADBEEF}` — within each value the four bytes are pairwise distinct and all nonzero (`11/22/33/44`, `01/7F/FF/80`, `DE/AD/BE/EF`), so any slicing, masking, or lane swap is visible. First fix `load_en = '0'`, `store_en = '1'`, `funct3 = 010` and vary only `rs2_data`; then fix `rs2_data`, keep `load_en = '0'`, and vary `store_en` over `{'0','1'}` and `funct3` over `000/001/010` → `write_data` unchanged on every vector.
+4. **Byte lane selection (LB).** Fix `funct3 = 000`, `load_en = '1'`, `store_en = '0'`, `read_data = 0x80FF7F01` (bytes `01/7F/FF/80`: pairwise distinct and mixed-sign). Vary only `addr_low` over `00/01/10/11` → expect `0x00000001`, `0x0000007F`, `0xFFFFFFFF`, `0xFFFFFF80`. All four results are pairwise distinct, so a wrong lane or wrong extension cannot pass.
+5. **Zero extension (LBU).** Same enables, same `read_data`, same `addr_low` sweep, change only `funct3` to `100` → `0x00000001`, `0x0000007F`, `0x000000FF`, `0x00000080`. Comparing against item 4 at `addr_low = 10/11` isolates the extension type as the only varied factor (`funct3(2)`).
+6. **Halfword lane selection and extension.** Fix `load_en = '1'`, `store_en = '0'`, `read_data = 0x80007FFF` (halves `0x7FFF`/`0x8000`: distinct values, opposite signs). With `funct3 = 001` (LH): `addr_low = 00` → `0x00007FFF`, `addr_low = 10` → `0xFFFF8000`. Then vary only `addr_low(0)` (`00→01`, `10→11`) → outputs unchanged, proving only `addr_low(1)` selects. Repeat with `funct3 = 101` (LHU) → `0x00007FFF` / `0x00008000`, isolating extension by varying only `funct3(2)`.
+7. **Word pass-through (LW).** Fix `funct3 = 010`, `load_en = '1'`, `store_en = '0'`, `read_data = 0xCAFEBABE`; vary only `addr_low` over all 4 values → `load_data = 0xCAFEBABE` every time, proving `addr_low` is irrelevant for word loads.
+8. **Default outputs.** With `load_en = '0'` and `store_en = '0'` (neither enable), drive nonzero `read_data` and sweep `funct3` over all 8 values and `addr_low` over all 4 → `load_data = x"00000000"`, `data_write = '0'`, and `data_width = "00"` on every vector (the full `funct3` sweep is legal here because no enable is asserted). Repeat with `load_en = '0'` and `store_en = '1'`, restricting `funct3` to the legal store encodings `000/001/010` — driving `011/110/111` with `store_en = '1'` is forbidden by Edge cases — and sweeping `addr_low` over all 4 → `load_data = x"00000000"` on every vector.
+9. **Enable independence.** `load_en = '1'`, `store_en = '0'`, `funct3 = 000` → `data_write = '0'` (loads never write). `store_en = '1'`, `load_en = '0'`, nonzero `read_data`, `funct3 = 000` → `load_data = x"00000000"` (stores never produce load data).

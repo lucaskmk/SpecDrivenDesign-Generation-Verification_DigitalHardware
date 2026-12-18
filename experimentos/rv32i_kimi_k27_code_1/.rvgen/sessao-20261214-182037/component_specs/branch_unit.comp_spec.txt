@@ -1,0 +1,156 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1 : in std_logic_vector(31 downto 0);
+        rs2 : in std_logic_vector(31 downto 0);
+        branch_control : in std_logic_vector(2 downto 0);
+        branch_taken : out std_logic
+    );
+end branch_unit;
+```
+
+## Responsibility
+Compares the two register operands and asserts branch_taken for BEQ, BNE, BLT, BGE, BLTU and BGEU according to branch_control.
+
+## Timing
+
+`branch_unit` is purely combinational. Any change on `rs1`, `rs2`, or `branch_control` propagates through logic to `branch_taken` after a bounded propagation delay. There is no clock input, no edge-triggered storage, and no pipeline stage.
+
+## Reset
+
+None. `branch_unit` has no reset input and no internal state. The value of `branch_taken` is determined exclusively by the current values of `rs1`, `rs2`, and `branch_control`.
+
+## Behavior
+
+`branch_taken` is active-high (`'1'` means the branch condition is satisfied; `'0'` means it is not).
+
+`branch_control` is a **private selector for `branch_unit`**. The valid encodings inside this component are fixed as follows:
+
+| `branch_control` | Operation | `branch_taken = '1'` exactly when |
+|---|---|---|
+| `000` | `BEQ` | `rs1 = rs2` |
+| `001` | `BNE` | `rs1 ≠ rs2` |
+| `100` | `BLT` | `signed(rs1) < signed(rs2)` |
+| `101` | `BGE` | `signed(rs1) ≥ signed(rs2)` |
+| `110` | `BLTU` | `unsigned(rs1) < unsigned(rs2)` |
+| `111` | `BGEU` | `unsigned(rs1) ≥ unsigned(rs2)` |
+
+For the undefined encodings `010` and `011`, `branch_taken` shall be `'0'` for all operand values.
+
+**Changed rule:** This contract no longer assumes that an upstream block such as `control_unit` drives the same numeric `branch_control` encoding. If another component uses a different encoding for branch operations, the parent CPU must explicitly translate or gate that encoding before driving `branch_unit.branch_control`. `branch_unit` shall not be altered to match another block's encoding, and CPU public-port conformance tests do not observe this internal selector.
+
+## Operations
+
+The `branch_control` selector chooses one of six branch relations. The table below is the complete operational map:
+
+| `branch_control` | Condition | Operand interpretation |
+|---|---|---|
+| `000` | `rs1` equals `rs2` | bit-vector equality |
+| `001` | `rs1` not equal `rs2` | bit-vector inequality |
+| `100` | `rs1` less than `rs2` | two's-complement signed comparison |
+| `101` | `rs1` greater than or equal to `rs2` | two's-complement signed comparison |
+| `110` | `rs1` less than `rs2` | unsigned binary comparison |
+| `111` | `rs1` greater than or equal to `rs2` | unsigned binary comparison |
+
+`BGE` is the logical complement of `BLT` including the equality case, and `BGEU` is the logical complement of `BLTU` including the equality case.
+
+## Edge cases
+
+- **Equal operands**: For `rs1 = rs2`, `BEQ`, `BGE`, and `BGEU` produce `'1'`; `BNE`, `BLT`, and `BLTU` produce `'0'`.
+- **Zero versus all-ones**: With `rs1 = 0x00000000` (signed `0`) and `rs2 = 0xFFFFFFFF` (signed `-1`), the signed relation is `0 ≥ -1`. Therefore the results are `BEQ='0'`, `BNE='1'`, `BLT='0'`, `BGE='1'`, `BLTU='1'`, `BGEU='0'`.
+- **Signed minimum versus maximum**: `rs1 = 0x80000000`, `rs2 = 0x7FFFFFFF` yields `BLT='1'`, `BGE='0'`, `BLTU='0'`, `BGEU='1'`.
+- **Maximum versus minimum**: `rs1 = 0x7FFFFFFF`, `rs2 = 0x80000000` yields `BLT='0'`, `BGE='1'`, `BLTU='1'`, `BGEU='0'`.
+- **Same negative/minimum value**: `rs1 = rs2 = 0x80000000` yields `BEQ='1'`, `BNE='0'`, `BLT='0'`, `BGE='1'`, `BLTU='0'`, `BGEU='1'`.
+- **Undefined control codes**: `branch_control = 010` or `011` must produce `branch_taken = '0'` regardless of `rs1` and `rs2`.
+- **Meta-values**: When any input contains `'U'`, `'X'`, `'Z'`, or `'-'`, the unit is not required to produce a deterministic `branch_taken`; testbenches shall drive only `'0'`/`'1'` values.
+
+## Test strategy
+
+The following evidence plan is an executable, input-to-output checklist. All tests are combinational: drive the three inputs simultaneously, allow propagation delay, and assert `branch_taken`. No clock edges or reset sequences are required.
+
+**Changed rule:** Because `branch_unit` has no generated dependencies and its public interface exposes only operands and a control selector, the tests below drive `branch_control` directly. No instruction encoding feasibility (for example, 12-bit I-type immediates or 5-bit `shamt` ranges) is tested here; such constraints belong to the parent CPU or instruction decoder.
+
+### 1. Equality control class
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `000` (`BEQ`) | `0x12345678` | `0x12345678` | `1` | equal operands selected by `BEQ` |
+| `000` (`BEQ`) | `0x12345678` | `0x87654321` | `0` | unequal operands selected by `BEQ` |
+| `001` (`BNE`) | `0x12345678` | `0x12345678` | `0` | equal operands selected by `BNE` |
+| `001` (`BNE`) | `0x12345678` | `0x87654321` | `1` | unequal operands selected by `BNE` |
+
+### 2. Signed-order control class
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `100` (`BLT`) | `0xFFFFFFFB` (`-5`) | `0x00000003` (`+3`) | `1` | negative < positive |
+| `100` (`BLT`) | `0x00000003` (`+3`) | `0xFFFFFFFB` (`-5`) | `0` | positive < negative |
+| `100` (`BLT`) | `0x00000003` | `0x00000003` | `0` | equal operands, signed less-than |
+| `101` (`BGE`) | `0xFFFFFFFB` (`-5`) | `0x00000003` (`+3`) | `0` | negative ≥ positive |
+| `101` (`BGE`) | `0x00000003` (`+3`) | `0xFFFFFFFB` (`-5`) | `1` | positive ≥ negative |
+| `101` (`BGE`) | `0x00000003` | `0x00000003` | `1` | equal operands, signed greater-or-equal |
+
+### 3. Signed boundary cases
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `100` (`BLT`) | `0x80000000` | `0x7FFFFFFF` | `1` | signed minimum < signed maximum |
+| `101` (`BGE`) | `0x80000000` | `0x7FFFFFFF` | `0` | signed minimum ≥ signed maximum |
+| `100` (`BLT`) | `0x7FFFFFFF` | `0x80000000` | `0` | signed maximum < signed minimum |
+| `101` (`BGE`) | `0x7FFFFFFF` | `0x80000000` | `1` | signed maximum ≥ signed minimum |
+| `100` (`BLT`) | `0x80000000` | `0x80000000` | `0` | equal signed minimum |
+| `101` (`BGE`) | `0x80000000` | `0x80000000` | `1` | equal signed minimum |
+
+### 4. Signed zero versus all-ones boundary
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `100` (`BLT`) | `0x00000000` (`0`) | `0xFFFFFFFF` (`-1`) | `0` | signed zero is not less than signed negative one |
+| `101` (`BGE`) | `0x00000000` (`0`) | `0xFFFFFFFF` (`-1`) | `1` | signed zero is greater than or equal to signed negative one |
+
+### 5. Unsigned-order control class
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `110` (`BLTU`) | `0x00000000` | `0xFFFFFFFF` | `1` | zero < maximum |
+| `110` (`BLTU`) | `0xFFFFFFFF` | `0x00000000` | `0` | maximum < zero |
+| `110` (`BLTU`) | `0x00000003` | `0x00000003` | `0` | equal operands, unsigned less-than |
+| `111` (`BGEU`) | `0x00000000` | `0xFFFFFFFF` | `0` | zero ≥ maximum |
+| `111` (`BGEU`) | `0xFFFFFFFF` | `0x00000000` | `1` | maximum ≥ zero |
+| `111` (`BGEU`) | `0x00000003` | `0x00000003` | `1` | equal operands, unsigned greater-or-equal |
+
+### 6. Unsigned boundary crossing the signed threshold
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `110` (`BLTU`) | `0x7FFFFFFF` | `0x80000000` | `1` | unsigned order differs from signed order |
+| `111` (`BGEU`) | `0x7FFFFFFF` | `0x80000000` | `0` | unsigned order differs from signed order |
+| `110` (`BLTU`) | `0x80000000` | `0x7FFFFFFF` | `0` | unsigned order differs from signed order |
+| `111` (`BGEU`) | `0x80000000` | `0x7FFFFFFF` | `1` | unsigned order differs from signed order |
+
+### 7. Control-selection sanity
+
+Fix `rs1 = 0x80000000` and `rs2 = 0x7FFFFFFF` and vary only `branch_control`:
+
+| `branch_control` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|
+| `000` (`BEQ`) | `0` | equality selector on distinct operands |
+| `001` (`BNE`) | `1` | inequality selector on distinct operands |
+| `100` (`BLT`) | `1` | signed-less selector |
+| `101` (`BGE`) | `0` | signed-greater-or-equal selector |
+| `110` (`BLTU`) | `0` | unsigned-less selector |
+| `111` (`BGEU`) | `1` | unsigned-greater-or-equal selector |
+
+### 8. Undefined control codes
+
+| `branch_control` | `rs1` | `rs2` | Expected `branch_taken` | Causal relation under test |
+|---|---|---|---|---|
+| `010` | `0x12345678` | `0x87654321` | `0` | undefined selector returns not-taken |
+| `011` | `0x12345678` | `0x87654321` | `0` | undefined selector returns not-taken |
+
+### Execution note
+
+For every row, apply `rs1`, `rs2`, and `branch_control` simultaneously, wait for combinational settling, and assert `branch_taken`. No clock edges or reset sequences are required. The relationship between `branch_control` and any instruction field or upstream control block is outside the scope of this component contract.

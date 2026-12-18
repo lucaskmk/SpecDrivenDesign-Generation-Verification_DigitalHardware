@@ -1,0 +1,314 @@
+# Component semantic contract: memory_interface
+
+## Public interface
+```vhdl
+entity memory_interface is
+    port(
+        rst : in std_logic;
+        mem_valid : in std_logic;
+        mem_write : in std_logic;
+        mem_width : in std_logic_vector(1 downto 0);
+        load_unsigned : in std_logic;
+        addr : in std_logic_vector(31 downto 0);
+        store_data : in std_logic_vector(31 downto 0);
+        read_word : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end memory_interface;
+```
+
+## Responsibility
+Drive the asynchronous data-bus contract and format load results. It passes the unmasked effective byte address, selects byte or halfword lanes from address bits, sign-extends lb and lh, zero-extends lbu and lhu, and returns lw unchanged. For sb, sh, and sw it drives the full rs2 value while data_width tells the validator which low bits to store. It forces writes inactive during reset and contains no memory.
+
+## Timing
+
+- `memory_interface` has no clock and no clocked behavior. Every output is a continuous function of the current inputs; no output depends on a prior input value or requires a clock edge.
+- After any input changes, all affected outputs update after ordinary combinational settling, with no cycle latency, wait state, handshake, or retained transaction.
+- `read_word` is an asynchronous input. A change to `read_word` immediately affects `load_data` according to the current width, address-lane, and extension selectors.
+- `data_addr`, `data_width`, and `data_write_data` continuously track `addr`, `mem_width`, and `store_data`, respectively.
+- `data_write` is a level-sensitive store indication, not a pulse. It remains asserted exactly while the store conditions are true and is deasserted immediately when any required condition ceases to be true.
+- The component does not confirm or retain a store. An external memory may sample `data_write`, `data_addr`, `data_width`, and `data_write_data` on its own clock edge.
+- `rst` is asynchronous and level-sensitive; its effect does not wait for an external clock edge.
+
+## Reset
+
+- `rst` is active high.
+- While `rst = '1'`, `data_write` must be `'0'`, regardless of `mem_valid`, `mem_write`, `mem_width`, or any other input.
+- Reset has priority over every store request.
+- Reset has no other observable effect:
+  - `data_addr` continues to equal `addr`.
+  - `data_width` continues to equal `mem_width`.
+  - `data_write_data` continues to equal `store_data`.
+  - `load_data` continues to follow its normal formatting rules.
+- No clock edge is required to enter or leave reset.
+- Reset does not retain a pending write. When `rst` changes to `'0'`, `data_write` is determined immediately by the current store controls. Consequently, an active legal store request present at reset release becomes visible immediately.
+- Only resolved values `'0'` and `'1'` are defined for `rst`; behavior with `'X'`, `'Z'`, or other unresolved values is outside the contract.
+
+## Behavior
+
+The component contains no memory and performs no address arithmetic. It receives an already-computed effective byte address and a memory word supplied externally.
+
+| Signal | Direction | Semantics |
+|---|---|---|
+| `rst` | Input | Active-high asynchronous write inhibit. |
+| `mem_valid` | Input | `'1'` identifies a memory command; `'0'` means that no memory command is requested. |
+| `mem_write` | Input | When `mem_valid = '1'`, `'1'` selects a store and `'0'` selects a load. It has no command meaning when `mem_valid = '0'`. |
+| `mem_width` | Input | Access-width selector: `"00"` byte, `"01"` halfword, `"10"` word, `"11"` reserved. |
+| `load_unsigned` | Input | Extension selector for byte and halfword results: `'0'` selects sign extension and `'1'` selects zero extension. |
+| `addr` | Input | Effective byte address. All 32 bits are significant and must be passed through unchanged. |
+| `store_data` | Input | Complete 32-bit store source value, normally the architectural `rs2` value. |
+| `read_word` | Input | Current 32-bit word supplied by the external asynchronous memory for the word containing `addr`. |
+| `data_addr` | Output | Always exactly `addr`, including both low address bits. |
+| `data_write` | Output | Active only for a non-reset, valid, legal-width store command. |
+| `data_width` | Output | Always exactly `mem_width`, including the reserved value `"11"`. |
+| `data_write_data` | Output | Always exactly `store_data`, with no masking, shifting, replication, or lane placement. |
+| `load_data` | Output | Formatted load result selected from `read_word` by `mem_width`, `addr`, and `load_unsigned`. |
+
+The exact store indication is:
+
+- `data_write = '1'` if and only if all of the following are true:
+  - `rst = '0'`;
+  - `mem_valid = '1'`;
+  - `mem_write = '1'`;
+  - `mem_width` is `"00"`, `"01"`, or `"10"`.
+- In every other case, `data_write = '0'`.
+
+The pass-through relationships are unconditional:
+
+- `data_addr = addr`.
+- `data_width = mem_width`.
+- `data_write_data = store_data`.
+
+These relationships also hold during reset, when no command is valid, and for the reserved width.
+
+For legal widths, `load_data` is a continuous function only of `read_word`, `mem_width`, `addr(1 downto 0)`, and `load_unsigned`. It is not cleared or changed by `rst`, `mem_valid`, `mem_write`, or `store_data`. A consumer qualifies `load_data` as an architectural load result only when `rst = '0'`, `mem_valid = '1'`, `mem_write = '0'`, and the width is legal.
+
+`read_word` is expected to be the little-endian 32-bit word whose base byte address is:
+
+`addr(31 downto 2) & "00"`
+
+The component does not fetch that word and cannot detect a mismatch. It always formats the value currently supplied on `read_word`.
+
+## Operations
+
+No RISC-V opcode is decoded by this component. Upstream logic must provide the encoded command controls.
+
+| `mem_valid` | `mem_write` | Meaning |
+|---:|---:|---|
+| `0` | `0` or `1` | No memory command; `data_write = '0'`. |
+| `1` | `0` | Load command; `data_write = '0'`. |
+| `1` | `1` | Store command; `data_write = '1'` for a legal width and `'0'` for `"11"`. |
+
+| `mem_width` | Access | Load source |
+|---:|---|---|
+| `"00"` | Byte | One byte selected by `addr(1 downto 0)`. |
+| `"01"` | Halfword | One 16-bit half selected by `addr(1)`. |
+| `"10"` | Word | All bits of `read_word`. |
+| `"11"` | Reserved | No valid load; `load_data = 0x00000000`. |
+
+Byte lane selection is:
+
+| `addr(1 downto 0)` | Selected `read_word` bits |
+|---:|---|
+| `"00"` | `read_word(7 downto 0)` |
+| `"01"` | `read_word(15 downto 8)` |
+| `"10"` | `read_word(23 downto 16)` |
+| `"11"` | `read_word(31 downto 24)` |
+
+For a selected byte `B`:
+
+- If `load_unsigned = '0'`, `load_data(7 downto 0) = B` and every bit of `load_data(31 downto 8)` equals `B(7)`.
+- If `load_unsigned = '1'`, `load_data(7 downto 0) = B` and `load_data(31 downto 8) = 0`.
+
+Halfword lane selection is:
+
+| `addr(1 downto 0)` | Selected `read_word` bits |
+|---:|---|
+| `"00"` or `"01"` | `read_word(15 downto 0)` |
+| `"10"` or `"11"` | `read_word(31 downto 16)` |
+
+For a selected halfword `H`:
+
+- If `load_unsigned = '0'`, `load_data(15 downto 0) = H` and every bit of `load_data(31 downto 16)` equals `H(15)`.
+- If `load_unsigned = '1'`, `load_data(15 downto 0) = H` and `load_data(31 downto 16) = 0`.
+
+For `mem_width = "10"`:
+
+- `load_data = read_word` for every value of `addr(1 downto 0)`.
+- `load_unsigned` has no effect.
+
+For `mem_width = "11"`:
+
+- `load_data = 0x00000000`.
+- No store may be emitted, even when `mem_valid = '1'` and `mem_write = '1'`.
+- `data_width` still exposes `"11"`.
+
+Store data is not placed into an address lane:
+
+| `mem_width` | Store operation | External interpretation of `data_write_data` |
+|---:|---|---|
+| `"00"` | Byte store | Low 8 bits, `store_data(7 downto 0)`. |
+| `"01"` | Halfword store | Low 16 bits, `store_data(15 downto 0)`. |
+| `"10"` | Word store | All 32 bits. |
+
+In every store case, the component drives the complete, unmodified 32-bit `store_data` value. It does not shift a byte or halfword according to `addr(1 downto 0)`.
+
+## Edge cases
+
+- `data_addr` is never aligned or masked. Values such as `0x00000001`, `0x00000002`, `0x00000003`, `0xFFFFFFFD`, and `0xFFFFFFFF` must appear unchanged.
+- The component performs no addition, subtraction, overflow handling, or address wrapping.
+- Byte loads support all four values of `addr(1 downto 0)`.
+- For halfword formatting, `addr(1)` selects the halfword and `addr(0)` is ignored. Thus offsets `"01"` and `"11"` behave like `"00"` and `"10"`, respectively. No fault or correction is generated.
+- For word formatting, `addr(1 downto 0)` is ignored. The externally supplied `read_word` is returned unchanged.
+- The low address bits remain visible on `data_addr` even when they do not affect word or halfword lane selection.
+- Sign-extension boundary values must behave as follows:
+  - Byte `0x80`: signed `0xFFFFFF80`, unsigned `0x00000080`.
+  - Byte `0xFF`: signed `0xFFFFFFFF`, unsigned `0x000000FF`.
+  - Byte `0x7F`: `0x0000007F` for both selections.
+  - Halfword `0x8000`: signed `0xFFFF8000`, unsigned `0x00008000`.
+  - Halfword `0xFFFF`: signed `0xFFFFFFFF`, unsigned `0x0000FFFF`.
+  - Halfword `0x7FFF`: `0x00007FFF` for both selections.
+- `mem_valid = '0'` always suppresses a store, even if `mem_write = '1'`.
+- A valid load never asserts `data_write`.
+- `load_unsigned` has no effect on word results or reserved-width results. For byte and halfword widths, it affects `load_data` even when no qualified load command is present, because `load_data` is continuously formatted.
+- `store_data` never affects `load_data`.
+- `read_word` is never retained. Changing it while all selectors remain fixed must immediately change the corresponding formatted result.
+- If `read_word` does not correspond to the word expected for `addr`, the component still formats the supplied `read_word`; no error is reported.
+- The reserved width `"11"` never causes a store and always produces zero on `load_data`.
+- No alignment exception, memory error, or transaction response exists.
+- All control, selector, address, and data inputs are required to be resolved when their values are semantically relevant. Behavior with `'X'`, `'Z'`, or other unresolved values is outside the contract.
+
+## Test strategy
+
+Run `memory_interface` standalone with `read_word` driven directly; do not attach a RAM model. Initialize every input to a resolved value. After each input assignment, wait `1 ns` with `await Timer(1, units="ns")`, sample every output, and compare exact 32-bit values and exact `std_logic` controls. No clock edge may be used.
+
+Unless a test states otherwise, use this baseline:
+
+| Input | Value |
+|---|---|
+| `rst` | `0` |
+| `mem_valid` | `1` |
+| `mem_write` | `0` |
+| `mem_width` | `"10"` |
+| `load_unsigned` | `0` |
+| `addr` | `0x12345678` |
+| `store_data` | `0x89ABCDEF` |
+| `read_word` | `0x817F01FE` |
+
+The baseline expected outputs are:
+
+| Output | Expected value |
+|---|---|
+| `data_addr` | `0x12345678` |
+| `data_write` | `0` |
+| `data_width` | `"10"` |
+| `data_write_data` | `0x89ABCDEF` |
+| `load_data` | `0x817F01FE` |
+
+For every directed sweep, change only the named semantic factor and restore the baseline before starting a different sweep. Do not change `read_word` in the same step as a width, lane, or extension selector.
+
+1. **Address routing.** Hold the baseline controls and vary only `addr`. Required vectors include:
+   - `0x00000000`, `0x00000001`, `0x00000002`, and `0x00000003`;
+   - `0xFFFFFFFC`, `0xFFFFFFFD`, `0xFFFFFFFE`, and `0xFFFFFFFF`;
+   - `0xA5C3F091` and `0x5A3C0F6E`;
+   - all 32 one-hot values and all 32 walking-zero values.
+   
+   For every vector, require `data_addr = addr`. With `mem_width = "10"`, require `load_data` to remain `0x817F01FE`, proving that address routing does not alter a word result.
+
+2. **Store-data routing.** Set `mem_write = '1'` while retaining the other baseline controls, then vary only `store_data`. Required vectors include:
+   - `0x00000000`, `0xFFFFFFFF`, `0x80000000`, and `0x7FFFFFFF`;
+   - `0x89ABCDEF`, `0x76543210`, `0x000000FF`, and `0x0000FFFF`;
+   - all 32 one-hot values and all 32 walking-zero values.
+   
+   Require `data_write_data = store_data`, `data_write = '1'`, and no change to `data_addr`. Repeat with `mem_width` individually set to `"00"`, `"01"`, and `"10"`; the full 32-bit `data_write_data` must remain unchanged in every case. With each of those widths, vary only `addr(1 downto 0)` through all four offsets and verify that neither `data_write_data` nor its low selected bits are shifted.
+
+3. **Width output and reserved-width suppression.** Starting from an active word-store request, change only `mem_width` through `"10"`, `"00"`, `"01"`, and `"11"`. Require:
+   - `data_width` to equal the applied code exactly;
+   - `data_write = '1'` for `"00"`, `"01"`, and `"10"`;
+   - `data_write = '0'` for `"11"`;
+   - `data_write_data` to remain `0x89ABCDEF`;
+   - `data_addr` to remain unchanged.
+
+4. **Write-control decode.** Starting with an active legal store, test each control independently:
+   - Change only `rst` from `0` to `1`: `data_write` must become `0`; restore `rst` and require it to return to `1`.
+   - Change only `mem_valid` from `1` to `0`: `data_write` must become `0`; restore it and require `1`.
+   - Change only `mem_write` from `1` to `0`: `data_write` must become `0`; restore it and require `1`.
+   - Change only `mem_width` to `"11"`: `data_write` must become `0`; restore `"10"` and require `1`.
+   
+   Then traverse all 32 combinations of `rst`, `mem_valid`, `mem_write`, and `mem_width` in a reflected Gray-code order, so only one control bit changes between adjacent vectors. Hold `addr = 0x1234567B`, `store_data = 0xD4C3B2A1`, `read_word = 0x817F01FE`, and `load_unsigned = 0`. Exactly three vectors may assert `data_write`: the non-reset, valid, write combinations with widths `"00"`, `"01"`, and `"10"`. All other 29 vectors must have `data_write = '0'`.
+
+5. **Asynchronous reset priority.** Begin with `rst = 0`, `mem_valid = 1`, `mem_write = 1`, `mem_width = "10"`, `addr = 0xA5C3F091`, and `store_data = 0x89ABCDEF`. Assert `rst = '1'` without a clock and require `data_write = '0'` after the settling interval. While reset remains high, change `mem_valid`, `mem_write`, `mem_width`, `addr`, and `store_data` one at a time; `data_write` must remain `0`, while the three pass-through outputs must continue tracking their inputs. Deassert reset with the legal store controls still active and require `data_write = '1'` immediately. Repeat reset release with `mem_valid = 0` and require `data_write = '0'`.
+
+6. **Load lane and extension matrix.** Hold `rst = 0`, `mem_valid = 1`, `mem_write = 0`, `read_word = 0x817F01FE`, and use addresses `0x12345670` through `0x12345673`. Sweep width, low address bits, and `load_unsigned` one selector at a time. The required expected results are:
+
+   | Width | `addr(1 downto 0)` | Signed result | Unsigned result |
+   |---:|---:|---:|---:|
+   | `"00"` | `"00"` | `0xFFFFFFFE` | `0x000000FE` |
+   | `"00"` | `"01"` | `0x00000001` | `0x00000001` |
+   | `"00"` | `"10"` | `0x0000007F` | `0x0000007F` |
+   | `"00"` | `"11"` | `0xFFFFFF81` | `0x00000081` |
+   | `"01"` | `"00"` | `0x000001FE` | `0x000001FE` |
+   | `"01"` | `"01"` | `0x000001FE` | `0x000001FE` |
+   | `"01"` | `"10"` | `0xFFFF817F` | `0x0000817F` |
+   | `"01"` | `"11"` | `0xFFFF817F` | `0x0000817F` |
+   | `"10"` | all four | `0x817F01FE` | `0x817F01FE` |
+   | `"11"` | all four | `0x00000000` | `0x00000000` |
+
+   The bytes `0xFE`, `0x01`, `0x7F`, and `0x81` are distinct, and the halfwords `0x01FE` and `0x817F` are distinct. A wrong byte lane, halfword lane, sign extension, or zero extension therefore cannot accidentally produce the expected result. Check `data_addr` equals the full address for every vector.
+
+7. **Byte extension boundaries.** For each byte value `B` in `{0x00, 0x01, 0x7F, 0x80, 0xFF}` and each address offset:
+   - Place `B` in the selected byte lane.
+   - Fill the other three lanes, in increasing lane order, with `0x12`, `0x34`, and `0x56`.
+   - Test `load_unsigned = 0` and `load_unsigned = 1` separately.
+   
+   The expected selected-value results are:
+
+   | `B` | Signed | Unsigned |
+   |---:|---:|---:|
+   | `0x00` | `0x00000000` | `0x00000000` |
+   | `0x01` | `0x00000001` | `0x00000001` |
+   | `0x7F` | `0x0000007F` | `0x0000007F` |
+   | `0x80` | `0xFFFFFF80` | `0x00000080` |
+   | `0xFF` | `0xFFFFFFFF` | `0x000000FF` |
+
+   The three filler bytes must remain distinct from `B` and from one another so that selecting a wrong lane fails.
+
+8. **Halfword extension boundaries.** For each halfword value `H` in `{0x0000, 0x0001, 0x7FFF, 0x8000, 0xFFFF}`, place `H` in the selected half and `0x5AA5` in the other half. Test both `addr(1)` selections, both values of `addr(0)`, and both values of `load_unsigned`. The expected selected-value results are:
+
+   | `H` | Signed | Unsigned |
+   |---:|---:|---:|
+   | `0x0000` | `0x00000000` | `0x00000000` |
+   | `0x0001` | `0x00000001` | `0x00000001` |
+   | `0x7FFF` | `0x00007FFF` | `0x00007FFF` |
+   | `0x8000` | `0xFFFF8000` | `0x00008000` |
+   | `0xFFFF` | `0xFFFFFFFF` | `0x0000FFFF` |
+
+   Offsets `"00"` and `"01"` must select the low half; offsets `"10"` and `"11"` must select the high half.
+
+9. **Word preservation.** With `mem_width = "10"`, test `read_word` values:
+   - `0x00000000`, `0xFFFFFFFF`, `0x80000000`, and `0x7FFFFFFF`;
+   - `0xCAFEBABE`, `0x01234567`, and `0x89ABCDEF`;
+   - all 32 one-hot values and all 32 walking-zero values.
+   
+   For each source word, separately test all four low address offsets and both values of `load_unsigned`. Require `load_data = read_word` exactly in every case and require `data_addr` to retain the applied address.
+
+10. **Unqualified load output and absence of storage.** Fix `mem_width = "00"`, `addr = 0x12345673`, `load_unsigned = 0`, and `read_word = 0x817F01FE`, giving `load_data = 0xFFFFFF81`. Change only one of the following at a time:
+    - `rst` from `0` to `1`;
+    - `mem_valid` from `1` to `0`;
+    - `mem_write` from `0` to `1`;
+    - `store_data` through `0x00000000`, `0xFFFFFFFF`, and `0xA5A5A5A5`.
+    
+    `load_data` must remain `0xFFFFFF81` in every vector, while `data_write` follows the write-control contract. Next, keep the low address bits fixed and vary only the upper address bits; `load_data` must remain unchanged and `data_addr` must track the full address. Finally, keep all selectors fixed and change only `read_word` from `0x817F01FE` to `0x7E02FD04`; `load_data` must change from `0xFFFFFF81` to `0x0000007E`. These vectors demonstrate that the result comes from the current supplied word rather than retained memory.
+
+11. **Asynchronous update sequence.** With no clock, execute the following one-factor sequence:
+    - Set `mem_width = "00"`, `addr = 0x12345673`, `load_unsigned = 0`, and `read_word = 0x817F01FE`; expect `0xFFFFFF81`.
+    - Change only `addr` to `0x12345670`; expect `0xFFFFFFFE`.
+    - Change only `load_unsigned` to `1`; expect `0x000000FE`.
+    - Change only `mem_width` to `"01"`; expect `0x000001FE`.
+    - Change only `read_word` to `0x80007FFF`; expect `0x00007FFF`.
+    
+    After every step, wait only the specified settling interval and require the new result. Return to the first vector and require the original result, demonstrating that no history is retained.

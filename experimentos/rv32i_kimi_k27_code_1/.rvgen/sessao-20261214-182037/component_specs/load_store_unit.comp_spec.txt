@@ -1,0 +1,182 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        rs1 : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        rs2 : in std_logic_vector(31 downto 0);
+        mem_data_in : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_load : in std_logic;
+        is_store : in std_logic;
+        data_addr : out std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        data_write : out std_logic;
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_result : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Computes the byte data address (rs1 + immediate), drives the data bus width and write signals for SB/SH/SW, and selects/sign-extends the returned word for LB/LH/LW/LBU/LHU using the low address bits and funct3.
+
+## Timing
+
+`load_store_unit` is purely combinational. It has no clock input and no registered state. All outputs respond to input changes after propagation delay; there are no setup, hold, or clock-to-output requirements. The component shall be sampled only after all inputs have been stable long enough for combinational settling.
+
+## Reset
+
+There is no reset input and no reset behavior. The component has no internal state to initialize.
+
+## Behavior
+
+All output values are deterministic functions of the current input values.
+
+- `data_addr` is always the 32-bit byte address `rs1 + imm`, computed modulo `2^32`. The low two bits are never masked.
+- `data_write` is `'1'` when `is_store = '1'`; otherwise it is `'0'`.
+- `data_width` is meaningful only when `is_store = '1'`. It encodes the store size:
+  - `"00"` byte
+  - `"01"` halfword
+  - `"10"` word
+  When `is_store = '0'`, `data_width` is `"00"`.
+- `data_write_data` is `rs2` when `is_store = '1'`; otherwise it is `0x00000000`. The memory subsystem uses the low 8, 16, or 32 bits according to `data_width`.
+- `load_result` is meaningful only when `is_load = '1'`. It is produced from `mem_data_in`, which is the 32-bit little-endian word located at the word-aligned address `data_addr(31 downto 2) & "00"`.
+  - Byte selection uses `data_addr(1 downto 0)`.
+  - Halfword selection uses `data_addr(1)`; `data_addr(0)` is assumed to be `'0'`.
+  - Word selection ignores the low two bits; `data_addr(1 downto 0)` are assumed to be `"00"`.
+- `is_load` and `is_store` shall not both be `'1'` at the same time. When both are `'0'`, all data-interface outputs are inactive and `load_result` is `0x00000000`.
+
+## Operations
+
+### `funct3` encodings for loads (`is_load = '1'`)
+
+| `funct3` | Operation | `load_result` |
+|---|---|---|
+| `000` | `LB`  | sign-extend selected byte |
+| `001` | `LH`  | sign-extend selected halfword |
+| `010` | `LW`  | full word |
+| `100` | `LBU` | zero-extend selected byte |
+| `101` | `LHU` | zero-extend selected halfword |
+
+### `funct3` encodings for stores (`is_store = '1'`)
+
+| `funct3` | Operation | `data_width` |
+|---|---|---|
+| `000` | `SB` | `"00"` |
+| `001` | `SH` | `"01"` |
+| `010` | `SW` | `"10"` |
+
+### Byte selection inside `mem_data_in`
+
+| `data_addr(1 downto 0)` | Selected bits |
+|---|---|
+| `00` | `mem_data_in(7 downto 0)` |
+| `01` | `mem_data_in(15 downto 8)` |
+| `10` | `mem_data_in(23 downto 16)` |
+| `11` | `mem_data_in(31 downto 24)` |
+
+### Halfword selection inside `mem_data_in`
+
+| `data_addr(1)` | Selected bits |
+|---|---|
+| `0` | `mem_data_in(15 downto 0)` |
+| `1` | `mem_data_in(31 downto 16)` |
+
+## Edge cases
+
+- Address wrap: `rs1 + imm` is computed modulo `2^32`. For example, `rs1 = 0xFFFFFFFF` and `imm = 0x00000001` shall produce `data_addr = 0x00000000`.
+- Negative immediate: `imm` is interpreted as a 32-bit two's-complement value. Adding a negative immediate reduces the address, also modulo `2^32`.
+- Inactive memory operation: when `is_load = '0'` and `is_store = '0'`, `data_write = '0'`, `data_width = "00"`, `data_write_data = 0x00000000`, and `load_result = 0x00000000`.
+- Unsupported `funct3`: when `is_load = '1'` with a `funct3` value other than `000`, `001`, `010`, `100`, or `101`, `load_result` shall be `0x00000000`. When `is_store = '1'` with a `funct3` value other than `000`, `001`, or `010`, `data_width` shall be `"00"` while `data_write` remains `'1'` and `data_write_data` remains `rs2`.
+- Misaligned accesses are outside the CPU contract. The component still selects bytes by `data_addr(1 downto 0)` and halfwords by `data_addr(1)`, but correct behavior for misaligned halfword or word accesses is not guaranteed.
+
+## Test strategy
+
+The following evidence plan is combinational: apply inputs, allow propagation, and check all outputs. Each test uses distinguishable source values so that an incorrect selector, slice, or extension cannot be masked.
+
+### Group A — Address computation (`data_addr = rs1 + imm` mod `2^32`)
+
+| # | `rs1` | `imm` | Expected `data_addr` | Factor varied |
+|---|---|---|---|---|
+| A1 | `0x00001000` | `0x00000024` | `0x00001024` | baseline |
+| A2 | `0x00001000` | `0xFFFFFFE0` | `0x00000FE0` | negative immediate |
+| A3 | `0xFFFFFFF0` | `0x00000024` | `0x00000014` | carry wrap |
+| A4 | `0xFFFFFFFF` | `0x00000001` | `0x00000000` | full overflow |
+| A5 | `0x00000000` | `0x00000000` | `0x00000000` | zero operands |
+
+All other inputs inactive (`is_load = '0'`, `is_store = '0'`). Verify `data_write = '0'`, `data_width = "00"`, `data_write_data = 0x00000000`, `load_result = 0x00000000`.
+
+### Group B — Store control and width encoding
+
+`rs2 = 0xAABBCCDD`.
+
+| # | `is_store` | `funct3` | Expected `data_write` | Expected `data_width` | Expected `data_write_data` |
+|---|---|---|---|---|---|
+| B1 | `1` | `000` | `1` | `"00"` | `0xAABBCCDD` |
+| B2 | `1` | `001` | `1` | `"01"` | `0xAABBCCDD` |
+| B3 | `1` | `010` | `1` | `"10"` | `0xAABBCCDD` |
+| B4 | `0` | `010` | `0` | `"00"` | `0x00000000` |
+
+Use a different `rs2` value, e.g. `0x11223344`, in one case to confirm `data_write_data` tracks `rs2`.
+
+### Group C — Byte load selection and extension
+
+`mem_data_in = 0xFEDCBA98`. `is_load = '1'`, `funct3 = 000` or `100`.
+
+| # | `funct3` | `data_addr(1 downto 0)` | Expected `load_result` | Checks |
+|---|---|---|---|---|
+| C1 | `000` | `00` | `0xFFFFFF98` | negative byte, sign-extend |
+| C2 | `000` | `01` | `0xFFFFFFBA` | offset 01 |
+| C3 | `000` | `10` | `0xFFFFFFDC` | offset 10 |
+| C4 | `000` | `11` | `0xFFFFFFFE` | offset 11 |
+| C5 | `100` | `00` | `0x00000098` | same byte, zero-extend |
+| C6 | `100` | `01` | `0x000000BA` | offset 01 |
+| C7 | `100` | `10` | `0x000000DC` | offset 10 |
+| C8 | `100` | `11` | `0x000000FE` | offset 11 |
+
+### Group D — Halfword load selection and extension
+
+`mem_data_in = 0x12348765`. `is_load = '1'`, `funct3 = 001` or `101`.
+
+| # | `funct3` | `data_addr(1 downto 0)` | Expected `load_result` | Checks |
+|---|---|---|---|---|
+| D1 | `001` | `00` | `0xFFFF8765` | negative halfword, sign-extend |
+| D2 | `001` | `10` | `0x00001234` | positive halfword, sign-extend |
+| D3 | `101` | `00` | `0x00008765` | same halfword, zero-extend |
+| D4 | `101` | `10` | `0x00001234` | positive halfword, zero-extend |
+
+### Group E — Word load
+
+`is_load = '1'`, `funct3 = 010`, `mem_data_in = 0xAABBCCDD`. For `data_addr(1 downto 0)` = `00`, `01`, `10`, `11`, expected `load_result = 0xAABBCCDD`.
+
+### Group F — Distinguish sign-extension from zero-extension
+
+| # | `mem_data_in` | `funct3` | `data_addr` low bits | Expected `load_result` |
+|---|---|---|---|---|
+| F1 | `0x00000080` | `000` | `00` | `0xFFFFFF80` |
+| F2 | `0x00000080` | `100` | `00` | `0x00000080` |
+| F3 | `0x00008000` | `001` | `00` | `0xFFFF8000` |
+| F4 | `0x00008000` | `101` | `00` | `0x00008000` |
+
+### Group G — Inactive load
+
+`is_load = '0'`, `is_store = '0'`, `mem_data_in = 0xFFFFFFFF`, any `funct3`. Expected `load_result = 0x00000000`.
+
+### Group H — Address independence of load/store mode
+
+Use `rs1 = 0x00001000`, `imm = 0x00000004`. Verify `data_addr = 0x00001004` for:
+- `is_load = '1'`, `funct3 = 010`
+- `is_store = '1'`, `funct3 = 010`
+
+### Group I — Unsupported `funct3`
+
+| # | `is_load` | `is_store` | `funct3` | Expected behavior |
+|---|---|---|---|---|
+| I1 | `1` | `0` | `011` | `load_result = 0x00000000` |
+| I2 | `1` | `0` | `111` | `load_result = 0x00000000` |
+| I3 | `0` | `1` | `011` | `data_write = '1'`, `data_width = "00"`, `data_write_data = rs2` |
+
+All tests shall pass with zero mismatches between observed and expected outputs.

@@ -1,0 +1,103 @@
+# Component semantic contract: reg_file
+
+## Public interface
+```vhdl
+entity reg_file is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0)
+    );
+end reg_file;
+```
+
+## Responsibility
+Implements the 32 x 32-bit RV32I integer register file (x0-x31) with asynchronous active-high reset clearing all registers, two asynchronous read ports (rs1, rs2), and one synchronous write port (rd) that ignores writes to x0.
+
+## Timing
+
+- **Asynchronous reset (`rst`)**: `rst = '1'` takes effect asynchronously without waiting for any `clk` edge, forcing `rs1_data` and `rs2_data` to `0x00000000` and clearing all architectural register state (`x0`–`x31`).
+- **Asynchronous read ports (`rs1_addr` -> `rs1_data`, `rs2_addr` -> `rs2_data`)**: When `rst = '0'`, changes on `rs1_addr` immediately update `rs1_data` and changes on `rs2_addr` immediately update `rs2_data` to reflect the currently stored value of the selected register, independent of `clk`.
+- **Synchronous write port (`we`, `rd_addr`, `rd_data`)**: Architectural register state updates only on a rising edge of `clk` when `rst = '0'` and `we = '1'`. Changes on `we`, `rd_addr`, or `rd_data` between rising `clk` edges, or on falling `clk` edges, do not alter stored state and do not feed through asynchronously to `rs1_data` or `rs2_data`.
+- **Write visibility**: When a rising edge of `clk` commits a write (`rst = '0'`, `we = '1'`, `rd_addr /= "00000"`), `rs1_data` and/or `rs2_data` addressing `rd_addr` reflect the prior value before the rising edge and the newly written `rd_data` after the rising edge.
+
+## Reset
+
+- `rst` is asynchronous and active-high (`'1'`).
+- While `rst = '1'`, all 32 registers (`x0` through `x31`) hold `0x00000000`, and both `rs1_data` and `rs2_data` output `0x00000000` regardless of `rs1_addr`, `rs2_addr`, `rd_addr`, `rd_data`, `we`, or `clk`.
+- `rst = '1'` overrides `we = '1'`: a rising edge of `clk` while `rst = '1'` does not store `rd_data` into any register.
+- After `rst` transitions from `'1'` to `'0'`, every register `x0`–`x31` remains `0x00000000` until explicitly written on a subsequent rising `clk` edge with `we = '1'` and `rd_addr /= "00000"`.
+
+## Behavior
+
+- The component maintains 32 architectural 32-bit registers: `x0` through `x31`.
+- **Register `x0` (`"00000"`)**: Hardwired to `0x00000000`. Reading `x0` on either read port always yields `0x00000000`, and any write with `rd_addr = "00000"` is ignored.
+- **Read Port 1 (`rs1_addr`, `rs1_data`)**: Outputs the 32-bit value of register `x[rs1_addr]` when `rst = '0'`, or `0x00000000` when `rst = '1'`.
+- **Read Port 2 (`rs2_addr`, `rs2_data`)**: Outputs the 32-bit value of register `x[rs2_addr]` when `rst = '0'`, or `0x00000000` when `rst = '1'`.
+- Both read ports are independent and may address the same register or different registers concurrently without mutual interference.
+- **Write Port (`we`, `rd_addr`, `rd_data`)**: When `rst = '0'` and `we = '1'` on a rising `clk` edge:
+  - If `rd_addr /= "00000"`, register `x[rd_addr]` is updated to the exact 32-bit value of `rd_data`, and all other registers retain their prior values.
+  - If `rd_addr = "00000"`, no register changes.
+- When `we = '0'` on a rising `clk` edge, all registers retain their prior values.
+
+## Operations
+
+- **Write-enable control (`we`)**:
+  - `we = '0'`: Write disabled; rising `clk` edge preserves all registers `x0`–`x31`.
+  - `we = '1'`: Write enabled (subject to `rst = '0'` and `rd_addr /= "00000"`); rising `clk` edge captures `rd_data` into `x[rd_addr]`.
+- **Register selectors (`rs1_addr`, `rs2_addr`, `rd_addr`, 5-bit unsigned index)**:
+  - `"00000"` (`0`): Selects `x0` (always reads `0x00000000`; writes are ignored).
+  - `"00001"` (`1`) through `"11111"` (`31`): Select general-purpose registers `x1` through `x31`, respectively, transferring 32-bit values verbatim (`31 downto 0`) with no bit slicing, masking, reordering, or sign/zero extension.
+
+## Edge cases
+
+- **Writes to `x0`**: Applying `rst = '0'`, `we = '1'`, `rd_addr = "00000"` with non-zero `rd_data` (e.g., `0xFFFFFFFF`, `0x80000000`, `0x00000001`) across rising `clk` edges must leave `x0` reading `0x00000000` on both `rs1_data` and `rs2_data` and leave `x1`–`x31` unchanged.
+- **Same-register dual reads (`rs1_addr = rs2_addr`)**: For every address `"00000"` through `"11111"`, `rs1_data` and `rs2_data` must output identical 32-bit values.
+- **Same-register read and pending write (`rd_addr = rs1_addr` or `rd_addr = rs2_addr`, `we = '1'`, `rst = '0'`)**: Before the rising `clk` edge, changing `rd_data` must not alter `rs1_data` or `rs2_data` (they must continue to output the previously stored value); after the rising `clk` edge, `rs1_data`/`rs2_data` must output the newly committed `rd_data`.
+- **Reset asserted during write**: While `rst = '1'`, `we = '1'`, `rd_addr /= "00000"`, and `rd_data /= 0x00000000`, both read outputs must remain `0x00000000` across rising `clk` edges, and after `rst` returns to `'0'`, the targeted register must read `0x00000000`.
+- **Address bit boundaries and full 32-register span**: Single-bit addresses (`"00001"`, `"00010"`, `"00100"`, `"01000"`, `"10000"`), adjacent addresses, and the maximum address (`"11111"`, `x31`) must index distinct storage locations without address aliasing or truncation.
+- **32-bit data boundaries**: Values `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x00000001`, `0xAAAAAAAA`, and `0x55555555` must be written and read back bit-exact across all 32 bits.
+- **Inactive clock edges and disabled writes**: Falling `clk` edges with `we = '1'` and rising `clk` edges with `we = '0'` must leave every register `x0`–`x31` unchanged.
+
+## Test strategy
+
+Every test below isolates one semantic factor at a time and uses distinguishable per-register values (specifically `V(i) = 0xA5000000 xor (i * 0x01010101)` for `i in 1..31`, or distinct bit patterns per test) so any wrong index, aliased register, swapped port, or unintended write causes an observable mismatch.
+
+1. **Asynchronous reset and reset priority (`rst` control class)**:
+   - *Causal relation*: Asserting `rst = '1'` immediately forces `rs1_data = 0x00000000` and `rs2_data = 0x00000000` without a `clk` edge and blocks writes on rising `clk` edges; deasserting `rst = '0'` leaves all 32 registers at `0x00000000`.
+   - *Execution*: Write distinguishable non-zero values to `x1`..`x31` (including `x1`, `x16`, `x31`). With `clk` held `'0'`, assert `rst = '1'` and verify `rs1_data = 0x00000000` and `rs2_data = 0x00000000` across all 32 addresses on both ports. While `rst = '1'`, drive `we = '1'`, `rd_addr = "00001"`, `rd_data = 0xDEADBEEF`, pulse a rising `clk` edge, then deassert `rst = '0'` with `we = '0'` and verify all 32 registers (`"00000"`–`"11111"`) read `0x00000000` on both ports.
+
+2. **Synchronous write indexing and isolation (`rd_addr`, `we = '1'` write-decode class)**:
+   - *Causal relation*: With `rst = '0'` and `we = '1'`, a rising `clk` edge writes `rd_data` solely into `x[rd_addr]` for `rd_addr /= "00000"`, leaving all other 30 non-zero registers unchanged.
+   - *Execution*: After reset, sequentially write unique distinguishable values `V(i)` into each register `i = 1..31` (varying only `rd_addr` and `rd_data`, one rising `clk` edge per register). After each write `i`, sweep `rs1_addr` and `rs2_addr` over `"00000"`–`"11111"` to confirm `x[i] = V(i)`, `x[0] = 0x00000000`, previously written `x[1..i-1]` retain `V(1..i-1)`, and unwritten `x[i+1..31]` remain `0x00000000`.
+
+3. **Write-enable and clock-edge gating (`we = '0'` and falling-edge control classes)**:
+   - *Causal relation*: No register changes when `we = '0'` on a rising `clk` edge, or on a falling `clk` edge even when `we = '1'`.
+   - *Execution*: Preload `x1..x31` with unique `V(1..31)`.
+     - Factor 1 (`we = '0'`): Set `we = '0'`, drive `rd_addr = "00101"` (`x5`) and `rd_data = 0x12345678` (distinct from `V(5)`), pulse multiple rising `clk` edges, and verify `x5` still reads `V(5)` and all other registers retain `V(i)`.
+     - Factor 2 (falling `clk` edge): Set `we = '1'`, `rd_addr = "00101"`, `rd_data = 0x87654321`, transition `clk` from `'1'` to `'0'` (no rising edge), then set `we = '0'` and verify `x5` still reads `V(5)`.
+
+4. **`x0` hardwired-zero invariant (`rd_addr = "00000"`, `rs1_addr = "00000"`, `rs2_addr = "00000"`)**:
+   - *Causal relation*: Writes targeting `"00000"` are discarded and reads from `"00000"` always yield `0x00000000`.
+   - *Execution*: Preload `x1..x31` with `V(1..31)`. Set `rst = '0'`, `we = '1'`, `rd_addr = "00000"`, and drive `rd_data` through `0xFFFFFFFF`, `0x80000000`, `0x00000001`, and `0xA5A5A5A5` across rising `clk` edges. Verify `rs1_data = 0x00000000` when `rs1_addr = "00000"`, `rs2_data = 0x00000000` when `rs2_addr = "00000"`, and all `x1..x31` still hold `V(1..31)`.
+
+5. **Asynchronous independent dual-port read indexing (`rs1_addr`, `rs2_addr` read-select classes)**:
+   - *Causal relation*: With `clk` stationary (`'0'`) and `rst = '0'`, changing `rs1_addr` asynchronously routes `x[rs1_addr]` to `rs1_data` without affecting `rs2_data`, and changing `rs2_addr` asynchronously routes `x[rs2_addr]` to `rs2_data` without affecting `rs1_data`.
+   - *Execution*: With `x1..x31` holding unique `V(1..31)` and `x0 = 0x00000000`, hold `clk = '0'` and `we = '0'`.
+     - Vary `rs1_addr` across all 32 values `"00000"`–`"11111"` while holding `rs2_addr = "01010"` (`x10`), verifying `rs1_data = V(rs1_addr)` (with `V(0) = 0`) and `rs2_data = V(10)` after every change without any clock transition.
+     - Vary `rs2_addr` across all 32 values `"00000"`–`"11111"` while holding `rs1_addr = "10101"` (`x21`), verifying `rs2_data = V(rs2_addr)` and `rs1_data = V(21)`.
+     - Set `rs1_addr = rs2_addr` for all 32 indices `"00000"`–`"11111"` and verify both ports return identical `V(i)`.
+
+6. **Same-register read-vs-write temporal isolation (`rd_addr = rs1_addr = rs2_addr`, `we = '1'`)**:
+   - *Causal relation*: Prior to a rising `clk` edge, read ports expose the pre-write stored value regardless of `rd_data` and `we`; after the rising `clk` edge, read ports expose the newly captured `rd_data`.
+   - *Execution*: Initialize `x7` to `0x11223344` and `x8` to `0x55667788` (distinguishable values). Hold `clk = '0'`, set `rs1_addr = "00111"`, `rs2_addr = "00111"`, `rd_addr = "00111"`, `we = '1'`, and `rd_data = 0x99AABBCC`. Verify before any rising `clk` edge that `rs1_data = 0x11223344` and `rs2_data = 0x11223344` (no feedthrough). Drive a rising `clk` edge and verify immediately after the edge that `rs1_data = 0x99AABBCC` and `rs2_data = 0x99AABBCC`, while `x8` remains `0x55667788`.
+
+7. **32-bit data-width fidelity (data-routing class)**:
+   - *Causal relation*: All 32 bits (`31 downto 0`) of `rd_data` are preserved identically through write and read without bit-dropping, sign extension, or cross-bit coupling.
+   - *Execution*: For representative registers (e.g., `x1`, `x15`, `x31`), write and read back `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x00000001`, `0xAAAAAAAA`, `0x55555555`, and a walking-one sequence (`0x00000001` shifted left by `0..31`) on both `rs1_data` and `rs2_data`, verifying exact 32-bit equality at each step.

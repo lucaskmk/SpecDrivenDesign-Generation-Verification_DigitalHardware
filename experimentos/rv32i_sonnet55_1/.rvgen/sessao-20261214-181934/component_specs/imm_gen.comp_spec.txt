@@ -1,0 +1,184 @@
+# Component semantic contract: imm_gen
+
+## Public interface
+```vhdl
+entity imm_gen is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        imm : out std_logic_vector(31 downto 0)
+    );
+end imm_gen;
+```
+
+## Responsibility
+Combinational immediate generator. Decodes the opcode and builds the I, S, B, U or J immediate from the exact bit positions in the spec. Uses resize(signed(...), 32) for sign extension and never repeats instr(31) by hand. U is instr[31:12] followed by 12 zero bits. B and J have bit 0 forced to zero. Outputs 0 for opcodes that carry no immediate.
+
+## Timing
+
+- `imm_gen` is purely combinational. It has no clock, no state and no memory of earlier inputs.
+- `imm` is a function of the current value of `instr` only. After `instr` is stable, `imm` takes its defined value with no further event required.
+- Any change on any bit of `instr` may change `imm`. The only observable ordering is that a stable `instr` yields the corresponding stable `imm`. Tests must sample `imm` only after allowing a settling interval (for example, a short delay after driving `instr`).
+- Behavior is defined only for inputs where every bit of `instr` is `'0'` or `'1'`. Behavior for `'X'`, `'U'`, `'Z'`, `'W'`, `'L'`, `'H'` or `'-'` bits is undefined and must not be tested.
+
+## Reset
+
+`none`. The component has no reset input and no state. The output is always the function of `instr` defined below.
+
+## Behavior
+
+### Ports
+
+| Port | Dir | Width | Meaning |
+|---|---|---|---|
+| `instr` | in | 32 | A complete RV32I instruction word. Bit `instr(i)` is instruction bit `i`. |
+| `imm` | out | 32 | The 32-bit immediate selected by the opcode, or all zeros when the opcode carries no immediate. |
+
+### Format selection
+
+The format is selected only by the 7-bit opcode `instr[6:0]`, as listed in `## Operations`. No other field takes part in selection. `funct3`, `funct7`, `rd`, `rs1` and `rs2` never change which format is chosen. Any bit of those fields that is not part of the selected immediate's source bits has no influence on `imm`.
+
+### Immediate construction
+
+In the table, `imm[a:b]` means output bits and `instr[a:b]` means bits of the original instruction word. "Sign" means a copy of `instr[31]`.
+
+| Format | Output bits | Source |
+|---|---|---|
+| I | `imm[11:0]` | `instr[31:20]` |
+| I | `imm[31:12]` | Sign |
+| S | `imm[4:0]` | `instr[11:7]` |
+| S | `imm[11:5]` | `instr[31:25]` |
+| S | `imm[31:12]` | Sign |
+| B | `imm[0]` | constant `0` |
+| B | `imm[4:1]` | `instr[11:8]` |
+| B | `imm[10:5]` | `instr[30:25]` |
+| B | `imm[11]` | `instr[7]` |
+| B | `imm[12]` | `instr[31]` |
+| B | `imm[31:13]` | Sign |
+| U | `imm[11:0]` | constant `0` |
+| U | `imm[31:12]` | `instr[31:12]` |
+| J | `imm[0]` | constant `0` |
+| J | `imm[10:1]` | `instr[30:21]` |
+| J | `imm[11]` | `instr[20]` |
+| J | `imm[19:12]` | `instr[19:12]` |
+| J | `imm[20]` | `instr[31]` |
+| J | `imm[31:21]` | Sign |
+
+- I, S, B and J results are the sign extension, to 32 bits, of the 12-, 12-, 13- and 21-bit signed values respectively. Here `imm[0]` is `0` for B and J.
+- U is not sign-extended. It is `instr[31:12]` followed by 12 zero bits.
+- For an opcode with no immediate, `imm = x"00000000"`.
+- Shift-immediate instructions (`SLLI`, `SRLI`, `SRAI`) use the I format unchanged: `imm[11:0] = instr[31:20]`, including the `funct7` bits in `imm[11:5]`. The component does not mask or interpret `shamt`.
+- `JALR` and loads use the I format regardless of `funct3`. `LUI` and `AUIPC` use the U format. Stores use S. Conditional branches use B. `JAL` uses J.
+
+## Operations
+
+The selector is `instr[6:0]`. It is an opcode, not an operation code of the component, and all 128 values are defined.
+
+| `instr[6:0]` | Instruction class | Output |
+|---|---|---|
+| `0000011` | LOAD (`lb lh lw lbu lhu`) | I immediate |
+| `0010011` | OP-IMM (`addi slti sltiu xori ori andi slli srli srai`) | I immediate |
+| `1100111` | JALR | I immediate |
+| `0100011` | STORE (`sb sh sw`) | S immediate |
+| `1100011` | BRANCH (`beq bne blt bge bltu bgeu`) | B immediate |
+| `0110111` | LUI | U immediate |
+| `0010111` | AUIPC | U immediate |
+| `1101111` | JAL | J immediate |
+| every other value of `instr[6:0]` | Includes OP `0110011`, MISC-MEM `0001111`, SYSTEM `1110011`, and all reserved or non-32-bit encodings (`instr[1:0] /= "11"`) | `x"00000000"` |
+
+Exactly 8 of the 128 opcode values produce a non-zero-capable result. The remaining 120 produce `x"00000000"` for any payload `instr[31:7]`.
+
+## Edge cases
+
+- **Sign bit.** `instr[31]=1` makes I, S, B and J results negative, and `instr[31]=0` makes them non-negative. For U, `instr[31]` is only the top bit of `imm[31:12]`; it does not cause any extension.
+- **Extremes.**
+  - I and S: `0x7FF` is `x"000007FF"`, and `0x800` is `x"FFFFF800"`.
+  - B: the maximum is `+4094` (`x"00000FFE"`) and the minimum is `-4096` (`x"FFFFF000"`).
+  - J: the maximum is `+1048574` (`x"000FFFFE"`) and the minimum is `-1048576` (`x"FFF00000"`).
+  - U: `x"00000000"`, `x"FFFFF000"` and `x"80000000"`.
+- **Forced zero bit.** `imm[0]` is `0` for every B and J encoding, whatever the payload bits are. In B, `instr[7]` goes to `imm[11]`, not `imm[0]`. In J, `instr[21]` goes to `imm[1]` and `instr[20]` goes to `imm[11]`.
+- **Bit 0 of I and S.** I uses `instr[20]` as `imm[0]`. S uses `instr[7]` as `imm[0]`. These are not forced to zero.
+- **U low bits.** `imm[11:0]` is `0` even when `instr[11:7]` (`rd`) and `instr[19:12]` are non-zero.
+- **Ignored fields.** Bits outside the selected format's source bits never affect `imm`. Examples:
+  - I: `instr[19:7]` is ignored (it is `rs1`, `funct3` and `rd`).
+  - S and B: `instr[24:12]` is ignored.
+  - U: `instr[6:0]` is not part of the immediate.
+  - J: `instr[11:7]` is ignored.
+- **No immediate.** For opcodes with no immediate, `imm = 0` even when `instr[31:7]` is all ones.
+- **Opcode matching.** The match uses all 7 opcode bits. A word that differs from a listed opcode in any single opcode bit, including `instr[1:0]`, is a different opcode and follows its own row, which is `x"00000000"` unless that other value is also listed.
+- **Reference vectors.**
+
+| `instr` | Instruction | `imm` |
+|---|---|---|
+| `x"FFF00093"` | `addi x1,x0,-1` | `x"FFFFFFFF"` |
+| `x"FE112E23"` | `sw x1,-4(x2)` | `x"FFFFFFFC"` |
+| `x"FE000EE3"` | `beq x0,x0,-4` | `x"FFFFFFFC"` |
+| `x"123450B7"` | `lui x1,0x12345` | `x"12345000"` |
+| `x"001000EF"` | `jal x1,+2048` | `x"00000800"` |
+| `x"0000006F"` | `jal x0,0` | `x"00000000"` |
+
+## Test strategy
+
+All tests drive `instr`, wait for settling, and compare the full 32-bit `imm` against an independent reference model written in the test from the table in `## Behavior`. The model must be built per output bit, not by reusing the same slicing and extension code as the implementation. A mismatch in any bit fails the test. Each test below varies one semantic factor while all others are held fixed.
+
+### 1. Opcode selection (control class: the 7-bit opcode)
+
+- **Causal relation:** the opcode alone determines which format's bit mapping is applied, or whether the output is zero.
+- **Source values:** use one fixed payload `instr[31:7]` in which every bit position has a distinguishable role. Use a payload that places a different, non-repeating value in each field region (for example, a pseudo-random pattern whose I, S, B, J and U results are all pairwise different and non-zero). Verify before the test that the five expected results are distinct, so that a wrong format choice cannot pass.
+- **Sweep:** with the payload held constant, vary only `instr[6:0]` over all 128 values. Expect the I, S, B, U or J result for the eight listed opcodes and `x"00000000"` for the other 120.
+- **Repetition:** repeat the sweep with at least three further payloads. They are all-ones, a payload with `instr[31]=0` and non-zero other bits, and a payload with `instr[31]=1` and non-zero other bits. The all-ones payload must give `x"00000000"` for every non-immediate opcode.
+- **Grouping:** within the I group (`0000011`, `0010011`, `1100111`) and the U group (`0110111`, `0010111`), results must be identical to each other for the same payload. Assert this separately, so that a group member routed to the wrong format is detected.
+- **Single-bit opcode neighbors:** for each listed opcode, flip each of its 7 bits one at a time (with the payload fixed). Expect the result to change to the neighbor's defined row (zero unless the neighbor is also listed).
+
+### 2. Bit routing per format (control class: one source bit at a time)
+
+For each of the five formats, with the opcode fixed to one member of the format:
+
+- **Walking one:** set `instr[31:7]` to all zeros with a single bit set, for each of the 25 positions. Check that:
+  - the expected `imm` has exactly the output bits named in the table. For example, in B, `instr[7]` gives only `imm[11]`; in J, `instr[20]` gives only `imm[11]` and `instr[21]` gives only `imm[1]`;
+  - ignored bits give `imm = 0`;
+  - for `instr[31]`, the result is the full sign-extended pattern of that format (for U, only `imm[31]`).
+- **Walking zero:** set `instr[31:7]` to all ones with a single bit cleared, for each position. This exposes dependence on a bit that appears in the wrong place.
+- **Distinguishable sources:** because each position gets its own single-bit test, a swap of two sources (for example, B `instr[11:8]` with `instr[30:25]`, J `instr[20]` with `instr[31]`, or S low and high fields) cannot pass.
+- **Dependent opcodes:** run the walking tests on every opcode of each multi-opcode group (I: three opcodes; U: two opcodes), so that every listed opcode is exercised on its own.
+
+### 3. Sign extension (control class: the value of `instr[31]`)
+
+- **Causal relation:** `instr[31]` replicates into the upper bits for I, S, B and J.
+- **Test:** for I, S, B and J, hold every other payload bit fixed, including a non-zero fixed pattern, and toggle only `instr[31]`. Expect:
+  - I and S: `imm[31:12]` all equal to `instr[31]`;
+  - B: `imm[31:12]` all equal to `instr[31]`, including `imm[12]` (`imm[31:13]` as well);
+  - J: `imm[31:20]` all equal to `instr[31]`, with `imm[20]` included.
+- **Payload variants:** repeat with the payload bits just below the sign bit set to `0` and then to `1`. In I, S, B and J this separates an extension from the highest sourced non-sign bit (for example, `instr[30]`, `instr[19]` in J) from an extension from `instr[31]`.
+- **U:** toggle only `instr[31]` and expect only `imm[31]` to change. No upper-bit replication is allowed, and the low 12 bits stay `0`.
+
+### 4. Forced-zero and constant bits (control class: constant outputs)
+
+- For B and J, drive payloads that would set `imm[0]` if any instruction bit were routed there (all ones in `instr[31:7]`, and each single-bit pattern from test 2). Expect `imm[0]='0'` in every case.
+- For U, drive payloads with all ones in `instr[11:7]` and `instr[19:12]`, and expect `imm[11:0]=x"000"`.
+- For I and S, confirm that `imm[0]` follows `instr[20]` and `instr[7]` respectively, using both values.
+
+### 5. Boundary vectors (control class: value extremes)
+
+Check the exact expected values for each format (via encoded instruction words with a valid opcode and a fixed non-zero `rd`/`rs` pattern):
+
+- I and S: `0x000`, `0x001`, `0x7FF`, `0x800`, `0xFFF`.
+- B: `0`, `+2`, `+4094`, `-2`, `-4096`.
+- J: `0`, `+2`, `+1048574`, `-2`, `-1048576`.
+- U: `0x00000`, `0x00001`, `0x7FFFF`, `0x80000`, `0xFFFFF`.
+- Include all six reference vectors from `## Edge cases`.
+
+### 6. Field independence (control class: ignored fields)
+
+- For each of the eight listed opcodes, fix the format's source bits and vary only the non-source bits of `instr[31:7]`, one field at a time. The non-source fields are `rd`, `rs1`, `rs2`, `funct3` and `funct7`, as applicable. Expect `imm` to stay unchanged.
+- For OP-IMM, run `slli`, `srli` and `srai` encodings (`funct7` = `0x00`, `0x00`, `0x20`, with `shamt` varied over `0`, `1`, `31`). Expect `imm = sext(instr[31:20])`. In particular, `srai` must give `0x400 | shamt`, with no masking of the `funct7` bits.
+- For JALR and loads, vary `funct3` over all 8 values with a fixed payload. Expect no change.
+
+### 7. Randomized regression
+
+- Run at least 10 000 random 32-bit `instr` values. At least half must carry one of the eight listed opcodes, distributed evenly over them.
+- Use a fixed seed. Compare each result with the reference model.
+- On failure, report `instr` and both values in hex.
+
+### Pass criterion
+
+All tests above pass with every comparison bit-exact. A test that depends on a distinguishable payload must first assert that its expected results differ, so that the test cannot pass by coincidence.

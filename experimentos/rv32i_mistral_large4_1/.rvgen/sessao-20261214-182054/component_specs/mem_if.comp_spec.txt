@@ -1,0 +1,111 @@
+# Component semantic contract: mem_if
+
+## Public interface
+```vhdl
+entity mem_if is
+    port(
+        alu_result : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        mem_write : in std_logic;
+        mem_width : in std_logic_vector(1 downto 0);
+        load_en : in std_logic;
+        load_signed : in std_logic;
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end mem_if;
+```
+
+## Responsibility
+Memory interface / load-store unit: generates data bus signals (address, write enable, width, write data) from ALU result and rs2; processes read data with little-endian byte/halfword selection and sign/zero extension for loads.
+
+## Timing
+- `mem_if` has no clock port and no internal state. It is a combinational function: every output is determined only by the current input values and must settle after the inputs change, before the CPU rising edge that consumes the outputs.
+- There is no latency, no wait state, no handshake, and no registered output. A change on any input may change any output in the same evaluation cycle.
+- In tests, drive all seven inputs, allow settling such as one simulator time step, then sample the five outputs. Do not sample `mem_if` outputs on a clock edge, because `mem_if` itself has none.
+
+## Reset
+- `none`. There is no reset port and no reset behavior. The component requires no initialization; its outputs are defined by its inputs at all times within the valid input domain. System reset is handled outside `mem_if`.
+
+## Behavior
+- Approved decomposition note: `mem_if` has no generated dependencies. The `mem_width` encodings below are private to this component contract; a parent that uses a different internal width selector must adapt explicitly or derive `mem_width` from the instruction fields. No other entity is required to share these numeric encodings.
+- Valid input domain: `mem_width` is `"00"`, `"01"`, or `"10"`; driven inputs are `'0'` or `'1'`; byte accesses may have any `alu_result(1 downto 0)`; halfword accesses require `alu_result(0) = '0'`; word accesses require `alu_result(1 downto 0) = "00"`. Unaligned halfword/word accesses and `mem_width = "11"` are outside the valid contract.
+- Changed rule, made explicit: halfword alignment is `alu_result(0) = '0'`, not `alu_result(1) = '0'`. Therefore valid halfword offsets are `"00"` and `"10"`; offsets `"01"` and `"11"` are invalid for halfwords.
+- Inputs:
+  - `alu_result`: 32-bit effective address in bytes. It is exposed unmodified on `data_addr`; its low two bits select the little-endian byte or halfword for loads.
+  - `rs2_data`: 32-bit store source. It is exposed unmodified on `data_write_data`; `mem_if` does not mask, replicate, or shift it into byte lanes.
+  - `mem_write`: store enable. `'1'` means a store is being issued; `'0'` means no store.
+  - `mem_width`: access-width selector for load and store. Valid encodings are `"00"` byte, `"01"` halfword, `"10"` word. `"11"` is reserved at system level and is not used by a conforming CPU.
+  - `load_en`: load enable. When `'1'`, `load_data` is a valid load result. When `'0'`, `load_data` is `0x00000000`.
+  - `load_signed`: extension selector for byte and halfword loads. `'1'` means sign-extend; `'0'` means zero-extend. It has no effect on word loads and no effect on stores.
+  - `data_read_data`: the 32-bit little-endian memory word whose base address is `data_addr & "11111111111111111111111111111100"`. It is the source for `load_data`.
+- Outputs:
+  - `data_addr`: always equals `alu_result`, with no masking of low bits.
+  - `data_write`: always equals `mem_write`.
+  - `data_width`: always equals `mem_width`. Only `"00"`, `"01"`, and `"10"` are valid system-level widths.
+  - `data_write_data`: always equals `rs2_data`. When `data_write = '1'`, the external memory uses the low 8, 16, or 32 bits according to `data_width`.
+  - `load_data`: `0x00000000` when `load_en = '0'`; otherwise the selected and extended value defined under Operations.
+- For valid inputs, all outputs are driven `'0'` or `'1'` after settling; no output is high-impedance.
+
+## Operations
+- Width selector encodings:
+
+| `mem_width` | Meaning | Valid alignment |
+|---|---|---|
+| `"00"` | byte | any `alu_result(1 downto 0)` |
+| `"01"` | halfword | `alu_result(0) = '0'`, i.e. offset `"00"` or `"10"` |
+| `"10"` | word | `alu_result(1 downto 0) = "00"` |
+| `"11"` | reserved | not a valid access; not produced by a conforming CPU |
+
+- Store operation, `mem_write = '1'`:
+  - `data_write = '1'`
+  - `data_addr = alu_result`
+  - `data_width = mem_width`
+  - `data_write_data = rs2_data`
+  - The memory system consumes the low 8 bits for `"00"`, low 16 bits for `"01"`, and all 32 bits for `"10"`. `mem_if` does not align `rs2_data` to the byte lane selected by `alu_result(1 downto 0)`.
+- No store, `mem_write = '0'`:
+  - `data_write = '0'`
+  - `data_addr`, `data_width`, and `data_write_data` still follow the pass-through rules above, but the write is disabled.
+- Load operation, `load_en = '1'`, with `offset = alu_result(1 downto 0)`:
+  - `mem_width = "10"` word: `load_data = data_read_data`. `load_signed` is ignored.
+  - `mem_width = "01"` halfword:
+    - offset `"00"`: selected halfword is `data_read_data(15 downto 0)`
+    - offset `"10"`: selected halfword is `data_read_data(31 downto 16)`
+    - offsets `"01"` and `"11"` are outside the valid contract because they require `alu_result(0) = '1'`
+    - if `load_signed = '1'`, sign-extend from bit 15 to 32 bits; if `load_signed = '0'`, zero-extend to 32 bits.
+  - `mem_width = "00"` byte:
+    - offset `"00"`: selected byte is `data_read_data(7 downto 0)`
+    - offset `"01"`: selected byte is `data_read_data(15 downto 8)`
+    - offset `"10"`: selected byte is `data_read_data(23 downto 16)`
+    - offset `"11"`: selected byte is `data_read_data(31 downto 24)`
+    - if `load_signed = '1'`, sign-extend from bit 7 to 32 bits; if `load_signed = '0'`, zero-extend to 32 bits.
+- No load, `load_en = '0'`:
+  - `load_data = 0x00000000`, regardless of `mem_width`, `load_signed`, `alu_result`, and `data_read_data`.
+
+## Edge cases
+- `load_en = '0'` with any valid width, sign selector, address, or read data: `load_data = 0x00000000`.
+- `mem_write = '0'`: `data_write = '0'` even if `mem_width` and `rs2_data` are nonzero; the pass-through store outputs remain defined but the write is disabled.
+- Byte loads are valid at all four offsets `"00"`, `"01"`, `"10"`, `"11"` and must select four distinguishable bytes. Sign extension changes the result only when the selected byte is `0x80` through `0xFF`.
+- Halfword loads are valid only at offsets `"00"` and `"10"`, i.e. only when `alu_result(0) = '0'`. Offsets `"01"` and `"11"` are unaligned and outside the contract. Sign extension changes the result only when the selected halfword is `0x8000` through `0xFFFF`.
+- Word loads return the whole `data_read_data`; `load_signed` has no effect. The aligned precondition is `alu_result(1 downto 0) = "00"`; unaligned word access is outside the contract.
+- `data_addr` is never masked. For example, `alu_result = 0x00000013` must appear as `data_addr = 0x00000013`, and a byte load from that address selects offset `"11"`.
+- A store to an address with nonzero low bits still outputs the full `rs2_data` on `data_write_data`; it does not shift `rs2_data` into the addressed lane.
+- `mem_width = "11"` is reserved. `data_width` still passes through as `"11"`, but no valid load/store semantics are defined for it; conformance tests shall not use it as a pass/fail access.
+- `mem_write` and `load_en` qualify separate output paths. A conforming CPU does not assert both for one instruction, but if both are `'1'`, `data_write = '1'` with the store outputs and `load_data` is simultaneously valid under the load rules; there is no priority between them.
+
+## Test strategy
+- Harness rule: because `mem_if` is combinational, each test vector drives all seven inputs with `'0'`/`'1'` values, waits for settling such as `await Timer(1, "ns")`, then samples all five outputs: `data_addr`, `data_write`, `data_width`, `data_write_data`, and `load_data`. Changed rule, made explicit: the declared entity has five outputs, not nine. Compare 32-bit outputs as integers, `data_width` as a 2-bit string, and `data_write` as a `std_logic`. Use only the valid input domain for pass/fail assertions.
+- These are direct `mem_if` unit tests. They do not claim that CPU public-port tests directly observe internal selectors; CPU-level conformance observes only the fixed `cpu` ports.
+- Use distinguishable constants so a wrong selection cannot pass: `RS2 = 0xA1B2C3D4`; byte pattern `READ_A = 0x017FFF80`, whose bytes at offsets `0,1,2,3` are `0x80, 0xFF, 0x7F, 0x01`; halfword patterns `READ_HALF_A = 0x7FFF8000` and `READ_HALF_B = 0x80007FFF`; word pattern `WORD = 0xDEADBEEF`; addresses `0x00000010`, `0x00000011`, `0x00000012`, `0x00000013`, `0x00000020`, and `0x12345679`.
+- T1 pass-through and one-factor routing: baseline `alu_result=0x12345678`, `rs2_data=RS2`, `mem_write='0'`, `mem_width="10"`, `load_en='0'`, `load_signed='0'`, `data_read_data=WORD`. Expect `data_addr=0x12345678`, `data_write='0'`, `data_width="10"`, `data_write_data=RS2`, `load_data=0`. Then vary only `alu_result` across `0x00000000`, `0x00000001`, `0x00000002`, `0x00000003`, `0x12345679`, `0xFFFFFFFC` and require `data_addr` to equal the driven value with all other outputs unchanged. Then vary only `rs2_data`, then only `mem_width` among `"00"/"01"/"10"`, then only `mem_write`, then only `load_en`, checking that each change affects only its own output path.
+- T2 store path: set `load_en='0'`, `mem_write='1'`, `rs2_data=RS2`, `alu_result=0x00000013`, `data_read_data=WORD`. For `mem_width` in `"00"`, `"01"`, `"10"` one at a time, expect `data_write='1'`, `data_addr=0x00000013`, `data_width=mem_width`, `data_write_data=0xA1B2C3D4`, `load_data=0`. The full `rs2_data` at low bits `"11"` proves there is no lane shifting or masking. Then set only `mem_write='0'` and require `data_write='0'` while `data_write_data` remains `RS2`.
+- T3 word load: set `load_en='1'`, `mem_write='0'`, `mem_width="10"`, `alu_result=0x00000020`, `data_read_data=WORD`. For `load_signed='0'` then `'1'`, expect `load_data=0xDEADBEEF` both times and `data_write='0'`. Then change only `data_read_data` to `0x01020304` with `load_signed='1'` and expect `load_data=0x01020304`, proving the whole word passes and `load_signed` is ignored for words.
+- T4 byte load selection and extension: set `load_en='1'`, `mem_write='0'`, `mem_width="00"`, `data_read_data=READ_A`. With `load_signed='0'`, drive `alu_result=0x10,0x11,0x12,0x13` one at a time and expect `load_data=0x00000080, 0x000000FF, 0x0000007F, 0x00000001`, with `data_addr` equal to the driven address. Repeat with `load_signed='1'` and expect `0xFFFFFF80, 0xFFFFFFFF, 0x0000007F, 0x00000001`. Also vary only `load_signed` at `alu_result=0x10` and at `alu_result=0x12` to show sign extension affects only bytes with bit 7 set.
+- T5 halfword load selection and extension: set `load_en='1'`, `mem_width="01"`. For each pattern `READ_HALF_A` and `READ_HALF_B`, and for each `load_signed` in `'0'`, `'1'`, drive `alu_result=0x10` then `0x12`, changing one factor at a time. Both addresses are valid halfword addresses because `alu_result(0) = '0'`: `0x10` is offset `"00"` and `0x12` is offset `"10"`. Expected: pattern `0x7FFF8000` gives offset `"00"` signed `0xFFFF8000` / unsigned `0x00008000`, and offset `"10"` signed/unsigned `0x00007FFF`; pattern `0x80007FFF` gives offset `"00"` signed/unsigned `0x00007FFF`, and offset `"10"` signed `0xFFFF8000` / unsigned `0x00008000`. The two patterns prevent a swapped-half implementation from passing.
+- T6 load disabled: set `load_en='0'`, `mem_write='0'`, `data_read_data=READ_A`, `alu_result=0x11`. Vary `mem_width` and `load_signed` one at a time and require `load_data=0` and `data_write='0'`. Then set only `load_en='1'` with `mem_width="00"`, `load_signed='1'`, `alu_result=0x11`, `data_read_data=READ_A`, and require `load_data=0xFFFFFFFF`, proving the enable gates the load result.
+- T7 independent enable paths: drive `mem_write='1'`, `load_en='1'`, `mem_width="10"`, `alu_result=0x00000020`, `rs2_data=RS2`, `data_read_data=WORD`, `load_signed='0'`. Expect `data_write='1'`, `data_width="10"`, `data_write_data=RS2`, `data_addr=0x00000020`, `load_data=WORD`. Then change only `mem_write` to `'0'` and require `data_write='0'` with `load_data` still `WORD`; restore and change only `load_en` to `'0'` and require `load_data=0` with `data_write` still `'1'`.
+- T8 boundary exclusion: reserved and unaligned cases (`mem_width="11"`, halfword with `alu_result(0)='1'`, word with `alu_result(1 downto 0)/="00"`) are not pass/fail vectors. Changed rule, made explicit: halfword offset `"10"` such as `alu_result=0x12` has `alu_result(0)='0'` and is valid; only halfword addresses with `alu_result(0)='1'` are excluded. The executable suite drives only the valid domain above; those boundary cases are documented as outside the contract and shall not be used to fail a conforming `mem_if`.

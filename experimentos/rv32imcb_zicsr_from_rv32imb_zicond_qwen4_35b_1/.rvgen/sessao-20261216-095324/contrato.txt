@@ -1,0 +1,875 @@
+You write VHDL for a RISC-V CPU that an automatic conformance suite
+    (GHDL + cocotb, the `spec-riscv-test` validator and ACT4) will judge by running
+    official real RISC-V programs. Follow this
+contract exactly: a CPU that deviates from it cannot be observed and fails.
+
+# CPU Specification
+# Especificação da CPU RISC-V
+
+- RV32IMCB_Zicond_Zicsr single cycle
+
+Nota: A ISA obrigatória evolui `RV32IMB_Zicond` (76 instruções) adicionando:
+- **Extensão `C` (`Zca`, 16 bits)** conforme `riscv-rv32c.md` (27 instruções comprimidas);
+- **Extensão `Zicsr` + M-mode mínimo** conforme `riscv-zicsr.md` (6 instruções `CSRR*` + `ECALL`, `EBREAK`, `MRET`, CSRs de modo M e tratamento síncrono de exceções).
+
+Total: **112 instruções** (`I` + `M` + `C/Zca` + `Zba` + `Zbb` + `Zbs` + `Zicond` + `Zicsr` + M-mode).
+Não são exigidos: interrupções assíncronas externas/temporizador, modos S/U, PMP ou ponto flutuante (`F`/`D`).
+**Atenção a NOPs/HINTs arquiteturais (não geram trap de instrução ilegal):**
+- `FENCE` (`opcode = 0001111`, `funct3 = 000`, incluindo variantes `FENCE.TSO` e HINTs com `fm`/`rs1`/`rd` não nulos) deve executar como **NOP** (`pc <- pc + 4`, sem trap);
+- Codificações HINT de `RV32I` e `RV32C` (ex.: `C.NOP` com `imm /= 0`, `C.ADDI`/`C.LI`/`C.LUI`/`C.SLLI`/`C.MV`/`C.ADD` com `rd = x0`, `C.SRLI`/`C.SRAI`/`C.SLLI` com `shamt = 0` e `ci(12) = '0'`, `C.ADDI` com `imm = 0`) devem executar como **NOP** (sem trap).
+
+O arquivo obrigatório é `src/cpu.vhd`, com esta entidade exata:
+
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Contrato do top-level
+
+Esta é a única interface externa da CPU. Não crie `cpu_top`, generics de ROM,
+nem instancie ROM ou RAM dentro da CPU. Blocos internos, seus nomes e suas
+portas são livres, desde que `src/cpu.vhd` implemente exatamente esta entidade.
+
+O validador (`spec-riscv-test` + `spec-riscv-act` no `rvgen`) fornece ROM e RAM
+virtuais pelas portas acima.
+
+### Busca e PC (`IALIGN = 16` com extensão `C`)
+
+- `instr_addr` deve expor sempre o PC da instrução corrente e pode ser múltiplo
+  de **2 bytes** (`instr_addr(0) = '0'`; `instr_addr(1)` pode ser `'0'` ou `'1'`).
+- `instr_data(31 downto 0)` é uma leitura assíncrona dos **4 bytes consecutivos**
+  em little-endian a partir do endereço em bytes `instr_addr`:
+  `ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`.
+- Se `instr_data(1 downto 0) /= "11"`, a instrução é comprimida de **16 bits**
+  (`instr_data(15 downto 0)`) e o incremento sequencial / endereço de link é **`pc + 2`**.
+- Se `instr_data(1 downto 0) = "11"`, a instrução é padrão de **32 bits**
+  (`instr_data(31 downto 0)`) e o incremento sequencial / endereço de link é **`pc + 4`**.
+- Fora de reset, uma instrução completa por borda de subida.
+- Prioridade do próximo PC: **trap síncrono (`mtvec[31:2] || "00"`) > `MRET` (`mepc`) > `JAL`/`JALR`/`C.JAL`/`C.J`/`C.JR`/`C.JALR` > branch tomada (`B*`/`C.BEQZ`/`C.BNEZ`) > `pc + (2 ou 4)`**.
+- `JAL x0, 0` (`0x0000006F`) ou `C.J 0` (`0xA001`) mantém o mesmo PC em bordas
+  sucessivas (laço de parada detectado pelo validador).
+
+### Dados
+
+- `data_width` é `"00"` para byte, `"01"` para meia palavra e `"10"` para palavra.
+- `data_addr` é sempre o endereço efetivo em **bytes**, sem mascarar seus bits
+  baixos. Para loads ele é `rs1 + I`; para stores é `rs1 + S`.
+- Leituras são assíncronas. `data_read_data` contém a palavra de 32 bits cujo
+  endereço-base é `data_addr & 0xFFFFFFFC`.
+- A palavra é little-endian: offsets `00`, `01`, `10`, `11` selecionam,
+  respectivamente, os bits `7:0`, `15:8`, `23:16`, `31:24` de `data_read_data`.
+  Para meia palavra, offset `00` usa bits `15:0` e offset `10` usa bits `31:16`.
+- A CPU seleciona a parte lida e faz extensão de sinal para `LB` e `LH`; `LBU`
+  e `LHU` fazem extensão com zero.
+- Para `SB`, `SH`, `SW`, `C.SW` e `C.SWSP` (quando sem trap), `data_write` deve
+  ser `'1'` no ciclo da instrução e `data_write_data` deve conter `rs2` (o
+  validador usa os 8, 16 ou 32 bits baixos conforme `data_width`).
+- Para qualquer instrução que não seja store — e em qualquer ciclo que dispare
+  trap síncrono — `data_write` deve ser `'0'`.
+
+### CSRs e exceções síncronas (M-mode mínimo)
+
+- Implemente o mapa mínimo de CSRs e regras de trap/MRET descritos em
+  `riscv-zicsr.md` (`mstatus`, `misa`, `mtvec`, `mscratch`, `mepc`, `mcause`,
+  `mtval`, `mcycle`/`mcycleh`, `minstret`/`minstreth`, `cycle`/`cycleh`,
+  `instret`/`instreth`, `mhartid`).
+- Com extensão `C` ativa, `mepc(0) = '0'` e `mepc(1)` é preservado (WARL para `IALIGN = 16`).
+
+## Reset e execução
+
+`rst` é assíncrono e ativo em nível alto. Enquanto `rst = '1'`, o PC deve ser
+`0x00000000`, todos os registradores de propósito geral devem ler como zero,
+`data_write = '0'` e os CSRs assumem seus valores de reset (`mstatus.MIE = 0`,
+`mstatus.MPP = "11"`, `mtvec = 0`, `mepc = 0`, `mcause = 0`, `mtval = 0`,
+`mscratch = 0`, `mcycle = 0`, `minstret = 0`), sem esperar borda de clock.
+
+Programas terminam em `halt: j halt` (`JAL x0, 0` ou `C.J 0`).
+
+# Requirements derived from the CPU declaration
+ISA base: RV32I (lui auipc jal jalr beq bne blt bge bltu bgeu lb lh lw lbu lhu sb sh sw addi slti sltiu xori ori andi slli srli srai add sub sll slt sltu xor srl sra or and).
+RV32M (mul mulh mulhsu mulhu div divu rem remu), RV32B / Zba+Zbb+Zbs (sh1add sh2add sh3add andn orn xnor min minu max maxu zext.h rol ror clz ctz cpop sext.b sext.h rori orc.b rev8 bclr bclri bext bexti binv binvi bset bseti), Zicond (czero.eqz czero.nez), RV32C / Zca (c.addi4spn c.lw c.sw c.nop c.addi c.jal c.li c.addi16sp c.lui c.srli c.srai c.andi c.sub c.xor c.or c.and c.j c.beqz c.bnez c.slli c.lwsp c.jr c.mv c.ebreak c.jalr c.add c.swsp), and Zicsr + M-mode minimal (csrrw csrrs csrrc csrrwi csrrsi csrrci ecall ebreak mret) are ALL required. Implement all 112 instructions, IALIGN=16 (pc+2 for 16-bit compressed instructions), and the minimal M-mode CSR/exception contract strictly as specified in the Implementation References below. The entity `cpu` has no generics: the ISA is fixed by specs/cpu.md.
+Microarchitecture declared in specs/cpu.md: monociclo.
+
+
+# RV32I Implementation Reference
+# RV32I — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA, RV32I v2.1. Derivada de
+`specs/upstream/riscv-rv32i.adoc` (RISC-V International, CC-BY-4.0).
+
+Este perfil é deliberadamente limitado ao contrato deste projeto: não inclui
+FENCE, ECALL, EBREAK, CSRs, interrupções nem acessos desalinhados.
+
+## Estado e regras gerais
+
+- `XLEN = 32`; todo resultado aritmético é reduzido a 32 bits. Não há exceção
+  de overflow para aritmética inteira.
+- Há 32 registradores `x0` a `x31`; `x0` sempre lê como zero e toda escrita em
+  `x0` é ignorada.
+- `pc` é o endereço da instrução atual. Instruções são palavras de 32 bits,
+  alinhadas em quatro bytes. A instrução sequencial seguinte fica em `pc + 4`.
+- Imediatos I, S, B e J são sign-extended a 32 bits a partir de `instr(31)`.
+- A memória é endereçada por byte e little-endian. A CPU pode assumir que todo
+  acesso de byte, meia palavra ou palavra recebido pelo validador é alinhado.
+
+## Campos e imediatos
+
+```text
+opcode = instr[6:0]      rd = instr[11:7]
+funct3 = instr[14:12]    rs1 = instr[19:15]    rs2 = instr[24:20]
+funct7 = instr[31:25]
+
+I = sext(instr[31:20])
+S = sext(instr[31:25] || instr[11:7])
+B = sext(instr[31] || instr[7] || instr[30:25] || instr[11:8] || 0)
+U = instr[31:12] || 12'b0
+J = sext(instr[31] || instr[19:12] || instr[20] || instr[30:21] || 0)
+```
+
+### Formatos de instrução
+
+Todo formato ocupa uma palavra de 32 bits. Os nomes abaixo descrevem a posição
+dos campos na palavra; não são entidades VHDL obrigatórias nem impõem uma
+microarquitetura.
+
+| Formato | Layout de `instr[31:0]` | Usado por |
+|---|---|---|
+| R-type | `funct7 | rs2 | rs1 | funct3 | rd | opcode` | OP: `add`, `sub`, shifts, comparações e lógica entre registradores |
+| I-type | `imm[11:0] | rs1 | funct3 | rd | opcode` | OP-IMM, loads e `jalr` |
+| S-type | `imm[11:5] | rs2 | rs1 | funct3 | imm[4:0] | opcode` | stores |
+| B-type (variante de S) | `imm[12|10:5] | rs2 | rs1 | funct3 | imm[4:1|11] | opcode` | branches condicionais |
+| U-type | `imm[31:12] | rd | opcode` | `lui`, `auipc` |
+| J-type (variante de U) | `imm[20|10:1|11|19:12] | rd | opcode` | `jal` |
+
+Para eliminar dúvidas sobre campos repartidos:
+
+- R-type: `rd=instr[11:7]`, `rs1=instr[19:15]`, `rs2=instr[24:20]`.
+- I-type: `I=sext(instr[31:20])`; em shifts imediatos, `shamt=instr[24:20]`.
+- S-type: `S=sext(instr[31:25] || instr[11:7])`.
+- B-type e J-type sempre têm bit zero implícito: seus destinos são pares.
+- U-type não recebe sign-extension: `U=instr[31:12] << 12`.
+- `rd` é escrito apenas pelas instruções que o possuem. Branches e stores não
+  escrevem registrador; `x0` jamais muda, mesmo quando aparece como `rd`.
+
+### Mapeamento de bits dos imediatos
+
+Esta tabela é a fonte direta para um gerador de imediatos. `inst[y:x]` significa
+os bits da palavra de instrução original, antes de qualquer extração de campo.
+Os intervalos superiores indicados como extensão de sinal repetem `inst[31]`.
+
+| Imediato | Bits de saída | Origem exata |
+|---|---|---|
+| I | `imm[11:0]` | `inst[31:20]` |
+| I | `imm[31:12]` | sinal: cópias de `inst[31]` |
+| S | `imm[4:0]` | `inst[11:7]` |
+| S | `imm[11:5]` | `inst[31:25]` |
+| S | `imm[31:12]` | sinal: cópias de `inst[31]` |
+| B | `imm[0]` | constante `0` |
+| B | `imm[4:1]` | `inst[11:8]` |
+| B | `imm[10:5]` | `inst[30:25]` |
+| B | `imm[11]` | `inst[7]` |
+| B | `imm[12]` e `imm[31:13]` | `inst[31]` e sua extensão de sinal |
+| U | `imm[11:0]` | constantes `0` |
+| U | `imm[31:12]` | `inst[31:12]` |
+| J | `imm[0]` | constante `0` |
+| J | `imm[10:1]` | `inst[30:21]` |
+| J | `imm[11]` | `inst[20]` |
+| J | `imm[19:12]` | `inst[19:12]` |
+| J | `imm[20]` e `imm[31:21]` | `inst[31]` e sua extensão de sinal |
+
+As variantes B e J preservam os campos de registradores e `funct3` dos formatos
+S e U, respectivamente; somente redistribuem os bits do imediato para que o
+bit menos significativo seja sempre zero. Não trate B como S nem J como U ao
+montar o imediato: use as posições exatas desta tabela.
+
+### Regra crítica: bit da instrução versus índice do campo
+
+Quando um componente recebe o campo já extraído como:
+
+```vhdl
+funct7 : std_logic_vector(6 downto 0)  -- instr[31:25]
+```
+
+os índices VHDL não são os números dos bits da instrução inteira:
+
+| Bit da instrução | Índice em `funct7(6 downto 0)` |
+|---:|---:|
+| `instr[31]` | `funct7(6)` |
+| `instr[30]` | `funct7(5)` |
+| `instr[25]` | `funct7(0)` |
+
+Portanto, `instr[30]` é `funct7(5)`. Nunca escreva `funct7(30)` em VHDL:
+essa porta só possui índices de `6` até `0`.
+
+## Codificação canônica de operações inteiras
+
+As tabelas seguintes valem somente para um componente que escolha decodificar
+diretamente `opcode`, `funct3` e `funct7`. Outra decomposição interna é livre,
+mas não pode atribuir semântica RV32I diferente a esses campos.
+
+### OP (R-type), `opcode = 0x33`
+
+| Instrução | `funct3` | `funct7` | Regra |
+|---|---:|---:|---|
+| ADD | `0x0` | `0x00` | `rs1 + rs2` |
+| SUB | `0x0` | `0x20` | `rs1 - rs2` |
+| SLL | `0x1` | `0x00` | `rs1 << rs2[4:0]` |
+| SLT | `0x2` | `0x00` | signed `rs1 < rs2` |
+| SLTU | `0x3` | `0x00` | unsigned `rs1 < rs2` |
+| XOR | `0x4` | `0x00` | `rs1 XOR rs2` |
+| SRL | `0x5` | `0x00` | logical right shift |
+| SRA | `0x5` | `0x20` | arithmetic right shift |
+| OR | `0x6` | `0x00` | `rs1 OR rs2` |
+| AND | `0x7` | `0x00` | `rs1 AND rs2` |
+
+### OP-IMM (I-type), `opcode = 0x13`
+
+| Instrução | `funct3` | Bits `instr[31:25]` | Regra |
+|---|---:|---:|---|
+| ADDI | `0x0` | não selecionam a operação | `rs1 + I` |
+| SLTI | `0x2` | não selecionam a operação | signed `rs1 < I` |
+| SLTIU | `0x3` | não selecionam a operação | unsigned `rs1 < I` |
+| XORI | `0x4` | não selecionam a operação | `rs1 XOR I` |
+| ORI | `0x6` | não selecionam a operação | `rs1 OR I` |
+| ANDI | `0x7` | não selecionam a operação | `rs1 AND I` |
+| SLLI | `0x1` | `0x00` | `rs1 << instr[24:20]` |
+| SRLI | `0x5` | `0x00` | logical right shift |
+| SRAI | `0x5` | `0x20` | arithmetic right shift |
+
+Não invente distinções extras: `funct7` não distingue SLT de SLTU, nem OR de
+AND. Em particular, `funct3=0x3` é SLTU, `0x5` é SRL/SRA, `0x6` é OR e `0x7`
+é AND.
+
+## Operações de registradores
+
+`OP` usa opcode `0110011`; `OP-IMM` usa opcode `0010011`.
+
+| Instrução | Resultado em `rd` |
+|---|---|
+| `add`, `addi` | `rs1 + rs2` ou `rs1 + I` |
+| `sub` | `rs1 - rs2` |
+| `sll`, `slli` | deslocamento lógico à esquerda por `rs2[4:0]` ou `shamt` |
+| `srl`, `srli` | deslocamento lógico à direita |
+| `sra`, `srai` | deslocamento aritmético à direita, preservando sinal |
+| `slt`, `slti` | `1` se comparação signed for verdadeira; senão `0` |
+| `sltu`, `sltiu` | `1` se comparação unsigned for verdadeira; senão `0` |
+| `xor`, `xori` | XOR bit a bit |
+| `or`, `ori` | OR bit a bit |
+| `and`, `andi` | AND bit a bit |
+
+Para shifts imediatos, `shamt = instr[24:20]`; `SRAI` é selecionado por
+`instr[30] = 1`, enquanto `SRLI` tem `instr[30] = 0`.
+
+## U e transferências de controle
+
+| Instrução | Efeito |
+|---|---|
+| `lui rd,U` | `rd = U` |
+| `auipc rd,U` | `rd = pc + U` |
+| `jal rd,J` | `rd = pc + 4`; próximo `pc = pc + J` |
+| `jalr rd,rs1,I` | `rd = pc + 4`; próximo `pc = (rs1 + I) & 0xFFFFFFFE` |
+| `beq` / `bne` | desvia por `B` se os operandos são iguais / diferentes |
+| `blt` / `bge` | desvia por `B` conforme comparação signed |
+| `bltu` / `bgeu` | desvia por `B` conforme comparação unsigned |
+
+Quando uma branch não desvia, o próximo `pc` é `pc + 4`. `jal x0, 0` é o laço
+de parada usado pelo validador.
+
+## Loads e stores
+
+Endereço efetivo: `rs1 + I` para loads e `rs1 + S` para stores.
+
+| Instrução | Efeito |
+|---|---|
+| `lb` | lê 8 bits e faz sign-extension para 32 bits |
+| `lbu` | lê 8 bits e faz zero-extension |
+| `lh` | lê 16 bits e faz sign-extension para 32 bits |
+| `lhu` | lê 16 bits e faz zero-extension |
+| `lw` | lê 32 bits |
+| `sb` | escreve os 8 bits baixos de `rs2` |
+| `sh` | escreve os 16 bits baixos de `rs2` |
+| `sw` | escreve os 32 bits de `rs2` |
+
+No barramento da CPU, `data_width` é `00` para byte, `01` para meia palavra e
+`10` para palavra. A CPU deve selecionar o byte ou meia palavra usando os bits
+baixos do endereço e aplicar extensão de sinal somente em `LB` e `LH`.
+
+# RV32M Implementation Reference
+# RV32M — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA, extensão "M" para multiplicação e divisão
+inteiras, versão 2.0 (RISC-V International, CC-BY-4.0).
+
+Este arquivo só vale quando `specs/cpu.md` declara **RV32IM**. Ele completa
+`riscv-rv32i.md`, que continua valendo inteiro: RV32IM = RV32I + M. Com
+**RV32I** este arquivo não vai para a IA e a CPU não implementa nenhuma
+instrução abaixo.
+
+## Codificação
+
+Todas as instruções M são R-type, com `opcode = 0110011` (`0x33`, o mesmo do
+OP do RV32I) e `funct7 = 0000001` (`0x01`). O `funct7` é o que separa M de
+ADD/SUB/shifts/lógica: no RV32I ele vale `0x00` ou `0x20`.
+
+| Instrução | `funct3` | `funct7` | Resultado em `rd` |
+|---|---:|---:|---|
+| MUL | `0x0` | `0x01` | 32 bits baixos de `rs1 × rs2` |
+| MULH | `0x1` | `0x01` | 32 bits altos de `signed(rs1) × signed(rs2)` |
+| MULHSU | `0x2` | `0x01` | 32 bits altos de `signed(rs1) × unsigned(rs2)` |
+| MULHU | `0x3` | `0x01` | 32 bits altos de `unsigned(rs1) × unsigned(rs2)` |
+| DIV | `0x4` | `0x01` | quociente signed, arredondado para zero |
+| DIVU | `0x5` | `0x01` | quociente unsigned |
+| REM | `0x6` | `0x01` | resto signed; o sinal é o do dividendo (`rs1`) |
+| REMU | `0x7` | `0x01` | resto unsigned |
+
+## Regras gerais
+
+- O produto completo tem 64 bits. MUL devolve os bits `[31:0]` e é o mesmo
+  para operandos signed ou unsigned. MULH, MULHSU e MULHU devolvem os bits
+  `[63:32]`.
+- MULHSU trata `rs1` como signed e `rs2` como unsigned. Não troque a ordem.
+- Divisão e resto truncam para zero: `-7 / 2 = -3` e `-7 rem 2 = -1`.
+- Nenhuma instrução M gera exceção, trap ou estado extra. `rd = x0` continua
+  sendo ignorado.
+- No contrato monociclo de `specs/cpu.md`, uma instrução completa por borda de
+  subida: o resultado de MUL e DIV precisa estar pronto no mesmo ciclo.
+
+## Casos especiais obrigatórios
+
+A divisão por zero e o overflow têm resultado definido pela ISA. A CPU deve
+produzir exatamente estes valores (`x` é o dividendo `rs1`):
+
+| Caso | DIV | DIVU | REM | REMU |
+|---|---|---|---|---|
+| divisor = 0 | `-1` (`0xFFFFFFFF`) | `2^32 - 1` (`0xFFFFFFFF`) | `x` | `x` |
+| overflow: `x = -2^31` (`0x80000000`) e divisor = `-1` | `-2^31` (`0x80000000`) | (não se aplica) | `0` | (não se aplica) |
+
+## Exemplos para conferir
+
+| Instrução | `rs1` | `rs2` | `rd` |
+|---|---|---|---|
+| MUL | `0x00000007` | `0xFFFFFFFD` (-3) | `0xFFFFFFEB` (-21) |
+| MULH | `0x80000000` | `0x80000000` | `0x40000000` |
+| MULHSU | `0xFFFFFFFF` (-1) | `0xFFFFFFFF` | `0xFFFFFFFF` |
+| MULHU | `0xFFFFFFFF` | `0xFFFFFFFF` | `0xFFFFFFFE` |
+| DIV | `0xFFFFFFF9` (-7) | `0x00000002` | `0xFFFFFFFD` (-3) |
+| DIVU | `0xFFFFFFF9` | `0x00000002` | `0x7FFFFFFC` |
+| REM | `0xFFFFFFF9` (-7) | `0x00000002` | `0xFFFFFFFF` (-1) |
+| REMU | `0xFFFFFFF9` | `0x00000002` | `0x00000001` |
+| DIV | `0x00000005` | `0x00000000` | `0xFFFFFFFF` |
+| REM | `0x00000005` | `0x00000000` | `0x00000005` |
+| DIV | `0x80000000` | `0xFFFFFFFF` (-1) | `0x80000000` |
+| REM | `0x80000000` | `0xFFFFFFFF` (-1) | `0x00000000` |
+
+## Notas para VHDL (`numeric_std`)
+
+- `signed(a) * signed(b)` com operandos de 32 bits dá 64 bits. Para MULHSU,
+  estenda `rs1` com sinal e `rs2` com zero até 33 bits, multiplique como
+  `signed` (66 bits) e pegue os bits `[63:32]`.
+- `/` e `rem` de `numeric_std` truncam para zero e dão ao resto o sinal do
+  dividendo, como a ISA. Mas dividir por zero em VHDL para a simulação com
+  erro: trate divisor zero e o overflow **antes** de calcular, com as saídas
+  da tabela de casos especiais.
+
+# RV32B (Zba, Zbb, Zbs) Implementation Reference
+# RV32B (`Zba`, `Zbb`, `Zbs`) — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA, extensões de manipulação de bits `Zba`, `Zbb` e
+`Zbs`, versão 1.0.0 (RISC-V International, CC-BY-4.0).
+
+Este arquivo define o perfil RV32 das três extensões básicas de manipulação de
+bits e complementa `riscv-rv32i.md` (e `riscv-rv32m.md`, quando presente).
+Instruções exclusivas de RV64 (`add.uw`, `sh*add.uw`, `slli.uw`, `clzw`, `ctzw`,
+`cpopw`, `rolw`, `rorw`, `roriw`) estão fora de escopo.
+
+> Status no repositório: especificação de referência pronta para novas iterações;
+> para gerar e julgar automaticamente no `rvgen`, ainda é necessário cadastrar o
+> perfil em `rvgen/contrato.py`, `rvgen/riscv_asm.py` e no juiz (`spec-riscv-test`
+> / `riscv-arch-test` ACT4).
+
+## Codificação
+
+Todas as instruções usam os opcodes já existentes no RV32I: `OP` (`0x33`,
+`0110011`) ou `OP-IMM` (`0x13`, `0010011`).
+
+### `Zba` — geração de endereços (3 instruções, R-type, `opcode = 0x33`)
+
+| Instrução | `funct3` | `funct7` | Resultado em `rd` |
+|---|---:|---:|---|
+| `SH1ADD` | `0x2` | `0x10` | `(rs1 << 1) + rs2` |
+| `SH2ADD` | `0x4` | `0x10` | `(rs1 << 2) + rs2` |
+| `SH3ADD` | `0x6` | `0x10` | `(rs1 << 3) + rs2` |
+
+### `Zbb` — manipulação básica de bits (18 instruções em RV32)
+
+#### Operações R-type (`opcode = 0x33`)
+
+| Instrução | `funct3` | `funct7` | `rs2` | Resultado em `rd` |
+|---|---:|---:|---:|---|
+| `ANDN` | `0x7` | `0x20` | `rs2` | `rs1 AND (NOT rs2)` |
+| `ORN` | `0x6` | `0x20` | `rs2` | `rs1 OR (NOT rs2)` |
+| `XNOR` | `0x4` | `0x20` | `rs2` | `NOT (rs1 XOR rs2)` |
+| `MIN` | `0x4` | `0x05` | `rs2` | mínimo com sinal entre `rs1` e `rs2` |
+| `MINU` | `0x5` | `0x05` | `rs2` | mínimo sem sinal entre `rs1` e `rs2` |
+| `MAX` | `0x6` | `0x05` | `rs2` | máximo com sinal entre `rs1` e `rs2` |
+| `MAXU` | `0x7` | `0x05` | `rs2` | máximo sem sinal entre `rs1` e `rs2` |
+| `ZEXT.H` | `0x4` | `0x04` | `0x00` | zero-extend de `rs1[15:0]` para 32 bits |
+| `ROL` | `0x1` | `0x30` | `rs2` | rotação à esquerda de `rs1` por `rs2[4:0]` |
+| `ROR` | `0x5` | `0x30` | `rs2` | rotação à direita de `rs1` por `rs2[4:0]` |
+
+#### Operações OP-IMM (`opcode = 0x13`)
+
+| Instrução | `funct3` | `instr[31:25]` | `instr[24:20]` | Resultado em `rd` |
+|---|---:|---:|---:|---|
+| `CLZ` | `0x1` | `0x30` | `0x00` | quantidade de zeros à esquerda de `rs1` (`0..32`) |
+| `CTZ` | `0x1` | `0x30` | `0x01` | quantidade de zeros à direita de `rs1` (`0..32`) |
+| `CPOP` | `0x1` | `0x30` | `0x02` | quantidade de bits `1` em `rs1` (`0..32`) |
+| `SEXT.B` | `0x1` | `0x30` | `0x04` | sign-extend de `rs1[7:0]` para 32 bits |
+| `SEXT.H` | `0x1` | `0x30` | `0x05` | sign-extend de `rs1[15:0]` para 32 bits |
+| `RORI` | `0x5` | `0x30` | `shamt` | rotação à direita de `rs1` por `shamt` (`0..31`) |
+| `ORC.B` | `0x5` | `0x14` | `0x07` | para cada byte de `rs1`, `0xFF` se byte ≠ 0, senão `0x00` |
+| `REV8` | `0x5` | `0x34` | `0x18` | inverte a ordem dos 4 bytes de `rs1` |
+
+Atenção às codificações específicas de **RV32** (diferentes de RV64):
+- `ZEXT.H` em RV32 usa `opcode = 0x33`, `funct7 = 0x04`, `rs2 = 0x00`, `funct3 = 0x4`.
+- `REV8` em RV32 usa `imm[11:0] = 0x698` (`instr[31:25] = 0x34`, `instr[24:20] = 0x18`), não `0x6B8`.
+
+### `Zbs` — operações de bit único (8 instruções em RV32)
+
+Índice do bit: `idx = rs2[4:0]` nas formas R-type (`opcode = 0x33`) e
+`idx = instr[24:20]` nas formas imediatas (`opcode = 0x13`).
+
+| Instrução | `opcode` | `funct3` | `instr[31:25]` | Resultado em `rd` |
+|---|---:|---:|---:|---|
+| `BCLR` / `BCLRI` | `0x33` / `0x13` | `0x1` | `0x24` | `rs1 AND NOT (1 << idx)` |
+| `BEXT` / `BEXTI` | `0x33` / `0x13` | `0x5` | `0x24` | `(rs1 >> idx) AND 1` (`0` ou `1`) |
+| `BINV` / `BINVI` | `0x33` / `0x13` | `0x1` | `0x34` | `rs1 XOR (1 << idx)` |
+| `BSET` / `BSETI` | `0x33` / `0x13` | `0x1` | `0x14` | `rs1 OR (1 << idx)` |
+
+## Regras gerais
+
+- `XLEN = 32`; todos os resultados são reduzidos a 32 bits, sem exceções nem
+  estado arquitetural adicional. `rd = x0` continua sendo ignorado.
+- Nenhuma porta externa de `entity cpu` em `specs/cpu.md` muda.
+- Em `SH1ADD`/`SH2ADD`/`SH3ADD`, o deslocamento de `rs1` descarta os bits altos
+  além de 32 bits antes da soma modular com `rs2`.
+- Em `ROL`, `ROR` e `RORI`, somente os 5 bits baixos da quantidade de rotação
+  são usados (`shamt = 0..31`).
+- Em `BEXT` e `BEXTI`, os bits `[31:1]` do resultado são sempre zero.
+- No contrato monociclo, toda instrução completa em um ciclo.
+
+## Casos especiais obrigatórios
+
+- `CLZ(0x00000000) = 32` e `CLZ(0x80000000) = 0`.
+- `CTZ(0x00000000) = 32` e `CTZ(0x00000001) = 0`.
+- `CPOP(0x00000000) = 0` e `CPOP(0xFFFFFFFF) = 32`.
+- `ROL`/`ROR`/`RORI` com deslocamento `0` devolvem exatamente `rs1` (cuidado com
+  `32 - 0 = 32` em shifts).
+- `MIN`/`MAX` com `0x80000000` (`-2^31`) e `0x7FFFFFFF` (`+2^31-1`) vs. `MINU`/`MAXU`.
+- `SEXT.B`/`SEXT.H` ignoram os bits altos de `rs1` e estendem `rs1[7]` / `rs1[15]`.
+- `ORC.B` opera de forma independente em cada um dos 4 bytes (`[7:0]`, `[15:8]`,
+  `[23:16]`, `[31:24]`).
+
+## Exemplos para conferir
+
+| Instrução | `rs1` | `rs2` / `shamt` | `rd` |
+|---|---|---|---|
+| `SH2ADD` | `0x00000003` | `0x00000010` | `0x0000001C` |
+| `ANDN` | `0xF0F000FF` | `0x00FF000F` | `0xF00000F0` |
+| `XNOR` | `0xF0F0F0F0` | `0x0F0F0F0F` | `0x00000000` |
+| `CLZ` | `0x00100000` | — | `0x0000000B` (11) |
+| `CTZ` | `0x00100000` | — | `0x00000014` (20) |
+| `CPOP` | `0xA5A5000F` | — | `0x0000000C` (12) |
+| `MIN` | `0xFFFFFFFF` (-1) | `0x00000001` | `0xFFFFFFFF` (-1) |
+| `MINU` | `0xFFFFFFFF` | `0x00000001` | `0x00000001` |
+| `SEXT.B` | `0x12345680` | — | `0xFFFFFF80` |
+| `ZEXT.H` | `0xFFFF8001` | — | `0x00008001` |
+| `ROL` | `0x80000001` | `0x00000001` | `0x00000003` |
+| `RORI` | `0x80000001` | `4` | `0x18000000` |
+| `ORC.B` | `0x00010080` | — | `0x00FF00FF` |
+| `REV8` | `0x12345678` | — | `0x78563412` |
+| `BSET` | `0x00000000` | `0x0000001F` | `0x80000000` |
+| `BCLR` | `0xFFFFFFFF` | `0x00000000` | `0xFFFFFFFE` |
+| `BINV` | `0x00000005` | `0x00000002` | `0x00000001` |
+| `BEXT` | `0x80000000` | `0x0000001F` | `0x00000001` |
+
+## Notas para VHDL (`numeric_std`)
+
+- Para `ROL` e `ROR`, use `rotate_left(unsigned(rs1), shamt)` e
+  `rotate_right(unsigned(rs1), shamt)` de `ieee.numeric_std` — eles já tratam
+  `shamt = 0` corretamente sem risco de deslocamento por 32 bits.
+- Para `SEXT.B` e `SEXT.H`, use `std_logic_vector(resize(signed(rs1(7 downto 0)), 32))`
+  e `resize(signed(rs1(15 downto 0)), 32)` (regra 2 de `specs/vhdl.md`).
+- Para `CLZ`, `CTZ` e `CPOP`, um `for` combinacional com valor padrão inicial
+  (`32` para `CLZ`/`CTZ`, `0` para `CPOP`) evita latches e sintetiza de forma
+  limpa em VHDL-2008.
+- Não confunda `OP-IMM` de `Zbb`/`Zbs` com `SLLI`/`SRLI`/`SRAI`: verifique
+  `instr[31:25]` **e** `instr[24:20]` nas instruções unárias (`CLZ`, `CTZ`,
+  `CPOP`, `SEXT.B`, `SEXT.H`, `ORC.B`, `REV8`).
+
+# Zicond Implementation Reference
+# Zicond — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA, extensão `Zicond` (Integer Conditional
+Operations), versão 1.0.0 (RISC-V International, CC-BY-4.0).
+
+Este arquivo complementa `riscv-rv32i.md` (ou `riscv-rv32e.md`). Adiciona
+operações condicionais de zeragem sem desvio (*branchless*), sem criar estado
+arquitetural nem alterar a interface externa de `entity cpu` em `specs/cpu.md`.
+
+> Status no repositório: especificação de referência pronta para novas iterações;
+> para gerar e julgar automaticamente no `rvgen`, ainda é necessário cadastrar o
+> perfil em `rvgen/contrato.py`, `rvgen/riscv_asm.py` e no juiz (`spec-riscv-test`
+> / `riscv-arch-test` ACT4).
+
+## Codificação
+
+Ambas as instruções são R-type, com `opcode = 0110011` (`0x33`, o mesmo do OP
+do RV32I) e `funct7 = 0000111` (`0x07`).
+
+| Instrução | `funct3` | `funct7` | Regra para `rd` |
+|---|---:|---:|---|
+| `CZERO.EQZ` | `0x5` | `0x07` | `0x00000000` se `rs2 = 0`; senão `rs1` |
+| `CZERO.NEZ` | `0x7` | `0x07` | `0x00000000` se `rs2 ≠ 0`; senão `rs1` |
+
+## Regras gerais
+
+- A condição testa **todos os 32 bits** de `rs2` contra `0x00000000`, sem
+  interpretação de sinal.
+- Quando a condição é falsa, `rs1` é copiado integralmente para `rd`.
+- Nenhuma instrução `Zicond` altera o `pc` (próximo `pc = pc + 4`), gera
+  exceção ou cria estado extra.
+- `rd = x0` continua sendo ignorado.
+- No contrato monociclo, ambas completam em um ciclo.
+
+## Casos especiais obrigatórios
+
+- `rs2 = 0x00000000`: `CZERO.EQZ` produz `0`, `CZERO.NEZ` produz `rs1`.
+- `rs2 = 0x80000000` (apenas o bit de sinal é 1): é **diferente de zero**;
+  `CZERO.EQZ` devolve `rs1` e `CZERO.NEZ` devolve `0`.
+- `rs1 = 0x00000000`: ambas devolvem `0` independentemente de `rs2`.
+- `rd = rs1` ou `rd = rs2`: a leitura dos operandos ocorre antes da escrita na
+  borda de subida do clock.
+- `rd = x0`: escrita ignorada, `x0` permanece zero.
+
+## Exemplos para conferir
+
+| Instrução | `rs1` | `rs2` | `rd` |
+|---|---|---|---|
+| `CZERO.EQZ` | `0x12345678` | `0x00000000` | `0x00000000` |
+| `CZERO.EQZ` | `0x12345678` | `0x00000001` | `0x12345678` |
+| `CZERO.EQZ` | `0xDEADBEEF` | `0x80000000` | `0xDEADBEEF` |
+| `CZERO.NEZ` | `0x12345678` | `0x00000000` | `0x12345678` |
+| `CZERO.NEZ` | `0x12345678` | `0x00000001` | `0x00000000` |
+| `CZERO.NEZ` | `0xDEADBEEF` | `0x80000000` | `0x00000000` |
+
+## Notas para VHDL (`numeric_std`)
+
+- O decodificador deve distinguir `funct7 = "0000111"` (`0x07`) de `0x00`, `0x01`
+  e `0x20` antes de inspecionar `funct3 = "101"` (`0x5`, que no RV32I é `SRL`/`SRA`)
+  e `funct3 = "111"` (`0x7`, que no RV32I é `AND`).
+- Na ALU, a comparação direta `if rs2 = x"00000000" then ...` é combinacional,
+  simples e não depende de conversão para `signed`/`unsigned`.
+
+# RV32C (Zca) Implementation Reference
+# RV32C — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA, extensão "C" para instruções comprimidas de
+16 bits, versão 2.0 (RISC-V International, CC-BY-4.0).
+
+Este arquivo define o perfil RV32 da extensão `C` (`RV32IC` / `RV32IMC` /
+`RV32EC`) e complementa `riscv-rv32i.md` (ou `riscv-rv32e.md`). Instruções de
+ponto flutuante comprimidas (`C.FLW`, `C.FSW`, `C.FLWSP`, `C.FSWSP`, `C.FLD`,
+`C.FSD`, `C.FLDSP`, `C.FSDSP`) só valem se `F`/`D` também estiverem ativas;
+instruções exclusivas de RV64/RV128 (`C.LD`, `C.SD`, `C.ADDIW`, `C.SUBW`,
+`C.ADDW`) estão fora de escopo.
+
+> Status no repositório: especificação de referência pronta para novas iterações;
+> o `riscv-tests` oficial já inclui `rv32uc-p-rvc`, mas a habilitação no `rvgen`
+> exige estender `rvgen/contrato.py`, `rvgen/riscv_asm.py` e o modelo de ROM do
+> `spec-riscv-test` para suportar `instr_addr` alinhado a 2 bytes.
+
+## Impacto no contrato de busca e PC (`specs/cpu.md`)
+
+As portas de `entity cpu` permanecem **exatamente iguais**, mas duas regras de
+busca mudam com `C` ativo (`IALIGN = 16`):
+
+- `instr_addr` pode ser múltiplo de **2 bytes** (`instr_addr[0] = '0'`; o bit
+  `instr_addr[1]` pode ser `'0'` ou `'1'`).
+- A ROM virtual externa entrega em `instr_data[31:0]` os 4 bytes consecutivos
+  em little-endian a partir do endereço em bytes `instr_addr`
+  (`ROM[pc+3] || ROM[pc+2] || ROM[pc+1] || ROM[pc]`). Assim, uma instrução de
+  32 bits iniciada em endereço `4k + 2` chega completa em `instr_data[31:0]`,
+  e uma instrução comprimida de 16 bits chega em `instr_data[15:0]`.
+- **Detecção de comprimento:**
+  - Se `instr_data[1:0] /= "11"`: instrução comprimida de **16 bits**
+    (`ci = instr_data[15:0]`). O próximo PC sequencial é **`pc + 2`**.
+  - Se `instr_data[1:0] = "11"`: instrução padrão de **32 bits**
+    (`instr_data[31:0]`). O próximo PC sequencial é **`pc + 4`**.
+- **Endereço de retorno (link):** `C.JAL` e `C.JALR` gravam **`pc + 2`** em
+  `x1`; as instruções de 32 bits `JAL` e `JALR` continuam gravando **`pc + 4`**
+  em `rd`.
+- **Laço de parada:** o validador pode encerrar com `JAL x0, 0` (`0x0000006F`)
+  ou `C.J 0` (`0xA001`).
+
+## Registradores comprimidos
+
+Campos de 3 bits (`rd'`, `rs1'`, `rs2'`) mapeiam para **`x8` a `x15`**:
+
+```text
+reg_5bits = "01" || reg_3bits   -- 000 -> x8, 001 -> x9, ..., 111 -> x15
+```
+
+Campos de 5 bits (`rd`, `rs1`, `rs2`) mapeiam normalmente para `x0..x31` (ou
+`x0..x15` em `RV32EC`).
+
+## Codificação e expansão para RV32I
+
+Toda instrução `RV32C` é equivalente a uma instrução `RV32I` canônica (exceto
+pelo incremento do PC ser `+2` em vez de `+4` no link e no fluxo sequencial).
+Os campos de `ci[15:0]` são: `op = ci[1:0]` (quadrante) e `funct3 = ci[15:13]`.
+
+### Quadrante 0 (`op = 00`)
+
+| `funct3` | Instrução | Campos em `ci[15:0]` | Equivalente RV32I | Restrição |
+|---:|---|---|---|---|
+| `000` | `C.ADDI4SPN` | `nzuimm[5:4]=ci[12:11]`, `[9:6]=ci[10:7]`, `[2]=ci[6]`, `[3]=ci[5]`, `rd'=ci[4:2]` | `addi rd', x2, nzuimm` | `nzuimm ≠ 0` (`0x0000` ilegal) |
+| `010` | `C.LW` | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rd'=ci[4:2]` | `lw rd', uimm(rs1')` | `uimm[1:0] = 00` |
+| `110` | `C.SW` | `uimm[5:3]=ci[12:10]`, `rs1'=ci[9:7]`, `uimm[2]=ci[6]`, `uimm[6]=ci[5]`, `rs2'=ci[4:2]` | `sw rs2', uimm(rs1')` | `uimm[1:0] = 00` |
+
+### Quadrante 1 (`op = 01`)
+
+| `funct3` | Instrução | Discriminadores / campos em `ci[15:0]` | Equivalente RV32I |
+|---:|---|---|---|
+| `000` | `C.NOP` / `C.ADDI` | `imm[5]=ci[12]`, `rd=ci[11:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `addi rd, rd, imm` (`rd=0` é NOP) |
+| `001` | `C.JAL` *(RV32)* | `imm[11|4|9:8|10|6|7|3:1|5]=ci[12:2]`, `imm[0]=0` (sign-ext) | `jal x1, imm` *(link = `pc + 2`)* |
+| `010` | `C.LI` | `imm[5]=ci[12]`, `rd=ci[11:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `addi rd, x0, imm` (`rd ≠ 0`) |
+| `011` | `C.ADDI16SP` | `rd=x2`; `imm[9]=ci[12]`, `[4]=ci[6]`, `[6]=ci[5]`, `[8:7]=ci[4:3]`, `[5]=ci[2]`, `[3:0]=0` | `addi x2, x2, imm` (`imm ≠ 0`) |
+| `011` | `C.LUI` | `rd ≠ x0, x2`; `imm[17]=ci[12]`, `imm[16:12]=ci[6:2]`, `[11:0]=0` (sign-ext) | `lui rd, imm` (`imm ≠ 0`) |
+| `100` | `C.SRLI` | `ci[11:10]=00`, `ci[12]=0`, `rd'=ci[9:7]`, `shamt=ci[6:2]` | `srli rd', rd', shamt` |
+| `100` | `C.SRAI` | `ci[11:10]=01`, `ci[12]=0`, `rd'=ci[9:7]`, `shamt=ci[6:2]` | `srai rd', rd', shamt` |
+| `100` | `C.ANDI` | `ci[11:10]=10`, `imm[5]=ci[12]`, `rd'=ci[9:7]`, `imm[4:0]=ci[6:2]` (sign-ext) | `andi rd', rd', imm` |
+| `100` | `C.SUB` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=00`, `rs2'=ci[4:2]` | `sub rd', rd', rs2'` |
+| `100` | `C.XOR` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=01`, `rs2'=ci[4:2]` | `xor rd', rd', rs2'` |
+| `100` | `C.OR` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=10`, `rs2'=ci[4:2]` | `or rd', rd', rs2'` |
+| `100` | `C.AND` | `ci[12:10]=011`, `rd'=ci[9:7]`, `ci[6:5]=11`, `rs2'=ci[4:2]` | `and rd', rd', rs2'` |
+| `101` | `C.J` | mesmo imediato de `C.JAL` | `jal x0, imm` |
+| `110` | `C.BEQZ` | `imm[8|4:3]=ci[12:10]`, `rs1'=ci[9:7]`, `imm[7:6|2:1|5]=ci[6:2]`, `imm[0]=0` (sign-ext) | `beq rs1', x0, imm` |
+| `111` | `C.BNEZ` | mesmo imediato de `C.BEQZ` | `bne rs1', x0, imm` |
+
+### Quadrante 2 (`op = 10`)
+
+| `funct3` | Instrução | Discriminadores / campos em `ci[15:0]` | Equivalente RV32I |
+|---:|---|---|---|
+| `000` | `C.SLLI` | `ci[12]=0`, `rd=ci[11:7]` (`rd ≠ 0`), `shamt=ci[6:2]` | `slli rd, rd, shamt` |
+| `010` | `C.LWSP` | `uimm[5]=ci[12]`, `rd=ci[11:7]` (`rd ≠ 0`), `uimm[4:2]=ci[6:4]`, `uimm[7:6]=ci[3:2]`, `[1:0]=0` | `lw rd, uimm(x2)` |
+| `100` | `C.JR` | `ci[12]=0`, `rs1=ci[11:7]` (`rs1 ≠ 0`), `rs2=00000` | `jalr x0, 0(rs1)` |
+| `100` | `C.MV` | `ci[12]=0`, `rd=ci[11:7]` (`rd ≠ 0`), `rs2=ci[6:2]` (`rs2 ≠ 0`) | `add rd, x0, rs2` |
+| `100` | `C.EBREAK` | `ci[12]=1`, `ci[11:7]=00000`, `ci[6:2]=00000` (`0x9002`) | `ebreak` *(só com M-mode/traps)* |
+| `100` | `C.JALR` | `ci[12]=1`, `rs1=ci[11:7]` (`rs1 ≠ 0`), `rs2=00000` | `jalr x1, 0(rs1)` *(link = `pc + 2`)* |
+| `100` | `C.ADD` | `ci[12]=1`, `rd=ci[11:7]` (`rd ≠ 0`), `rs2=ci[6:2]` (`rs2 ≠ 0`) | `add rd, rd, rs2` |
+| `110` | `C.SWSP` | `uimm[5:2]=ci[12:9]`, `uimm[7:6]=ci[8:7]`, `[1:0]=0`, `rs2=ci[6:2]` | `sw rs2, uimm(x2)` |
+
+## Casos especiais obrigatórios
+
+- **`C.JALR` / `C.JAL` salvam `pc + 2`, não `pc + 4`!** Se o expansor apenas
+  traduzir `C.JALR` para `JALR` e o datapath sempre escrever `pc + 4` no link,
+  o retorno de função falhará. O datapath deve usar `pc + (2 se comprimida senão 4)`.
+- **Mistura de 16 e 32 bits:** uma instrução de 32 bits em `pc = 0x00000002`
+  (logo após uma comprimida em `0x00000000`) deve avançar para `0x00000006`.
+- **`C.LUI` estende o sinal de `ci[12]`** para os bits `[31:18]`, diferente do
+  `LUI` de 32 bits que já traz os 20 bits explícitos.
+- **`C.ADDI16SP` vs. `C.LUI`:** ambos têm `op = 01`, `funct3 = 011`; o que
+  os separa é `rd = x2` (`00010`).
+- **Imediatos embaralhados de `C.J`/`C.JAL` e `C.BEQZ`/`C.BNEZ`:** confira cada
+  bit na tabela; `imm[0]` é sempre `0`.
+- **Alvo de `C.JR` / `C.JALR`:** zera o bit 0 (`rs1 & 0xFFFFFFFE`), mas **não**
+  zera o bit 1 (alvos múltiplos de 2 são válidos).
+- **HINTs:** codificações com `rd = x0` (ex.: `C.ADDI x0, nzimm`, `C.LI x0, imm`,
+  `C.SLLI x0, shamt`, `C.MV x0, rs2`, `C.ADD x0, rs2`) executam como NOP (pois
+  escrita em `x0` já é ignorada).
+
+## Exemplos para conferir
+
+| Codificação `ci` | Instrução | Expansão / efeito |
+|---|---|---|
+| `0x0001` | `C.NOP` | `addi x0, x0, 0`; `pc <- pc + 2` |
+| `0x0505` | `C.ADDI x10, 1` | `addi x10, x10, 1`; `pc <- pc + 2` |
+| `0x157D` | `C.ADDI x10, -1` | `addi x10, x10, -1` (`ci[12]=1`, `ci[6:2]=11111`) |
+| `0x6105` | `C.ADDI16SP +32` | `addi x2, x2, 32` (`ci[2]=1 -> imm[5]=1`) |
+| `0x717D` | `C.ADDI16SP -16` | `addi x2, x2, -16` (`ci[12]=1`, `ci[6:2]=11111`) |
+| `0x6505` | `C.LUI x10, 1` | `lui x10, 0x00001` (`x10 = 0x00001000`) |
+| `0x757D` | `C.LUI x10, 0xFFFFF` | `lui x10, 0xFFFFF` (`x10 = 0xFFFFF000`) |
+| `0xA001` | `C.J 0` | `jal x0, 0` (laço de parada de 16 bits) |
+| `0x8082` | `C.JR x1` | `jalr x0, 0(x1)` (retorno `ret`) |
+| `0x9502` | `C.JALR x10` | `x1 <- pc + 2`; `pc <- x10 & 0xFFFFFFFE` |
+
+## Notas para VHDL (`numeric_std`)
+
+- A forma mais limpa e modular é criar um **descompressor puramente combinacional**
+  (`instr_data(15 downto 0) -> instr_32, is_compressed`) na entrada da busca:
+  o resto do decodificador e da ALU continua operando sobre instruções de 32 bits,
+  recebendo apenas o sinal `is_compressed` para selecionar `pc + 2` vs `pc + 4`
+  no próximo PC e no valor de link de `JAL`/`JALR`.
+- Use `resize(signed(...), 32)` para todos os imediatos com sinal (`C.ADDI`,
+  `C.LI`, `C.LUI`, `C.ADDI16SP`, `C.ANDI`, `C.J`, `C.JAL`, `C.BEQZ`, `C.BNEZ`).
+- Nunca confunda os 3 bits `rd'`/`rs1'`/`rs2'` com `x0..x7`: prefixe sempre
+  `"01" & campo` para obter `x8..x15`.
+
+# Zicsr + M-mode Implementation Reference
+# Zicsr + M-mode mínimo — referência de implementação
+
+Fonte: RISC-V Unprivileged ISA (`Zicsr` v2.0) e RISC-V Privileged Architecture
+v1.12, perfil **Machine-mode only (M-only)** (RISC-V International, CC-BY-4.0).
+
+Este arquivo estende `riscv-rv32i.md` (ou `riscv-rv32e.md`) adicionando acesso
+a registradores de controle e estado (CSRs), instruções de sistema (`ECALL`,
+`EBREAK`, `MRET`) e tratamento síncrono de exceções em modo M. Interrupções
+externas/temporizador assíncronas e modos S/U ficam fora de escopo deste perfil
+mínimo (podendo ser acrescentados depois com portas de interrupção).
+
+> Status no repositório: especificação de referência pronta para novas iterações;
+> o `riscv-tests` oficial já inclui `rv32mi`, mas a habilitação no `rvgen` exige
+> cadastrar o perfil em `rvgen/contrato.py`, `rvgen/riscv_asm.py` e no
+> `spec-riscv-test`.
+
+## Codificação (`opcode = 0x73`, `1110011` = SYSTEM)
+
+### Instruções `Zicsr` (6 instruções)
+
+Campo de endereço do CSR: `csr = instr[31:20]` (12 bits sem sinal).
+Imediato sem sinal das formas `I`: `zimm = 27'b0 || instr[19:15]`.
+
+| Instrução | `funct3` | Leitura do CSR | Escrita no CSR |
+|---|---:|---|---|
+| `CSRRW` | `0x1` | lê para `rd` (omitida se `rd = x0`) | escreve `rs1` |
+| `CSRRS` | `0x2` | lê para `rd` | `CSR <- CSR OR rs1` (omitida se `rs1 = x0`) |
+| `CSRRC` | `0x3` | lê para `rd` | `CSR <- CSR AND (NOT rs1)` (omitida se `rs1 = x0`) |
+| `CSRRWI` | `0x5` | lê para `rd` (omitida se `rd = x0`) | escreve `zimm` |
+| `CSRRSI` | `0x6` | lê para `rd` | `CSR <- CSR OR zimm` (omitida se `zimm = 0`) |
+| `CSRRCI` | `0x7` | lê para `rd` | `CSR <- CSR AND (NOT zimm)` (omitida se `zimm = 0`) |
+
+### Instruções de sistema e trap (`funct3 = 0x0`, `rs1 = 0`, `rd = 0`)
+
+| Instrução | Palavra exata (`instr[31:0]`) | `funct12` | Efeito |
+|---|---:|---:|---|
+| `ECALL` | `0x00000073` | `0x000` | dispara trap síncrono com `mcause = 11` |
+| `EBREAK` | `0x00100073` | `0x001` | dispara trap síncrono com `mcause = 3` |
+| `MRET` | `0x30200073` | `0x302` | retorna do trap: `pc <- mepc`, `MIE <- MPIE`, `MPIE <- 1` |
+
+## Mapa mínimo de CSRs (modo M)
+
+Endereços com `csr[11:10] = "11"` são **somente leitura** (MRO/RO): qualquer
+tentativa efetiva de escrita neles deve disparar exceção de instrução ilegal
+(`mcause = 2`).
+
+| Endereço | Nome | Acesso | Semântica e campos obrigatórios |
+|---:|---|---|---|
+| `0x300` | `mstatus` | MRW | `MIE = bit 3`, `MPIE = bit 7`, `MPP = bits[12:11]` (fixo `"11"` em M-only). Demais bits retornam `0` (WARL). |
+| `0x301` | `misa` | MRW (WARL) | `MXL = bits[31:30] = "01"` (32 bits) + bits das extensões ativas (`I`=bit 8, `E`=bit 4, `M`=bit 12, `A`=bit 0, `C`=bit 2, `F`=bit 5). Escritas podem ser ignoradas. |
+| `0x305` | `mtvec` | MRW | `BASE = mtvec[31:2] || "00"`, `MODE = mtvec[1:0]`. Para exceções síncronas, o PC de trap é sempre `BASE`. |
+| `0x340` | `mscratch` | MRW | Registrador de 32 bits de uso livre em modo M. |
+| `0x341` | `mepc` | MRW | Endereço da instrução que causou o trap. `mepc[0] = 0`; sem extensão `C`, `mepc[1:0] = "00"` (WARL). |
+| `0x342` | `mcause` | MRW | Bit 31 = `0` (exceção síncrona); bits `[30:0]` = código da causa. |
+| `0x343` | `mtval` | MRW | Valor auxiliar do trap (endereço desalinhado, palavra da instrução ilegal ou `0`). |
+| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | MRW | Contador de 64 bits de ciclos de clock (incrementa 1 por borda de subida fora de reset; escrita explícita vence o incremento no mesmo ciclo). |
+| `0xB02` / `0xB82` | `minstret` / `minstreth` | MRW | Contador de 64 bits de instruções concluídas (não conta instruções que sofreram trap). |
+| `0xC00` / `0xC80` | `cycle` / `cycleh` | RO | Espelho somente leitura de `mcycle` / `mcycleh`. |
+| `0xC02` / `0xC82` | `instret` / `instreth` | RO | Espelho somente leitura de `minstret` / `minstreth`. |
+| `0xF14` | `mhartid` | MRO | Constante `0x00000000`. |
+
+## Códigos de exceção síncrona (`mcause`)
+
+| Código | Causa | `mtval` sugerido |
+|---:|---|---|
+| `0` | Instruction address misaligned (alvo de salto/branch com bit 1 = 1 quando sem `C`) | endereço-alvo |
+| `2` | Illegal instruction (opcode desconhecido, escrita em CSR RO, CSR inexistente) | `instr_data` |
+| `3` | Breakpoint (`EBREAK`) | `pc` (ou `0`) |
+| `4` | Load address misaligned (ex.: `LH` com bit 0 = 1, `LW` com bits `[1:0] /= "00"`) | `data_addr` |
+| `6` | Store/AMO address misaligned (ex.: `SH` com bit 0 = 1, `SW` com bits `[1:0] /= "00"`) | `data_addr` |
+| `11` | Environment call from M-mode (`ECALL`) | `0` |
+
+## Regras gerais de atomicidade e traps
+
+- **Atomicidade de CSR:** leitura e escrita acontecem na mesma instrução: `rd`
+  recebe o valor **anterior** do CSR; se `rd = rs1`, o valor lido de `rs1` antes
+  da borda é usado na escrita do CSR.
+- **Efeitos colaterais suprimidos:** em `CSRRS`/`CSRRC` com `rs1 = x0` (ou
+  `CSRRSI`/`CSRRCI` com `zimm = 0`), **nenhuma escrita** ocorre — portanto ler
+  um CSR somente leitura (`cycle`, `mhartid`) com `CSRRS rd, csr, x0` é legal e
+  **não** gera trap.
+- **Entrada em trap síncrono:** na borda de subida da instrução que falha:
+  1. `mepc <- pc` (endereço da instrução que causou a exceção);
+  2. `mcause <- código da exceção` (bit 31 = `0`);
+  3. `mtval <- valor auxiliar`;
+  4. `mstatus.MPIE <- mstatus.MIE`, `mstatus.MIE <- 0`, `mstatus.MPP <- "11"`;
+  5. `pc <- mtvec[31:2] || "00"`;
+  6. **Nenhuma escrita** em `rd` nem na RAM (`data_write = '0'`) ocorre nesse ciclo.
+- **Saída de trap (`MRET`):** `pc <- mepc`, `mstatus.MIE <- mstatus.MPIE`,
+  `mstatus.MPIE <- 1`, `mstatus.MPP <- "11"`.
+- **Reset assíncrono (`rst = '1'`):** `pc = 0`, `mstatus.MIE = 0`, `mstatus.MPP = "11"`,
+  `mcause = 0`, `mepc = 0`, `mtvec = 0`, `mscratch = 0`, `mtval = 0`,
+  `mcycle = 0`, `minstret = 0`.
+
+## Exemplos para conferir
+
+| Sequência | Resultado esperado |
+|---|---|
+| `CSRRW x1, mscratch, x2` (com `mscratch = 0x11`, `x2 = 0x22`) | `x1 = 0x00000011`, `mscratch = 0x00000022` |
+| `CSRRS x3, mhartid, x0` | `x3 = 0x00000000`, sem trap (escrita omitida) |
+| `CSRRWI x0, mhartid, 1` | trap com `mcause = 2` (escrita em CSR RO) |
+| `ECALL` em `pc = 0x00000020` com `mtvec = 0x00000100` | `mepc = 0x00000020`, `mcause = 11`, próximo `pc = 0x00000100` |
+| `MRET` após somar `4` em `mepc` (`mepc = 0x00000024`) | próximo `pc = 0x00000024`, `MIE` restaurado |
+
+## Notas para VHDL (`numeric_std`)
+
+- Mantenha a unidade de CSR em um bloco próprio (`csr_unit`) com leitura
+  combinacional para o `rd` e atualização síncrona na borda de subida de `clk`
+  (com reset assíncrono em `rst = '1'`).
+- Prioridade na escrita do `pc`: **trap síncrono > `MRET` > `JAL`/`JALR` > branch tomada > `pc + 4`**.
+- Quando um trap é detectado (inclusive desalinhamento de store), garanta
+  combinacionalmente que `data_write <= '0'` e `reg_write <= '0'` para impedir
+  efeitos colaterais parciais na RAM ou no banco de registradores.
+- Em `mcycle`/`minstret` de 64 bits, use `unsigned(63 downto 0)` internamente e
+  exponha `bits(31 downto 0)` e `bits(63 downto 32)` nos endereços baixo e alto.
+
+# Essential VHDL Generation Specification
+You MUST follow this specification.
+# Especificação essencial de VHDL gerado
+
+Estas regras valem para todo VHDL escrito pelo `rvgen` e são verificadas por
+GHDL com VHDL-2008.
+
+1. Use somente `ieee.std_logic_1164` e `ieee.numeric_std`; não use pacotes
+   aritméticos não padronizados.
+2. Para extensão de sinal, use `resize(signed(...), largura)`. Nunca repita
+   manualmente um bit de sinal em concatenações.
+
+   ```vhdl
+   imm_i <= std_logic_vector(resize(signed(instr(31 downto 20)), 32));
+   ```
+
+3. Faça conversões explicitamente com `signed(...)`, `unsigned(...)` e
+   `std_logic_vector(...)`; mantenha as larguras compatíveis antes de operar.
+4. Todo sinal deve ter um único driver. Em processos combinacionais, atribua
+   valores padrão a todas as saídas para não inferir latches.
+5. Uma função que lê sinal ou estado declarado na arquitetura deve ser
+   `impure`; prefira processo combinacional quando isso não for necessário.
+6. Entregue um arquivo completo: uma entidade por arquivo, sem placeholders,
+   elipses ou trechos omitidos.
+7. Arrays observados pelo testbench devem ser arrays 1-D de palavras de 32
+   bits. Mantenha a guarda de faixa e o índice de um array na mesma expressão
+   condicional.
+8. Use identificadores e comentários em inglês.
