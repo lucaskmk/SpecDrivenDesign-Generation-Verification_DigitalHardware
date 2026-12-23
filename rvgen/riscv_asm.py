@@ -42,7 +42,12 @@ _MNEMONICOS_RV32C = {
 }
 _MNEMONICOS_ZICSR = {
     "csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci",
-    "ecall", "ebreak", "mret",
+    "ecall", "ebreak", "mret", "wfi",
+}
+_MNEMONICOS_RV32A = {
+    "lr.w", "sc.w",
+    "amoswap.w", "amoadd.w", "amoxor.w", "amoand.w", "amoor.w",
+    "amomin.w", "amomax.w", "amominu.w", "amomaxu.w",
 }
 _MNEMONICOS_RV32F = {
     "flw", "fsw", "fmadd.s", "fmsub.s", "fnmsub.s", "fnmadd.s",
@@ -58,8 +63,9 @@ _MARCH_POR_ISA = {
     "rv32imb_zicond": "rv32im_zba_zbb_zbs_zicond",
     "rv32imcb_zicond_zicsr": "rv32imc_zba_zbb_zbs_zicond_zicsr",
     "rv32imfcb_zicond_zicsr": "rv32imfc_zba_zbb_zbs_zicond_zicsr",
+    "rv32imafcb_zicond_zicsr": "rv32imafc_zba_zbb_zbs_zicond_zicsr_zifencei",
 }
-_ISAS_COM_RVC = {"rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr"}
+_ISAS_COM_RVC = {"rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr", "rv32imafcb_zicond_zicsr"}
 _ROTULO = re.compile(r"[A-Za-z_.$][A-Za-z0-9_.$]*:")
 _ALVO_NUMERICO = re.compile(r"[-+]?(?:0x[0-9a-fA-F]+|\d+)$")
 
@@ -87,6 +93,10 @@ def _mnemonicos_da_isa(isa: str) -> set[str]:
         return (_MNEMONICOS_RV32I | _MNEMONICOS_RV32M | _MNEMONICOS_RV32B
                 | _MNEMONICOS_ZICOND | _MNEMONICOS_RV32C | _MNEMONICOS_ZICSR
                 | _MNEMONICOS_RV32F)
+    if isa == "rv32imafcb_zicond_zicsr":
+        return (_MNEMONICOS_RV32I | _MNEMONICOS_RV32M | _MNEMONICOS_RV32A
+                | _MNEMONICOS_RV32B | _MNEMONICOS_ZICOND | _MNEMONICOS_RV32C
+                | _MNEMONICOS_ZICSR | _MNEMONICOS_RV32F)
     raise ErroAssemblyRV32I(f"ISA sem capacidade de assembly configurada: {isa}")
 
 
@@ -240,4 +250,15 @@ def validar_assembly_rv32imfcb_zicond_zicsr(fonte: str, *, exigir_labels_control
 
 def assemble_rv32imfcb_zicond_zicsr(fonte: str, *, exigir_labels_controle: bool = False) -> dict[int, int]:
     return assemble_riscv(fonte, isa="rv32imfcb_zicond_zicsr",
+                          exigir_labels_controle=exigir_labels_controle)
+
+
+def validar_assembly_rv32imafcb_zicond_zicsr(fonte: str, *, exigir_labels_controle: bool = False) -> None:
+    """Valida estímulos RV32IMAFCB_Zicond_Zicsr (I + M + A + F + C/Zca + B + Zicond + Zicsr/M+U)."""
+    validar_assembly_riscv(fonte, isa="rv32imafcb_zicond_zicsr",
+                           exigir_labels_controle=exigir_labels_controle)
+
+
+def assemble_rv32imafcb_zicond_zicsr(fonte: str, *, exigir_labels_controle: bool = False) -> dict[int, int]:
+    return assemble_riscv(fonte, isa="rv32imafcb_zicond_zicsr",
                           exigir_labels_controle=exigir_labels_controle)

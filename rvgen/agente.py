@@ -911,6 +911,7 @@ class Agente:
         hierarquia = (
             "rv32i", "rv32im", "rv32imb_zicond",
             "rv32imcb_zicond_zicsr", "rv32imfcb_zicond_zicsr",
+            "rv32imafcb_zicond_zicsr",
         )
         aceitos: dict[str, str] = {"assemble_rv32i": "rv32i"}
         if self.isa in hierarquia:
@@ -2139,10 +2140,12 @@ class Agente:
             "Use direct VHDL entity instantiation with named port association for every instance; "
             "the required form is `u_name : entity work.name port map (...)`. Declare every "
             "interconnecting signal and map every functional component port. Do NOT use `open` "
-            "for a functional output. Do NOT reimplement decoder, register-file, ALU, branch, "
-            "next-PC, or load/store behavior inside `cpu`: compose these entities instead. "
+            "for a functional output. Do NOT reimplement behavior already owned by a generated "
+            "component (such as decoder, register-file, ALU, branch, next-PC, or load/store "
+            "when a corresponding entity exists): compose these entities instead. "
             "The only logic permitted directly in `cpu` is integration wiring and state not owned "
-            "by a generated component"
+            "by a generated component (including integer/FP register files or pipeline registers "
+            "if no separate block was decomposed for them)"
             + ("; multiplication, division and remainder (`*`, `/`, `rem`, `mod`) are never "
                "allowed in `cpu`" if self.topo_sem_conta else "") +
             ". The generated VHDL is rejected unless every entity below "
@@ -4324,9 +4327,10 @@ async def inventory_visible_hierarchy(dut):
             caminhos_internos = {p for p in inventario.get("paths", []) if p.count(".") == 1}
         except (OSError, json.JSONDecodeError, AttributeError):
             caminhos_internos = set()
+        interface_vhdl = self._interface_do_bloco(bloco)
         portas_publicas = {f"dut.{nome}" for nome in re.findall(
             r"\b([A-Za-z][A-Za-z0-9_]*)\s*:\s*(?:in|out|inout)\b",
-            self._interface_do_bloco(bloco), flags=re.IGNORECASE)}
+            interface_vhdl, flags=re.IGNORECASE)}
         caminhos_internos -= portas_publicas
         camada = (" This is an internal diagnostic integration test: preserve a direct read of "
                   "at least one simulator-confirmed internal signal." if interno else "")
@@ -4337,6 +4341,7 @@ async def inventory_visible_hierarchy(dut):
                 "Do NOT change VHDL, remove assertions, or weaken expected behavior. Preserve "
                 "the test intent. Ensure every value assigned to a DUT port fits its declared "
                  f"width (use masking when testing RV32 wraparound).{camada}\n\n"
+                 f"Current public DUT interface:\n```vhdl\n{interface_vhdl}\n```\n\n"
                  f"Failure evidence:\n{evidencia}\n\nCurrent testbench:\n```python\n{atual}\n```\n\n"
                  f"{tabela_falhas}\n\n"
                  "Every row in the failure table is from the same execution. Correct ALL of "
@@ -4369,6 +4374,7 @@ async def inventory_visible_hierarchy(dut):
                           {"role": "user", "content":
                             "Send a complete syntactically valid Cocotb module in one ```python block. "
                             f"Preserve all required internal probes and the {self._montador_de_estimulos()} call. "
+                            f"Valid public ports: {json.dumps(sorted(portas_publicas))}. "
                             f"Every DUT path must be either a public port or one of these exact "
                             f"simulator-confirmed internal paths: {json.dumps(sorted(caminhos_internos))}. "
                             f"Do not use unconfirmed paths such as: {json.dumps(nao_inventados)}."}]
@@ -5033,6 +5039,7 @@ async def inventory_visible_hierarchy(dut):
                                     testes.extend(promovidos)
                                     rejeicao_plano_publico = ""
                                     replanejamentos_publicos = 0
+                                    self._escalamentos_publicos = 0
                                 else:
                                     raise ErroPlanoTeste("nenhum candidato isolado passou na simulacao")
                             except ErroPlanoTeste as e:
@@ -5056,6 +5063,18 @@ async def inventory_visible_hierarchy(dut):
                                     self.relatar("  tres planos publicos recusados; escalando o plano "
                                                   "com a evidencia acumulada ...")
                                     replanejamentos_publicos = 0
+                                    escalamentos_publicos = getattr(self, "_escalamentos_publicos", 0) + 1
+                                    self._escalamentos_publicos = escalamentos_publicos
+                                    if escalamentos_publicos >= 2:
+                                        self.relatar(
+                                            f"  cobertura {bloco['name']:<13} LIMITE: "
+                                            f"planos publicos recusados repetidamente; avancando para o proximo portao"
+                                        )
+                                        self._log({"evento": "testbench_expansao_encerrada_por_limite",
+                                                   "bloco": bloco["name"],
+                                                   "motivo": rejeicao_plano_publico})
+                                        self._escalamentos_publicos = 0
+                                        expansao_concluida = True
                             continue
                         self.relatar(f"  cobertura {bloco['name']:<13} COMPLETE: "
                                       f"{1 + casos_adicionados} caso(s) aprovados")
