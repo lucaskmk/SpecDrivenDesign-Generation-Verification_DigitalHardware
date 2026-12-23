@@ -2,7 +2,7 @@
 
 - RV32IMAFCB_ZICOND_ZICSR pipeline 5 estágios (IF, ID, EX, MEM, WB) pronta para Linux NOMMU em modo M
 
-Esta especificação evolui a CPU pipeline 5 estágios da Etapa 5 (`RV32IMFCB_ZICOND_ZICSR`)
+Esta especificação evolui a CPU pipeline 5 estágios da Etapa 5
 adicionando:
 1. Extensão atômica **RV32A (`Zalrsc` + `Zaamo`)** — 11 instruções (`LR.W`, `SC.W`, `AMO*.W`) com máquina de estados de 2 ciclos no estágio MEM para `AMO*` (zero laço combinacional).
 2. **Modo M completo para Linux NOMMU** (`ECALL`, `EBREAK`, `MRET`, `WFI`, `FENCE`, `FENCE.I`, `mie`, `mip`, `mstatus.MIE/MPIE/MPP`, `mtvec` Direct/Vectored, exceções síncronas e interrupções assíncronas `irq_timer`, `irq_software`, `irq_external`).

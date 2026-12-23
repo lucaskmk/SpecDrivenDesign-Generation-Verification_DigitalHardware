@@ -96,14 +96,22 @@ class Executor:
     def comando(self, pasta: Path, *, json_saida: Path, workdir: Path,
                 build_root: Path, casos: list[str] | None = None,
                 etapa: str = "rv32i", ondas: bool = False,
-                traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
+                traco_completo: bool = False,
+                interface: str = "legacy") -> tuple[list[str], dict[str, str]]:
         raise NotImplementedError
 
     def rodar(self, pasta: Path, *, json_saida: Path, workdir: Path,
                 build_root: Path, casos: list[str] | None = None,
                 etapa: str = "rv32i", timeout: float = 3600.0,
-                ondas: bool = False, traco_completo: bool = False) -> Execucao:
-        opcoes = {"ondas": ondas, "traco_completo": traco_completo} if (ondas or traco_completo) else {}
+                ondas: bool = False, traco_completo: bool = False,
+                interface: str = "legacy") -> Execucao:
+        opcoes: dict[str, object] = {}
+        if ondas:
+            opcoes["ondas"] = ondas
+        if traco_completo:
+            opcoes["traco_completo"] = traco_completo
+        if interface != "legacy":
+            opcoes["interface"] = interface
         cmd, env_extra = self.comando(pasta, json_saida=json_saida,
                                        workdir=workdir, build_root=build_root,
                                        casos=casos, etapa=etapa, **opcoes)
@@ -208,11 +216,14 @@ class ExecutorLocal(Executor):
     def comando(self, pasta: Path, *, json_saida: Path, workdir: Path,
                 build_root: Path, casos: list[str] | None = None,
                 etapa: str = "rv32i", ondas: bool = False,
-                traco_completo: bool = False) -> tuple[list[str], dict[str, str]]:
+                traco_completo: bool = False,
+                interface: str = "legacy") -> tuple[list[str], dict[str, str]]:
         # A API do wrapper grava invariavelmente ``<out>/report.json``.
         isa_juiz = ct.isa_do_juiz(etapa) if etapa in ct.ISAS else etapa
         cmd = [str(self.testador), "--cpu", str(pasta), "--riscv-tests",
                str(self.riscv_tests), "--out", str(json_saida.parent), "--isa", isa_juiz]
+        if interface != "legacy":
+            cmd += ["--interface", interface]
         if casos:
             nomes = []
             for caso in casos:

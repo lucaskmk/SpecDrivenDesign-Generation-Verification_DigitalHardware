@@ -94,7 +94,7 @@ def _official_cases(source: Path) -> dict[int, dict[str, object]]:
 
 
 def _run_one(runner, sources: list[Path], program: Path, name: str, out: Path, max_cycles: int,
-             *, waves: bool = False, full_trace: bool = False) -> dict:
+             *, waves: bool = False, full_trace: bool = False, interface: str = "legacy") -> dict:
     from cocotb_tools.runner import VHDL
 
     case_dir = out / name
@@ -104,13 +104,15 @@ def _run_one(runner, sources: list[Path], program: Path, name: str, out: Path, m
     config = case_dir / "config.json"
     trace = case_dir / "trace.json"
     vcd = case_dir / "wave.vcd"
+    test_module = "spec_riscv_test.tb_avalon" if interface == "avalon_mm" else "spec_riscv_test.tb_riscv"
     _json(config, {"elf": str(program), "test": name, "max_cycles": max_cycles,
+                   "interface": interface,
                    "report": str(report), "trace": str(trace) if full_trace else None})
     env = dict(os.environ)
     project_root = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = project_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     try:
-        runner.test(hdl_toplevel="cpu", hdl_toplevel_lang="vhdl", test_module="spec_riscv_test.tb_riscv",
+        runner.test(hdl_toplevel="cpu", hdl_toplevel_lang="vhdl", test_module=test_module,
                     build_dir=out / "build", test_args=["--std=08"],
                     plusargs=[f"--vcd={vcd}"] if waves else [],
                     extra_env={**env, "SPEC_RISCV_TEST_CONFIG": str(config)}, log_file=log)
@@ -133,12 +135,14 @@ def _run_one(runner, sources: list[Path], program: Path, name: str, out: Path, m
 
 def run(args: argparse.Namespace) -> dict:
     cpu, tests, out = Path(args.cpu).resolve(), Path(args.riscv_tests).resolve(), Path(args.out).resolve()
+    interface = getattr(args, "interface", "legacy")
     report_path = out / "report.json"
     try:
-        validate_top(cpu)
+        validate_top(cpu, interface=interface)
         sources = sources_for(cpu)
     except ValueError as error:
-        result = {"status": "failed", "kind": "cpu_contract", "message": str(error), "fix": "Ajuste src/cpu.vhd para specs/cpu.md."}
+        spec_ref = "specs/avalon-mm.md" if interface == "avalon_mm" else "specs/cpu.md"
+        result = {"status": "failed", "kind": "cpu_contract", "message": str(error), "fix": f"Ajuste src/cpu.vhd para {spec_ref}."}
         _json(report_path, result)
         return result
     # Compile first: an invalid CPU must be diagnosed even on a machine that
@@ -200,7 +204,7 @@ def run(args: argparse.Namespace) -> dict:
     outcomes = []
     for suite, label, program in built:
         outcome = _run_one(runner, sources, program, label, out, args.max_cycles,
-                           waves=args.waves, full_trace=args.full_trace)
+                           waves=args.waves, full_trace=args.full_trace, interface=interface)
         case = outcome.get("test_case")
         if isinstance(case, int):
             name = label.removeprefix(f"{suite}-p-")
@@ -221,7 +225,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--riscv-tests", required=True, help="clone do riscv-tests")
     parser.add_argument("--out", default="spec-riscv-test/out", help="diretório de relatórios")
     parser.add_argument("--tests", help="lista CSV de testes rv32ui; padrão: toda a seleção RV32I suportada")
-    parser.add_argument("--isa", choices=sorted(ISA_PROFILES), default="rv32i", help="perfil ISA: rv32i ou rv32im")
+    parser.add_argument("--isa", choices=sorted(ISA_PROFILES), default="rv32i", help="perfil ISA: rv32i, rv32im ou rv32ima")
+    parser.add_argument("--interface", choices=("legacy", "avalon_mm"), default="legacy",
+                        help="interface de memória da CPU: legacy (padrão) ou avalon_mm")
     parser.add_argument("--max-cycles", type=int, default=20_000)
     parser.add_argument("--waves", action="store_true", help="grava VCD da execução Cocotb oficial")
     parser.add_argument("--full-trace", action="store_true", help="grava traço público completo por ciclo")

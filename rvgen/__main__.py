@@ -47,7 +47,7 @@ from . import ollama as ol
 from .agente import (PAPEIS_ORQUESTRADOR, Agente, ErroGeracao, ErroIntegridade,
                      placar_de)
 from .config import GEMINI_URL, PROVEDORES, REPO_ROOT, ErroConfig, ler_config
-from .llm import ClienteAzure, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
+from .llm import ClienteAzure, ClienteBedrock, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
 
 VERDE = "\033[32m"
 VERMELHO = "\033[31m"
@@ -711,6 +711,12 @@ def cmd_gerar(args: argparse.Namespace) -> int:
             if cfg.vllm_reasoning_effort:
                 desc += f", reasoning_effort {cfg.vllm_reasoning_effort}"
             return cli, m, desc
+        if provedor == "bedrock":
+            m = modelo_arg or cfg.bedrock_model
+            cli = ClienteBedrock(m, region=cfg.bedrock_region,
+                                 temperatura=cfg.temperatura, timeout=cfg.timeout_s,
+                                 max_tokens=cfg.bedrock_max_tokens)
+            return cli, m, f"bedrock {m} ({cfg.bedrock_region})"
         if provedor == "azure":
             if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
                 raise ErroConfig("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e "
@@ -841,6 +847,7 @@ def cmd_gerar(args: argparse.Namespace) -> int:
                          tentativas_revisao_semantica=args.tentativas_revisao_semantica,
                          max_casos_teste=args.max_casos_teste,
                         max_casos_internos=args.max_casos_internos,
+                        max_regressoes_oficiais=getattr(args, "max_regressoes_oficiais", None),
                         parallel_testes=args.parallel_testes,
                      exemplo=Path(args.exemplo) if args.exemplo else None,
                      descricao=descricao, forcar=args.forcar,
@@ -864,8 +871,9 @@ def cmd_gerar(args: argparse.Namespace) -> int:
                        quartus_relatorio_inicial=quartus_rel_ini,
                        clientes_por_papel=clientes_por_papel or None,
                        contratos_dependencias_na_correcao=bool(
-                           getattr(args, "contratos_dependencias_na_correcao", False)
+                           getattr(args, "contratos_dependencias_na_correcao", True)
                        ),
+                       interface=getattr(args, "interface", "legacy") or "legacy",
                        relatar=relator.linha)
     try:
         if sessao_existente:
@@ -948,22 +956,56 @@ def cmd_retomar(args: argparse.Namespace) -> int:
     return cmd_gerar(args)
 
 
+def _ler_cpu_da_sessao(origem: Path) -> dict[str, str] | None:
+    """Le `isa` e `microarquitetura` do evento `inicio` da sessao mais recente."""
+    rvgen_dir = origem / ".rvgen"
+    if not rvgen_dir.is_dir():
+        return None
+    sessoes = sorted(rvgen_dir.glob("sessao-*"), reverse=True)
+    for sessao in sessoes:
+        registro = sessao / "sessao.jsonl"
+        if not registro.is_file():
+            continue
+        try:
+            for linha in registro.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(linha)
+                except ValueError:
+                    continue
+                if ev.get("evento") == "inicio" and ev.get("isa") and ev.get("microarquitetura"):
+                    return {
+                        "isa": str(ev["isa"]),
+                        "microarquitetura": str(ev["microarquitetura"]),
+                        "fonte": registro.relative_to(origem).as_posix(),
+                    }
+        except OSError:
+            continue
+    return None
+
+
 def cmd_otimizar(args: argparse.Namespace) -> int:
     """Etapa de otimizacao PPA (Performance, Power, Area) guiada por Quartus STA + CoreMark."""
     from . import otimizacao as opt
 
-    try:
-        cfg = ler_config()
-        cpu = ct.ler_configuracao_cpu()
-        ct.validar_isa(cpu["isa"])
-        executor = ex.escolher_executor("local", cfg.imagem_docker)
-    except (ErroConfig, ct.ErroContrato, ex.ErroExecutor) as e:
-        return erro(str(e))
+    def erro(msg: str) -> int:
+        print(f"ERRO: {msg}", file=sys.stderr)
+        return 2
 
     origem = resolver_pasta(args.cpu)
     destino = (origem if args.in_place else
                resolver_pasta(args.saida) if args.saida else
                origem.parent / f"{origem.name}_opt")
+
+    try:
+        cfg = ler_config()
+        cpu = _ler_cpu_da_sessao(origem)
+        fonte_cpu = cpu.pop("fonte") if cpu else "specs/cpu.md"
+        if cpu is None:
+            cpu = ct.ler_configuracao_cpu()
+        ct.validar_isa(cpu["isa"])
+        executor = ex.escolher_executor("local", cfg.imagem_docker)
+    except (ErroConfig, ct.ErroContrato, ex.ErroExecutor) as e:
+        return erro(str(e))
 
     provedor = args.provedor or cfg.provedor
     if provedor == "openrouter":
@@ -982,6 +1024,11 @@ def cmd_otimizar(args: argparse.Namespace) -> int:
         cliente = ClienteOpenAI(cfg.vllm_url, cfg.vllm_key, modelo, provedor="vllm",
                                 temperatura=cfg.temperatura, timeout=cfg.timeout_s,
                                 reasoning_effort=cfg.vllm_reasoning_effort)
+    elif provedor == "bedrock":
+        modelo = args.modelo or cfg.bedrock_model
+        cliente = ClienteBedrock(modelo, region=cfg.bedrock_region,
+                                 temperatura=cfg.temperatura, timeout=cfg.timeout_s,
+                                 max_tokens=cfg.bedrock_max_tokens)
     elif provedor == "azure":
         if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
             return erro("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e LUNA6_API_KEY devem estar definidas (.env ou ambiente).")
@@ -989,7 +1036,7 @@ def cmd_otimizar(args: argparse.Namespace) -> int:
         cliente = ClienteAzure(cfg.azure_endpoint, cfg.azure_key, modelo, cfg.azure_api_version,
                                temperatura=cfg.temperatura, timeout=cfg.timeout_s)
     else:
-        return erro(f"provedor {provedor!r} nao suportado em otimizar; use openrouter, google, vllm ou azure.")
+        return erro(f"provedor {provedor!r} nao suportado em otimizar; use openrouter, google, vllm, azure ou bedrock.")
 
     act_elfs = Path(args.act_elfs).resolve() if args.act_elfs else None
     act_ext = [x.strip() for x in args.act_extensoes.split(",") if x.strip()] if args.act_extensoes else None
@@ -997,6 +1044,7 @@ def cmd_otimizar(args: argparse.Namespace) -> int:
     objetivo = args.objetivo or ("coremark" if coremark_elf else "fmax")
 
     print(f"rvgen otimizar -> {destino.relative_to(REPO_ROOT).as_posix()}  (de {origem.name})")
+    print(f"  ISA/arch : {cpu['isa']} / {cpu['microarquitetura']}  (de {fonte_cpu})")
     print(f"  objetivo : {objetivo} | dispositivo: Cyclone V {args.dispositivo} | rodadas: {args.iteracoes}")
     print(f"  modelo   : {provedor} {modelo}")
     if act_elfs:
@@ -1110,6 +1158,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--act-no-loop", action="store_true",
                    help="padrao quando --act/--act-elfs esta ativo: realimenta falhas do ACT4 "
                         "no laco de correcao (preserva placar blind inicial e usa foco rapido)")
+    g.add_argument("--interface", choices=ct.INTERFACES, default="legacy",
+                   help="perfil de interface de memoria da CPU: legacy (padrao) ou avalon_mm")
     g.add_argument("--act-blind", action="store_true",
                    help="desativa a realimentacao do ACT4: executa ACT4 apenas como camada "
                         "cega ao final, sem corrigir falhas do ACT4")
@@ -1129,8 +1179,13 @@ def main(argv: list[str] | None = None) -> int:
                         "(padrao: permite; a decomposicao livre ja levou o M para um bloco "
                         "proprio sem essa regra)")
     g.add_argument("--contratos-dependencias-na-correcao", action="store_true",
-                   help="opcional (padrao: desligado): inclui os contratos semanticos das "
-                        "dependencias diretas ao corrigir um arquivo VHDL pai")
+                   default=True,
+                   help="padrao: inclui os contratos semanticos das dependencias diretas "
+                        "ao corrigir um arquivo VHDL pai")
+    g.add_argument("--sem-contratos-dependencias-na-correcao",
+                   dest="contratos_dependencias_na_correcao", action="store_false",
+                   help="desativa a inclusao dos contratos semanticos das dependencias "
+                        "diretas ao corrigir um arquivo VHDL pai")
     # aceito para reproduzir o comando de luna6_evolui_im_5; hoje e o padrao
     g.add_argument("--permitir-conta-no-topo", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--max-blocos", type=int, default=None, metavar="N",
@@ -1140,6 +1195,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="maximo de casos Cocotb incrementais por componente (padrao: 32)")
     g.add_argument("--max-casos-internos", type=int, default=8,
                    help="maximo de diagnósticos Cocotb internos por componente (padrao: 8)")
+    g.add_argument("--max-regressoes-oficiais", type=int, default=None, metavar="N",
+                   help="maximo de regressoes Cocotb focadas geradas por rodada apos falhas "
+                        "do spec-riscv-test (padrao: sem limite; 0 pula a geracao)")
     g.add_argument("--parallel-testes", type=int, default=1,
                    help="candidatos incrementais independentes por lote (padrao: 1)")
     g.add_argument("--testes-componentes", action="store_true",
@@ -1211,6 +1269,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-casos-internos", type=int, default=None,
                    help="maximo de diagnosticos Cocotb internos por componente "
                         "(padrao: o da sessao original, ou 8)")
+    r.add_argument("--max-regressoes-oficiais", type=int, default=None, metavar="N",
+                   help="maximo de regressoes Cocotb focadas geradas por rodada apos falhas "
+                        "do spec-riscv-test (padrao: sem limite; 0 pula a geracao)")
     r.add_argument("--parallel-testes", type=int, default=1,
                    help="candidatos incrementais independentes por lote (padrao: 1)")
     r.add_argument("--executor", choices=["auto", "local", "docker"], default=None)
@@ -1225,6 +1286,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--act-no-loop", action="store_true",
                    help="padrao quando --act/--act-elfs esta ativo: realimenta falhas do ACT4 "
                         "no laco de correcao (permite retomar sessao reprovada no ACT4)")
+    r.add_argument("--interface", choices=ct.INTERFACES, default="legacy",
+                   help="perfil de interface de memoria da CPU: legacy (padrao) ou avalon_mm")
     r.add_argument("--act-blind", action="store_true",
                    help="desativa a realimentacao do ACT4 na retomada (apenas camada cega)")
     r.add_argument("--quartus", action="store_true",
@@ -1239,8 +1302,13 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--quartus-relatorio-inicial", metavar="JSON", default=None,
                    help="opcional: reutiliza um relatorio JSON Quartus ja existente na rodada 0")
     r.add_argument("--contratos-dependencias-na-correcao", action="store_true",
-                   help="opcional (padrao: desligado): inclui os contratos semanticos das "
-                        "dependencias diretas ao corrigir um arquivo VHDL pai")
+                   default=True,
+                   help="padrao: inclui os contratos semanticos das dependencias diretas "
+                        "ao corrigir um arquivo VHDL pai")
+    r.add_argument("--sem-contratos-dependencias-na-correcao",
+                   dest="contratos_dependencias_na_correcao", action="store_false",
+                   help="desativa a inclusao dos contratos semanticos das dependencias "
+                        "diretas ao corrigir um arquivo VHDL pai")
     r.set_defaults(func=cmd_retomar)
 
     c = sub.add_parser("comparar", help="experimentos lado a lado: veredito, custo, tokens")

@@ -393,16 +393,22 @@ def otimizar_cpu(
         raise ErroGeracao(f"CPU de origem nao passou spec-riscv-test ({placar_de(ex_base_of).texto()})")
     relatar(f"  baseline spec-riscv-test : {placar_de(ex_base_of).texto()} ({ex_base_of.segundos} s)")
 
+    relatar(f"  baseline Quartus ({dispositivo}): sintese + Fitter + STA ...")
+    t_q = time.monotonic()
     rel_q_best = executor.rodar_quartus(
         pasta_destino, saida_dir=sessao / "quartus" / "baseline", dispositivo=dispositivo)
+    relatar(f"  baseline Quartus         : {'ok' if (rel_q_best.get('compiles') or rel_q_best.get('status') == 'passed') else 'FALHOU'} ({round(time.monotonic() - t_q, 1)} s)")
     if not (rel_q_best.get("compiles") or rel_q_best.get("status") == "passed"):
         raise ErroGeracao(f"CPU de origem nao compilou no Quartus ({rel_q_best.get('errors')})")
 
     cm_best: dict[str, Any] | None = None
     if coremark_elf is not None:
+        relatar("  baseline CoreMark        : executando simulacao ...")
+        t_cm = time.monotonic()
         cm_best = cm_runner(
             pasta_destino, coremark_elf, sessao / "coremark" / "baseline",
             rel_q_best.get("fmax_mhz"))
+        relatar(f"  baseline CoreMark        : {cm_best.get('status')} ({round(time.monotonic() - t_cm, 1)} s)")
         if cm_best.get("status") != "passed":
             raise ErroGeracao(f"CPU de origem falhou no CoreMark: {cm_best.get('message')}")
 
@@ -574,9 +580,12 @@ def otimizar_cpu(
                 continue
 
         # 5. Portão (c): Quartus 25.1 (Fit + STA + Power + Top-8 Critical Paths)
+        relatar(f"  Quartus ({dispositivo}): sintese + Fitter + STA ...")
+        t_q = time.monotonic()
         rel_q_novo = executor.rodar_quartus(
             pasta_destino, saida_dir=sessao / "quartus" / f"opt-it{it:02d}",
             dispositivo=dispositivo)
+        relatar(f"  Quartus         : {'ok' if (rel_q_novo.get('compiles') or rel_q_novo.get('status') == 'passed') else 'FALHOU'} ({round(time.monotonic() - t_q, 1)} s)")
         if not (rel_q_novo.get("compiles") or rel_q_novo.get("status") == "passed"):
             erros_q = rel_q_novo.get("errors") or []
             res_q = f"{erros_q[0].get('etapa')}:{erros_q[0].get('id')} {erros_q[0].get('mensagem', '')[:100]}" if erros_q else "fit falhou"
@@ -591,9 +600,12 @@ def otimizar_cpu(
         # 6. Portão (d): CoreMark (se configurado)
         cm_novo: dict[str, Any] | None = None
         if coremark_elf is not None:
+            relatar("  CoreMark        : executando simulacao ...")
+            t_cm = time.monotonic()
             cm_novo = cm_runner(
                 pasta_destino, coremark_elf, sessao / "coremark" / f"opt-it{it:02d}",
                 rel_q_novo.get("fmax_mhz"))
+            relatar(f"  CoreMark        : {cm_novo.get('status')} ({round(time.monotonic() - t_cm, 1)} s)")
             if cm_novo.get("status") != "passed":
                 _rollback()
                 motivo = f"CoreMark falhou ({cm_novo.get('message', '')[:100]})"

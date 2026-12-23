@@ -20,9 +20,9 @@ irq_external : in std_logic := '0'; -- External IRQ (e.g. UART)(MEIP, cause 11)
 
 | Instruction | Encoding | Required Behavior |
 |---|---|---|
-| `ECALL` | `0x00000073` | Synchronous trap with `mcause = 11` (0x0000000B), `mepc = PC`, `mtval = 0` |
+| `ECALL` | `0x00000073` | Synchronous trap with `mcause = 11` (`0x0000000B`) from M-mode or `mcause = 8` (`0x00000008`) from U-mode, `mepc = PC`, `mtval = 0` |
 | `EBREAK` | `0x00100073` | Synchronous trap with `mcause = 3` (0x00000003), `mepc = PC`, `mtval = PC` |
-| `MRET` | `0x30200073` | `mstatus.MIE <= mstatus.MPIE`, `mstatus.MPIE <= '1'`, `mstatus.MPP <= "11"`, flush pipeline, `PC <= mepc` |
+| `MRET` | `0x30200073` | `mstatus.MIE <= mstatus.MPIE`, `mstatus.MPIE <= '1'`, `priv_mode <= mstatus.MPP`, `mstatus.MPP <= "00"` (U-mode, lowest implemented), flush pipeline, `PC <= mepc` |
 | `WFI` | `0x10500073` | Execute as legal `NOP` (advances PC; never traps as illegal) |
 | `FENCE` | `opcode=0001111, funct3=000` | Execute as legal `NOP` (advances PC) |
 | `FENCE.I` | `opcode=0001111, funct3=001` | Flush IF/ID/EX pipeline stages and resume at `PC + 4` |
@@ -34,7 +34,7 @@ interrupt and Linux early-boot CSRs:
 
 | Address | Name | Access | Behavior |
 |---|---|---|---|
-| `0x300` | `mstatus` | RW | Bit 3 = `MIE`, Bit 7 = `MPIE`, Bits 12:11 = `MPP` (hardwired `"11"`), Bits 14:13 = `FS` (RW if FPU present). Reset: `MIE=0, MPIE=0, MPP="11"`. |
+| `0x300` | `mstatus` | RW | Bit 3 = `MIE`, Bit 7 = `MPIE`, Bits 12:11 = `MPP` (WARL: `"00"` = U-mode, `"11"` = M-mode; other encodings clamped to `"00"`), Bits 14:13 = `FS` (RW if FPU present). Reset: `MIE=0, MPIE=0, MPP="11"`, `priv_mode=M`. |
 | `0x301` | `misa` | RO/WARL | `0x40001125` (RV32 + I + M + A + F + C). Writes ignored. |
 | `0x304` | `mie` | RW | Bit 3 = `MSIE`, Bit 7 = `MTIE`, Bit 11 = `MEIE`. Other bits 0. Reset: `0`. |
 | `0x305` | `mtvec` | RW | Bits 31:2 = `BASE`, Bits 1:0 = `MODE` (`00` Direct, `01` Vectored; `10`/`11` masked to `00`). Reset: `0`. |

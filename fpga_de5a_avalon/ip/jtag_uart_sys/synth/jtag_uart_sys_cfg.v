@@ -1,0 +1,5 @@
+config jtag_uart_sys_cfg;
+		design jtag_uart_sys;
+		instance jtag_uart_sys.jtag_uart_0 use jtag_uart_sys_altera_avalon_jtag_uart_191.jtag_uart_sys_altera_avalon_jtag_uart_191_zwxycby;
+endconfig
+

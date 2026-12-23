@@ -52,6 +52,7 @@ __all__ = [
     "ClienteOpenAI",
     "ClienteAzure",
     "ClienteGemini",
+    "ClienteBedrock",
     "extrair_json",
     "extrair_vhdl",
     "extrair_python",
@@ -440,6 +441,102 @@ class ClienteGemini:
                         segundos=round(time.monotonic() - inicio, 2), motivo_finalizacao=candidato.get("finishReason"),
                         repeticoes_rede=len(repeticoes),
                         tokens_raciocinio=uso.get("thoughtsTokenCount"))
+
+
+class ClienteBedrock:
+    """Modelo via AWS Bedrock Converse API (Claude, DeepSeek, Llama, Nova, etc.).
+
+    Usa as credenciais padrao da cadeia do boto3 (variaveis AWS_ACCESS_KEY_ID /
+    AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN, AWS_PROFILE ou IAM role).
+    """
+
+    provedor = "bedrock"
+
+    def __init__(self, modelo: str, *, region: str = "us-east-1",
+                 temperatura: float = 0.2, timeout: float = 900.0,
+                 max_tokens: int = 16384, tentativas: int = 3) -> None:
+        self.modelo = modelo
+        self.region = region
+        self.temperatura = temperatura
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.tentativas = max(1, tentativas)
+        self._client: Any = None
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            try:
+                import boto3
+                from botocore.config import Config as BotoConfig
+            except ImportError as e:
+                raise ErroLLM(
+                    "boto3 nao esta instalado neste ambiente. "
+                    "Instale com `.venv/bin/python -m pip install boto3`."
+                ) from e
+            cfg = BotoConfig(
+                read_timeout=self.timeout,
+                connect_timeout=30,
+                retries={"max_attempts": self.tentativas, "mode": "standard"},
+            )
+            self._client = boto3.client("bedrock-runtime", region_name=self.region, config=cfg)
+        return self._client
+
+    def conversar(self, mensagens: Mensagens, *, schema: dict | None = None,
+                   temperatura: float | None = None) -> Resposta:
+        del schema  # vai no prompt pelo agente
+        sistema: list[dict[str, str]] = []
+        conversa: list[dict[str, Any]] = []
+        for m in mensagens:
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            if role == "system":
+                sistema.append({"text": content})
+            else:
+                b_role = "assistant" if role == "assistant" else "user"
+                conversa.append({"role": b_role, "content": [{"text": content}]})
+        if not conversa:
+            conversa.append({"role": "user", "content": [{"text": ""}]})
+
+        inference_cfg: dict[str, Any] = {"maxTokens": self.max_tokens}
+        # Reasoning models (e.g. gpt-6-luna, gpt-6.1-terra) reject the temperature parameter.
+        modelo_l = self.modelo.lower()
+        if not any(k in modelo_l for k in ("luna", "terra", "sol", "astra")):
+            inference_cfg["temperature"] = self.temperatura if temperatura is None else temperatura
+        kwargs: dict[str, Any] = {
+            "modelId": self.modelo,
+            "messages": conversa,
+            "inferenceConfig": inference_cfg,
+        }
+        if sistema:
+            kwargs["system"] = sistema
+
+        inicio = time.monotonic()
+        client = self._get_client()
+        try:
+            dados = client.converse(**kwargs)
+        except Exception as e:  # noqa: BLE001
+            raise ErroLLM(f"bedrock ({self.modelo}): {e}") from e
+
+        try:
+            blocos = dados["output"]["message"]["content"]
+            texto = "".join(b.get("text", "") for b in blocos if isinstance(b, dict))
+        except (KeyError, TypeError):
+            raise ErroLLM(f"bedrock ({self.modelo}): resposta sem output.message.content") from None
+
+        uso = dados.get("usage") or {}
+        in_tok = uso.get("inputTokens")
+        cache_r = uso.get("cacheReadInputTokens") or 0
+        cache_w = uso.get("cacheWriteInputTokens") or 0
+        tokens_entrada = (in_tok + cache_r + cache_w) if in_tok is not None else None
+        return Resposta(
+            texto=texto,
+            provedor=self.provedor,
+            modelo=self.modelo,
+            tokens_entrada=tokens_entrada,
+            tokens_saida=uso.get("outputTokens"),
+            segundos=round(time.monotonic() - inicio, 2),
+            motivo_finalizacao=dados.get("stopReason"),
+        )
 
 
 # --------------------------------------------------------------------------

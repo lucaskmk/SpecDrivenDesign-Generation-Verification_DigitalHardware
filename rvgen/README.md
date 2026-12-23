@@ -30,12 +30,19 @@ python -m rvgen preparar --verificar
 python -m rvgen gerar entregas/minha_cpu
 ```
 
-Opções operacionais úteis:
+Opções operacionais úteis (**padrão recomendado para novos projetos**):
 
 ```bash
 python -m rvgen gerar entregas/minha_cpu \
-  --testes-componentes --gates-componentes --regressoes-componentes
+  --testes-componentes --gates-componentes --regressoes-componentes \
+  --max-regressoes-oficiais 5
 ```
+
+`--max-regressoes-oficiais N` limita quantas regressões Cocotb focadas são
+geradas por rodada após falhas do `spec-riscv-test` (ex.: `5` evita gastar
+dezenas de chamadas LLM antes de corrigir um bug central; `0` pula a geração
+e vai direto à correção). Omitir a flag mantém o comportamento legado sem
+limite, preservando a reprodutibilidade de execuções anteriores.
 
 `--descricao` e `--descricao-arquivo` acrescentam orientação à LLM sem
 alterar o contrato verificável. `--provedor`, `--modelo` e `--executor`

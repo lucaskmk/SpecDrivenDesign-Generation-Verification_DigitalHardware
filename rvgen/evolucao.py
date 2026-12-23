@@ -232,7 +232,7 @@ def aplicar_plano(arq: dict, bruto: object, max_blocos: int = 8
             if acao == "keep":
                 if not antigo:
                     return None, {}, [], f"`{nome}` não existe na CPU de origem; use change ou new"
-                if (de not in (None, [nome]) or
+                if (de not in (None, [], [nome]) or
                         (portas is not None and not _mesmas_portas(portas, antigo["ports"])) or
                         (deps is not None and sorted(deps) != sorted(antigo["depends_on"]))):
                     return None, {}, [], (f"`{nome}` está como keep, mas muda nome de origem, portas "

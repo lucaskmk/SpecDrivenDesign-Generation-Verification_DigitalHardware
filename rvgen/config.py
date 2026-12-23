@@ -6,7 +6,7 @@ que muda de uma maquina para outra entra por variavel de ambiente, e o
 `.env` da raiz (o mesmo da trilha A, ver `.env.example`) so preenche o que
 o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
 
-    RVGEN_PROVEDOR       ollama | openrouter | vllm | google | azure
+    RVGEN_PROVEDOR       ollama | openrouter | vllm | google | azure | bedrock
                          (padrao: openrouter se OPENROUTER_API_KEY estiver definida, senao ollama)
     RVGEN_MODELO         nome do modelo                  (padrao: perfil pela VRAM)
     OLLAMA_HOST          endereco do servidor Ollama     (padrao: candidatos)
@@ -18,6 +18,8 @@ o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
                          ao vLLM (opcional; sem ela, o padrao do modelo)
     LUNA6_AZURE_ENDPOINT / LUNA6_DEPLOYMENT_NAME / LUNA6_API_VERSION / LUNA6_API_KEY
                          deployment Azure OpenAI (APIM) da Luna, com --provedor azure
+    BEDROCK_MODEL_ID     modelId/inference profile do AWS Bedrock (padrao: us.anthropic.claude-sonnet-4-5-20250929-v1:0)
+    AWS_REGION           regiao AWS do Bedrock (padrao: us-east-1)
     GEMINI_API_KEY        chave da Gemini API
     RVGEN_GEMINI_MODEL    modelo Gemini (padrao: gemini-2.5-flash)
     RVGEN_NUM_CTX        janela de contexto no Ollama    (padrao: 16384)
@@ -51,7 +53,7 @@ __all__ = [
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-PROVEDORES = ("ollama", "openrouter", "vllm", "google", "azure")
+PROVEDORES = ("ollama", "openrouter", "vllm", "google", "azure", "bedrock")
 EXECUTORES = ("auto", "local", "docker")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -123,6 +125,9 @@ class Config:
     azure_deployment: str | None = None
     azure_api_version: str = "2024-12-01-preview"
     azure_key: str | None = None
+    bedrock_region: str = "us-east-1"
+    bedrock_model: str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    bedrock_max_tokens: int = 16384
 
 
 def _int(ambiente: MutableMapping[str, str], nome: str, padrao: int) -> int:
@@ -183,4 +188,7 @@ def ler_config(ambiente: MutableMapping[str, str] | None = None,
         azure_deployment=(amb.get("LUNA6_DEPLOYMENT_NAME") or "").strip() or None,
         azure_api_version=(amb.get("LUNA6_API_VERSION") or "").strip() or "2024-12-01-preview",
         azure_key=(amb.get("LUNA6_API_KEY") or "").strip() or None,
+        bedrock_region=(amb.get("AWS_REGION") or amb.get("AWS_DEFAULT_REGION") or "us-east-1").strip(),
+        bedrock_model=(amb.get("BEDROCK_MODEL_ID") or "us.anthropic.claude-sonnet-4-5-20250929-v1:0").strip(),
+        bedrock_max_tokens=_int(amb, "BEDROCK_MAX_TOKENS", 16384),
     )

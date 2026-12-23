@@ -661,6 +661,7 @@ class Agente:
                     tentativas_revisao_semantica: int = 3,
                     max_casos_teste: int = 32,
                    max_casos_internos: int = 8,
+                    max_regressoes_oficiais: int | None = None,
                     parallel_testes: int = 1,
                   exemplo: Path | None = None, descricao: str | None = None,
                   forcar: bool = False, testes_componentes: bool = False,
@@ -683,7 +684,8 @@ class Agente:
                  quartus_max_iteracoes: int = 6,
                  quartus_relatorio_inicial: Path | None = None,
                  clientes_por_papel: dict[str, Cliente] | None = None,
-                 contratos_dependencias_na_correcao: bool = False,
+                 contratos_dependencias_na_correcao: bool = True,
+                 interface: str = "legacy",
                  relatar: Callable[[str], None] = print,
                  protegidos: Callable[[], str] | None = None,
                  caso_de_fumaca: Callable[[], str] = _caso_de_fumaca) -> None:
@@ -701,6 +703,10 @@ class Agente:
         self.tentativas_revisao_semantica = max(1, tentativas_revisao_semantica)
         self.max_casos_teste = max_casos_teste
         self.max_casos_internos = max(1, max_casos_internos)
+        self.max_regressoes_oficiais = (
+            max(0, max_regressoes_oficiais)
+            if max_regressoes_oficiais is not None else None
+        )
         self.parallel_testes = max(1, parallel_testes)
         # tetos desta execucao (None = sem teto); `retomar` comeca a contar de novo
         self.max_chamadas = max_chamadas if max_chamadas and max_chamadas > 0 else None
@@ -738,7 +744,9 @@ class Agente:
         self.protegidos = protegidos or (lambda: hash_de(arquivos_protegidos()))
         self.caso_de_fumaca = caso_de_fumaca
         self.nome = re.sub(r"[^a-z0-9_]", "_", self.pasta.name.lower()) or "cpu_gerada"
-        self.contrato = ct.texto_do_contrato(microarquitetura, isa)
+        ct.validar_interface(interface)
+        self.interface = interface
+        self.contrato = ct.texto_do_contrato(microarquitetura, isa, interface=self.interface)
         self.contrato_testes = self.contrato + "\n\n# Cocotb Testbench Rules\n" + ct.texto_de_testes()
         self.sessao = (Path(sessao_existente).resolve() if sessao_existente else
                        self.pasta / ".rvgen" / f"sessao-{datetime.now():%Y%m%d-%H%M%S}")
@@ -2604,6 +2612,16 @@ class Agente:
         falhas = [item for item in rel["results"]
                    if isinstance(item, dict) and item.get("status") != "passed" and
                    str(item.get("test", "")).strip() not in existentes]
+        if self.max_regressoes_oficiais is not None:
+            if self.max_regressoes_oficiais == 0:
+                if falhas:
+                    self.relatar(f"  regressao oficial: pulada (--max-regressoes-oficiais 0); "
+                                 f"{len(falhas)} falha(s) pendente(s)")
+                return set()
+            if len(falhas) > self.max_regressoes_oficiais:
+                self.relatar(f"  regressao oficial: limitando lote a {self.max_regressoes_oficiais} "
+                             f"de {len(falhas)} falha(s) pendente(s)")
+                falhas = falhas[:self.max_regressoes_oficiais]
         geradas: set[str] = set()
         for indice, falha in enumerate(falhas, 1):
             teste_oficial = str(falha["test"])
@@ -3377,11 +3395,12 @@ async def inventory_visible_hierarchy(dut):
             if vcd.exists() and trace.exists():
                 return atual
         self.relatar(f"  execução oficial focal: Cocotb + VCD + traço completo para {foco} ...")
+        opcoes_itf = {"interface": self.interface} if self.interface != "legacy" else {}
         ex = self.executor.rodar(
             self.pasta, json_saida=destino / "report.json",
             workdir=self.sessao / "sim" / f"oficial-{nome}",
             build_root=self.sessao / "build" / f"oficial-{nome}",
-            casos=[foco], etapa=self.isa, ondas=True, traco_completo=True)
+            casos=[foco], etapa=self.isa, ondas=True, traco_completo=True, **opcoes_itf)
         resultado = next((item for item in (ex.relatorio or {}).get("results", [])
                           if item.get("test") == foco), {})
         vcd_bruto = str(resultado.get("vcd", "")).strip()
@@ -5472,10 +5491,11 @@ async def inventory_visible_hierarchy(dut):
             if etapa != self.isa:
                 o_que += f"; programa da base I, a CPU e {self.isa.upper()}"
         self.relatar(f"  spec-riscv-test {rotulo}: {o_que} ...")
+        opcoes_itf = {"interface": self.interface} if self.interface != "legacy" else {}
         ex = self.executor.rodar(
             self.pasta, json_saida=self.sessao / "spec-riscv-test" / rotulo / "report.json",
             workdir=self.sessao / "sim" / rotulo, build_root=self.sessao / "build",
-            casos=casos, etapa=etapa)
+            casos=casos, etapa=etapa, **opcoes_itf)
         p = placar_de(ex)
         self._log({"evento": "spec-riscv-test", "rotulo": rotulo, "etapa": etapa,
                    "casos": casos, "comando": ex.comando, "codigo": ex.codigo,
@@ -6323,7 +6343,7 @@ async def inventory_visible_hierarchy(dut):
         Um erro do GHDL continua mandando no alvo: nada roda antes de compilar.
         Sem ele, a primeira divergencia do contrato aponta o arquivo.
         """
-        avisos = ct.verificar_contrato({a: self._ler(a) for a in arquivos})
+        avisos = ct.verificar_contrato({a: self._ler(a) for a in arquivos}, interface=self.interface)
         if not avisos:
             return alvo, texto
         texto += ("\n\nContract check (static inspection of the text; a suggestion):\n"
