@@ -12,12 +12,14 @@ pytest; o pytest do repositorio coleta estes testes igual.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import unittest
 import urllib.error
 from unittest import mock
 
 from rvgen.config import carregar_env, ler_config
-from rvgen.llm import (ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM, _espera_pedida,
+from rvgen.llm import (ClienteClaudeCode, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM, _espera_pedida,
                        extrair_json, extrair_python, extrair_vhdl)
 from rvgen.tests.servidor_falso import ServidorFalso
 
@@ -315,6 +317,46 @@ class TestConfig(unittest.TestCase):
         cfg = ler_config({"RVGEN_PROVEDOR": "google", "GEMINI_API_KEY": "k",
                           "RVGEN_GEMINI_MODEL": "gemini-x"}, usar_env_arquivo=False)
         self.assertEqual((cfg.provedor, cfg.gemini_key, cfg.gemini_modelo), ("google", "k", "gemini-x"))
+
+
+class TestClienteClaudeCode(unittest.TestCase):
+
+    def _conversar(self, mensagens, **dados):
+        saida = {"is_error": False, "result": "ok", "stop_reason": "end_turn",
+                 "modelUsage": {"claude-opus-5-6": {}},
+                 "usage": {"input_tokens": 2, "cache_creation_input_tokens": 30,
+                           "cache_read_input_tokens": 100, "output_tokens": 7,
+                           "output_tokens_details": {"thinking_tokens": 4}}, **dados}
+        with mock.patch("rvgen.llm.subprocess.run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(saida), "")) as run:
+            return ClienteClaudeCode("claude-opus-5-6").conversar(mensagens), run.call_args
+
+    def test_sem_ferramentas_e_conta_tokens_do_cache(self):
+        r, chamada = self._conversar([{"role": "system", "content": "s"},
+                                      {"role": "user", "content": "oi"}])
+        comando = chamada.args[0]
+        self.assertEqual(comando[comando.index("--tools") + 1], "")
+        self.assertIn("--safe-mode", comando)
+        self.assertIn("--system-prompt-file", comando)
+        self.assertEqual(chamada.kwargs["input"], "oi")
+        self.assertEqual((r.texto, r.modelo, r.tokens_entrada, r.tokens_saida, r.tokens_raciocinio),
+                         ("ok", "claude-opus-5-6", 132, 7, 4))
+
+    def test_conversa_longa_marca_os_papeis_e_corte_vira_length(self):
+        r, chamada = self._conversar([{"role": "user", "content": "a"},
+                                      {"role": "assistant", "content": "b"},
+                                      {"role": "user", "content": "c"}], stop_reason="max_tokens")
+        self.assertIn('<turn role="assistant">\nb\n</turn>', chamada.kwargs["input"])
+        self.assertEqual(r.motivo_finalizacao, "length")
+
+    def test_erro_do_claude_code_vira_erro_llm(self):
+        with self.assertRaisesRegex(ErroLLM, "limite do plano"):
+            self._conversar([{"role": "user", "content": "a"}], is_error=True,
+                            result="limite do plano")
+
+    def test_resposta_emendada_pelo_claude_code_conta_como_cortada(self):
+        r, _ = self._conversar([{"role": "user", "content": "a"}], num_turns=2)
+        self.assertEqual(r.motivo_finalizacao, "length")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ que muda de uma maquina para outra entra por variavel de ambiente, e o
 `.env` da raiz (o mesmo da trilha A, ver `.env.example`) so preenche o que
 o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
 
-    RVGEN_PROVEDOR       ollama | openrouter | vllm | google | azure | bedrock
+    RVGEN_PROVEDOR       ollama | openrouter | vllm | google | azure | bedrock | claude-code
                          (padrao: openrouter se OPENROUTER_API_KEY estiver definida, senao ollama)
     RVGEN_MODELO         nome do modelo                  (padrao: perfil pela VRAM)
     OLLAMA_HOST          endereco do servidor Ollama     (padrao: candidatos)
@@ -20,6 +20,9 @@ o ambiente ainda nao definiu -- o ambiente sempre vence o arquivo.
                          deployment Azure OpenAI (APIM) da Luna, com --provedor azure
     BEDROCK_MODEL_ID     modelId/inference profile do AWS Bedrock (padrao: us.anthropic.claude-sonnet-4-5-20250929-v1:0)
     AWS_REGION           regiao AWS do Bedrock (padrao: us-east-1)
+    RVGEN_CLAUDE_BIN     executavel do Claude Code, com --provedor claude-code (padrao: claude);
+                         no WSL pode ser o claude.exe do Windows
+    RVGEN_CLAUDE_EFFORT  low | medium | high | xhigh | max (padrao: medium)
     GEMINI_API_KEY        chave da Gemini API
     RVGEN_GEMINI_MODEL    modelo Gemini (padrao: gemini-2.5-flash)
     RVGEN_NUM_CTX        janela de contexto no Ollama    (padrao: 16384)
@@ -53,7 +56,7 @@ __all__ = [
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-PROVEDORES = ("ollama", "openrouter", "vllm", "google", "azure", "bedrock")
+PROVEDORES = ("ollama", "openrouter", "vllm", "google", "azure", "bedrock", "claude-code")
 EXECUTORES = ("auto", "local", "docker")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
@@ -128,6 +131,8 @@ class Config:
     bedrock_region: str = "us-east-1"
     bedrock_model: str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
     bedrock_max_tokens: int = 16384
+    claude_bin: str = "claude"
+    claude_effort: str = "medium"
 
 
 def _int(ambiente: MutableMapping[str, str], nome: str, padrao: int) -> int:
@@ -191,4 +196,7 @@ def ler_config(ambiente: MutableMapping[str, str] | None = None,
         bedrock_region=(amb.get("AWS_REGION") or amb.get("AWS_DEFAULT_REGION") or "us-east-1").strip(),
         bedrock_model=(amb.get("BEDROCK_MODEL_ID") or "us.anthropic.claude-sonnet-4-5-20250929-v1:0").strip(),
         bedrock_max_tokens=_int(amb, "BEDROCK_MAX_TOKENS", 16384),
+        claude_bin=(amb.get("RVGEN_CLAUDE_BIN") or "claude").strip(),
+        claude_effort=_escolha(amb, "RVGEN_CLAUDE_EFFORT", "medium",
+                               ("low", "medium", "high", "xhigh", "max")),
     )

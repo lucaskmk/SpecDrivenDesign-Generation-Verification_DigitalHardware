@@ -1157,6 +1157,15 @@ new strategy
             self.agente(modelo, ExecutorFalso([])).gerar()
         self.assertFalse((self.pasta / "architecture.json").exists())
 
+    def test_portas_num_texto_so_viram_lista(self):
+        # rodada real (14/12/2026, deepseek-v4-pro): o texto virava uma porta por letra
+        bloco = {"responsibility": "r", "ports": "a : in std_logic; b : out std_logic_vector(3 downto 0);"}
+        blocos, motivo = validar_arquitetura({"blocks": [{**bloco, "name": "alu"},
+                                                         {**bloco, "name": "cpu"}]})
+        self.assertEqual(motivo, "")
+        self.assertEqual(blocos[0]["ports"],
+                         ["a : in std_logic", "b : out std_logic_vector(3 downto 0)"])
+
     def test_prompt_de_decomposicao_nao_pede_ids_fr_rv(self):
         modelo = ModeloFalso({"decomposicao": [PLANO_VALIDO]})
         self.agente(modelo, ExecutorFalso([ok(1), ok(24), ok(35)])).gerar()

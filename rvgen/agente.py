@@ -307,11 +307,14 @@ def validar_arquitetura(bruta: Any, max_blocos: int = MAX_BLOCOS_PADRAO
         if nome in vistos:
             return None, f"bloco {nome} repetido"
         vistos.add(nome)
+        portas = b.get("ports") or []
+        if isinstance(portas, str):  # alguns modelos mandam a lista num texto so, separada por `;`
+            portas = [p.strip() for p in portas.split(";") if p.strip()]
         blocos.append({
             "name": nome,
             "file": f"src/{nome}.vhd",
             "responsibility": str(b.get("responsibility", "")).strip(),
-            "ports": [str(p) for p in (b.get("ports") or [])],
+            "ports": [str(p) for p in portas],
             "satisfies": [str(s) for s in (b.get("satisfies") or [])],
             "design_rationale": str(b.get("design_rationale", "")).strip(),
             "depends_on": [str(d).strip().lower() for d in (b.get("depends_on") or [])],
@@ -2064,7 +2067,9 @@ class Agente:
                     "segundos": r.segundos, "cortes": r.cortes,
                     "repeticoes_rede": getattr(r, "repeticoes_rede", 0),
                     "motivo_finalizacao": r.motivo_finalizacao,
-                    "temperatura": temperatura,
+                    # o claude-code nao aceita temperatura; la quem vale e o effort
+                    "temperatura": None if r.provedor == "claude-code" else temperatura,
+                    "effort": getattr(cliente, "effort", None),
                     "mensagens": registradas,
                     "resposta": r.texto})
         if r.motivo_finalizacao == "length":
