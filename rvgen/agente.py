@@ -1921,7 +1921,9 @@ class Agente:
                 r = self._chamar("revisao_semantica_especificacao",
                                  self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),
                                  mensagens, temperatura=0.0)
-                resposta = r.texto.strip()
+                # O pedido mostra os vereditos entre crases e ha modelo que responde igual.
+                resposta = re.sub(r"^[`*]+((?:APPROVED|REVISE)[^\n`*]*)[`*]+", r"\1", r.texto.strip(),
+                                  flags=re.IGNORECASE)
                 if resposta.upper() == "APPROVED":
                     self._log({"evento": "especificacao_aprovada", "bloco": bloco["name"],
                                "arquivo": self._caminho_especificacao(bloco).relative_to(self.pasta).as_posix(),

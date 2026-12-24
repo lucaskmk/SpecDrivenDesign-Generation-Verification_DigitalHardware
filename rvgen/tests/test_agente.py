@@ -1034,6 +1034,20 @@ new strategy
                             and e["resultado"] == "resposta_invalida"
                             and e["motivo"] == "resposta_vazia" for e in eventos))
 
+    def test_revisao_semantica_aceita_veredito_entre_crases(self):
+        modelo = ModeloFalso({
+            "decomposicao": [PLANO_VALIDO],
+            "revisao_semantica_especificacao": ["`APPROVED`", "`REVISE`\n- reset ambiguo",
+                                                 "**APPROVED**", "APPROVED"],
+        })
+        ex = ExecutorFalso([ok(1), ok(40)])
+        r = self.agente(modelo, ex, tentativas_revisao_semantica=2).gerar()
+        self.assertTrue(r.objetivo_atingido)
+        eventos = [json.loads(l) for l in (r.sessao / "sessao.jsonl").read_text().splitlines()]
+        self.assertFalse([e for e in eventos if e.get("resultado") == "resposta_invalida"])
+        self.assertEqual([e["evidencia"] for e in eventos if e["evento"] == "especificacao_reprovada"],
+                         ["- reset ambiguo"])
+
     def test_revise_em_cpu_citando_dependencia_nao_dispara_cascata(self):
         # Antes do fix, mencionar "contradicts alu" em um REVISE de cpu disparava
         # cascata para alu e pulava a revisao de cpu.
