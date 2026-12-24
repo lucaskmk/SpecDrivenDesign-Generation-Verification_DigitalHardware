@@ -39,10 +39,13 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Iterator
 
 __all__ = [
@@ -53,6 +56,7 @@ __all__ = [
     "ClienteAzure",
     "ClienteGemini",
     "ClienteBedrock",
+    "ClienteClaudeCode",
     "extrair_json",
     "extrair_vhdl",
     "extrair_python",
@@ -536,6 +540,81 @@ class ClienteBedrock:
             tokens_saida=uso.get("outputTokens"),
             segundos=round(time.monotonic() - inicio, 2),
             motivo_finalizacao=dados.get("stopReason"),
+        )
+
+
+class ClienteClaudeCode:
+    """Claude pelo Claude Code sem interface (`claude -p`), com o login da maquina.
+
+    Roda sem ferramentas e sem personalizacao (CLAUDE.md, skills, hooks, MCP),
+    numa pasta vazia: o modelo so responde texto, como nos outros provedores.
+    O Claude Code ainda acrescenta cerca de 1 mil tokens de contexto proprio.
+    Ele nao aceita temperatura nem turnos `assistant` prontos: a conversa com
+    mais de um turno vai num texto so, com o papel de cada turno marcado.
+    """
+
+    provedor = "claude-code"
+
+    def __init__(self, modelo: str, *, binario: str = "claude", effort: str = "medium",
+                 timeout: float = 900.0) -> None:
+        self.modelo = modelo
+        self.binario = binario
+        self.effort = effort
+        self.timeout = timeout
+
+    def _caminho(self, arquivo: Path) -> str:
+        """No WSL, o claude.exe so entende caminho do Windows."""
+        if arquivo.as_posix().startswith("/") and self.binario.lower().endswith(".exe"):
+            return subprocess.run(["wslpath", "-w", str(arquivo)], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        return str(arquivo)
+
+    def conversar(self, mensagens: Mensagens, *, schema: dict | None = None,
+                  temperatura: float | None = None) -> Resposta:
+        del schema, temperatura  # o schema vai no prompt pelo agente
+        sistema = "\n\n".join(m["content"] for m in mensagens if m["role"] == "system")
+        turnos = [m for m in mensagens if m["role"] != "system"]
+        pedido = (turnos[0]["content"] if len(turnos) == 1 else
+                  "\n\n".join(f'<turn role="{m["role"]}">\n{m["content"]}\n</turn>' for m in turnos)
+                  + "\n\nReply to the last user turn.")
+        inicio = time.monotonic()
+        try:
+            with tempfile.TemporaryDirectory() as pasta:
+                comando = [self.binario, "-p", "--safe-mode", "--model", self.modelo,
+                           "--effort", self.effort, "--tools", "", "--strict-mcp-config",
+                           "--disable-slash-commands", "--no-session-persistence",
+                           "--output-format", "json"]
+                if sistema:
+                    arquivo = Path(pasta) / "sistema.txt"
+                    arquivo.write_text(sistema, encoding="utf-8")
+                    comando += ["--system-prompt-file", self._caminho(arquivo)]
+                saida = subprocess.run(comando, input=pedido, capture_output=True, cwd=pasta,
+                                       encoding="utf-8", errors="replace", timeout=self.timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ErroLLM(f"claude-code ({self.modelo}): {e}") from None
+        try:
+            dados = json.loads(saida.stdout)
+        except ValueError:
+            raise ErroLLM(f"claude-code ({self.modelo}): saida nao e JSON "
+                          f"({(saida.stderr or saida.stdout).strip()[:300]})") from None
+        if dados.get("is_error") or not isinstance(dados.get("result"), str):
+            raise ErroLLM(f"claude-code ({self.modelo}): "
+                          f"{dados.get('result') or dados.get('subtype')}")
+        uso = dados.get("usage") or {}
+        # Sem ferramentas, mais de um turno quer dizer que a resposta bateu no limite de
+        # saida e o Claude Code pediu a continuacao: `result` traz so o ultimo pedaco.
+        cortada = dados.get("stop_reason") == "max_tokens" or (dados.get("num_turns") or 1) > 1
+        return Resposta(
+            texto=dados["result"],
+            provedor=self.provedor,
+            # quem respondeu de verdade, para uma troca de modelo aparecer na sessao
+            modelo="+".join(dados.get("modelUsage") or {}) or self.modelo,
+            tokens_entrada=sum(uso.get(c) or 0 for c in (
+                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
+            tokens_saida=uso.get("output_tokens"),
+            segundos=round(time.monotonic() - inicio, 2),
+            motivo_finalizacao="length" if cortada else dados.get("stop_reason"),
+            tokens_raciocinio=(uso.get("output_tokens_details") or {}).get("thinking_tokens"),
         )
 
 

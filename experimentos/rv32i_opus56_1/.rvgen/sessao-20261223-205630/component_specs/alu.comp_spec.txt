@@ -1,0 +1,241 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        operand_a : in std_logic_vector(31 downto 0);
+        operand_b : in std_logic_vector(31 downto 0);
+        alu_op : in std_logic_vector(3 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational 32-bit integer unit using the control_unit alu_op encoding: 0000 ADD, 1000 SUB, 0001 SLL, 0010 SLT signed, 0011 SLTU unsigned, 0100 XOR, 0101 SRL, 1101 SRA, 0110 OR, 0111 AND, any other value = zero. Shift amount is operand_b(4 downto 0). SLT and SLTU return 1 or 0 in 32 bits. Also produces the effective address for loads and stores and the raw rs1 + I sum for JALR.
+
+## Timing
+
+- `alu` is purely combinational. It has no clock and keeps no state between evaluations.
+- `result` is a function only of the current values of `operand_a`, `operand_b` and `alu_op`. A change on any input is reflected on `result` without a clock edge, after combinational settling (delta cycles in zero-delay simulation).
+- Previous input values and the order in which inputs change never affect the settled `result`.
+- Consumers and tests must sample `result` only after the inputs have settled.
+
+## Reset
+
+none
+
+`alu` has no reset input and no state to initialize. While the CPU is in reset, `result` still follows the current inputs.
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `operand_a` | 32-bit left operand: augend, minuend, value to shift, left side of a comparison, or first logical operand. |
+| `operand_b` | 32-bit right operand: addend, subtrahend, shift-amount source, right side of a comparison, or second logical operand. |
+| `alu_op` | 4-bit operation selector. All four bits are significant, and `alu_op(3)` is the leftmost bit of each encoding in `## Operations`. |
+
+### Output
+
+| Port | Meaning |
+|---|---|
+| `result` | 32-bit result of the operation selected by `alu_op`. It is fully defined for every combination of `0`/`1` input values. |
+
+### Rules
+
+1. Bit 31 is the most significant bit and bit 0 the least significant bit of all 32-bit ports.
+2. ADD and SUB are modulo 2^32. Carry, borrow and signed overflow are discarded and not reported.
+3. The shift amount is the unsigned value of `operand_b(4 downto 0)`, from 0 to 31. `operand_b(31 downto 5)` has no effect on shift results.
+4. SLL and SRL fill vacated bits with `0`. SRA fills them with the original `operand_a(31)`.
+5. SLT compares both operands as two's-complement signed values. SLTU compares both as unsigned values. Each returns `0x00000001` when true and `0x00000000` when false.
+6. XOR, OR and AND operate independently on each bit position.
+7. Every `alu_op` value not assigned an operation returns `0x00000000`, whatever the operands.
+8. For loads and stores, ADD produces the complete effective byte address. No low address bits are masked.
+9. For JALR, ADD produces the raw sum `rs1 + I`. Bit 0 is not cleared by `alu`; the consumer that forms the jump target must clear it.
+10. Operand selection, immediate extension and instruction decoding are the responsibility of the component driving `alu`.
+
+Behavior for inputs containing metavalues (`U`, `X`, `Z`, `W`, `L`, `H`, `-`) is unspecified and must not be tested or relied upon.
+
+## Operations
+
+Here, `shamt` = unsigned `operand_b(4 downto 0)`.
+
+| `alu_op` | Operation | `result` |
+|---|---|---|
+| `0000` | ADD | `(operand_a + operand_b) mod 2^32` |
+| `1000` | SUB | `(operand_a - operand_b) mod 2^32` |
+| `0001` | SLL | `operand_a` shifted left by `shamt`, zero-filled |
+| `0010` | SLT | `1` if signed `operand_a < operand_b`, otherwise `0` |
+| `0011` | SLTU | `1` if unsigned `operand_a < operand_b`, otherwise `0` |
+| `0100` | XOR | `operand_a XOR operand_b` |
+| `0101` | SRL | `operand_a` shifted right by `shamt`, zero-filled |
+| `1101` | SRA | `operand_a` shifted right by `shamt`, filled with `operand_a(31)` |
+| `0110` | OR | `operand_a OR operand_b` |
+| `0111` | AND | `operand_a AND operand_b` |
+| `1001`, `1010`, `1011`, `1100`, `1110`, `1111` | Unassigned | `0x00000000` |
+
+`alu_op(3)` is not a general "ignore" or "alternate" bit. It selects a defined operation only in `1000` and `1101`.
+
+## Edge cases
+
+| Case | `operand_a` | `operand_b` | Required `result` |
+|---|---|---|---|
+| ADD unsigned wrap | `0xFFFFFFFF` | `0x00000001` | `0x00000000` |
+| ADD signed overflow | `0x7FFFFFFF` | `0x00000001` | `0x80000000` |
+| ADD negative offset | `0x00001000` | `0xFFFFFFFF` | `0x00000FFF` |
+| ADD odd sum preserved | `0x00001001` | `0x00000002` | `0x00001003` |
+| SUB borrow wrap | `0x00000000` | `0x00000001` | `0xFFFFFFFF` |
+| SUB signed overflow | `0x80000000` | `0x00000001` | `0x7FFFFFFF` |
+| SUB equal operands | `0x89ABCDEF` | `0x89ABCDEF` | `0x00000000` |
+| SLL, SRL or SRA by 0 | `0x89ABCDEF` | `0x00000000` | `0x89ABCDEF` |
+| SLL, SRL or SRA with `operand_b` = 32 | `0x89ABCDEF` | `0x00000020` | `0x89ABCDEF` |
+| SLL by 31 | `0x89ABCDEF` | `0x0000001F` | `0x80000000` |
+| SRL by 31 | `0x89ABCDEF` | `0x0000001F` | `0x00000001` |
+| SRA by 31, negative | `0x89ABCDEF` | `0x0000001F` | `0xFFFFFFFF` |
+| SRA by 31, non-negative | `0x7FFFFFFF` | `0x0000001F` | `0x00000000` |
+
+Comparison boundaries:
+
+| `operand_a` | `operand_b` | SLT | SLTU |
+|---|---|---:|---:|
+| `0x80000000` | `0x7FFFFFFF` | 1 | 0 |
+| `0x7FFFFFFF` | `0x80000000` | 0 | 1 |
+| `0xFFFFFFFF` | `0x00000000` | 1 | 0 |
+| `0x00000000` | `0xFFFFFFFF` | 0 | 1 |
+| `0xFFFFFFFE` | `0xFFFFFFFF` | 1 | 1 |
+| `0x00000005` | `0x00000006` | 1 | 1 |
+| `0x00000006` | `0x00000005` | 0 | 0 |
+| `0x80000000` | `0x80000000` | 0 | 0 |
+
+## Test strategy
+
+### General procedure
+
+- Drive all three inputs with defined `0`/`1` values, wait for a nonzero simulation time (for example, 1 ns), then compare all 32 bits of `result`. Do not create or wait for a clock.
+- Compute expected values from `## Operations`, masking Python integers to 32 bits and converting explicitly to signed values for SLT and SRA.
+- On failure, report `alu_op`, both operands, and the expected and actual results.
+- Use only the public ports.
+
+### T1. Selector decoding
+
+**Control classes:** ten assigned encodings and six unassigned encodings.
+
+**Causal relation:** with operands constant, `alu_op` alone determines which operation appears on `result`.
+
+Hold each operand pair constant and apply all 16 selector values:
+
+| `alu_op` | Operation | Pair P1: A=`0xF0000F0C`, B=`0x000000A4` | Pair P2: A=`0x000000A4`, B=`0xF0000F0C` |
+|---|---|---|---|
+| `0000` | ADD | `0xF0000FB0` | `0xF0000FB0` |
+| `1000` | SUB | `0xF0000E68` | `0x0FFFF198` |
+| `0001` | SLL | `0x0000F0C0` | `0x000A4000` |
+| `0010` | SLT | `0x00000001` | `0x00000000` |
+| `0011` | SLTU | `0x00000000` | `0x00000001` |
+| `0100` | XOR | `0xF0000FA8` | `0xF0000FA8` |
+| `0101` | SRL | `0x0F0000F0` | `0x00000000` |
+| `1101` | SRA | `0xFF0000F0` | `0x00000000` |
+| `0110` | OR | `0xF0000FAC` | `0xF0000FAC` |
+| `0111` | AND | `0x00000004` | `0x00000004` |
+| Six unassigned values | Zero | `0x00000000` | `0x00000000` |
+
+P1 gives a different result for every assigned operation. P2 is also required because SLTU under P1 equals the unassigned result.
+
+### T2. Operand roles
+
+**Control classes:** order-sensitive operations (SUB, SLL, SLT, SLTU, SRL, SRA) and commutative operations (ADD, XOR, OR, AND).
+
+**Causal relation:** exchanging operands changes the result of an order-sensitive operation according to its left and right roles, and leaves a commutative result unchanged.
+
+For each assigned selector, hold `alu_op` constant and switch from P1 to P2. Require the exact T1 values. The operands are distinct, so exchanged or duplicated operands are observable.
+
+### T3. Arithmetic
+
+**Control classes:** ADD and SUB, each without wrap, with unsigned wrap, and with signed overflow.
+
+**Causal relation:** `result` is the 32-bit modular sum or difference.
+
+- Apply every ADD and SUB row from `## Edge cases`.
+- For ADD, hold `operand_b = 0x00000001` and set `operand_a` to `2^n - 1` for each `n` from 1 to 31. Require `2^n`, proving carry propagation into each bit.
+- For SUB, hold `operand_b = 0x00000001` and set `operand_a` to `2^n` for each `n` from 1 to 31. Require `2^n - 1`, proving borrow propagation.
+- For address use, hold `alu_op = 0000` and `operand_a = 0x00001000`, then apply `operand_b` values 0, 1, 2 and 3. Require `0x00001000` to `0x00001003`, proving that low bits are preserved.
+
+### T4. Shift direction, amount and fill
+
+**Control classes:** SLL, SRL and SRA; amounts 0 to 31; source sign 0 and 1.
+
+**Causal relation:** `operand_b(4 downto 0)` determines the distance, `alu_op` determines direction and fill, and `operand_a` supplies the data.
+
+1. Hold `operand_a = 0x89ABCDEF`. For each shift operation, apply every amount from 0 to 31 with `operand_b(31 downto 5)` equal to zero. Require the exact model result, including these anchors:
+
+   | Amount | SLL | SRL | SRA |
+   |---:|---|---|---|
+   | 1 | `0x13579BDE` | `0x44D5E6F7` | `0xC4D5E6F7` |
+   | 2 | `0x26AF37BC` | `0x226AF37B` | `0xE26AF37B` |
+   | 4 | `0x9ABCDEF0` | `0x089ABCDE` | `0xF89ABCDE` |
+   | 8 | `0xABCDEF00` | `0x0089ABCD` | `0xFF89ABCD` |
+   | 16 | `0xCDEF0000` | `0x000089AB` | `0xFFFF89AB` |
+
+2. Hold the amount at 4 and change only `operand_a(31)`, using `0x89ABCDEF` and `0x09ABCDEF`. SRA must return `0xF89ABCDE` and `0x009ABCDE`. SRL must return `0x089ABCDE` and `0x009ABCDE`.
+3. Hold `operand_a = 0x89ABCDEF` and the low five bits of `operand_b` at 4. Set each bit from 5 to 31 of `operand_b` individually, then all of them together (`0xFFFFFFE4`). Every result must equal the amount-4 anchor for the selected operation.
+
+### T5. Signed and unsigned comparison
+
+**Control classes:** SLT and SLTU; less, equal and greater; equal and different operand signs.
+
+**Causal relation:** the selector determines the numeric interpretation, and the operand order determines a result of exactly 0 or 1.
+
+- Apply both selectors to every row of the comparison table in `## Edge cases`, holding operands constant while changing only the selector.
+- Compare the full 32-bit result, so any nonzero bit above bit 0 fails.
+- The rows with different signs are mandatory because SLT and SLTU must give opposite results there.
+
+### T6. Bitwise operations and bit positions
+
+**Control classes:** XOR, OR and AND; the four input-bit combinations; all 32 positions.
+
+**Causal relation:** `result(i)` depends only on `operand_a(i)`, `operand_b(i)` and the selected operation.
+
+- Apply A=`0xCCCCCCCC`, B=`0xAAAAAAAA`. Require XOR=`0x66666666`, OR=`0xEEEEEEEE` and AND=`0x88888888`.
+- For each `i` from 0 to 31, apply A=`2^i`, B=`0`. Require XOR=`2^i`, OR=`2^i` and AND=`0`.
+- Repeat with A=`0`, B=`2^i`, requiring the same results.
+- Repeat with A=`2^i`, B=`2^i`. Require XOR=`0`, OR=`2^i` and AND=`2^i`.
+
+### T7. Unassigned selectors
+
+**Control classes:** `1001`, `1010`, `1011`, `1100`, `1110` and `1111`.
+
+**Causal relation:** each value forces `result` to zero independently of both operands.
+
+For each value, apply P1, P2, and A=B=`0xFFFFFFFF`. Immediately before each check, apply ADD with P1 and confirm the nonzero result `0xF0000FB0`, so that a retained earlier result is detected.
+
+### T8. Combinational response and absence of history
+
+**Control classes:** a change on `operand_a` only, on `operand_b` only, and on `alu_op` only.
+
+**Causal relation:** each individual input change updates `result` without any other event.
+
+Apply this sequence, changing one input per step:
+
+| Step | `alu_op` | `operand_a` | `operand_b` | Required `result` |
+|---:|---|---|---|---|
+| 1 | `0000` | `0x00000010` | `0x00000003` | `0x00000013` |
+| 2 | `0000` | `0x00000020` | `0x00000003` | `0x00000023` |
+| 3 | `0000` | `0x00000020` | `0x00000005` | `0x00000025` |
+| 4 | `1000` | `0x00000020` | `0x00000005` | `0x0000001B` |
+| 5 | `0000` | `0x00000020` | `0x00000005` | `0x00000025` |
+
+Step 5 must match step 3, proving that the intervening operation has no lasting effect.
+
+### T9. Randomized cross-check
+
+**Control classes:** all 16 selector values.
+
+**Causal relation:** `result` matches the model in `## Operations` for arbitrary defined operands.
+
+Using a fixed, logged seed, apply at least 200 random operand pairs to each selector value. This supplements T1 to T8 and does not replace any directed check.
+
+### Acceptance
+
+The component conforms only if every check in T1 to T9 passes with exact 32-bit equality.

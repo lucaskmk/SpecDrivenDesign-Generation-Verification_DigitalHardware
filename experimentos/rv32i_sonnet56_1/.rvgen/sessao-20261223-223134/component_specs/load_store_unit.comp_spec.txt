@@ -1,0 +1,194 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        funct3 : in std_logic_vector(2 downto 0);
+        is_mem : in std_logic;
+        addr_low : in std_logic_vector(1 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Combinational load formatting and bus width generation.
+- data_width: when is_mem = '1', it follows funct3(1 downto 0) (00 byte, 01 half, 10 word). Otherwise it is 10.
+- The byte is selected by addr_low(1 downto 0), and the halfword by addr_low(1), both little-endian.
+- funct3 000 LB sign-extends, 001 LH sign-extends, 010 LW returns the full word, 100 LBU zero-extends, 101 LHU zero-extends.
+- Store data needs no shifting: the top level drives rs2 directly on data_write_data.
+
+## Timing
+
+- The component is purely combinational. It has no clock, no handshake and no stored state.
+- Each output depends only on the current input values, and settles within the same simulation time step (delta cycles only) after any input change.
+- Latency is zero clock cycles.
+- Output values do not depend on the order or history of earlier inputs.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Width | Meaning |
+|---|---|---|
+| `funct3` | 3 | Instruction `funct3` field. Selects load size and extension, and supplies the bus width code for memory accesses. |
+| `is_mem` | 1 | `'1'` when the current instruction is a memory access (load or store). `'0'` otherwise. |
+| `addr_low` | 2 | Bits `1:0` of the effective byte address. |
+| `data_read_data` | 32 | Aligned 32-bit memory word containing the addressed location, little-endian. |
+
+### Outputs
+
+| Port | Width | Meaning |
+|---|---|---|
+| `data_width` | 2 | Bus access width code. |
+| `load_data` | 32 | Formatted load result. |
+
+### `data_width`
+
+- When `is_mem = '1'`, `data_width = funct3(1 downto 0)`. The codes are `"00"` for byte, `"01"` for halfword and `"10"` for word.
+- When `is_mem = '0'`, `data_width = "10"`, whatever the value of `funct3`.
+- `data_width` does not depend on `addr_low` or `data_read_data`.
+
+### `load_data`
+
+- `load_data` is determined by `funct3`, `addr_low` and `data_read_data` only.
+- `load_data` does not depend on `is_mem`. It is produced even when the current instruction is not a load, and the consumer decides whether to use it.
+
+### Lane numbering (little-endian)
+
+| `addr_low` | Selected byte | Selected halfword |
+|---|---|---|
+| `"00"` | `data_read_data(7 downto 0)` | `data_read_data(15 downto 0)` |
+| `"01"` | `data_read_data(15 downto 8)` | `data_read_data(15 downto 0)` |
+| `"10"` | `data_read_data(23 downto 16)` | `data_read_data(31 downto 16)` |
+| `"11"` | `data_read_data(31 downto 24)` | `data_read_data(31 downto 16)` |
+
+- Byte selection uses both bits of `addr_low`.
+- Halfword selection uses only `addr_low(1)`.
+- Word access ignores `addr_low`.
+
+### Extension
+
+- Sign extension copies the most significant bit of the selected byte (its bit 7) or halfword (its bit 15) into all higher bits of `load_data`.
+- Zero extension sets all higher bits of `load_data` to `'0'`.
+
+### Store data
+
+The component has no store data input or output and performs no store data alignment or shifting.
+
+## Operations
+
+The selector is `funct3`. All eight encodings are defined.
+
+| `funct3` | Load meaning | `load_data` | `data_width` if `is_mem = '1'` | `data_width` if `is_mem = '0'` |
+|---|---|---|---|---|
+| `000` | LB | selected byte, sign-extended | `00` | `10` |
+| `001` | LH | selected halfword, sign-extended | `01` | `10` |
+| `010` | LW | `data_read_data` | `10` | `10` |
+| `011` | unused | `data_read_data` | `11` | `10` |
+| `100` | LBU | selected byte, zero-extended | `00` | `10` |
+| `101` | LHU | selected halfword, zero-extended | `01` | `10` |
+| `110` | unused | `data_read_data` | `10` | `10` |
+| `111` | unused | `data_read_data` | `11` | `10` |
+
+For stores, `funct3 = 000` (SB), `001` (SH) and `010` (SW) give `data_width` values `00`, `01` and `10`. `load_data` still follows the table above.
+
+## Edge cases
+
+- **Halfword with `addr_low(0) = '1'`:** misaligned halfword accesses are not supported by the system. The output is still defined: `"01"` behaves as `"00"`, and `"11"` behaves as `"10"`. No error is signalled.
+- **Word with `addr_low /= "00"`:** `load_data` is the unmodified `data_read_data`. No rotation, shifting or error occurs.
+- **Unused `funct3` values (`011`, `110`, `111`):** `load_data = data_read_data`, and `data_width` follows the general rule. This includes `data_width = "11"` for `011` and `111` when `is_mem = '1'`.
+- **Sign boundaries:** byte `0x80` gives `0xFFFFFF80` for LB and `0x00000080` for LBU. Byte `0x7F` gives `0x0000007F` for both. Halfword `0x8000` gives `0xFFFF8000` for LH and `0x00008000` for LHU. Halfword `0x7FFF` gives `0x00007FFF` for both.
+- **Unselected lanes:** bits outside the selected byte or halfword have no effect on `load_data`, including their sign bits.
+- **Non-binary input values** (`'U'`, `'X'`, `'Z'` and so on): output values are unspecified. Tests drive only `'0'` and `'1'`.
+
+## Test strategy
+
+All tests drive every input, wait for a short simulation delay (for example 1 ns) with no clock, and compare both outputs exactly over all bits. Expected values come from the tables in this contract.
+
+### Source words
+
+| Name | Value | Byte 3, 2, 1, 0 | Purpose |
+|---|---|---|---|
+| `W_A` | `0x7FC35A91` | `7F C3 5A 91` | Four distinct bytes. Low halfword is positive while its low byte is negative. |
+| `W_B` | `0x8E3CA56B` | `8E 3C A5 6B` | Inverse sign pattern per byte. Both halfwords are negative. |
+
+Together, the two words give every byte lane both sign values, and every halfword lane both sign values.
+
+### 1. Load selection and extension
+
+Control classes are the load kind (LB, LH, LW, LBU, LHU) and `addr_low` (all four values). The causal relation is that `funct3` sets the size and extension, `addr_low` sets the lane, and the selected source bits appear in the low bits of `load_data`.
+
+Run with `is_mem = '1'`.
+
+| Source | `funct3` | `addr_low=00` | `01` | `10` | `11` |
+|---|---|---|---|---|---|
+| `W_A` | `000` | `FFFFFF91` | `0000005A` | `FFFFFFC3` | `0000007F` |
+| `W_A` | `100` | `00000091` | `0000005A` | `000000C3` | `0000007F` |
+| `W_A` | `001` | `00005A91` | `00005A91` | `00007FC3` | `00007FC3` |
+| `W_A` | `101` | `00005A91` | `00005A91` | `00007FC3` | `00007FC3` |
+| `W_A` | `010` | `7FC35A91` | `7FC35A91` | `7FC35A91` | `7FC35A91` |
+| `W_B` | `000` | `0000006B` | `FFFFFFA5` | `0000003C` | `FFFFFF8E` |
+| `W_B` | `100` | `0000006B` | `000000A5` | `0000003C` | `0000008E` |
+| `W_B` | `001` | `FFFFA56B` | `FFFFA56B` | `FFFF8E3C` | `FFFF8E3C` |
+| `W_B` | `101` | `0000A56B` | `0000A56B` | `00008E3C` | `00008E3C` |
+| `W_B` | `010` | `8E3CA56B` | `8E3CA56B` | `8E3CA56B` | `8E3CA56B` |
+
+Vary one factor at a time:
+- Hold the word and `funct3`, and sweep `addr_low`.
+- Hold the word and `addr_low`, and sweep `funct3`.
+- Hold `funct3` and `addr_low`, and swap `W_A` for `W_B`.
+
+### 2. Lane isolation
+
+The causal relation is that only the selected bits influence `load_data`.
+
+For each load kind and each `addr_low`, start from `W_A`:
+- Invert every unselected byte, keeping the selected bits fixed. `load_data` must not change.
+- Invert only the selected bits. `load_data` must equal the newly formatted value of those bits.
+
+For LW, all four bytes are selected, so invert one byte at a time. Exactly the corresponding output byte must change.
+
+### 3. Sign boundaries
+
+For each source word below, test all four `addr_low` values with LB, LBU, LH and LHU.
+
+| Source | LB at `00`, `01`, `10`, `11` | LH at `addr_low(1)` = `0`, `1` |
+|---|---|---|
+| `0x00000000` | all `00000000` | `00000000`, `00000000` |
+| `0xFFFFFFFF` | all `FFFFFFFF` | `FFFFFFFF`, `FFFFFFFF` |
+| `0x80808080` | all `FFFFFF80` | `FFFF8080`, `FFFF8080` |
+| `0x7F7F7F7F` | all `0000007F` | `00007F7F`, `00007F7F` |
+| `0x80008000` | `00000000`, `FFFFFF80`, `00000000`, `FFFFFF80` | `FFFF8000`, `FFFF8000` |
+| `0x7FFF7FFF` | `FFFFFFFF`, `0000007F`, `FFFFFFFF`, `0000007F` | `00007FFF`, `00007FFF` |
+
+LBU and LHU expected values are the low 8 or 16 bits of the corresponding LB or LH value, with all higher bits zero.
+
+### 4. Width generation
+
+Control classes are `is_mem` (two values) and `funct3` (all eight values). The causal relation is that `is_mem` chooses between `funct3(1 downto 0)` and the constant `"10"`.
+
+- Check all 16 combinations against the Operations table.
+- For each `funct3`, toggle only `is_mem`.
+- For each `is_mem`, sweep only `funct3`.
+- For each combination, sweep `addr_low` and swap `W_A` for `W_B`. `data_width` must not change.
+
+### 5. Independence of `load_data` from `is_mem`
+
+For all eight `funct3` values, all four `addr_low` values and both source words, toggle only `is_mem`. `load_data` must be identical.
+
+### 6. Unused encodings
+
+For `funct3` = `011`, `110` and `111`, all four `addr_low` values, both `is_mem` values and both source words, `load_data` must equal the source word.
+
+### 7. Combinational response
+
+- With all other inputs fixed, change one input (`funct3`, `is_mem`, `addr_low` or `data_read_data`) and check the outputs after the delay, with no clock edge.
+- Apply the vectors of test 1 in forward and then reverse order. Each vector must give the same result both times.

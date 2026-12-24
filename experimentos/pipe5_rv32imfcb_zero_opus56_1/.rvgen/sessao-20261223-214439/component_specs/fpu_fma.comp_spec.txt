@@ -1,0 +1,354 @@
+# Component semantic contract: fpu_fma
+
+## Public interface
+```vhdl
+entity fpu_fma is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        kill : in std_logic;
+        fp_op : in std_logic_vector(3 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        fs1 : in std_logic_vector(31 downto 0);
+        fs2 : in std_logic_vector(31 downto 0);
+        fs3 : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_fma;
+```
+
+## Responsibility
+Multicycle FADD, FSUB, FMUL, FMADD, FMSUB, FNMSUB and FNMADD using the FMA fp_op codes. start latches operands, op and rm; done pulses for one cycle with result and flags valid. States: unpack and normalize subnormals, exact 48-bit product, align with sticky, add/subtract, normalize, round through one fp_round instance. ADD and SUB use multiplicand 1.0 with fs2 as addend; MUL bypasses the addition so the product zero sign is preserved. Exact cancellation gives +0, or -0 in RDN; the sum of equal-signed zeros keeps the sign. Handles infinities, NaNs with canonical 0x7FC00000, NV for sNaN, opposing infinities and 0*infinity even when fs3 is qNaN. kill cancels the operation with priority over start.
+
+## Timing
+
+All state changes occur on the rising edge of `clk`, except asynchronous reset. All outputs are registered in effect: outside reset, no output responds combinationally to an input.
+
+### Handshake states
+
+| State | `busy` | `done` | Meaning |
+|---|---|---|---|
+| Idle | `0` | `0` | A request may be accepted. |
+| Active | `1` | `0` | An accepted operation is in progress. |
+| Complete | `0` | `1` | `result` and `flags` are valid. Lasts exactly one cycle. |
+
+`busy` and `done` are never both `1`.
+
+### Acceptance
+
+- A request is accepted on a rising edge where `rst=0`, `kill=0`, `start=1`, the component is Idle, and `fp_op` is a defined code.
+- That edge captures `fp_op`, `rm`, `fs1`, `fs2` and `fs3`. Later changes to these inputs do not affect the operation.
+- `busy` becomes `1` immediately after the accepting edge.
+- `start` is ignored while Active and during the Complete cycle. Ignored requests are not queued.
+- `start` may be a pulse or a held level. If it is still `1` on the first edge at which the component is Idle after completion, it is a new request.
+
+### Completion
+
+- Every accepted operation that is neither killed nor reset produces exactly one `done` cycle.
+- `done` becomes `1` after at least 1 and at most 16 rising edges following the accepting edge. The accepting edge itself is not counted.
+- Latency within this range is not part of the contract and may depend on the operation or data. Consumers must wait for `done`.
+- `result` and `flags` are valid throughout the `done=1` cycle. Outside it, consumers must ignore them. Their values are unspecified, except during reset.
+- The next request can be accepted no earlier than the second rising edge after the edge that raised `done`.
+
+### Kill
+
+- `kill` is sampled on the rising edge and has priority over `start`, progress and completion.
+- If `kill=1` on an edge while Active, the component is Idle after that edge and the operation never produces `done`. This includes the edge that would have raised `done`.
+- If `kill=1` and `start=1` on the same edge, the request is not accepted.
+- If `kill=1` during the Complete cycle, `done` remains `1` until the next edge, then the component becomes Idle. A consumer that must discard this completion must qualify `done` itself.
+- `kill=1` while Idle leaves the component Idle.
+- A request may be accepted on the first edge after a kill edge if `kill=0`.
+
+## Reset
+
+`rst` is asynchronous and active high. While `rst=1`, without waiting for a clock edge:
+
+- `busy=0`, `done=0`, `result=0x00000000` and `flags=00000`.
+- Any operation in progress is discarded and never produces `done`.
+- `start` and `kill` have no effect.
+
+After `rst` returns to `0`, the component is Idle. The first rising edge with `rst=0` may accept a request.
+
+## Behavior
+
+### Ports
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock, rising edge active. |
+| `rst` | Asynchronous reset, active high. |
+| `start` | Operation request. |
+| `kill` | Synchronous cancellation. |
+| `fp_op` | Operation code, defined in Operations. |
+| `rm` | Resolved rounding mode, defined in Operations. |
+| `fs1`, `fs2`, `fs3` | Raw binary32 operands. |
+| `busy` | Operation in progress. |
+| `done` | One-cycle completion indication. |
+| `result` | Binary32 result. |
+| `flags` | `flags[4:0]` = `NV, DZ, OF, UF, NX`. |
+
+`flags` describes only the completed operation. It is not accumulated across operations.
+
+### Exact value and single rounding
+
+For finite operands, the component computes the exact mathematical value of the selected expression and rounds it once.
+
+- The full product is retained. It is never rounded, overflowed or underflowed before the addition.
+- Subnormal operands have their exact IEEE 754 values. Neither inputs nor results are flushed to zero.
+- Every nonzero discarded part contributes to rounding and exactness, regardless of the exponent difference.
+- Operation signs apply to the product and addend before the sum. Rounding uses the sign of the final exact value.
+
+### Required dependency
+
+`fpu_fma` instantiates `fp_round` exactly once and does not reimplement its behavior. Rounding, subnormal packing, overflow replacement and the OF, UF and NX flags of every nonzero finite exact value follow the `fp_round` contract. In particular, tininess is detected after rounding.
+
+### Result priority
+
+Define the signed product `P` and signed addend `C` from the Operations table. FMUL has no addend. "Used operand" means an operand marked as used in that table.
+
+Apply the first matching rule:
+
+| Priority | Condition | `result` | `flags` |
+|---:|---|---|---|
+| 1 | Any used operand is an sNaN | `0x7FC00000` | `10000` |
+| 2 | The product is zero times infinity, in either order | `0x7FC00000` | `10000` |
+| 3 | Any used operand is a qNaN | `0x7FC00000` | `00000` |
+| 4 | `P` and `C` are infinities of opposite sign | `0x7FC00000` | `10000` |
+| 5 | `P` or `C` is infinite | Infinity with that term's sign | `00000` |
+| 6 | The exact result is zero | Signed zero, as defined below | `00000` |
+| 7 | The exact result is finite and nonzero | Per `fp_round` | Per `fp_round` |
+
+- A NaN has exponent field 255 and a nonzero fraction. Fraction bit 22 is `1` for a qNaN and `0` for an sNaN. The NaN's sign is irrelevant.
+- NaN payloads and signs are never propagated.
+- `DZ` is always `0`.
+
+### Sign of an exact zero
+
+| Case | Result |
+|---|---|
+| FMUL with a zero operand | Sign is `fs1[31] XOR fs2[31]`, in every mode. |
+| `P` and `C` are both zero with equal signs | Zero with that common sign, in every mode. |
+| `P` and `C` are both zero with opposite signs | `0x00000000`, or `0x80000000` in RDN. |
+| Nonzero `P` and `C` cancel exactly | `0x00000000`, or `0x80000000` in RDN. |
+
+A nonzero value that rounds to zero is not an exact zero. It follows priority 7, keeps its own sign, and sets UF and NX.
+
+## Operations
+
+### `fp_op`
+
+The responsibility text refers to FMA `fp_op` codes without giving their numeric values. This table fixes them for this interface, and every component driving `fp_op` must use the same values.
+
+| `fp_op` | Operation | `P` | `C` | Used operands |
+|---|---|---|---|---|
+| `0000` | FADD | `+fs1` | `+fs2` | `fs1`, `fs2` |
+| `0001` | FSUB | `+fs1` | `-fs2` | `fs1`, `fs2` |
+| `0010` | FMUL | `+(fs1 × fs2)` | none | `fs1`, `fs2` |
+| `0011` | FMADD | `+(fs1 × fs2)` | `+fs3` | `fs1`, `fs2`, `fs3` |
+| `0100` | FMSUB | `+(fs1 × fs2)` | `-fs3` | `fs1`, `fs2`, `fs3` |
+| `0101` | FNMSUB | `-(fs1 × fs2)` | `+fs3` | `fs1`, `fs2`, `fs3` |
+| `0110` | FNMADD | `-(fs1 × fs2)` | `-fs3` | `fs1`, `fs2`, `fs3` |
+| `0111`..`1111` | Reserved | — | — | — |
+
+- FADD and FSUB are equivalent to using a multiplicand of 1.0 with `fs2` as the addend. Priority rule 2 therefore cannot apply to them.
+- FMUL performs no addition, so the sign of a zero product is preserved.
+- For FADD, FSUB and FMUL, `fs3` has no effect on the result or flags, even if it is an sNaN.
+- A request with a reserved code is not accepted: `busy` and `done` remain `0`. Callers must not issue one and wait for completion.
+
+### `rm`
+
+| `rm` | Mode |
+|---|---|
+| `000` | RNE, nearest with ties to even |
+| `001` | RTZ, toward zero |
+| `010` | RDN, toward negative infinity |
+| `011` | RUP, toward positive infinity |
+| `100` | RMM, nearest with ties to maximum magnitude |
+| `101`, `110`, `111` | Reserved, same outputs as RNE |
+
+The component does not resolve dynamic rounding or report invalid modes. Callers must supply a resolved mode and handle illegal modes. The behavior of reserved modes is for determinism only.
+
+## Edge cases
+
+Unused `fs3` is shown as `—`. Modes not listed are not implied.
+
+| Operation | `fs1` | `fs2` | `fs3` | `rm` | `result` | `flags` |
+|---|---|---|---|---|---|---|
+| FSUB | `3F800000` | `3F800000` | — | RNE, RTZ, RUP, RMM | `00000000` | `00000` |
+| FSUB | `3F800000` | `3F800000` | — | RDN | `80000000` | `00000` |
+| FADD | `80000000` | `80000000` | — | all | `80000000` | `00000` |
+| FADD | `00000000` | `00000000` | — | all | `00000000` | `00000` |
+| FADD | `00000000` | `80000000` | — | RNE | `00000000` | `00000` |
+| FADD | `00000000` | `80000000` | — | RDN | `80000000` | `00000` |
+| FMUL | `80000000` | `3F800000` | — | all | `80000000` | `00000` |
+| FMUL | `00000000` | `3F800000` | — | all | `00000000` | `00000` |
+| FNMADD | `3F800000` | `3F800000` | `BF800000` | RNE | `00000000` | `00000` |
+| FNMADD | `00000000` | `3F800000` | `00000000` | all | `80000000` | `00000` |
+| FADD | `7F800000` | `FF800000` | — | all | `7FC00000` | `10000` |
+| FSUB | `7F800000` | `FF800000` | — | all | `7F800000` | `00000` |
+| FMUL | `00000000` | `7F800000` | — | all | `7FC00000` | `10000` |
+| FMADD | `00000000` | `7F800000` | `7FC00001` | all | `7FC00000` | `10000` |
+| FMADD | `3F800000` | `3F800000` | `7FC00001` | all | `7FC00000` | `00000` |
+| FMADD | `3F800000` | `3F800000` | `7F800001` | all | `7FC00000` | `10000` |
+| FMSUB | `7F7FFFFF` | `40000000` | `7F7FFFFF` | all | `7F7FFFFF` | `00000` |
+| FMUL | `7F7FFFFF` | `40000000` | — | RNE | `7F800000` | `00101` |
+| FMUL | `7F7FFFFF` | `40000000` | — | RTZ | `7F7FFFFF` | `00101` |
+| FMUL | `00800000` | `3F000000` | — | all | `00400000` | `00000` |
+| FMUL | `00000001` | `4B000000` | — | all | `00800000` | `00000` |
+| FMUL | `00000001` | `3F000000` | — | RNE | `00000000` | `00011` |
+| FMUL | `00000001` | `3F000000` | — | RUP | `00000001` | `00011` |
+| FMUL | `00FFFFFF` | `3F000000` | — | RNE | `00800000` | `00011` |
+| FMUL | `00800001` | `3F7FFFFE` | — | RNE | `00800000` | `00001` |
+| FMUL | `00800001` | `3F7FFFFE` | — | RTZ | `007FFFFF` | `00011` |
+
+The FMSUB overflow row shows that a product beyond the binary32 range does not overflow when the final value is finite. The RNE rows for `00FFFFFF` and `00800001` give the same result with different UF values because tininess is detected after rounding.
+
+## Test strategy
+
+For each transaction, drive the inputs before a rising edge, confirm acceptance, wait at most 16 further edges for `done`, and compare all 32 bits of `result` and all 5 bits of `flags` in the `done` cycle. Check only valid outputs. The reference model must use exact integer or rational arithmetic with one final rounding, not host floating-point arithmetic.
+
+### 1. Operation decoding and operand routing
+
+Control class: the seven defined `fp_op` codes. Causal relation: `fp_op` alone selects the expression, its signs and its used operands.
+
+Hold `fs1=0x40000000` (2), `fs2=0x40400000` (3), `fs3=0x41200000` (10) and `rm=RNE`. Vary only `fp_op`:
+
+| Operation | `result` | `flags` |
+|---|---|---|
+| FADD | `40A00000` (5) | `00000` |
+| FSUB | `BF800000` (-1) | `00000` |
+| FMUL | `40C00000` (6) | `00000` |
+| FMADD | `41800000` (16) | `00000` |
+| FMSUB | `C0800000` (-4) | `00000` |
+| FNMSUB | `40800000` (4) | `00000` |
+| FNMADD | `C1800000` (-16) | `00000` |
+
+All seven results differ, so any incorrect selection among these operations fails.
+
+- **Operand order:** exchange only `fs1` and `fs2` for FSUB; expect `0x3F800000`.
+- **Operand use:** for each operation, change one operand at a time to `0x40E00000` (7) and compare with the model. For FADD, FSUB and FMUL, changing `fs3` must have no effect.
+- **Unused NaN:** repeat FADD, FSUB and FMUL with `fs3=0x7F800001`. Results and flags must not change.
+- **Operand signs:** for each operation, test all eight combinations of operand signs against the model.
+- **Reserved codes:** present each of `0111`..`1111` with `start=1` for one edge. `busy` and `done` must stay `0` for 20 cycles, after which a valid FADD must complete correctly.
+
+### 2. Operand field decoding and result packing
+
+Control classes: sign, exponent, fraction, and subnormal or normal input. Causal relation: each operand field contributes at its exact binary32 weight.
+
+- Use FMUL with one operand fixed at `0x3F800000` and the other at `0x42923456`; expect `0x42923456`, flags `00000`. Repeat with the operands exchanged.
+- From that baseline, flip each bit of the varying operand separately. For every finite or infinite pattern, the result must equal that operand exactly.
+- Repeat the bit sweep through FADD by adding `0x80000000` in RNE, and through the FMADD addend with `fs1=0x80000000`, `fs2=0x3F800000`. A finite or infinite varying operand must be returned unchanged.
+- Walk a single one through all 23 fraction bits with exponent field 0 in both FMUL operand positions, using 1.0 as the other operand. Each subnormal must be returned unchanged with no flags.
+- Multiply each of those subnormals by `0x4B000000` and compare with the model.
+
+### 3. Single rounding and exact product
+
+Control class: fused expression versus separately rounded multiplication. Causal relation: every product bit reaches the sum.
+
+- FMADD with `fs1=fs2=0x3F800800`, `fs3=0xBF801000`, RNE must give `0x33800000`, flags `00000`. Rounding the product first would give zero.
+- Change only the operation to FMUL: expect `0x3F801000`, flags `00001`.
+- With FMUL, change only `rm` to RUP or RMM: expect `0x3F801001`, flags `00001`.
+- Run the FMSUB intermediate-overflow row in Edge cases in all modes.
+
+### 4. Alignment and sticky preservation
+
+Control classes: exponent difference, larger term, and equal or opposite effective signs. Causal relation: any nonzero discarded tail affects rounding and NX.
+
+Hold FADD and `fs1=0x3F800000`:
+
+| `fs2` | RNE | RTZ | RDN | RUP | RMM | `flags` |
+|---|---|---|---|---|---|---|
+| `00000001` | `3F800000` | `3F800000` | `3F800000` | `3F800001` | `3F800000` | `00001` |
+| `80000001` | `3F800000` | `3F7FFFFF` | `3F7FFFFF` | `3F800000` | `3F800000` | `00001` |
+| `33800000` | `3F800000` | `3F800000` | `3F800000` | `3F800001` | `3F800001` | `00001` |
+| `33800001` | `3F800001` | `3F800000` | `3F800000` | `3F800001` | `3F800001` | `00001` |
+
+- The last two rows differ only in the lowest bit of `fs2` and must differ in RNE.
+- Exchange `fs1` and `fs2` in every row. Outputs must not change.
+- With `fs1=0x3F800000`, sweep the exponent field of `fs2` over `0..254`, with fraction `0x000001` and both signs. Compare every defined mode with the model.
+- For FMADD, use an inexact-width product from `fs1=0x3F800801`, `fs2=0x3F800803`. Sweep the exponent field of `fs3` over `0..254` with both signs, then repeat with `fs1` at exponent fields 1 and 254.
+
+### 5. Normalization after cancellation
+
+Control class: number of leading bits cancelled. Causal relation: the exact difference determines the result exponent and fraction.
+
+- With FSUB and `fs1=0x3F800000`, use `fs2=0x3F800000 + 2^k` for `k` in `0..22`. Each result must be exactly `-2^(k-23)`, with flags `00000`.
+- With `fs1=0x00800000`, test `fs2=0x007FFFFF`; expect `0x00000001`, flags `00000`.
+- Generate FMADD cases with `fs3` equal to the negated rounded product and its adjacent binary32 values. Compare the exact residual with the model.
+
+### 6. Rounding mode and final sign
+
+Control classes: five defined modes, three reserved modes and both final signs. Causal relation: `rm` and the sign of the final value select rounding.
+
+- Run section 4's `33800000` row, then negate both operands. Compare all modes with the model, noting that RDN and RUP exchange their magnitudes.
+- FNMADD with `fs1=fs2=0x3F800000`, `fs3=0x33800000` must give `0xBF800001` in RDN and `0xBF800000` in RUP, both with flags `00001`. This detects negation after rounding.
+- For each reserved mode, repeat the ties, exact cancellation and overflow. Outputs must equal those for RNE.
+
+### 7. Zero signs
+
+Control classes: FMUL zero, equal-signed zeros, opposite-signed zeros and nonzero cancellation. Causal relation: the class, term signs and RDN determine the zero sign.
+
+- For FADD and FSUB, test all four sign combinations of zero operands in all modes.
+- For each fused operation, test all eight sign combinations with `fs1` zero, `fs2=±1.0` and `fs3` zero, in all modes.
+- For FMUL, test all four sign combinations of zero times 1.0 in all modes. Changing only `rm` must not change the result.
+- For FADD, FSUB and each fused operation, choose signs of operands equal to 1.0 that cancel exactly. Expect `+0` except in RDN, where the result is `-0`.
+- Compare exact cancellation with FMUL `0x80000001 × 0x3F000000` in RNE, which must give `0x80000000` with flags `00011`.
+
+### 8. NaN, infinity and priority
+
+Control classes: sNaN, qNaN, zero times infinity, opposing infinities, one infinity and finite operands. Causal relation: the first matching priority rule determines both outputs.
+
+- For each used operand position of each operation, substitute `0x7F800001`, `0xFF800001`, `0x7FBFFFFF`, `0x7FC00001`, `0xFFC12345` and `0x7FFFFFFF`, holding other operands at 1.0. All results must be `0x7FC00000`. The first three set NV; the last three do not.
+- For fused operations, test zero times infinity in both operand orders with `fs3` equal to 1.0, each infinity, a qNaN and an sNaN. All must give `0x7FC00000`, flags `10000`.
+- From the qNaN case, change only the zero operand to 1.0. Flags must become `00000`.
+- Test all sign combinations of an infinite product with an infinite addend for each fused operation, and of two infinities for FADD and FSUB. Opposite effective signs set NV; equal ones return infinity without flags.
+- Combine opposing infinite factors with a qNaN addend: `fs1=0x7F800000`, `fs2=0xBF800000`, `fs3=0x7FC00001` must give `0x7FC00000`, flags `00000`.
+- Test infinity with each finite class in every used position, excluding zero times infinity. Results are infinity with no flags.
+
+### 9. Overflow, underflow and subnormals
+
+Control classes: final range, exactness, rounding mode and sign. Causal relation: only the final exact value determines OF, UF and NX.
+
+- Run all overflow and underflow rows in Edge cases in all defined modes and with both result signs, using the model for unlisted modes.
+- Test FADD `0x7F7FFFFF + 0x7F7FFFFF` in all modes, then negate both operands.
+- In RNE, compare the `00FFFFFF × 3F000000` and `00800001 × 3F7FFFFE` cases. The results match, but UF must differ.
+- Test sums of adjacent subnormals, including `0x007FFFFF + 0x00000001`, which gives `0x00800000` with flags `00000`.
+
+### 10. Handshake and operand capture
+
+Causal relation: only the accepting edge selects the operation and data.
+
+- For every accepted operation, check that `busy=1` after the accepting edge and until completion, that `done` lasts exactly one cycle with `busy=0`, and that latency is within `1..16`.
+- After acceptance, change `fp_op`, `rm`, `fs1`, `fs2` and `fs3`, one per run and then together on every cycle. The result must match the captured values.
+- Pulse `start` with a different valid operation while Active, then during Complete. Neither request may produce a completion.
+- Hold `start=1` across completion with new operands. Exactly one new operation must be accepted on the first Idle edge.
+- Run an NV-producing operation followed by an exact FADD. The second operation must return flags `00000`.
+
+### 11. Kill
+
+Causal relation: a sampled `kill` cancels regardless of `start` or progress.
+
+- Measure the latency `L` of a fixed transaction. In separate runs, assert `kill` for each of edges `1..L` after acceptance, including the edge that would raise `done`. The component must become Idle, and `done` must stay `0` for 20 cycles.
+- Assert `kill` and `start` together while Idle, and then while Active. No operation may be accepted.
+- Change only `kill` to `0` in the Idle case. The request must be accepted.
+- Assert `kill` during Complete. `done` must remain `1` for that cycle and be `0` after the next edge.
+- Start a different operation on the first edge after a kill. It must complete with its own result and flags.
+
+### 12. Reset
+
+- Assert `rst` between clock edges while Idle, at each Active cycle, and during Complete. All outputs must take their reset values before another clock edge.
+- Hold `start=1` during reset across several edges. No operation may be accepted.
+- Release `rst` between edges with a valid request present. The next rising edge must accept it.
+- After resetting an Active operation, observe 20 cycles without a request. No `done` may appear.
+
+### 13. Randomized model comparison
+
+- Use a fixed, logged seed and at least 20,000 transactions, with at least 2,000 for each defined operation.
+- Vary all rounding modes and draw comparable shares from random bit patterns, zeros, subnormals, normal boundaries, infinities, NaNs, near-cancelling values and wide exponent differences.
+- Insert random idle gaps, ignored starts and kills. Track accepted, killed and completed operations with a scoreboard.
+- Check that every accepted, unkilled operation completes exactly once, `flags[3]=0`, OF and UF each imply NX, NV excludes all other flags, and every NaN result equals `0x7FC00000`.
+- On failure, report the seed, operation, mode, operands, handshake history, and expected and observed outputs.

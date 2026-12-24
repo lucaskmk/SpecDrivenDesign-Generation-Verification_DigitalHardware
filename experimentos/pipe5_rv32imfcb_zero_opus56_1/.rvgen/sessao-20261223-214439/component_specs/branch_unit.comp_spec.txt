@@ -1,0 +1,278 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        valid : in std_logic;
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        is_compressed : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        redirect : out std_logic;
+        target : out std_logic_vector(31 downto 0);
+        link : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+EX stage, combinational. Evaluates BEQ, BNE, BLT, BGE, BLTU and BGEU from funct3. Computes pc+imm for branches and JAL, and (rs1+imm) with only bit 0 cleared for JALR. link is pc+2 if is_compressed, otherwise pc+4. redirect is asserted only when valid=1 and a jump or taken branch is present.
+
+## Timing
+
+- `branch_unit` is purely combinational. It has no clock and no stored state.
+- `redirect`, `target` and `link` depend only on the current input values, never on earlier ones. They settle in the same cycle, with zero clock latency.
+- Every output is defined for every combination of `'0'`/`'1'` inputs. Outputs are unspecified while a relevant input holds a metavalue (`'U'`, `'X'`, `'Z'`, `'W'`, `'-'`).
+- Consumers must act on `target` as a next-PC value only when `redirect = '1'`.
+
+## Reset
+
+none
+
+The component has no reset input. Its outputs follow its inputs at all times, including while the CPU is in reset. With `valid = '0'`, `redirect` is `'0'`.
+
+## Behavior
+
+### Inputs
+
+| Input | Meaning |
+|---|---|
+| `valid` | `'1'` when the EX-stage instruction is valid. It qualifies `redirect` only. |
+| `is_branch` | `'1'` for a conditional branch (BEQ, BNE, BLT, BGE, BLTU, BGEU, including expanded C.BEQZ/C.BNEZ). |
+| `is_jal` | `'1'` for JAL (including expanded C.J/C.JAL). |
+| `is_jalr` | `'1'` for JALR (including expanded C.JR/C.JALR). |
+| `is_compressed` | `'1'` when the original instruction was 16 bits, `'0'` when it was 32 bits. It affects `link` only. |
+| `funct3` | Branch condition selector. It affects `redirect` only, and only when `is_branch = '1'`. |
+| `pc` | Byte address of the EX-stage instruction. |
+| `imm` | Final 32-bit byte offset, already sign-extended. It is used as received, with no further shift or extension. |
+| `rs1_data` | Final (already forwarded) `rs1` value: left comparison operand and JALR base. |
+| `rs2_data` | Final (already forwarded) `rs2` value: right comparison operand. |
+
+### Outputs
+
+All additions are modulo 2^32, with the carry-out discarded.
+
+**`redirect`**
+
+```text
+redirect = valid AND (is_jal OR is_jalr OR (is_branch AND condition(funct3, rs1_data, rs2_data)))
+```
+
+- JAL and JALR redirect regardless of `funct3` and the comparison result.
+- `redirect` does not depend on `pc`, `imm`, `is_compressed`, or whether the target equals `pc` or the sequential address.
+
+**`target`**
+
+```text
+is_jalr = '1' : target = (rs1_data + imm) AND 0xFFFFFFFE
+is_jalr = '0' : target = pc + imm
+```
+
+- For JALR, bit 0 is cleared after the full 32-bit addition. Bit 1 is preserved.
+- For `pc + imm`, no bit is cleared or masked.
+- `target` does not depend on `valid`, `is_branch`, `is_jal`, `is_compressed`, `funct3` or `rs2_data`. It is therefore also defined for untaken branches, invalid instructions and non-control instructions.
+
+**`link`**
+
+```text
+is_compressed = '1' : link = pc + 2
+is_compressed = '0' : link = pc + 4
+```
+
+- `link` depends only on `pc` and `is_compressed`, and is defined for every instruction class. The consumer decides whether to write it to a register.
+
+### Class selection
+
+- At most one of `is_branch`, `is_jal` and `is_jalr` is `'1'` in normal operation.
+- If none is `'1'`, `redirect = '0'`.
+- If several are `'1'`, the equations above still apply exactly: `is_jalr` selects the target, and any asserted jump or satisfied branch condition can assert `redirect`.
+
+The component reports no exceptions. Illegal-instruction handling belongs to other components.
+
+## Operations
+
+### Branch condition selector: `funct3`, meaningful when `is_branch = '1'`
+
+| `funct3` | Operation | Condition is true when |
+|---|---|---|
+| `"000"` | BEQ | `rs1_data = rs2_data` |
+| `"001"` | BNE | `rs1_data /= rs2_data` |
+| `"010"` | reserved | never |
+| `"011"` | reserved | never |
+| `"100"` | BLT | `signed(rs1_data) < signed(rs2_data)` |
+| `"101"` | BGE | `signed(rs1_data) >= signed(rs2_data)` |
+| `"110"` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` |
+| `"111"` | BGEU | `unsigned(rs1_data) >= unsigned(rs2_data)` |
+
+All comparisons use all 32 bits, with `rs1_data` on the left.
+
+### Instruction class selector
+
+| `is_branch` | `is_jal` | `is_jalr` | Class | `redirect` when `valid = '1'` | `target` |
+|---|---|---|---|---|---|
+| `'0'` | `'0'` | `'0'` | none | `'0'` | `pc + imm` |
+| `'1'` | `'0'` | `'0'` | branch | `condition` | `pc + imm` |
+| `'0'` | `'1'` | `'0'` | JAL | `'1'` | `pc + imm` |
+| `'0'` | `'0'` | `'1'` | JALR | `'1'` | `(rs1_data + imm) AND 0xFFFFFFFE` |
+
+When `valid = '0'`, `redirect = '0'` in every row and `target` is unchanged.
+
+### Link selector
+
+| `is_compressed` | `link` |
+|---|---|
+| `'0'` | `pc + 4` |
+| `'1'` | `pc + 2` |
+
+## Edge cases
+
+- **Equal operands:** BEQ, BGE and BGEU are taken. BNE, BLT and BLTU are not.
+- **Signed versus unsigned:** for `rs1_data = 0x80000000` and `rs2_data = 0x7FFFFFFF`, BLT and BGEU are taken, while BGE and BLTU are not. Swapping the operands reverses all four results.
+- **Reserved `funct3`:** with only `is_branch` asserted, `"010"` and `"011"` never redirect, whatever the operands.
+- **Jumps with any `funct3`:** a valid JAL or JALR redirects for all eight `funct3` values.
+- **Self-jump:** JAL with `imm = 0` gives `target = pc` and `redirect = '1'`. This is the halt loop and must not be suppressed.
+- **Taken branch to the sequential address:** `redirect` is still `'1'`.
+- **Halfword targets:** a target with bit 1 set is legal. It is neither masked nor reported.
+- **JALR odd sum:** `rs1_data = 0x00002000`, `imm = 0x00000003` gives `target = 0x00002002`.
+- **JALR with two odd operands:** `rs1_data = 0x00002001`, `imm = 0x00000001` gives `target = 0x00002002`, because bit 0 is cleared only after the addition.
+- **Odd `pc + imm`:** `pc` and `imm` are even in normal operation. If the sum is odd, bit 0 is still not cleared.
+- **Address wraparound:** `pc = 0xFFFFFFFC`, `imm = 0x00000008` gives a non-JALR target of `0x00000004`.
+- **Link wraparound:** `pc = 0xFFFFFFFE` gives `link = 0x00000000` when compressed and `0x00000002` when not.
+- **Invalid instruction:** `valid = '0'` forces `redirect = '0'`, but `target` and `link` still follow their equations.
+
+## Test strategy
+
+Drive every input to a defined `'0'`/`'1'` value, wait for combinational settling without a clock, then check all three outputs. Unless a test states otherwise, use this baseline:
+
+| Input | Baseline value |
+|---|---|
+| `valid` | `'1'` |
+| `is_branch`, `is_jal`, `is_jalr`, `is_compressed` | `'0'` |
+| `funct3` | `"000"` |
+| `pc` | `0x00001000` |
+| `imm` | `0x00000234` |
+| `rs1_data` | `0x00020001` |
+| `rs2_data` | `0x00400000` |
+
+These values distinguish the possible sources: `pc + imm = 0x00001234`, the JALR target is `0x00020234`, and `rs2_data + imm = 0x00400234`.
+
+### T1. Branch condition decoding
+
+- **Control classes:** the six defined `funct3` encodings.
+- **Causal relation:** `funct3` selects the relation between `rs1_data` and `rs2_data` that drives `redirect`.
+- **Procedure:** set `is_branch = '1'`. For each operand pair, hold everything else fixed and vary only `funct3`. Require these `redirect` values:
+
+| `rs1_data` | `rs2_data` | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `0x12345678` | `0x12345678` | 1 | 0 | 0 | 1 | 0 | 1 |
+| `0x00000001` | `0x00000002` | 0 | 1 | 1 | 0 | 1 | 0 |
+| `0x00000002` | `0x00000001` | 0 | 1 | 0 | 1 | 0 | 1 |
+| `0xFFFFFFFF` | `0x00000001` | 0 | 1 | 1 | 0 | 0 | 1 |
+| `0x00000001` | `0xFFFFFFFF` | 0 | 1 | 0 | 1 | 1 | 0 |
+| `0x80000000` | `0x7FFFFFFF` | 0 | 1 | 1 | 0 | 0 | 1 |
+| `0x7FFFFFFF` | `0x80000000` | 0 | 1 | 0 | 1 | 1 | 0 |
+| `0xFFFFFFFE` | `0xFFFFFFFF` | 0 | 1 | 1 | 0 | 1 | 0 |
+
+- In every case, require `target = 0x00001234`, whether or not the branch is taken.
+
+### T2. Full-width comparison
+
+- **Causal relation:** a difference in any single bit makes the operands unequal.
+- **Procedure:** set `is_branch = '1'` and `rs1_data = 0x00000000`. For each `i` from 0 to 31, set `rs2_data = 1 << i`. Require BEQ = 0 and BNE = 1. Require BLTU = 1 and BGEU = 0. Require BLT = 1 and BGE = 0 for `i < 31`, and BLT = 0 and BGE = 1 for `i = 31`.
+
+### T3. Reserved branch encodings
+
+- **Control classes:** `funct3 = "010"` and `"011"`.
+- **Procedure:** set `is_branch = '1'` and apply every operand pair from T1. Require `redirect = '0'` each time.
+
+### T4. Validity and class qualification of `redirect`
+
+- **Control classes:** none, untaken branch, taken branch, JAL and JALR, each with `valid` at `'0'` and `'1'`.
+- **Causal relation:** `redirect` requires both `valid = '1'` and a jump or satisfied branch.
+- **Procedure:** use equal operands `0x12345678`, with BEQ as the taken branch and BNE as the untaken one. For each class, change only `valid`:
+
+| Class | `redirect`, `valid = '0'` | `redirect`, `valid = '1'` |
+|---|---:|---:|
+| none (`funct3 = "000"`) | 0 | 0 |
+| untaken branch | 0 | 0 |
+| taken branch | 0 | 1 |
+| JAL | 0 | 1 |
+| JALR | 0 | 1 |
+
+- Require `target` and `link` to be identical for both values of `valid`.
+
+### T5. Jumps are independent of the branch condition
+
+- **Procedure:** for JAL and then JALR, sweep all eight `funct3` values with equal operands, then with unequal operands. Hold `rs1_data` fixed and vary only `rs2_data` to change equality. Require `redirect = '1'` and an unchanged `target` throughout.
+
+### T6. Target source selection
+
+- **Control classes:** none, branch, JAL and JALR.
+- **Causal relation:** `is_jalr` selects `rs1_data` instead of `pc` as the base, and applies bit-0 clearing.
+- **Procedure:** from the baseline, change only the class. Require `target = 0x00001234` for none, branch and JAL, and `0x00020234` for JALR.
+- **Source isolation:** starting again from the baseline for each change, alter one source at a time and require:
+
+| Single change | Non-JALR `target` | JALR `target` |
+|---|---|---|
+| `pc = 0x00005000` | `0x00005234` | `0x00020234` |
+| `rs1_data = 0x00080001` | `0x00001234` | `0x00080234` |
+| `rs2_data = 0x00800000` | `0x00001234` | `0x00020234` |
+| `imm = 0x00000456` | `0x00001456` | `0x00020456` |
+
+### T7. Target arithmetic and JALR bit-0 clearing
+
+- **Causal relation:** `imm` is added unmodified as a 32-bit value, and only JALR clears bit 0 of the sum.
+- **Procedure:** require these exact targets:
+
+| Class | Base (`pc` or `rs1_data`) | `imm` | `target` | Purpose |
+|---|---|---|---|---|
+| JAL | `0x00001000` | `0x00000000` | `0x00001000` | self-jump, with `redirect = '1'` |
+| JAL | `0x00001000` | `0x00000002` | `0x00001002` | bit 1 preserved |
+| JAL | `0x00001000` | `0x00000001` | `0x00001001` | no masking of `pc + imm` |
+| JAL | `0x00001000` | `0xFFFFFFF0` | `0x00000FF0` | negative offset |
+| JAL | `0xFFFFFFFC` | `0x00000008` | `0x00000004` | upward wrap |
+| JAL | `0x00000004` | `0xFFFFFFF8` | `0xFFFFFFFC` | downward wrap |
+| JALR | `0x00002000` | `0x00000001` | `0x00002000` | bit 0 cleared |
+| JALR | `0x00002000` | `0x00000002` | `0x00002002` | bit 1 preserved |
+| JALR | `0x00002000` | `0x00000003` | `0x00002002` | only bit 0 cleared |
+| JALR | `0x00002001` | `0x00000001` | `0x00002002` | cleared after addition |
+| JALR | `0x00002000` | `0xFFFFFFFF` | `0x00001FFE` | negative offset |
+| JALR | `0xFFFFFFFF` | `0x00000002` | `0x00000000` | wrap and clear |
+
+- Repeat the JAL rows with a taken BEQ using equal operands. Require the same targets and `redirect = '1'`.
+
+### T8. Link selection
+
+- **Control classes:** `is_compressed = '0'` and `'1'`.
+- **Causal relation:** `is_compressed` alone selects the increment added to `pc`.
+- **Procedure:** for each `pc`, change only `is_compressed`:
+
+| `pc` | `link`, `is_compressed = '0'` | `link`, `is_compressed = '1'` |
+|---|---|---|
+| `0x00001000` | `0x00001004` | `0x00001002` |
+| `0x00001002` | `0x00001006` | `0x00001004` |
+| `0x0000FFFE` | `0x00010002` | `0x00010000` |
+| `0xFFFFFFFC` | `0x00000000` | `0xFFFFFFFE` |
+| `0xFFFFFFFE` | `0x00000002` | `0x00000000` |
+
+- Run the table for none, branch, JAL and JALR. Require the same `link` in every class, and require `redirect` and `target` not to change when only `is_compressed` changes.
+- At `pc = 0x00001000`, separately vary `imm`, `rs1_data`, `rs2_data` and `funct3`. Require `link` to remain unchanged.
+
+### T9. Combined class inputs
+
+- **Causal relation:** the `redirect` and `target` equations hold for every class combination.
+- **Procedure:** apply all 16 combinations of `valid`, `is_branch`, `is_jal` and `is_jalr`, using `rs1_data = 0x00020001`. Run once with BEQ true (`rs2_data = 0x00020001`) and once with BEQ false (`rs2_data = 0x00400000`). Check `redirect` against its equation. Require `target = 0x00020234` exactly when `is_jalr = '1'`, and `0x00001234` otherwise.
+
+### T10. Statelessness
+
+- **Procedure:** apply a taken BEQ, a JALR, an invalid JAL and then the original taken BEQ, with no clock. Require the final outputs to match the first application exactly.
+
+### T11. Randomized equivalence
+
+- **Procedure:** apply at least 10,000 reproducible, seeded vectors covering all inputs. Force `rs1_data = rs2_data` in at least 10% of them, and include boundary values `0x00000000`, `0x00000001`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFE` and `0xFFFFFFFF`. Compare all three outputs with a reference model derived only from the equations and tables in this contract. On failure, report the seed and the complete input vector.

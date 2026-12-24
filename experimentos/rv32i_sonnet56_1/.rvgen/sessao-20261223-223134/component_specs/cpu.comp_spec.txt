@@ -1,0 +1,340 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top level with the exact contract entity. It instantiates decoder, regfile, alu, pc_unit and load_store_unit, and contains only wiring and muxes.
+- instr_addr = pc.
+- ALU operand A is chosen by alu_a_sel (rs1, pc or zero). Operand B is chosen by alu_b_sel (rs2 or imm).
+- data_addr = ALU result, with the low bits unmasked.
+- data_write_data = rs2_data.
+- data_write = mem_write and not rst.
+- Write-back is chosen by wb_sel (ALU result, load_data or pc_plus4).
+- The regfile write enable is reg_write.
+
+## Timing
+
+- `cpu` is a single-cycle RV32I processor. Outside reset, each rising edge of `clk` completes exactly one instruction.
+- The architectural state is the 32-bit PC and registers `x1` to `x31`. `x0` is always zero.
+- `instr_addr` shows the current PC. It changes only at a rising edge of `clk` or through reset.
+- `instr_data` and `data_read_data` are asynchronous responses to `instr_addr` and `data_addr`.
+- `data_addr`, `data_write`, `data_width` and `data_write_data` are combinational. They depend on `instr_data`, the current state and `rst`. They are valid for the current instruction after settling, before the rising edge.
+- `data_read_data` has no combinational effect on any output. It affects only the value a load writes into a register at the rising edge.
+- At a rising edge with `rst = '0'`, the register write and the PC update both use the state and inputs present just before the edge. Both happen on the same edge.
+- There is no register write-through. An instruction that reads and writes the same register uses the old value.
+- After the edge, the outputs reflect the new state, even if `instr_data` has not changed yet.
+- Falling edges, and input changes between rising edges, do not change state.
+- There is no stall, enable or handshake. Load, store, jump and branch instructions all take one cycle.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+While `rst = '1'`, without waiting for a clock edge:
+
+| Item | Value |
+|---|---|
+| PC and `instr_addr` | `0x00000000` |
+| All registers | zero |
+| `data_write` | `'0'`, including when `instr_data` is a store |
+| `data_write_data` | `0x00000000` |
+| `data_addr` | the value given in `## Operations`, using PC = 0 and all registers = 0 |
+| `data_width` | the value given in `## Operations` for `instr_data` |
+
+- Rising edges during reset change no state.
+- Releasing `rst` does not by itself change the PC or any register.
+- The first rising edge at which `rst` is stably `'0'` executes the instruction at address 0.
+- A change of `rst` from `'1'` to `'0'` at the same instant as a rising edge is unspecified.
+- State before the first assertion of `rst` is unspecified, except that `x0` reads zero.
+
+## Behavior
+
+### Structure
+
+`cpu` instantiates each of `decoder`, `regfile`, `alu`, `pc_unit` and `load_store_unit` exactly once. It does not reimplement their behavior. It contains only wiring and selection between their signals. It has no generics, and contains no ROM or RAM.
+
+### Ports
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk` | in | State updates on the rising edge. |
+| `rst` | in | Asynchronous reset, active high. |
+| `instr_addr` | out | Current PC, as a byte address. |
+| `instr_data` | in | 32-bit instruction at `instr_addr`. |
+| `data_addr` | out | Effective byte address for loads and stores, with low bits unmasked. For other instructions it carries the value listed in `## Operations`. |
+| `data_write` | out | `'1'` exactly when the opcode is STORE and `rst = '0'`. |
+| `data_width` | out | `instr_data(13 downto 12)` for loads and stores (`00` byte, `01` halfword, `10` word). `"10"` for all other instructions. |
+| `data_write_data` | out | Full 32-bit value of register `rs2 = instr_data(24 downto 20)`, for every instruction. It is never shifted, replicated or truncated. It is meaningful to memory only when `data_write = '1'`. |
+| `data_read_data` | in | Aligned little-endian word containing `data_addr`. |
+
+### Notation
+
+- `rd = instr(11 downto 7)`, `rs1 = instr(19 downto 15)`, `rs2 = instr(24 downto 20)`, `funct3 = instr(14 downto 12)`, where `instr` is the value of `instr_data`.
+- `R1` and `R2` are the current values of registers `rs1` and `rs2`.
+- `I`, `S`, `B`, `U` and `J` are the standard RV32I immediates, extended to 32 bits.
+- All additions and subtractions are modulo 2^32.
+
+### Register write
+
+- A register is written only by LUI, AUIPC, JAL, JALR, LOAD, OP-IMM and OP, and only when `rd /= 0`.
+- STORE, BRANCH and unknown opcodes write no register.
+
+### Next PC
+
+- JALR: `(R1 + I)` with bit 0 cleared.
+- JAL: `PC + J`.
+- BRANCH with a true condition: `PC + B`.
+- Everything else: `PC + 4`.
+
+## Operations
+
+### Opcode selector, `instr(6 downto 0)`
+
+| Class | Opcode | Value written to `rd` | Next PC | `data_addr` | `data_write` (`rst=0`) | `data_width` |
+|---|---|---|---|---|---|---|
+| LUI | `0110111` | `U` | `PC+4` | `U` | 0 | `10` |
+| AUIPC | `0010111` | `PC+U` | `PC+4` | `PC+U` | 0 | `10` |
+| JAL | `1101111` | `PC+4` | `PC+J` | `PC+J` | 0 | `10` |
+| JALR | `1100111` | `PC+4` | `(R1+I)` with bit 0 cleared | `R1+I` (bit 0 not cleared) | 0 | `10` |
+| BRANCH | `1100011` | none | `PC+B` or `PC+4` | `PC+B`, taken or not | 0 | `10` |
+| LOAD | `0000011` | formatted load | `PC+4` | `R1+I` | 0 | `funct3(1:0)` |
+| STORE | `0100011` | none | `PC+4` | `R1+S` | 1 | `funct3(1:0)` |
+| OP-IMM | `0010011` | ALU operation on `R1`, `I` | `PC+4` | same as the `rd` value | 0 | `10` |
+| OP | `0110011` | ALU operation on `R1`, `R2` | `PC+4` | same as the `rd` value | 0 | `10` |
+| unknown | any other | none | `PC+4` | `R1` | 0 | `10` |
+
+For OP and OP-IMM, `data_addr` shows the computed result even when `rd = 0`.
+
+### OP and OP-IMM
+
+The operation code is `bit3 & funct3`.
+- For OP, `bit3 = instr(30)`.
+- For OP-IMM, `bit3 = instr(30)` only when `funct3 = 101`, and `0` otherwise.
+
+The second operand `Y` is `R2` for OP and `I` for OP-IMM.
+
+| Code | Instructions | Result |
+|---|---|---|
+| `0000` | ADD, ADDI | `R1 + Y` |
+| `1000` | SUB | `R1 - Y` |
+| `0001` | SLL, SLLI | `R1` shifted left by `Y(4:0)` |
+| `0010` | SLT, SLTI | 1 if `R1 < Y` signed, else 0 |
+| `0011` | SLTU, SLTIU | 1 if `R1 < Y` unsigned, else 0 |
+| `0100` | XOR, XORI | `R1 xor Y` |
+| `0101` | SRL, SRLI | logical right shift by `Y(4:0)` |
+| `1101` | SRA, SRAI | arithmetic right shift by `Y(4:0)` |
+| `0110` | OR, ORI | `R1 or Y` |
+| `0111` | AND, ANDI | `R1 and Y` |
+| other | reserved OP encodings | `0x00000000` |
+
+### BRANCH
+
+| `funct3` | Taken when |
+|---|---|
+| `000` BEQ | `R1 = R2` |
+| `001` BNE | `R1 /= R2` |
+| `010`, `011` | never |
+| `100` BLT | `R1 < R2` signed |
+| `101` BGE | `R1 >= R2` signed |
+| `110` BLTU | `R1 < R2` unsigned |
+| `111` BGEU | `R1 >= R2` unsigned |
+
+### LOAD
+
+The byte is selected by `data_addr(1:0)`: `00` gives bits 7:0, `01` gives 15:8, `10` gives 23:16, `11` gives 31:24. The halfword is selected by `data_addr(1)`: `0` gives bits 15:0, `1` gives 31:16.
+
+| `funct3` | Value written | `data_width` |
+|---|---|---|
+| `000` LB | selected byte, sign-extended | `00` |
+| `001` LH | selected halfword, sign-extended | `01` |
+| `010` LW | `data_read_data` | `10` |
+| `100` LBU | selected byte, zero-extended | `00` |
+| `101` LHU | selected halfword, zero-extended | `01` |
+| `011`, `110`, `111` | `data_read_data` | `11`, `10`, `11` |
+
+### STORE
+
+`funct3` `000` is SB (`data_width = 00`), `001` is SH (`01`) and `010` is SW (`10`). Other values are not rejected: `data_write` is still `'1'` and `data_width = funct3(1:0)`.
+
+## Edge cases
+
+- **`rd = x0`:** the write is discarded. All other effects of the instruction still happen.
+- **Self-loop:** `jal x0, 0` (`0x0000006F`) keeps `instr_addr` unchanged over successive edges, with `data_write = '0'`.
+- **`rd = rs1` or `rd = rs2`:** operands, addresses and jump targets use the old value. The new value is visible after the edge. This includes `jalr x1, 0(x1)` and `lw x1, 0(x1)`.
+- **PC wrap:** from `0xFFFFFFFC`, the sequential next PC and the link value are `0x00000000`.
+- **Misaligned targets:** there is no trap. Only JALR clears bit 0. All other target bits are kept.
+- **Misaligned data accesses:** LH, LHU and SH at an odd address, and LW and SW at an address that is not a multiple of 4, are unsupported and raise no error. `data_addr` is still unmasked. Byte accesses are never misaligned.
+- **FENCE, SYSTEM (ECALL, EBREAK, CSR), `0x00000000` and `0xFFFFFFFF`:** unknown opcodes. They change no register, write no memory and advance the PC by 4.
+- **Reserved `funct7` and RV32M encodings:** not detected. Only `instr(30)` affects the operation, as described above. For example, `instr(25) = '1'` in OP executes the base operation.
+- **SLLI with `instr(30) = '1'`:** executes as SLLI. ADDI with `instr(30) = '1'` stays an addition.
+- **Reserved `funct3` in JALR:** ignored; the instruction executes as JALR.
+- **Store during reset:** `data_write = '0'`.
+- **Metavalues on inputs:** outputs and state affected by them are unspecified.
+
+## Test strategy
+
+### Method
+
+- Use only the ports of `cpu`. The testbench drives `clk` manually and provides `instr_data` and `data_read_data`.
+- One instruction step is:
+  1. With `clk` low, drive the inputs.
+  2. Wait 1 ns.
+  3. Check `instr_addr`, `data_addr`, `data_write`, `data_width` and `data_write_data`.
+  4. Raise `clk` and wait 1 ns.
+  5. Check the new `instr_addr`.
+  6. Lower `clk`.
+- **Register probe PEEK(n):** with no clock edge, drive `sw xn, 0(x0)` (`0x00002023 | (n << 20)`) and wait 1 ns. `data_write_data` is then `xn`.
+- **Register load POKE(n, V):** execute `lw xn, 0(x0)` (`0x00002003 | (n << 7)`) with `data_read_data = V`.
+- **Set PC to `0x1000`:** execute `lui x31, 1` (`0x00001FB7`), then `jalr x0, 0(x31)` (`0x000F8067`). This overwrites `x31` with `0x00001000`. The reference model must include that change. A test that needs another value in `x31` must POKE it after setting the PC and account for the PC advancing by 4.
+- When a case needs both register values and a particular PC, POKE the registers first and set the PC last.
+- Start every test with a reset pulse, and set up its own registers and PC.
+- Check all bits. Compare against a reference model of this contract, and report the instruction, PC and signal on failure.
+- **Distinct register pattern,** for `n` from 1 to 31: `A(n) = (n<<24) | ((31-n)<<16) | ((0x80+n)<<8) | (0x40+n)`.
+- **Expected register value under that pattern:** `V(0) = 0x00000000`, and `V(n) = A(n)` for `n` from 1 to 31. The formula `A(n)` is never applied to `x0`.
+- **Load the pattern:** POKE(n, `A(n)`) for `n` from 1 to 31.
+
+### 1. Reset
+
+| Step | Stimulus | Required observation |
+|---|---|---|
+| Asynchronous clear | Load the pattern, set a nonzero PC, raise `rst` with no edge | `instr_addr = 0`; PEEK(n) shows `data_write_data = 0` and `data_write = 0` for n = 0 to 31 |
+| Store gated | With `rst=1`, drive SB, SH and SW | `data_write = 0`; `data_width` = `00`, `01`, `10` |
+| Hold | With `rst=1`, apply edges with `jal`, `jalr`, a load and `addi x1,x0,5` | `instr_addr` stays 0 |
+| Release | Lower `rst` with no edge, then PEEK all registers | PC is 0 and all registers are zero |
+| Ungating | Drive a store with `rst=0` | `data_write = 1` |
+| First edge | `addi x1,x0,5` | `instr_addr = 4`, `x1 = 5` |
+
+Repeat the asynchronous clear with `clk` high.
+
+### 2. Register field routing
+
+Load the pattern first. All sweeps cover n = 0 to 31.
+
+- **rs1:** drive `sw x0, 0(xn)` with no edge. `data_addr` must equal `V(n)`, so `0x00000000` for n = 0.
+- **rs2:** drive `sw xn, 0(x0)` with no edge. `data_write_data` must equal `V(n)`, so `0x00000000` for n = 0.
+- **rs2 on non-stores:** repeat the rs2 sweep with an OP, an OP-IMM (the field is immediate bits), a BRANCH and an unknown opcode, with no edge. `data_write_data` must equal `V(n)`, where n is bits 24:20.
+- **rd:** for each k from 1 to 31, execute `addi xk, x0, 0x555`, then PEEK all 32 registers. Only `xk` changes. Reload `A(k)` afterwards.
+- **x0:** execute LUI, ADDI, LW and JAL with `rd = 0`. PEEK(0) must remain 0 and no other register changes.
+
+### 3. OP and OP-IMM
+
+Set `x1 = 0x80F0A5C3` and `x2 = 0x7F0F3C64`. For each row, check `data_addr`, `data_width = 10` and `data_write = 0`, apply the edge and PEEK(3).
+
+| Instruction word | Operation (`rd = x3`) | Expected |
+|---|---|---|
+| `002081B3` | add x1,x2 | `FFFFE227` |
+| `402081B3` | sub | `01E1695F` |
+| `002091B3` | sll | `0F0A5C30` |
+| `0020A1B3` | slt | `00000001` |
+| `0020B1B3` | sltu | `00000000` |
+| `0020C1B3` | xor | `FFFF99A7` |
+| `0020D1B3` | srl | `080F0A5C` |
+| `4020D1B3` | sra | `F80F0A5C` |
+| `0020E1B3` | or | `FFFFBDE7` |
+| `0020F1B3` | and | `00002440` |
+| `C6408193` | addi x1,-924 | `80F0A227` |
+| `C640A193` | slti x1 | `00000001` |
+| `C640B193` | sltiu x1 | `00000001` |
+| `C6412193` | slti x2 | `00000000` |
+| `C6413193` | sltiu x2 | `00000001` |
+| `C640C193` | xori x1 | `7F0F59A7` |
+| `C640E193` | ori x1 | `FFFFFDE7` |
+| `C640F193` | andi x1 | `80F0A440` |
+| `00709193` | slli x1,7 | `7852E180` |
+| `0070D193` | srli x1,7 | `0101E14B` |
+| `4070D193` | srai x1,7 | `FF01E14B` |
+
+- Swap the operands (`rs1 = x2`, `rs2 = x1`) for SUB, the shifts, SLT and SLTU to prove operand order.
+- For register shifts, vary only `x2(31:5)`. The result must not change.
+
+### 4. LUI, AUIPC, JAL, JALR and link value
+
+Start each case with `x1 = 0x2001` and PC `0x1000`. Check `data_addr` before the edge, then `instr_addr` and PEEK(3) after it.
+
+| Word | Instruction | `data_addr` | Next PC | `x3` |
+|---|---|---|---|---|
+| `ABCDE1B7` | lui x3 | `ABCDE000` | `00001004` | `ABCDE000` |
+| `ABCDE197` | auipc x3 | `ABCDF000` | `00001004` | `ABCDF000` |
+| `040001EF` | jal x3,+64 | `00001040` | `00001040` | `00001004` |
+| `FFDFF1EF` | jal x3,-4 | `00000FFC` | `00000FFC` | `00001004` |
+| `040081E7` | jalr x3,64(x1) | `00002041` | `00002040` | `00001004` |
+
+- Run LUI and AUIPC at a second PC. LUI must not change with the PC, and AUIPC must.
+- Run `jalr x1, 0(x1)` with `x1 = 0x2000`. Next PC is `0x2000` and `x1` is the old PC + 4.
+
+### 5. Branches
+
+Set `x1` and `x2`, set PC to `0x1000`, and execute `0x04208063 | (funct3 << 12)`. This branches by +64. `data_addr` must be `0x1040` in every case. Next PC is `0x1040` when taken (T) and `0x1004` when not taken (N).
+
+| `x1`, `x2` | 000 | 001 | 010 | 011 | 100 | 101 | 110 | 111 |
+|---|---|---|---|---|---|---|---|---|
+| `5A5A5A5A`, `5A5A5A5A` | T | N | N | N | N | T | N | T |
+| `FFFFFFFF`, `00000001` | N | T | N | N | T | N | N | T |
+| `00000001`, `FFFFFFFF` | N | T | N | N | N | T | T | N |
+| `80000000`, `7FFFFFFF` | N | T | N | N | T | N | N | T |
+| `7FFFFFFF`, `80000000` | N | T | N | N | N | T | T | N |
+
+PEEK all registers afterwards. The branch must not change any register.
+
+### 6. Loads
+
+Set `x1 = 0x2000` and PC = `0x1000`. For each row and each offset k that has an expected value below, set PC to `0x1000` or track it in the reference model, drive `data_read_data` with the source word and execute `0x00008183 | (k << 20) | (funct3 << 12)`. Require `data_addr = 0x2000 + k`, the listed `data_width` and `data_write = 0` before the edge, then apply the edge and PEEK(3).
+
+Offsets marked "skip" are misaligned. Do not drive them in this test, and check neither outputs nor `x3` for them.
+
+| Source word | Load | `funct3` | `data_width` | k=0 | k=1 | k=2 | k=3 |
+|---|---|---|---|---|---|---|---|
+| `7FC35A91` | LB | `000` | `00` | `FFFFFF91` | `0000005A` | `FFFFFFC3` | `0000007F` |
+| `7FC35A91` | LBU | `100` | `00` | `00000091` | `0000005A` | `000000C3` | `0000007F` |
+| `8E3CA56B` | LB | `000` | `00` | `0000006B` | `FFFFFFA5` | `0000003C` | `FFFFFF8E` |
+| `8E3CA56B` | LBU | `100` | `00` | `0000006B` | `000000A5` | `0000003C` | `0000008E` |
+| `7FC35A91` | LH | `001` | `01` | `00005A91` | skip | `00007FC3` | skip |
+| `7FC35A91` | LHU | `101` | `01` | `00005A91` | skip | `00007FC3` | skip |
+| `8E3CA56B` | LH | `001` | `01` | `FFFFA56B` | skip | `FFFF8E3C` | skip |
+| `8E3CA56B` | LHU | `101` | `01` | `0000A56B` | skip | `00008E3C` | skip |
+| `7FC35A91` | LW | `010` | `10` | `7FC35A91` | skip | skip | skip |
+| `8E3CA56B` | LW | `010` | `10` | `8E3CA56B` | skip | skip | skip |
+
+- Before an edge, toggle only `data_read_data`. No output may change.
+- Run `lw x1, 0(x1)`. `data_addr` uses the old `x1` before the edge, and `x1` takes the read word at the edge.
+
+### 7. Stores
+
+Set `x1 = 0x2000`, `x2 = 0x7F0F3C64`.
+
+- Execute `sb x2` (`00208023`), `sh x2` (`00209023`) and `sw x2` (`0020A023`). Require `data_write = 1`, `data_width` = `00`, `01`, `10`, `data_addr = 0x2000` and `data_write_data = 0x7F0F3C64`.
+- Repeat SB at offsets 0 to 3 and SH at offsets 0 and 2. `data_addr` follows the offset and `data_write_data` is unchanged.
+- `sw x2,-4(x1)` (`FE20AE23`) requires `data_addr = 0x1FFC`.
+- **Immediate bits:** with no clock edge, set each of the 12 immediate bits of an `lw` and of an `sw` one at a time. `data_addr` must be `x1` plus the sign-extended immediate. Some of these addresses are misaligned; because no edge is applied, only the combinational outputs are checked.
+- After each executed store, PEEK all registers. None may change.
+
+### 8. Non-writing and non-memory instructions
+
+- Load the pattern, so that `x1` to `x31` hold `A(n)` and `x0` reads zero. Execute `0x0000000F`, `0x00000073`, `0x00000000` and `0xFFFFFFFF`, plus seeded random unknown opcodes. Require `data_write = 0`, `data_width = 10`, `data_addr = V(rs1)`, PC + 4 and no register change. `V(rs1)` is zero when bits 19:15 are zero.
+- For every non-load, non-store class, sweep `funct3`. `data_width` stays `10` and `data_write` stays 0.
+
+### 9. State sequencing
+
+- **Accumulation:** run `addi x1,x1,1` (`00108093`) for several edges. `x1` advances by exactly one per edge, and `data_addr` shows old `x1 + 1` before each edge.
+- **No edge:** change `instr_data` among store, jump and ALU words with no rising edge, including around a falling edge. PC and registers do not change.
+- **Self-loop:** apply `0x0000006F` for four edges. `instr_addr` stays constant.
+- **Wrap:** execute `addi x31,x0,-4` (`FFC00F93`) and `jalr x0,0(x31)`. Then `jal x3,+8` must lead to PC `0x00000004` with `x3 = 0`. Repeat with a non-jump, which must lead to PC 0.
+
+### 10. Program-level comparison
+
+Run seeded random sequences of at least 1000 instructions from all classes. Instruction addresses must stay 4-byte aligned. Loads use only LB, LH, LW, LBU and LHU, stores use only SB, SH and SW, and every effective data address is naturally aligned for its width. Include back-to-back dependencies and matching `rd`, `rs1` and `rs2`. Use an external ROM and RAM model that commits stores on the rising edge. Compare all outputs before each edge and `instr_addr` after it with a reference model, and PEEK all registers at the end. Programs end with `jal x0, 0`.

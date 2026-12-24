@@ -1,0 +1,337 @@
+# Component semantic contract: decoder
+
+## Public interface
+```vhdl
+entity decoder is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        rs1_addr : out std_logic_vector(4 downto 0);
+        rs2_addr : out std_logic_vector(4 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        imm : out std_logic_vector(31 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_a_sel : out std_logic;
+        alu_b_sel : out std_logic;
+        reg_write : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        mem_write : out std_logic;
+        mem_width : out std_logic_vector(1 downto 0);
+        load_unsigned : out std_logic;
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        funct3 : out std_logic_vector(2 downto 0)
+    );
+end decoder;
+```
+
+## Responsibility
+Purely combinational instruction decoder and immediate generator. Extracts rs1/rs2/rd addresses, selects and sign-extends the correct immediate (I, S, B, U or J, using the exact bit mapping of the RV32I spec and resize(signed(...))), and produces all control signals: ALU operation, ALU operand selects, register write enable, write-back source select, memory write strobe, data_width, load unsigned flag, branch/jal/jalr flags and funct3 for the branch condition. alu_op encoding: 0000 ADD, 0001 SUB, 0010 SLL, 0011 SLT, 0100 SLTU, 0101 XOR, 0110 SRL, 0111 SRA, 1000 OR, 1001 AND, 1010 PASS_B (LUI). alu_a_sel: '0' = rs1, '1' = pc (AUIPC, JAL, branches). alu_b_sel: '0' = rs2, '1' = immediate. wb_sel: 00 = ALU result, 01 = load data, 10 = pc + 4. SUB/SRA are selected by instr(30) only for opcode 0110011 (and SRAI for opcode 0010011 funct3 101); ADDI never becomes SUB. Unknown opcodes default to reg_write = '0', mem_write = '0', no branch, no jump.
+
+## Timing
+
+- Purely combinational: there is no clock, no enable and no internal state.
+- Every output is a function of the current value of `instr` only. The same `instr` always yields the same outputs, whatever values were applied before.
+- Outputs settle with no clock edge after `instr` changes. Tests must drive `instr`, wait a non-zero simulation time (for example 1 ns), then sample.
+- No output may hold a previous value for any input: every output is defined for all 2^32 values of `instr`.
+- All outputs must be `'0'`/`'1'` (never `U`, `X`, `Z`, `-`) whenever all 32 bits of `instr` are `'0'`/`'1'`. Behaviour for metavalue inputs is unspecified.
+
+## Reset
+
+none
+
+## Behavior
+
+### Field names
+
+`opcode = instr[6:0]`, `f3 = instr[14:12]`, `b30 = instr[30]`. All 7 opcode bits take part in classification.
+
+### Unconditional outputs (independent of opcode)
+
+| Output | Value |
+|---|---|
+| `rs1_addr` | `instr[19:15]` |
+| `rs2_addr` | `instr[24:20]` |
+| `rd_addr` | `instr[11:7]` |
+| `funct3` | `instr[14:12]` |
+
+- These are raw slices, with the same bit order as in `instr`. They are never zeroed or masked, even for formats that do not have the field (U/J types, unknown opcodes).
+- `reg_write` is not gated by `rd_addr`. It is `'1'` for a writing class even when `rd_addr = "00000"`; suppressing writes to `x0` is the consumer's responsibility.
+
+### Instruction classes
+
+| Class | `opcode` | Immediate format |
+|---|---|---|
+| LUI | `0110111` | U |
+| AUIPC | `0010111` | U |
+| JAL | `1101111` | J |
+| JALR | `1100111` | I |
+| BRANCH | `1100011` | B |
+| LOAD | `0000011` | I |
+| STORE | `0100011` | S |
+| OP-IMM | `0010011` | I |
+| OP | `0110011` | none (`imm = 0x00000000`) |
+| UNKNOWN | any other of the 128 values | none (`imm = 0x00000000`) |
+
+The class depends only on `opcode`. `f3` and `instr[31:25]` never turn a recognised class into UNKNOWN. This includes reserved `f3` values in LOAD, STORE, BRANCH and JALR, and non-canonical `instr[31:25]` in OP and in OP-IMM shifts.
+
+### Immediate (`imm`)
+
+The format is chosen by the class. Each bit comes from exactly the position below; sign extension copies `instr[31]`.
+
+| Format | `imm[31:0]` |
+|---|---|
+| I | `imm[11:0] = instr[31:20]`; `imm[31:12]` = copies of `instr[31]` |
+| S | `imm[4:0] = instr[11:7]`; `imm[11:5] = instr[31:25]`; `imm[31:12]` = copies of `instr[31]` |
+| B | `imm[0] = 0`; `imm[4:1] = instr[11:8]`; `imm[10:5] = instr[30:25]`; `imm[11] = instr[7]`; `imm[31:12]` = copies of `instr[31]` |
+| U | `imm[11:0] = 0`; `imm[31:12] = instr[31:12]` (no sign extension) |
+| J | `imm[0] = 0`; `imm[10:1] = instr[30:21]`; `imm[11] = instr[20]`; `imm[19:12] = instr[19:12]`; `imm[31:20]` = copies of `instr[31]` |
+| none | `0x00000000` |
+
+For OP-IMM shifts (`f3 = 001` or `101`), `imm` is still the full I immediate. It is not masked to 5 bits, so SRAI yields an `imm` with bit 10 set. `imm[4:0]` equals `shamt = instr[24:20]`; using only the low 5 bits as shift amount is the consumer's responsibility.
+
+### Control outputs per class
+
+| Class | `alu_op` | `alu_a_sel` | `alu_b_sel` | `reg_write` | `wb_sel` | `mem_write` | `mem_width` | `load_unsigned` | `is_branch` | `is_jal` | `is_jalr` |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `1010` | `0` | `1` | `1` | `00` | `0` | `10` | `0` | `0` | `0` | `0` |
+| AUIPC | `0000` | `1` | `1` | `1` | `00` | `0` | `10` | `0` | `0` | `0` | `0` |
+| JAL | `0000` | `1` | `1` | `1` | `10` | `0` | `10` | `0` | `0` | `1` | `0` |
+| JALR | `0000` | `0` | `1` | `1` | `10` | `0` | `10` | `0` | `0` | `0` | `1` |
+| BRANCH | `0000` | `1` | `1` | `0` | `00` | `0` | `10` | `0` | `1` | `0` | `0` |
+| LOAD | `0000` | `0` | `1` | `1` | `01` | `0` | `instr[13:12]` | `instr[14]` | `0` | `0` | `0` |
+| STORE | `0000` | `0` | `1` | `0` | `00` | `1` | `instr[13:12]` | `0` | `0` | `0` | `0` |
+| OP-IMM | see Operations | `0` | `1` | `1` | `00` | `0` | `10` | `0` | `0` | `0` | `0` |
+| OP | see Operations | `0` | `0` | `1` | `00` | `0` | `10` | `0` | `0` | `0` | `0` |
+| UNKNOWN | `0000` | `0` | `0` | `0` | `00` | `0` | `10` | `0` | `0` | `0` | `0` |
+
+Consequences that dependents may rely on:
+
+- With these selects the ALU result is:
+  - `pc + B` for BRANCH (the branch target);
+  - `pc + J` for JAL;
+  - `rs1 + I` for JALR (before bit 0 is cleared, which is not the decoder's job);
+  - `rs1 + I` for LOAD and `rs1 + S` for STORE (the effective address);
+  - `pc + U` for AUIPC;
+  - `U` for LUI.
+- The decoder does not evaluate the branch condition. `is_branch = '1'` means "this is a conditional branch"; the taken/not-taken decision uses `funct3` elsewhere.
+- At most one of `is_branch`, `is_jal`, `is_jalr` is `'1'`.
+- `mem_write = '1'` only for STORE; `reg_write` and `mem_write` are never both `'1'`.
+
+## Operations
+
+### `alu_op` encoding
+
+| `alu_op` | Operation |
+|---|---|
+| `0000` | ADD |
+| `0001` | SUB |
+| `0010` | SLL |
+| `0011` | SLT (signed) |
+| `0100` | SLTU (unsigned) |
+| `0101` | XOR |
+| `0110` | SRL |
+| `0111` | SRA |
+| `1000` | OR |
+| `1001` | AND |
+| `1010` | PASS_B (result = operand B) |
+
+Values `1011`–`1111` are never produced.
+
+### `alu_op` selection for OP (`0110011`) and OP-IMM (`0010011`)
+
+| `f3` | OP, `b30 = 0` | OP, `b30 = 1` | OP-IMM, `b30 = 0` | OP-IMM, `b30 = 1` |
+|---|---|---|---|---|
+| `000` | `0000` ADD | `0001` SUB | `0000` ADD | `0000` ADD |
+| `001` | `0010` SLL | `0010` SLL | `0010` SLL | `0010` SLL |
+| `010` | `0011` SLT | `0011` SLT | `0011` SLT | `0011` SLT |
+| `011` | `0100` SLTU | `0100` SLTU | `0100` SLTU | `0100` SLTU |
+| `100` | `0101` XOR | `0101` XOR | `0101` XOR | `0101` XOR |
+| `101` | `0110` SRL | `0111` SRA | `0110` SRL | `0111` SRA |
+| `110` | `1000` OR | `1000` OR | `1000` OR | `1000` OR |
+| `111` | `1001` AND | `1001` AND | `1001` AND | `1001` AND |
+
+- `instr[30]` affects `alu_op` in exactly three cells: OP `f3 = 000`, OP `f3 = 101` and OP-IMM `f3 = 101`.
+- `instr[31]` and `instr[29:25]` never affect `alu_op`.
+- In every class other than OP and OP-IMM, `alu_op` is fixed by the class table and does not depend on `f3` or `b30`.
+
+### Other selector encodings
+
+| Signal | Encoding |
+|---|---|
+| `alu_a_sel` | `'0'` = rs1 value, `'1'` = pc |
+| `alu_b_sel` | `'0'` = rs2 value, `'1'` = `imm` |
+| `wb_sel` | `00` = ALU result, `01` = load data, `10` = pc + 4; `11` is never produced |
+| `mem_width` | `00` = byte, `01` = half-word, `10` = word |
+| `load_unsigned` | `'1'` = zero-extend loaded data (LBU/LHU), `'0'` = sign-extend (LB/LH) or full word (LW) |
+
+### LOAD / STORE `f3` mapping (follows from the class table)
+
+| `f3` | LOAD | STORE | `mem_width` | `load_unsigned` (LOAD only) |
+|---|---|---|---|---|
+| `000` | LB | SB | `00` | `0` |
+| `001` | LH | SH | `01` | `0` |
+| `010` | LW | SW | `10` | `0` |
+| `100` | LBU | — | `00` | `1` |
+| `101` | LHU | — | `01` | `1` |
+
+## Edge cases
+
+- **ADDI with `instr[30] = 1`** (negative immediates or immediates with bit 10 set, e.g. `0xFFF10093`): `alu_op = 0000` (ADD), never SUB. The same holds for SLTI, SLTIU, XORI, ORI, ANDI and SLLI: `b30` is ignored.
+- **SRAI** (`0x40315093`): `alu_op = 0111` and `imm = 0x00000403` (unmasked I immediate).
+- **OP with non-canonical `instr[31:25]`** (e.g. `0000001`): decoded by `f3` and `b30` only. `instr[25] = 1` alone does not change any output except `rs2_addr`-independent `imm`-independent outputs, which means no output changes at all.
+- **`JAL x0, 0` (`0x0000006F`)**: `is_jal = '1'`, `imm = 0x00000000`, `reg_write = '1'`, `rd_addr = "00000"`, `wb_sel = "10"`.
+- **`rd = x0` in any writing class**: `reg_write` stays `'1'`.
+- **U immediate with `instr[31] = 1`**: the upper bits are taken literally and the low 12 bits are zero (`0xABCDE2B7` → `0xABCDE000`).
+- **B and J immediates**: bit 0 is always `0`. `instr[7]` maps to `imm[11]` for B (not `imm[0]`); `instr[20]` maps to `imm[11]` for J (not `imm[0]` or `imm[20]`).
+- **Reserved `f3` in recognised classes** (not required by the ISA profile, but deterministic):
+  - LOAD and STORE with `f3[1:0] = 11` give `mem_width = "11"`.
+  - STORE with any `f3` gives `mem_write = '1'`.
+  - LOAD with `f3 = 110` or `111` gives `load_unsigned = '1'`.
+  - BRANCH with `f3 = 010` or `011` gives `is_branch = '1'`.
+  - JALR with `f3 /= 000` gives `is_jalr = '1'`.
+- **UNKNOWN opcodes** (including `0x00000000`, `0xFFFFFFFF`, SYSTEM `1110011`, MISC-MEM `0001111`, and any opcode one bit away from a recognised one):
+  - `reg_write`, `mem_write`, `is_branch`, `is_jal`, `is_jalr`, `load_unsigned`, `alu_a_sel` and `alu_b_sel` are all `'0'`.
+  - `alu_op = "0000"`, `wb_sel = "00"`, `mem_width = "10"`, `imm = 0x00000000`.
+  - `rs1_addr`, `rs2_addr`, `rd_addr` and `funct3` are still the raw slices.
+- **Opcodes whose two low bits are not `11`** are UNKNOWN even if `instr[6:2]` matches a recognised class.
+
+## Test strategy
+
+All checks are combinational: drive `instr`, wait 1 ns, compare every one of the 16 outputs against the expected value. A check that inspects only some outputs is insufficient unless stated. The reference model is exactly the tables in `## Behavior` and `## Operations`.
+
+### T1 — Golden vectors (full-output comparison)
+
+Addresses are in decimal, `imm` in hex. Flag columns: `a` = `alu_a_sel`, `b` = `alu_b_sel`, `rw` = `reg_write`, `wb` = `wb_sel`, `mw` = `mem_write`, `width` = `mem_width`, `lu` = `load_unsigned`, `br` = `is_branch`, `jal` = `is_jal`, `jalr` = `is_jalr`, `f3` = `funct3`.
+
+| # | `instr` | Meaning | rs1 | rs2 | rd | `imm` | `alu_op` | a | b | rw | wb | mw | width | lu | br | jal | jalr | f3 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `0x002081B3` | add x3,x1,x2 | 1 | 2 | 3 | `00000000` | `0000` | 0 | 0 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `000` |
+| 2 | `0x402081B3` | sub x3,x1,x2 | 1 | 2 | 3 | `00000000` | `0001` | 0 | 0 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `000` |
+| 3 | `0xFFF10093` | addi x1,x2,-1 | 2 | 31 | 1 | `FFFFFFFF` | `0000` | 0 | 1 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `000` |
+| 4 | `0x40315093` | srai x1,x2,3 | 2 | 3 | 1 | `00000403` | `0111` | 0 | 1 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `101` |
+| 5 | `0x0013C303` | lbu x6,1(x7) | 7 | 1 | 6 | `00000001` | `0000` | 0 | 1 | 1 | `01` | 0 | `00` | 1 | 0 | 0 | 0 | `100` |
+| 6 | `0xFE512E23` | sw x5,-4(x2) | 2 | 5 | 28 | `FFFFFFFC` | `0000` | 0 | 1 | 0 | `00` | 1 | `10` | 0 | 0 | 0 | 0 | `010` |
+| 7 | `0xFE209EE3` | bne x1,x2,-4 | 1 | 2 | 29 | `FFFFFFFC` | `0000` | 1 | 1 | 0 | `00` | 0 | `10` | 0 | 1 | 0 | 0 | `001` |
+| 8 | `0xABCDE2B7` | lui x5,0xABCDE | 27 | 28 | 5 | `ABCDE000` | `1010` | 0 | 1 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `110` |
+| 9 | `0x12345297` | auipc x5,0x12345 | 8 | 3 | 5 | `12345000` | `0000` | 1 | 1 | 1 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `101` |
+| 10 | `0xFFDFF0EF` | jal x1,-4 | 31 | 29 | 1 | `FFFFFFFC` | `0000` | 1 | 1 | 1 | `10` | 0 | `10` | 0 | 0 | 1 | 0 | `111` |
+| 11 | `0x004100E7` | jalr x1,4(x2) | 2 | 4 | 1 | `00000004` | `0000` | 0 | 1 | 1 | `10` | 0 | `10` | 0 | 0 | 0 | 1 | `000` |
+| 12 | `0x0000006F` | jal x0,0 | 0 | 0 | 0 | `00000000` | `0000` | 1 | 1 | 1 | `10` | 0 | `10` | 0 | 0 | 1 | 0 | `000` |
+| 13 | `0x00000073` | SYSTEM (unknown) | 0 | 0 | 0 | `00000000` | `0000` | 0 | 0 | 0 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `000` |
+| 14 | `0xFFFFFFFF` | unknown | 31 | 31 | 31 | `00000000` | `0000` | 0 | 0 | 0 | `00` | 0 | `10` | 0 | 0 | 0 | 0 | `111` |
+
+### T2 — Opcode classification (control class = 7-bit opcode)
+
+- **Relation:** `instr[6:0]` alone selects the row of the class table.
+- **Vectors:** for each of the 128 opcode values, apply two bodies, `instr[31:7] = 0` and `instr[31:7] = all ones`, and compare all outputs with the model.
+- **Required evidence:**
+  - Exactly 9 opcode values produce any of `reg_write`, `mem_write`, `is_branch`, `is_jal`, `is_jalr` equal to `'1'`.
+  - The other 119 produce the full UNKNOWN row with both bodies.
+  - For each of the 9 recognised opcodes, each of its 7 single-bit-flipped neighbours is checked. Every neighbour that is not itself recognised must give the UNKNOWN row; this includes neighbours with `instr[1:0] /= "11"`.
+- **One factor at a time:** hold the body fixed and vary only the opcode; then hold the opcode fixed and vary only the body. The class-fixed columns (`alu_a_sel`, `alu_b_sel`, `reg_write`, `wb_sel`, `mem_write`, `is_*`) must not change with the body.
+
+### T3 — Register address and `funct3` slicing
+
+- **Relation:** `rs1_addr = instr[19:15]`, `rs2_addr = instr[24:20]`, `rd_addr = instr[11:7]`, `funct3 = instr[14:12]`, for every class.
+- **Walking one:** with opcode `0110011` and all other bits zero, set a single bit `k` for each `k` in 7..24.
+  - Exactly one bit of exactly one of the four outputs must be `'1'`, at index `k-7` (rd), `k-12` (funct3), `k-15` (rs1) or `k-20` (rs2).
+  - The other three outputs must be zero.
+- **Walking zero:** repeat with the complement pattern (all of `instr[24:7]` ones except bit `k`).
+- **Distinguishable sources:** apply `rs1 = 00011`, `rs2 = 01100`, `rd = 10100`, `f3 = 110` simultaneously. The values are pairwise distinct and not bit-palindromes, so a swapped or bit-reversed field fails. Then rotate the three address values among the three fields.
+- **Class independence:** repeat the distinguishable-source vector under all 9 recognised opcodes and under UNKNOWN opcodes `0000000` and `1110011`. The four outputs must be the same raw slices each time.
+
+### T4 — Immediate format selection and bit mapping
+
+- **Control classes:** U (LUI, AUIPC), J (JAL), I (JALR, LOAD, OP-IMM), S (STORE), B (BRANCH), none (OP, UNKNOWN).
+- **Relation:** each `imm` bit is caused by exactly the `instr` bit in the immediate table.
+- **Walking one per class:** for each of the 9 recognised opcodes and for each `k` in 7..31, apply `instr = opcode | (1 << k)` and compare the whole 32-bit `imm` with the model. Mandatory expected values:
+
+| Set bit | I | S | B | U | J |
+|---|---|---|---|---|---|
+| `instr[7]` | `00000000` | `00000001` | `00000800` | `00000000` | `00000000` |
+| `instr[8]` | `00000000` | `00000002` | `00000002` | `00000000` | `00000000` |
+| `instr[11]` | `00000000` | `00000010` | `00000010` | `00000000` | `00000000` |
+| `instr[12]` | `00000000` | `00000000` | `00000000` | `00001000` | `00001000` |
+| `instr[19]` | `00000000` | `00000000` | `00000000` | `00080000` | `00080000` |
+| `instr[20]` | `00000001` | `00000000` | `00000000` | `00100000` | `00000800` |
+| `instr[21]` | `00000002` | `00000000` | `00000000` | `00200000` | `00000002` |
+| `instr[24]` | `00000010` | `00000000` | `00000000` | `01000000` | `00000010` |
+| `instr[25]` | `00000020` | `00000020` | `00000020` | `02000000` | `00000020` |
+| `instr[30]` | `00000400` | `00000400` | `00000400` | `40000000` | `00000400` |
+| `instr[31]` | `FFFFF800` | `FFFFF800` | `FFFFF000` | `80000000` | `FFF00000` |
+
+- **Walking zero per class:** `instr = opcode | (all ones in 31:7 except bit k)`, compared with the model. This proves no bit is ORed or duplicated from a wrong source.
+- **Sign extension:** for each of I, S, B and J, apply a pair of vectors that differ only in `instr[31]`.
+  - With `instr[31] = 1`, all `imm` bits above the format's top field bit must be `1`.
+  - With `instr[31] = 0`, they must be `0`.
+  - Bits below must be unchanged.
+  - For U the same pair must change only `imm[31]`.
+- **Constant zeros:** with `instr[31:7]` all ones:
+  - B gives `imm[0] = 0` (`imm = 0xFFFFFFFE`);
+  - J gives `imm[0] = 0` (`imm = 0xFFFFFFFE`);
+  - U gives `imm[11:0] = 0` (`imm = 0xFFFFF000`);
+  - I and S give `0xFFFFFFFF`.
+- **Format versus class (distinguishable source):** apply the body `instr[31:7] = 0x1A5C3C7 << 0` (i.e. `instr = (0x1A5C3C7 << 7) | opcode`), or any fixed body for which the five formats give five pairwise different `imm` values and none is zero, under each of the 9 recognised opcodes. The test must assert the pairwise-difference precondition using the model. Expected: `imm` equals the model for the class's format; OP gives `0x00000000`.
+- **None-format:** OP and at least 4 UNKNOWN opcodes with `instr[31:7]` all ones give `imm = 0x00000000`.
+- **Realistic encodings:** each must give the listed `imm`.
+
+| `instr` | Meaning | `imm` |
+|---|---|---|
+| `0x7FF00093` | addi, +2047 | `000007FF` |
+| `0x80000093` | addi, -2048 | `FFFFF800` |
+| `0x00512423` | sw x5,8(x2) | `00000008` |
+| `0xFE512E23` | sw x5,-4(x2) | `FFFFFFFC` |
+| `0x00208463` | beq x1,x2,+8 | `00000008` |
+| `0xFE209EE3` | bne x1,x2,-4 | `FFFFFFFC` |
+| `0x001000EF` | jal x1,+2048 | `00000800` |
+| `0xFFDFF0EF` | jal x1,-4 | `FFFFFFFC` |
+
+### T5 — `alu_op` decoding
+
+- **Control classes:** (class ∈ {OP, OP-IMM}) × (`f3` ∈ 0..7) × (`b30` ∈ {0,1}) gives 32 cells; each cell is checked against the Operations table.
+- **One factor at a time:**
+  - For each class and `f3`, toggle only `instr[30]`. `alu_op` must change in exactly the three cells OP/000, OP/101 and OP-IMM/101, and must be identical in the other 13 pairs.
+  - For each class and `b30`, vary only `f3` over 0..7 and check the listed code. The 8 base codes are pairwise distinct, so a mis-mapped `f3` fails. Explicitly assert `f3=011 → 0100`, `f3=110 → 1000`, `f3=111 → 1001`.
+- **Non-selecting bits:** for each of the 32 cells, toggle `instr[31]`, `instr[29]`, `instr[25]`, and the rs1/rs2/rd fields, one at a time; `alu_op` must not change.
+- **ADDI is never SUB:** `0xFFF10093`, `0x40000013` and `0xC0010113` all give `alu_op = 0000`.
+- **Fixed classes:** for each `f3` in 0..7 and `b30` in {0,1}:
+  - LUI gives `1010`;
+  - AUIPC, JAL, JALR, BRANCH, LOAD, STORE and UNKNOWN give `0000`.
+  - In particular, BRANCH with `f3 = 101, b30 = 1` and STORE with `f3 = 101, b30 = 1` must not give `0111`, and LOAD with `f3 = 000, b30 = 1` must not give `0001`.
+- **Range:** no vector in the whole suite may yield `alu_op` in `1011`..`1111`.
+
+### T6 — Operand selects, write-back select and write enables
+
+- **Relation:** the class alone determines `alu_a_sel`, `alu_b_sel`, `reg_write`, `wb_sel` and `mem_write`.
+- For each of the 10 classes, apply at least 4 bodies: all zeros, all ones, and two mixed patterns with different `f3` and `rd`. Compare these five outputs with the class table.
+- **Discriminating assertions:**
+  - `alu_a_sel = '1'` exactly for AUIPC, JAL and BRANCH.
+  - `alu_b_sel = '0'` exactly for OP and UNKNOWN.
+  - `wb_sel = "01"` exactly for LOAD; `wb_sel = "10"` exactly for JAL and JALR; `wb_sel` is never `"11"`.
+  - `reg_write = '0'` exactly for BRANCH, STORE and UNKNOWN.
+  - `mem_write = '1'` exactly for STORE.
+- **`rd` independence:** for each writing class, compare `rd = 00000` with `rd = 11111`; `reg_write` stays `'1'`.
+
+### T7 — Memory width and load-unsigned
+
+- **Relation:** for LOAD and STORE `mem_width = instr[13:12]`; for LOAD `load_unsigned = instr[14]`; otherwise `mem_width = "10"` and `load_unsigned = '0'`.
+- **LOAD:** sweep `f3` over 0..7 with all other bits fixed, and repeat with a second, different body.
+  - Expected `(mem_width, load_unsigned)`: `000→(00,0)`, `001→(01,0)`, `010→(10,0)`, `011→(11,0)`, `100→(00,1)`, `101→(01,1)`, `110→(10,1)`, `111→(11,1)`.
+  - Toggling only `instr[14]` must change only `load_unsigned` and `funct3[2]`.
+  - Toggling only `instr[12]` or only `instr[13]` must change only the matching `mem_width` and `funct3` bit.
+- **STORE:** sweep `f3` over 0..7. `mem_width = f3[1:0]`, `load_unsigned = '0'` and `mem_write = '1'` for all 8.
+- **Other classes:** for each of the 8 remaining classes sweep `f3` over 0..7. `mem_width = "10"` and `load_unsigned = '0'` in all cases; this catches unconditional routing of `f3` to these outputs.
+
+### T8 — Branch and jump flags
+
+- **Relation:** `is_branch`, `is_jal` and `is_jalr` are `'1'` exactly for opcodes `1100011`, `1101111` and `1100111` respectively.
+- For each of the three classes, sweep `f3` over 0..7 with two bodies. The class's flag stays `'1'`, the other two stay `'0'`, and `funct3` equals the applied `f3`.
+- For the 7 other classes, sweep `f3` over 0..7; all three flags stay `'0'`.
+- **Mutual exclusion:** across every vector in the suite, at most one of the three flags is `'1'`.
+
+### T9 — Statelessness and randomised model comparison
+
+- **History independence:** apply the sequence A, B, A for at least 20 pairs (A, B) drawn from different classes, including STORE→UNKNOWN→STORE and UNKNOWN→LOAD→UNKNOWN. All outputs for the second A must equal those for the first A, and all outputs for B must equal B's model values.
+- **Random comparison:** apply at least 5000 uniformly random 32-bit `instr` values with a fixed seed. Then apply at least 500 random values per recognised opcode, with `instr[31:7]` random and the opcode forced. Compare all 16 outputs with a reference model written directly from the tables in this contract.
+- **Resolved values:** for every vector, every output bit must be `'0'` or `'1'`.

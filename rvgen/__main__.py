@@ -47,7 +47,7 @@ from . import ollama as ol
 from .agente import (PAPEIS_ORQUESTRADOR, Agente, ErroGeracao, ErroIntegridade,
                      placar_de)
 from .config import GEMINI_URL, PROVEDORES, REPO_ROOT, ErroConfig, ler_config
-from .llm import ClienteAzure, ClienteBedrock, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
+from .llm import ClienteAzure, ClienteBedrock, ClienteClaudeCode, ClienteGemini, ClienteOllama, ClienteOpenAI, ErroLLM
 
 VERDE = "\033[32m"
 VERMELHO = "\033[31m"
@@ -717,6 +717,11 @@ def cmd_gerar(args: argparse.Namespace) -> int:
                                  temperatura=cfg.temperatura, timeout=cfg.timeout_s,
                                  max_tokens=cfg.bedrock_max_tokens)
             return cli, m, f"bedrock {m} ({cfg.bedrock_region})"
+        if provedor == "claude-code":
+            m = modelo_arg or "claude-opus-5-6"
+            cli = ClienteClaudeCode(m, binario=cfg.claude_bin, effort=cfg.claude_effort,
+                                    timeout=cfg.timeout_s)
+            return cli, m, f"claude-code {m} (effort {cfg.claude_effort})"
         if provedor == "azure":
             if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
                 raise ErroConfig("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e "
@@ -1029,6 +1034,10 @@ def cmd_otimizar(args: argparse.Namespace) -> int:
         cliente = ClienteBedrock(modelo, region=cfg.bedrock_region,
                                  temperatura=cfg.temperatura, timeout=cfg.timeout_s,
                                  max_tokens=cfg.bedrock_max_tokens)
+    elif provedor == "claude-code":
+        modelo = args.modelo or "claude-opus-5-6"
+        cliente = ClienteClaudeCode(modelo, binario=cfg.claude_bin, effort=cfg.claude_effort,
+                                    timeout=cfg.timeout_s)
     elif provedor == "azure":
         if not (cfg.azure_endpoint and cfg.azure_deployment and cfg.azure_key):
             return erro("LUNA6_AZURE_ENDPOINT, LUNA6_DEPLOYMENT_NAME e LUNA6_API_KEY devem estar definidas (.env ou ambiente).")
@@ -1036,7 +1045,7 @@ def cmd_otimizar(args: argparse.Namespace) -> int:
         cliente = ClienteAzure(cfg.azure_endpoint, cfg.azure_key, modelo, cfg.azure_api_version,
                                temperatura=cfg.temperatura, timeout=cfg.timeout_s)
     else:
-        return erro(f"provedor {provedor!r} nao suportado em otimizar; use openrouter, google, vllm, azure ou bedrock.")
+        return erro(f"provedor {provedor!r} nao suportado em otimizar; use openrouter, google, vllm, azure, bedrock ou claude-code.")
 
     act_elfs = Path(args.act_elfs).resolve() if args.act_elfs else None
     act_ext = [x.strip() for x in args.act_extensoes.split(",") if x.strip()] if args.act_extensoes else None
@@ -1114,7 +1123,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("pasta", help="nome do experimento (grava em experimentos/<nome>) "
                                  "ou uma pasta dentro do repositorio")
     g.add_argument("--provedor", choices=list(PROVEDORES), default=None,
-                   help="ollama (local), vllm (local, API OpenAI), openrouter ou google (Gemini)")
+                   help="ollama (local), vllm (local, API OpenAI), openrouter, google (Gemini) "
+                        "ou claude-code (login do Claude Code)")
     g.add_argument("--modelo", help="modelo (padrao: perfil pela VRAM, SPECHDL_LLM_MODEL "
                                     "ou RVGEN_MODELO)")
     g.add_argument("--modelo-orquestrador", default=None, metavar="ID",

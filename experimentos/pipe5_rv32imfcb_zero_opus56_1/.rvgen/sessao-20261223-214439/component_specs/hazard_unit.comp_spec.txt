@@ -1,0 +1,300 @@
+# Component semantic contract: hazard_unit
+
+## Public interface
+```vhdl
+entity hazard_unit is
+    port(
+        id_valid : in std_logic;
+        id_serialize : in std_logic;
+        id_rs1 : in std_logic_vector(4 downto 0);
+        id_rs2 : in std_logic_vector(4 downto 0);
+        id_rs3 : in std_logic_vector(4 downto 0);
+        id_use_rs1 : in std_logic;
+        id_use_rs2 : in std_logic;
+        id_use_fs1 : in std_logic;
+        id_use_fs2 : in std_logic;
+        id_use_fs3 : in std_logic;
+        ex_valid : in std_logic;
+        ex_serialize : in std_logic;
+        ex_mem_read : in std_logic;
+        ex_int_we : in std_logic;
+        ex_fp_we : in std_logic;
+        ex_rd : in std_logic_vector(4 downto 0);
+        ex_rs1 : in std_logic_vector(4 downto 0);
+        ex_rs2 : in std_logic_vector(4 downto 0);
+        ex_rs3 : in std_logic_vector(4 downto 0);
+        ex_wait : in std_logic;
+        ex_redirect : in std_logic;
+        mem_valid : in std_logic;
+        mem_serialize : in std_logic;
+        mem_mem_read : in std_logic;
+        mem_int_we : in std_logic;
+        mem_fp_we : in std_logic;
+        mem_rd : in std_logic_vector(4 downto 0);
+        mem_redirect : in std_logic;
+        wb_valid : in std_logic;
+        wb_int_we : in std_logic;
+        wb_fp_we : in std_logic;
+        wb_rd : in std_logic_vector(4 downto 0);
+        fwd_rs1 : out std_logic_vector(1 downto 0);
+        fwd_rs2 : out std_logic_vector(1 downto 0);
+        fwd_fs1 : out std_logic_vector(1 downto 0);
+        fwd_fs2 : out std_logic_vector(1 downto 0);
+        fwd_fs3 : out std_logic_vector(1 downto 0);
+        stall_pc : out std_logic;
+        stall_if_id : out std_logic;
+        stall_id_ex : out std_logic;
+        flush_if_id : out std_logic;
+        flush_id_ex : out std_logic;
+        flush_ex_mem : out std_logic
+    );
+end hazard_unit;
+```
+
+## Responsibility
+Combinational forwarding, stall and flush control. Forward select codes: 00 ID/EX operand, 01 EX/MEM result, 10 MEM/WB result, with EX/MEM taking priority. Integer matches require rd /= 0; FP matches never exclude f0. EX/MEM loads are not forwarded from that stage. Stalls ID for one cycle on integer or FP load-use, including store data. A serializing instruction in ID waits while ID/EX or EX/MEM is valid, and every instruction in ID waits while a serializing instruction is in ID/EX or EX/MEM. ex_wait means a multicycle EX operation has not produced done; it holds PC, IF/ID and ID/EX and bubbles EX/MEM. Priority: MEM redirect flushes IF/ID, ID/EX and the instruction entering EX/MEM; then ex_wait; then EX redirect flushes IF/ID and ID/EX; then ID stalls hold PC and IF/ID and bubble ID/EX. Flush overrides stall.
+
+## Timing
+
+- The component is purely combinational. It has no clock, no reset and no memory of earlier cycles.
+- Every output depends only on the present input values and settles in the same cycle, with zero clock latency.
+- Outputs describe the action to take at the **next** rising clock edge of the pipeline. Forward selects apply to operands used in the **current** cycle.
+- "One-cycle" load-use stall is a pipeline-level result: the stall is asserted while the load is in ID/EX and drops once the inputs show it has moved on. The component does not count cycles.
+- While `ex_wait = 1`, forward selects keep following the current EX/MEM and MEM/WB inputs. The select for a held instruction can therefore change from `01` to `10` to `00` as producers drain. A consumer that needs an operand beyond the current cycle must preserve the value itself.
+
+## Reset
+
+`none`. The component has no reset input and no state. With all inputs `0`, all outputs are `0`.
+
+## Behavior
+
+### Input semantics
+
+| Input | Meaning |
+|---|---|
+| `id_valid` | ID holds a real instruction. When `0`, no ID stall is generated. |
+| `id_serialize` | The ID instruction must wait for older instructions to drain. |
+| `id_rs1`, `id_rs2`, `id_rs3` | ID source indices. `id_rs1` and `id_rs2` name either integer or FP registers, according to the `id_use_*` inputs. `id_rs3` is FP only. |
+| `id_use_rs1`, `id_use_rs2` | ID reads integer register `x[id_rs1]`, `x[id_rs2]`. Integer store data uses `id_use_rs2`. |
+| `id_use_fs1`, `id_use_fs2`, `id_use_fs3` | ID reads FP register `f[id_rs1]`, `f[id_rs2]`, `f[id_rs3]`. FP store data uses `id_use_fs2`. |
+| `ex_valid`, `mem_valid`, `wb_valid` | ID/EX, EX/MEM, MEM/WB holds a real instruction. |
+| `ex_serialize`, `mem_serialize` | The instruction in that stage is serializing. Meaningful only when that stage is valid. |
+| `ex_mem_read`, `mem_mem_read` | The instruction in that stage is an integer or FP load. |
+| `ex_int_we`, `mem_int_we`, `wb_int_we` | The instruction in that stage writes integer register `x[rd]`. |
+| `ex_fp_we`, `mem_fp_we`, `wb_fp_we` | The instruction in that stage writes FP register `f[rd]`. |
+| `ex_rd`, `mem_rd`, `wb_rd` | Destination index in that stage. |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | Source indices of the instruction in ID/EX, used only for forwarding. |
+| `ex_wait` | A multicycle EX operation has not produced done. |
+| `ex_redirect` | EX requests a PC redirect. |
+| `mem_redirect` | MEM requests a PC redirect. |
+
+`ex_wait`, `ex_redirect` and `mem_redirect` must already be qualified by their producers. This component acts on them regardless of `ex_valid` or `mem_valid`.
+
+### Forwarding
+
+The five selects are evaluated independently.
+
+| Output | Source index | Register file |
+|---|---|---|
+| `fwd_rs1` | `ex_rs1` | integer |
+| `fwd_rs2` | `ex_rs2` | integer |
+| `fwd_fs1` | `ex_rs1` | FP |
+| `fwd_fs2` | `ex_rs2` | FP |
+| `fwd_fs3` | `ex_rs3` | FP |
+
+For a source index `src`:
+
+- **Integer EX/MEM match:** `mem_valid = 1`, `mem_int_we = 1`, `mem_mem_read = 0`, `mem_rd /= 0` and `mem_rd = src`.
+- **Integer MEM/WB match:** `wb_valid = 1`, `wb_int_we = 1`, `wb_rd /= 0` and `wb_rd = src`.
+- **FP EX/MEM match:** `mem_valid = 1`, `mem_fp_we = 1`, `mem_mem_read = 0` and `mem_rd = src`. Index 0 is a normal match.
+- **FP MEM/WB match:** `wb_valid = 1`, `wb_fp_we = 1` and `wb_rd = src`. Index 0 is a normal match.
+
+Each select is `01` on an EX/MEM match, otherwise `10` on a MEM/WB match, otherwise `00`.
+
+Forward selects do not depend on `ex_valid`, any `id_*` input, `ex_wait`, `ex_redirect` or `mem_redirect`. They may be nonzero for an operand the EX instruction does not use, and the consumer ignores them in that case.
+
+### ID stall conditions
+
+An ID stall is requested when `id_valid = 1` and at least one of these conditions holds:
+
+1. **Integer load-use:** `ex_valid = 1`, `ex_mem_read = 1`, `ex_int_we = 1`, `ex_rd /= 0`, and either
+   - `id_use_rs1 = 1` and `id_rs1 = ex_rd`, or
+   - `id_use_rs2 = 1` and `id_rs2 = ex_rd`.
+2. **FP load-use:** `ex_valid = 1`, `ex_mem_read = 1`, `ex_fp_we = 1`, and at least one of
+   - `id_use_fs1 = 1` and `id_rs1 = ex_rd`,
+   - `id_use_fs2 = 1` and `id_rs2 = ex_rd`,
+   - `id_use_fs3 = 1` and `id_rs3 = ex_rd`.
+
+   Index 0 is a normal match.
+3. **Serializing instruction in ID:** `id_serialize = 1` and (`ex_valid = 1` or `mem_valid = 1`).
+4. **Older serializing instruction:** (`ex_valid = 1` and `ex_serialize = 1`) or (`mem_valid = 1` and `mem_serialize = 1`).
+
+A valid instruction in MEM/WB never causes an ID stall.
+
+### Pipeline control
+
+Exactly one row applies: the first whose condition is true, from top to bottom.
+
+| Priority | Condition | `stall_pc` | `stall_if_id` | `stall_id_ex` | `flush_if_id` | `flush_id_ex` | `flush_ex_mem` |
+|---:|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| 1 | `mem_redirect = 1` | 0 | 0 | 0 | 1 | 1 | 1 |
+| 2 | `ex_wait = 1` | 1 | 1 | 1 | 0 | 0 | 1 |
+| 3 | `ex_redirect = 1` | 0 | 0 | 0 | 1 | 1 | 0 |
+| 4 | ID stall requested | 1 | 1 | 0 | 0 | 1 | 0 |
+| 5 | none of the above | 0 | 0 | 0 | 0 | 0 | 0 |
+
+### Output semantics
+
+| Output | Meaning when `1` |
+|---|---|
+| `stall_pc` | PC keeps its value at the next edge. |
+| `stall_if_id` | IF/ID keeps its contents at the next edge. |
+| `stall_id_ex` | ID/EX keeps its contents at the next edge. |
+| `flush_if_id` | IF/ID becomes a bubble at the next edge. |
+| `flush_id_ex` | ID/EX becomes a bubble at the next edge. |
+| `flush_ex_mem` | The instruction **entering** EX/MEM is replaced by a bubble at the next edge. The instruction already in EX/MEM is not cancelled by this output. |
+
+Flush overrides stall. Consumers must give flush precedence, and this component never asserts stall and flush for the same pipeline register. On either redirect `stall_pc = 0`, so the PC can load the target.
+
+## Operations
+
+The component has no opcode input. Its encoded selectors are the outputs `fwd_rs1`, `fwd_rs2`, `fwd_fs1`, `fwd_fs2` and `fwd_fs3`, which share this encoding:
+
+| Code | Selected operand source |
+|:-:|---|
+| `00` | Operand held in ID/EX |
+| `01` | EX/MEM result |
+| `10` | MEM/WB result |
+| `11` | Never produced |
+
+Bit 1 is the left bit of the code, so `10` means bit 1 = `1` and bit 0 = `0`.
+
+## Edge cases
+
+- **Integer x0:** a destination of 0 never causes integer forwarding or an integer load-use stall.
+- **FP f0:** a destination of 0 forwards and stalls like any other FP register.
+- **Separate register files:** equal indices in different files never match. An integer write affects only `fwd_rs*` and `id_use_rs*` hazards; an FP write affects only `fwd_fs*` and `id_use_fs*` hazards.
+- **Both stages match:** the result is `01`, the younger producer.
+- **EX/MEM load matches:** it is not an EX/MEM match. The select is `10` if MEM/WB also matches, otherwise `00`.
+- **MEM/WB load:** it forwards normally as `10`; no load indicator exists for that stage.
+- **Load in EX/MEM with a dependent instruction in ID:** no load-use stall.
+- **Non-load producer in ID/EX with a dependent instruction in ID:** no load-use stall.
+- **Matching index with its `id_use_*` input at `0`:** no load-use stall.
+- **Invalid producer stage:** its write enable, load, serialize and destination inputs have no effect on forwarding or ID stalls.
+- **`id_valid = 0`:** no ID stall, even with matching indices or serializing instructions present. Redirects and `ex_wait` still act.
+- **Serializing ID instruction with only MEM/WB valid:** no stall.
+- **Several ID stall conditions together:** the same single row 4 response.
+- **`mem_redirect` with `ex_wait`:** row 1 applies. The waiting EX instruction is discarded and no stall is asserted.
+- **`ex_wait` with `ex_redirect`:** row 2 applies. The EX redirect has no effect in that cycle.
+- **`ex_redirect` with an ID stall:** row 3 applies, because the ID instruction is being discarded.
+- **Integer and FP write enables both `1` in one stage:** not produced by legal instructions, but each file is still evaluated independently by the rules above.
+
+## Test strategy
+
+### Method
+
+- Drive inputs, wait a nonzero simulation delay (for example 1 ns), then compare **all eleven outputs** with the expected values. No clock is needed.
+- **Baseline B0:** all inputs `0`; all outputs must be `0`. Each directed test starts from B0 and changes only the inputs it lists.
+- Expected values must come from the rules in `## Behavior`, written independently in the test, never from observed outputs.
+- Use distinct source indices unless a test requires equality: `ex_rs1 = 5`, `ex_rs2 = 10`, `ex_rs3 = 19`; `id_rs1 = 6`, `id_rs2 = 9`, `id_rs3 = 20`. These values expose swapped source fields.
+
+### T1: Forward source routing
+
+- **Control classes:** register file (integer, FP), producer stage (EX/MEM, MEM/WB), source position (1, 2, 3).
+- **Causal relation:** the producer's destination equals one source index, so only the selects for that index and register file change.
+- **Stimulus:** with the distinct `ex_rs*` values, use one valid non-load producer at a time and set its `rd` to 5, 10, 19, then 7 (no match).
+
+| Producer `rd` | Integer write changes | FP write changes |
+|---:|---|---|
+| 5 | `fwd_rs1` | `fwd_fs1` |
+| 10 | `fwd_rs2` | `fwd_fs2` |
+| 19 | none | `fwd_fs3` |
+| 7 | none | none |
+
+- **Expected:** a changed select is `01` for EX/MEM and `10` for MEM/WB. Every other select is `00`, and all stall and flush outputs are `0`.
+
+### T2: Forward qualification
+
+From each matching T1 case, change one factor at a time:
+
+| Factor changed | Expected select |
+|---|---|
+| Producer valid to `0` | `00` |
+| Relevant write enable to `0` | `00` |
+| EX/MEM producer with `mem_mem_read = 1` | `00` |
+| Any single bit of `rd` inverted (all 5 bits, one at a time) | `00` for the original source; other selects follow the rules |
+| `ex_valid` toggled | unchanged |
+
+### T3: Forward priority
+
+Set all three `ex_rs*` to 13 and make both producers valid with `rd = 13`. Run once with integer writes and once with FP writes. Selects of the other file must stay `00`.
+
+| Case | Expected matching selects |
+|---|:-:|
+| Both match | `01` |
+| `mem_valid = 0` | `10` |
+| `mem_mem_read = 1` | `10` |
+| `mem_rd = 12` | `10` |
+| `wb_valid = 0` | `01` |
+| Both valid inputs `0` | `00` |
+
+Also drive EX/MEM as an integer write and MEM/WB as an FP write, both to 13: `fwd_rs1` and `fwd_rs2` must be `01`, and all `fwd_fs*` must be `10`. Swap the two files and require the opposite result.
+
+### T4: Index sweep, x0 and f0
+
+- For each select and each producer stage, sweep all 32 × 32 pairs of source index and `rd`.
+- FP selects must be nonzero exactly when the indices are equal, including 0.
+- Integer selects must be nonzero exactly when the indices are equal and nonzero.
+- With both producers writing x0 and all sources 0, integer selects must be `00`. With both writing f0, FP selects must be `01`.
+
+### T5: Load-use stall
+
+- **Control classes:** `id_use_rs1`, `id_use_rs2`, `id_use_fs1`, `id_use_fs2`, `id_use_fs3`.
+- **Setup:** `id_valid = 1`, `ex_valid = 1`, `ex_mem_read = 1`, the relevant EX write enable `1`, exactly one `id_use_*` at `1`, and `ex_rd` equal to that operand's distinct index (6, 9 or 20).
+- **Expected:** row 4 of the pipeline control table.
+- From each case, change one factor at a time. Each change must produce row 5:
+  - `id_valid = 0`
+  - `ex_valid = 0`
+  - `ex_mem_read = 0`
+  - relevant write enable `0`
+  - write enable moved to the other register file
+  - the active `id_use_*` set to `0`
+  - `ex_rd` set to each of the other two source indices
+  - each single bit of `ex_rd` inverted
+- Sweep all 32 × 32 pairs of `ex_rd` and source index for each use input. Integer index 0 must not stall; FP index 0 must stall.
+- **Store data:** repeat with `id_use_rs1 = 1` and `id_use_rs2 = 1` (integer store), then `id_use_rs1 = 1` and `id_use_fs2 = 1` (FP store), matching only `id_rs2`. Both must stall.
+- **Duration:** present the load in ID/EX (row 4), then in EX/MEM with ID/EX invalid (row 5), then in MEM/WB with the dependent instruction's index on the matching `ex_rs*` (select `10`).
+
+### T6: Serialization
+
+Sweep all 128 combinations of `id_valid`, `id_serialize`, `ex_valid`, `ex_serialize`, `mem_valid`, `mem_serialize` and `wb_valid`, with no load-use match. Require row 4 exactly when ID stall condition 3 or 4 holds, otherwise row 5. The sweep must include these named cases:
+
+| Case | Expected |
+|---|---|
+| Serializing ID, only EX valid | row 4 |
+| Serializing ID, only MEM valid | row 4 |
+| Serializing ID, only WB valid | row 5 |
+| Ordinary ID, valid serializing EX | row 4 |
+| Ordinary ID, valid serializing MEM | row 4 |
+| Ordinary ID, `ex_serialize = 1` with `ex_valid = 0` | row 5 |
+| Ordinary ID, `mem_serialize = 1` with `mem_valid = 0` | row 5 |
+| Ordinary ID, ordinary valid EX and MEM | row 5 |
+
+### T7: Pipeline control priority
+
+- Sweep all 16 combinations of `mem_redirect`, `ex_wait`, `ex_redirect` and an ID stall request. Run the sweep three times, producing the request by integer load-use, FP load-use and serialization.
+- Require the complete six-output row for the highest-priority active condition.
+- Repeat the eight combinations without an ID stall request with `id_valid`, `ex_valid` and `mem_valid` all `0`. The same rows must result.
+- In every case, require that `stall_if_id` and `flush_if_id` are not both `1`, and that `stall_id_ex` and `flush_id_ex` are not both `1`.
+
+### T8: Independence of forwarding and control
+
+- Hold a forwarding pattern in which `fwd_rs1 = 01` and `fwd_rs2 = 10`, and sweep the eight combinations of `mem_redirect`, `ex_wait` and `ex_redirect`. The selects must not change. Repeat with an FP pattern in which `fwd_fs1 = 01`, `fwd_fs2 = 10` and `fwd_fs3 = 00`.
+- Hold `ex_wait = 1` and move one matching producer from EX/MEM to MEM/WB and then out of the pipeline. The select must go `01`, `10`, `00` while the control outputs remain at row 2.
+
+### T9: Statelessness and randomized check
+
+- Apply vector A, a different vector B, then A again. Both A results must be identical. Use at least one A from each pipeline control row.
+- Apply at least 20,000 random vectors with a fixed, logged seed and compare all outputs with an independent model of `## Behavior`. Draw register indices from {0, 1, 2, 31} in at least half of the vectors so that matches are frequent.
+- Record hit counts and fail the test if any of these is never hit: each of the five control rows, codes `00`, `01` and `10` on every select, and each of the four ID stall conditions as the only active one.
+- In every vector, no select may equal `11`.

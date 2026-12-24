@@ -1,0 +1,44 @@
+## Publica — incremento 1
+
+Behavior: pc_target equals the current pc plus imm, modulo 2^32, and follows a change in imm without a clock edge.
+Coverage gap: T5 combinational pc_target: no test observes pc_target or drives a nonzero imm. The only existing witness is T1's basic claim that asserted reset gives a zero pc without a clock edge.
+Prerequisites: Asserted reset drives pc to zero without a clock edge (witnessed by test_reset_forces_pc_to_zero).
+New factor: Combinational dependence of pc_target on imm
+Stimulus: Hold reset asserted, the clock at a stable low level, all selection controls inactive and jalr_sum constant, so that pc is known to be zero. Change only imm through a small representative set of offsets: zero, a positive aligned offset, a negative offset, and an offset with its lowest bit set. Let the combinational logic settle after each change.
+Support/witness path: Support only: asserted reset supplies the known zero pc, which is confirmed on the public pc port. pc_target is then observed directly on its own port, so no clocked transaction is needed. The reset behavior is not counted as newly covered.
+Public observations: After each imm change settles, all 32 bits of pc_target equal the observed pc plus the applied imm, modulo 2^32.; pc remains zero throughout, confirming that the pc_target change was caused by imm alone.; The offset with its lowest bit set appears unmasked and unshifted on pc_target.
+Forbidden: Applying a rising clock edge or deasserting reset during the focal observations; Activating is_jal, is_jalr or branch_taken, or varying jalr_sum; Claiming coverage of sequential update, next-PC selection, priority, JALR bit clearing or dependence of pc_target on a nonzero pc; Accessing internal signals or any port not declared in the entity; Exhaustively enumerating immediates or adding offsets that repeat the same causal relation; Weakening or removing the existing reset test
+
+## Publica — incremento 2
+
+Behavior: With rst deasserted and is_jalr, is_jal and branch_taken all inactive, each rising edge of clk advances pc by exactly four from its previous value.
+Coverage gap: T2 sequential update: no test applies a rising edge outside reset, so there is no evidence that pc is clocked state that advances to the sequential address when all selection controls are inactive. Existing witnesses cover only pc being zero under reset and pc_target following imm combinationally.
+Prerequisites: Reset drives pc to zero without a clock edge (witnessed by test_reset_forces_pc_to_zero)
+New factor: Sequential advance of pc on a rising clock edge outside reset
+Stimulus: Starting from the reset state with all selection controls inactive and every input defined, release reset away from a rising edge, then let a few successive rising edges occur while all controls stay inactive. Hold imm and jalr_sum constant at values that make the target and JALR sources distinguishable from the sequential address at every step.
+Support/witness path: Support only: assert reset to establish the known zero pc, then deassert it while the clock is stable and confirm that pc is still zero before the first active edge. The focal behavior is directly observable on the pc port, so no further witness transaction is needed.
+Public observations: pc is still zero after reset is released and before the first rising edge; After each rising edge and settling, pc equals its previous observed value plus four; pc is unchanged after the falling edge between successive rising edges, so there is exactly one advance per rising edge
+Forbidden: Accessing internal signals or hierarchy of the DUT; Activating is_jal, is_jalr or branch_taken; Testing control priority, JALR bit clearing, zero-offset hold or wraparound in this case; Reasserting reset after a nonzero pc as an additional focal behavior; Repeating the imm sweep on pc_target already covered by the approved case; Deasserting reset coincident with a rising edge of clk; Changing inputs coincident with a rising edge of clk; Asserting the value of pc before the first reset assertion
+
+## Publica — incremento 3
+
+Behavior: With is_jal active and is_jalr and branch_taken inactive, a rising edge outside reset loads pc with the pc_target value present immediately before that edge, instead of pc_plus4 or jalr_sum.
+Coverage gap: T3/T6: no passing test covers next-PC selection of pc_target. The suite witnesses pc_target only as a combinational output during reset, and witnesses registered updates only with all selection controls inactive.
+Prerequisites: Reset drives pc to zero without a clock edge (test_reset_forces_pc_to_zero); pc_target equals pc plus imm modulo 2^32 and follows imm without a clock edge (test_pc_target_follows_imm_without_clock_edge); With all selection controls inactive, each rising edge outside reset advances pc by four, and falling edges leave it unchanged (test_sequential_advance_by_four_per_rising_edge)
+New factor: is_jal selects pc_target as the next pc
+Stimulus: From a known nonzero pc reached by sequential advance after reset, activate only is_jal while clk is stable low. Supply a nonzero, aligned, positive imm and a jalr_sum chosen so that the sequential address, the pc-relative target and the bit-0-cleared jalr_sum are pairwise distinct and all differ from the current pc. Keep all inputs stable through one rising edge.
+Support/witness path: Support only, not counted as new coverage: apply reset, release it away from a rising edge, and use the already witnessed sequential advance to reach a nonzero pc. The nonzero starting pc distinguishes a pc-relative target from imm loaded directly. The registered result is observed directly on the pc port.
+Public observations: Before the selected rising edge, pc holds the nonzero starting address established by the support sequence; Before the selected rising edge, pc_target equals the starting pc plus imm modulo 2^32; After the selected rising edge and settling, pc equals the pc_target value sampled immediately before that edge
+Forbidden: Accessing internal signals or hierarchy, or using any port not declared by pc_unit; Activating is_jalr or branch_taken, or testing priority between simultaneous controls; Testing JALR selection or bit-0 clearing; Testing zero-offset hold, negative offsets or wraparound in this case; Asserting reset after the starting pc has been established; Choosing data for which any two next-PC sources coincide, or for which any source equals the current pc; Computing the expected next pc from pc_target sampled after the rising edge; Changing inputs coincident with a rising edge; Claiming the support sequence as new coverage
+
+## Publica — incremento 4
+
+Behavior: pc_plus4 continuously exposes the current pc plus four, relative to the current pc and not the next pc.
+Coverage gap: The combinational output pc_plus4 = (pc + 4) mod 2^32 has no public-port witness: no test in the current suite reads or asserts pc_plus4. The sequential-advance test only shows the value loaded into pc, so a disconnected or wrong pc_plus4 port would still pass. This is the least complex missing behavior. Branch selection, JALR selection and bit-0 clearing, control priority, zero-offset hold, wraparound and reset from a nonzero pc also remain without evidence, but they depend on control selection, prior state or an additional transformation, and the budget allows only one more case.
+Prerequisites: Reset drives pc to zero (witnessed by test_reset_forces_pc_to_zero); Sequential advance gives known nonzero pc values (witnessed by test_sequential_advance_by_four_per_rising_edge)
+New factor: The pc_plus4 output equals the current pc plus four
+Stimulus: With all selection controls inactive and every input defined, observe pc_plus4 while pc is held at zero by reset, then again at a few successive nonzero pc values reached by ordinary sequential execution. Keep imm at a constant nonzero offset different from four, so that pc_target is distinguishable from pc_plus4.
+Support/witness path: Support only: reset establishes the zero pc, and sequential advance establishes the nonzero pc values. Confirm pc through its public port at each observation point, then compare pc_plus4 with that observed pc. The reset and sequential advance do not count as new coverage.
+Public observations: pc holds the expected known value at each observation point; pc_plus4 equals the observed pc plus four, modulo 2^32, while reset holds pc at zero; pc_plus4 equals the observed pc plus four, modulo 2^32, at each nonzero pc reached
+Forbidden: Accessing internal signals or hierarchy of the DUT; Activating is_jal, is_jalr or branch_taken; Adding checks for JALR bit clearing, control priority, zero-offset hold or wraparound; Claiming reset, sequential advance or pc_target as newly covered behavior; Inferring pc_plus4 only from the next pc value instead of reading the pc_plus4 port; Deasserting reset coincident with an active clock transition
+

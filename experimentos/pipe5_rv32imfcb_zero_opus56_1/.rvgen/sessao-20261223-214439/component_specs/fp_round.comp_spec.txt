@@ -1,0 +1,237 @@
+# Component semantic contract: fp_round
+
+## Public interface
+```vhdl
+entity fp_round is
+    port(
+        sign : in std_logic;
+        exp : in signed(11 downto 0);
+        sig : in std_logic_vector(26 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_round;
+```
+
+## Responsibility
+Combinational binary32 round-and-pack shared by the FP units. sig[26] is the leading one, sig[25:3] the fraction, and sig[2:0] the G/R/S bits; exp is the signed biased exponent, possibly outside 1..254. For exp <= 0, right-shifts into subnormal form while preserving sticky. Applies RNE, RTZ, RDN, RUP and RMM, handles rounding carry, and returns infinity or the largest finite value on overflow according to mode and sign. flags are NV,DZ,OF,UF,NX: OF also sets NX, UF is set only when the result is inexact and tiny as detected after rounding, and NV and DZ are always 0. sig=0 returns a zero with the given sign and no flags.
+
+## Timing
+
+- Purely combinational: `result` and `flags` depend only on the current values of `sign`, `exp`, `sig` and `rm`.
+- There is no clock, latency in cycles, handshake or memory of earlier inputs.
+- After any input change, both outputs settle to the values defined here with no further stimulus.
+- `result` and `flags` always describe the same input tuple.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `sign` | Sign of the value: `0` positive, `1` negative. |
+| `exp` | Signed biased exponent (bias 127). The full range `-2048..2047` is legal. |
+| `sig[26]` | Leading one (integer bit). |
+| `sig[25:3]` | 23-bit fraction, most significant bit at `sig[25]`. |
+| `sig[2:0]` | Guard, round and sticky bits, in that order. |
+| `rm` | Resolved rounding mode, encoded as in Operations. |
+
+**Precondition:** either `sig = 0` or `sig[26] = '1'`. For nonzero `sig` with `sig[26] = '0'`, the outputs are unspecified. Callers must not present such values and tests must not check them.
+
+For nonzero `sig`, the input represents:
+
+```text
+value = (-1)^sign * (sig / 2^26) * 2^(exp - 127)
+```
+
+`sig[0]` is sticky: when it is `1`, the caller may be representing any nonzero discarded tail. It counts as a nonzero remainder in every rounding decision.
+
+### Outputs
+
+| Port | Meaning |
+|---|---|
+| `result[31]` | Always equals `sign`. |
+| `result[30:23]` | Binary32 biased exponent field. |
+| `result[22:0]` | Binary32 fraction field. |
+| `flags[4]` | NV, always `0`. |
+| `flags[3]` | DZ, always `0`. |
+| `flags[2]` | OF. |
+| `flags[1]` | UF. |
+| `flags[0]` | NX. |
+
+`result` is never a NaN.
+
+### Zero input
+
+If `sig = 0`, then `result = sign & 31 zero bits` and `flags = 00000`, for every `exp` and `rm`. This rule has priority over all others.
+
+### Rounding quantum
+
+For nonzero `sig`, define an integer quotient `q` and a remainder:
+
+| Range | Divisor `D` | `q` | Remainder |
+|---|---|---|---|
+| `exp >= 1` | `2^3` | `floor(sig / D)` | `sig mod D` |
+| `exp <= 0` | `2^(4 - exp)` | `floor(sig / D)` | `sig mod D` |
+
+- The remainder is exact, so every discarded nonzero bit contributes, regardless of the size of `D`.
+- Compare the remainder with `D/2` to classify it as zero, below half, tie or above half.
+- `rm` and `sign` determine whether the rounded integer is `q` or `q + 1`, as defined in Operations.
+
+### Packing
+
+- **`exp <= 0`:** `result[30:0]` is the rounded integer, zero-extended. A rounded integer of `0x800000` therefore gives the smallest normal number, `0x00800000` in magnitude.
+- **`exp >= 1`, rounded integer below `2^24`:** the exponent is `exp` and the fraction is the low 23 bits of the rounded integer.
+- **`exp >= 1`, rounded integer equal to `2^24`:** the exponent is `exp + 1` and the fraction is zero.
+- **Overflow:** if the exponent after rounding is 255 or more, the overflow result in Operations replaces the packed value.
+
+### Flags
+
+- **OF** is `1` exactly when nonzero `sig` has an exponent of at least 255 after rounding.
+- **NX** is `1` exactly when the remainder is nonzero or OF is `1`.
+- **UF** is `1` exactly when the result is both tiny and inexact.
+- **Tiny** is detected after rounding: round the input to 24 significant bits in the same mode with an unbounded exponent. The result is tiny if that magnitude is below `2^-126`. Consequently:
+  - `exp >= 1` is never tiny.
+  - `exp <= -1` is always tiny.
+  - `exp = 0` is tiny unless `sig[26:3]` is all ones and rounding by `sig[2:0]` alone increments it.
+- An exact subnormal result sets no flags.
+
+The only possible flag values are `00000`, `00001` (NX), `00011` (UF, NX) and `00101` (OF, NX).
+
+## Operations
+
+`rm` selects the rounding mode. "Increment" means that the rounded integer is `q + 1`.
+
+| `rm` | Mode | Increment condition | Positive overflow | Negative overflow |
+|---|---|---|---|---|
+| `000` | RNE | above half, or tie with `q` odd | `0x7F800000` | `0xFF800000` |
+| `001` | RTZ | never | `0x7F7FFFFF` | `0xFF7FFFFF` |
+| `010` | RDN | remainder nonzero and `sign = 1` | `0x7F7FFFFF` | `0xFF800000` |
+| `011` | RUP | remainder nonzero and `sign = 0` | `0x7F800000` | `0xFF7FFFFF` |
+| `100` | RMM | tie or above half | `0x7F800000` | `0xFF800000` |
+| `101`, `110`, `111` | Reserved | same as RNE | same as RNE | same as RNE |
+
+- This component does not resolve dynamic rounding (`111`) and does not report invalid modes. Callers must supply a resolved mode and handle illegal modes themselves.
+- The RNE behavior for reserved encodings only makes the outputs deterministic. Callers must not rely on it as an architectural mode.
+
+## Edge cases
+
+| Case | Required behavior |
+|---|---|
+| `sig = 0`, any `exp`, including `-2048`, `255` and `2047` | Signed zero, no flags. |
+| `exp = 1`, `sig = 0x4000000` | Magnitude `0x00800000`, no flags. |
+| `exp = 0`, `sig = 0x4000000` | Magnitude `0x00400000`, exact subnormal, no flags. |
+| `exp = -22`, `sig = 0x4000000` | Magnitude `0x00000001`, exact, no flags. |
+| `exp = -23`, `sig = 0x4000000` | Exact tie between zero and the smallest subnormal. RNE gives zero and RMM gives `0x00000001`; both set UF and NX. |
+| `exp = -23`, `sig > 0x4000000` | Above half. RNE and RMM give magnitude `0x00000001`. |
+| `exp <= -24`, nonzero `sig` | Below half. RNE, RMM and RTZ give signed zero. RUP positive and RDN negative give magnitude `0x00000001`. UF and NX are always set. |
+| `exp = 254`, all-ones `sig[26:3]`, increment | Overflow to infinity with OF and NX. |
+| `exp = 254`, all-ones `sig[26:3]`, no increment | Magnitude `0x7F7FFFFF`, no OF. NX is set only if `sig[2:0]` is nonzero. |
+| `exp >= 255`, nonzero `sig` | Overflow with OF and NX in every mode, even when `sig[2:0] = 000`. |
+
+At `exp = 0` with `sig[26:3]` all ones, the delivered magnitude can be the smallest normal number whether or not UF is set. For positive inputs:
+
+| `sig` | `rm` | `result` | `flags` |
+|---|---|---|---|
+| `0x7FFFFF8` | RNE | `0x00800000` | `00011` |
+| `0x7FFFFFB` | RNE | `0x00800000` | `00011` |
+| `0x7FFFFFC` | RNE | `0x00800000` | `00001` |
+| `0x7FFFFF8` | RUP | `0x00800000` | `00011` |
+| `0x7FFFFF9` | RUP | `0x00800000` | `00001` |
+| `0x7FFFFFB` | RMM | `0x00800000` | `00011` |
+| `0x7FFFFFC` | RMM | `0x00800000` | `00001` |
+| `0x7FFFFFF` | RTZ | `0x007FFFFF` | `00011` |
+| `0x7FFFFFF` | RDN | `0x007FFFFF` | `00011` |
+
+## Test strategy
+
+Drive the inputs, wait for combinational settling, then compare all 32 bits of `result` and all 5 bits of `flags`. The reference model must use exact integer arithmetic based on `q`, the remainder and `D`, not host floating-point rounding.
+
+### 1. Field routing and packing
+
+Causal relation: `sign`, `exp` and `sig[25:3]` each determine their own result field.
+
+- **Baseline:** `sign=0`, `exp=133`, `sig=0x491A2B0`, RNE gives `0x42923456`, flags `00000`. The asymmetric fraction exposes reversed or misaligned slices.
+- **Sign:** change only `sign` to `1`; expect `0xC2923456`.
+- **Exponent:** with the other baseline inputs fixed, sweep `exp` over `1..254`. Only `result[30:23]` may change, and it must equal `exp`.
+- **Fraction:** with `exp=127`, set each of `sig[25:3]` alone alongside `sig[26]`. Exactly the corresponding bit of `result[22:0]` must be set, with no flags.
+
+### 2. Rounding mode selection
+
+Causal relation: `rm`, `sign`, the parity of `q` and the remainder determine the increment.
+
+Hold `exp=127` and vary only `rm`:
+
+| `sign` | `sig` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|---|
+| 0 | `0x4000004` | `3F800000` | `3F800000` | `3F800000` | `3F800001` | `3F800001` |
+| 1 | `0x4000004` | `BF800000` | `BF800000` | `BF800001` | `BF800000` | `BF800001` |
+| 0 | `0x400000C` | `3F800002` | `3F800001` | `3F800001` | `3F800002` | `3F800002` |
+| 1 | `0x400000C` | `BF800002` | `BF800001` | `BF800002` | `BF800001` | `BF800002` |
+
+All of these cases have flags `00001`. Together, the four rows distinguish every pair of defined modes.
+
+- For each defined mode, both signs and both values of `sig[3]`, sweep all eight values of `sig[2:0]` with the other inputs fixed. This separates zero, below-half, tie and above-half remainders and proves that each of the three bits contributes.
+- For each reserved encoding, repeat the table and the overflow cases. Outputs must equal those for RNE.
+
+### 3. Rounding carry
+
+Causal relation: an increment of an all-ones significand raises the exponent and clears the fraction.
+
+- `sign=0`, `exp=127`, `sig=0x7FFFFFC`, RNE gives `0x40000000`, flags `00001`.
+- Change only `rm` to RTZ; expect `0x3FFFFFFF`, flags `00001`.
+- Change only `sig` to `0x7FFFFF8` with RNE; expect `0x3FFFFFFF`, flags `00000`.
+
+### 4. Subnormal transformation and sticky preservation
+
+Causal relation: for `exp <= 0`, `exp` alone determines `D`, and every discarded bit affects exactness.
+
+- **Alignment:** `sign=0`, `exp=-3`, `sig=0x491A2B0` gives `0x00092345` in RNE and `0x00092346` in RUP, both with flags `00011`.
+- **Shift distance:** hold `sig=0x4000000` and sweep `exp` from `0` to `-22`. The result must be the single set bit `2^(22 + exp)`, with no flags.
+- **Sticky:** for every `exp` in `0..-30`, start with `sig=0x4000000` and set each lower `sig` bit in turn. Check RUP positive and RDN negative against the model. A lost bit gives a wrong result or a missing NX.
+- **Half boundary:** at `exp=-23`, compare `sig=0x4000000` with `0x4000001` in RNE. Expect `0x00000000` and `0x00000001`, both with flags `00011`.
+- **Large distance:** use `exp` in `{-24, -31, -32, -33, -63, -64, -65, -128, -256, -1024, -2048}` with `sig=0x4000000`, all defined modes and both signs. This detects a truncated or wrapped distance.
+
+### 5. Underflow detection
+
+Causal relation: UF depends on both tininess after rounding and inexactness.
+
+- Run every row of the `exp = 0` table in Edge cases. Repeat with `sign=1`, exchanging RDN and RUP and setting `result[31]`.
+- The RNE pair `0x7FFFFFB` and `0x7FFFFFC` must give the same result with different UF values.
+- **Exactness factor:** at `exp=0`, compare `sig=0x4000000` (flags `00000`) with `0x4000001` (flags `00011`).
+- **Exponent factor:** with `sig=0x4000001` and RNE, compare `exp=0` (flags `00011`) with `exp=1` (flags `00001`).
+
+### 6. Overflow selection
+
+Causal relation: the exponent after rounding selects overflow, then `rm` and `sign` select the replacement value.
+
+- For all five defined modes and both signs, use `exp=255`, `sig=0x4000000`. Check each table entry in Operations with flags `00101`.
+- Repeat with `sig=0x491A2B0`. The result must be unchanged, proving that no input fraction bits leak into it.
+- Repeat with `exp` in `{256, 257, 511, 512, 1023, 1024, 2047}` to detect exponent truncation or sign errors.
+- **Carry boundary:** at `exp=254`, `sign=0`, RNE, `sig=0x7FFFFFB` gives `0x7F7FFFFF` with flags `00001`. Changing only `sig` to `0x7FFFFFC` gives `0x7F800000` with flags `00101`.
+- At `exp=254`, `sig=0x7FFFFF8`, every mode gives magnitude `0x7F7FFFFF` with flags `00000`.
+
+### 7. Zero priority
+
+Causal relation: `sig = 0` overrides `exp` and `rm`, while `sign` still determines `result[31]`.
+
+- For `exp` in `{-2048, -23, 0, 1, 127, 254, 255, 2047}`, all eight `rm` encodings and both signs, expect `0x00000000` or `0x80000000` with flags `00000`.
+- Change only `sig` from `0` to `0x4000000` at `exp=255` and `exp=-24`. Flags must become `00101` and `00011` respectively.
+
+### 8. Combinational response
+
+- Change each input separately between two values that require different outputs, then restore it. Outputs must follow each change and return to their original values.
+- Apply the same tuple after different preceding tuples. Outputs must be identical.
+
+### 9. Randomized model comparison
+
+- Use a fixed, logged seed and at least 20,000 legal tuples, with `sig=0` or `sig[26]=1`.
+- Allocate comparable shares to `exp` ranges `-2048..-25`, `-24..0`, `1..253`, `254` and `255..2047`.
+- Oversample all-ones and all-zeros `sig[25:3]`, and use all values of `sig[2:0]`, all `rm` encodings and both signs.
+- For every tuple, compare both outputs with the exact model. Also check `result[31] = sign`, `flags[4:3] = 00`, that OF and UF each imply NX, that OF and UF are never both set, and that `result` is not a NaN.
+- On failure, report all inputs and the expected and observed outputs.

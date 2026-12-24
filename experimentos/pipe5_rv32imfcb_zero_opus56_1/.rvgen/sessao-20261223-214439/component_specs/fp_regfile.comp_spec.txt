@@ -1,0 +1,239 @@
+# Component semantic contract: fp_regfile
+
+## Public interface
+```vhdl
+entity fp_regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        fs1_addr : in std_logic_vector(4 downto 0);
+        fs2_addr : in std_logic_vector(4 downto 0);
+        fs3_addr : in std_logic_vector(4 downto 0);
+        fs1_data : out std_logic_vector(31 downto 0);
+        fs2_data : out std_logic_vector(31 downto 0);
+        fs3_data : out std_logic_vector(31 downto 0);
+        we : in std_logic;
+        fd_addr : in std_logic_vector(4 downto 0);
+        fd_data : in std_logic_vector(31 downto 0)
+    );
+end fp_regfile;
+```
+
+## Responsibility
+Floating-point register file f0..f31 with three asynchronous reads and one rising-edge write. f0 is an ordinary writable register and is never special-cased. Asynchronous reset clears all registers. Includes WB-to-ID bypass on all three read ports, including f0; reads return zero while rst=1.
+
+## Timing
+
+- **Reads are asynchronous.** Each `fsK_data` (K = 1, 2, 3) is a combinational function of `rst`, `fsK_addr`, `we`, `fd_addr`, `fd_data` and the architectural register values. It has zero clock cycles of latency and follows any change in those inputs without a clock edge.
+- **Writes are synchronous.** A write commits only on a rising edge of `clk` with `rst = '0'` and `we = '1'`, using the values of `fd_addr` and `fd_data` at that edge. At most one register changes per edge.
+- **Falling edges and stable clock levels** never change architectural state.
+- **Bypass is combinational.** While `rst = '0'` and `we = '1'`, a read port whose address equals `fd_addr` presents `fd_data` in the same cycle, before the committing edge.
+- **Continuity across the edge.** If the write inputs and read address are stable around the committing edge, the matching port presents `fd_data` both before and after it. If `we` is then deasserted, the port continues to present the committed value.
+- There is no read enable, busy indication, handshake or stall.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- When `rst` becomes `'1'`, all registers `F[0]..F[31]` become `0x00000000` without waiting for a clock edge.
+- While `rst = '1'`:
+  - `fs1_data`, `fs2_data` and `fs3_data` are all `0x00000000`, for every address and regardless of `we`, `fd_addr` and `fd_data`;
+  - the bypass is suppressed;
+  - rising edges of `clk` commit no write.
+- Reset has priority over both write and bypass.
+- After `rst` returns to `'0'`, every register reads as `0x00000000` until written. Combinational bypass is available immediately, and the first write can commit on the first rising edge at which `rst = '0'`.
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; the rising edge is the only write-commit event. |
+| `rst` | Asynchronous active-high reset. |
+| `fs1_addr`, `fs2_addr`, `fs3_addr` | Register index read by the corresponding port, `0..31`. |
+| `we` | Write enable, active high; also qualifies the bypass. |
+| `fd_addr` | Destination register index, `0..31`. |
+| `fd_data` | 32-bit raw value to write and to bypass. |
+
+### Outputs
+
+For each K in {1, 2, 3}, in priority order:
+
+| Priority | Condition | `fsK_data` |
+|---:|---|---|
+| 1 | `rst = '1'` | `0x00000000` |
+| 2 | `we = '1'` and `fsK_addr = fd_addr` | `fd_data` |
+| 3 | otherwise | `F[U(fsK_addr)]` |
+
+### State update
+
+| Condition | Effect |
+|---|---|
+| `rst = '1'` | `F[n] = 0x00000000` for all `n` in `0..31` |
+| Rising edge of `clk`, `rst = '0'`, `we = '1'` | `F[U(fd_addr)]` becomes `fd_data`; all other registers are unchanged |
+| Any other situation | All registers are unchanged |
+
+### General rules
+
+- **`f0` is an ordinary register.** It is writable, retains its value, and participates in bypass exactly like `f1..f31`.
+- **The read ports are independent.** Any combination of equal or different addresses is legal, and each port evaluates its own bypass condition.
+- **Data is bit-exact.** All 32 bits are stored and returned unchanged. NaN payloads, signaling NaNs, signed zeros, infinities and subnormals are never interpreted, canonicalized or modified.
+- The component produces no floating-point flags, exceptions or validity indications.
+
+## Operations
+
+There is no opcode input. The encoded selectors are the write enable and the register addresses.
+
+### Write enable `we`
+
+| `we` | Meaning |
+|---|---|
+| `'0'` | No write and no bypass; `fd_addr` and `fd_data` have no effect. |
+| `'1'` | With `rst = '0'`: bypass to every matching read port, and commit on the rising edge of `clk`. |
+
+### Register addresses `fs1_addr`, `fs2_addr`, `fs3_addr`, `fd_addr`
+
+All four use the same direct unsigned binary encoding:
+
+| Encoding | Register |
+|---|---|
+| `"00000"` | `f0` (ordinary, writable) |
+| `"00001"` | `f1` |
+| `"00010"` | `f2` |
+| ... each following value in ascending binary order ... | `f3` to `f30`, where encoding `n` selects `f<n>` |
+| `"11111"` | `f31` |
+
+All 32 encodings are valid. There are no reserved or illegal addresses.
+
+## Edge cases
+
+- **Write to `f0`:** commits normally; later reads of address 0 return the written value.
+- **Bypass from `f0`:** with `rst = '0'`, `we = '1'`, `fd_addr = "00000"` and `fsK_addr = "00000"`, the port returns `fd_data`.
+- **Matching address with `we = '0'`:** no bypass; the port returns the stored value.
+- **`we = '1'` with a non-matching read address:** the port returns the stored value of its own address.
+- **All three ports match `fd_addr`:** all three return `fd_data` simultaneously.
+- **Only some ports match:** only matching ports return `fd_data`; the others return their stored values.
+- **Uncommitted write:** if `we` returns to `'0'` before a rising edge, matching ports return to the previously stored value and no state changes.
+- **Write inputs changing while `we = '1'` between edges:** bypass outputs follow the current values; only the values at the rising edge are committed.
+- **Consecutive writes to the same register:** the most recent committed write determines the value.
+- **Writing zero:** an ordinary write that replaces any previous value with `0x00000000`.
+- **Write attempted during reset:** discarded; it does not take effect after reset is released.
+- **Reset asserted between clock edges:** outputs become zero and all prior contents are lost without a clock edge.
+- **`rst` changing coincidentally with a rising edge of `clk`:** not a required stimulus; tests must keep `rst` stable around rising edges.
+- **Metavalues (`'U'`, `'X'`, `'Z'`, `'W'`, `'-'`) on inputs:** outside the functional contract; tests must drive all inputs to `'0'` or `'1'` before checking outputs.
+
+## Test strategy
+
+### Common procedure
+
+- Use only the public ports. Drive every input to a defined value before the first check.
+- Change write inputs away from rising edges, for example after a falling edge. Allow combinational settling, for example 1 ns, before sampling outputs.
+- Keep a reference model of 32 words, updated only according to the state-update table. Compare all 32 bits of each output exactly.
+- To check **stored** values, set `we = '0'` first so that bypass cannot hide a storage failure.
+- Use the distinguishable pattern `P(n) = 0xA5000000 + n * 0x00010101` for `n = 0..31`. All values are nonzero and pairwise distinct.
+- Use the second pattern `Q(n) = NOT P(n)`, which differs from `P(n)` in every bit. No `Q` value equals any `P` value.
+
+### Control classes
+
+| Selector | Classes to exercise |
+|---|---|
+| `rst` | `'0'`, `'1'` |
+| `we` | `'0'`, `'1'` |
+| `fd_addr` | all 32 values |
+| `fsK_addr`, each K | all 32 values |
+| Address relation per port | equal to `fd_addr`, different from `fd_addr` |
+| Ports matching `fd_addr` | none, each one alone, each pair, all three |
+
+### Required tests
+
+**T1. Reset clears state and dominates outputs**
+1. Load `F[n] = P(n)` for all `n` and confirm the values.
+2. Between clock edges, assert `rst` and sample before any rising edge. All ports must read `0x00000000` at all 32 addresses.
+3. With `rst = '1'`, set `we = '1'`, `fd_data = 0xFFFFFFFF`, and make all read addresses equal to `fd_addr`. All outputs must remain zero, including for address 0.
+4. Apply a rising edge under those conditions. Set `we = '0'`, then release `rst` away from a rising edge. All 32 registers must read zero on all ports.
+
+*Causal relation:* `rst = '1'` alone forces zero outputs and zero state, regardless of the write inputs.
+
+**T2. Write decoding and storage**
+1. From reset, write `P(n)` to each `n` in `0..31`, one per edge.
+2. After each commit, set `we = '0'` and read all 32 addresses. Only register `n` may have changed relative to the reference model.
+3. Repeat with `Q(n)` in descending order, so that every stored bit takes both values.
+
+*Causal relation:* `fd_addr` selects exactly one destination. Distinct data exposes aliased or misordered addresses.
+
+**T3. Read selection per port**
+1. With `F[n] = P(n)` and `we = '0'`, sweep one port through all 32 addresses while holding the other two at fixed, different addresses.
+2. The swept port must return `P(U(fsK_addr))`; the other outputs must not change.
+3. Repeat for each port, changing addresses without a clock edge between samples.
+
+*Causal relation:* `fsK_data` depends on its own address, not on another port's address or on a clock edge.
+
+**T4. Simultaneous independent reads**
+1. With `F[n] = P(n)` and `we = '0'`, for each `n` read `n`, `(n + 1) mod 32` and `(n + 2) mod 32` on ports 1, 2 and 3.
+2. Rotate this assignment across the ports.
+3. For each `n`, also read `n` on all three ports.
+
+*Causal relation:* distinct expected values expose swapped or shared ports.
+
+**T5. Bypass at every address**
+1. With `F[n] = P(n)`, for each `n` set `fd_addr = n`, `fd_data = Q(n)`, `we = '1'`, and all read addresses to `n`.
+2. Before the rising edge, all ports must return `Q(n)`.
+3. Set `we = '0'` before the edge. All ports must return `P(n)`, and a subsequent rising edge must leave `P(n)` stored.
+
+*Causal relation:* only `we` changes between steps 2 and 3, which isolates its role in bypass. `n = 0` is mandatory.
+
+**T6. Bypass match matrix**
+1. With `F[n] = P(n)`, `fd_addr = d`, `fd_data = Q(d)` and `we = '1'`, exercise all eight combinations of matching and non-matching ports before a rising edge.
+2. Give non-matching ports distinct addresses. Matching ports must return `Q(d)`; non-matching ports must return `P` of their own address.
+3. Use at least `d = 0`, `1`, `16` and `31`.
+4. For each port and each of those `d`, also read the five addresses that differ from `d` in exactly one bit. Each must return its stored value.
+
+*Causal relation:* each port's own full 5-bit address comparison determines its bypass. Single-bit differences expose incomplete comparisons.
+
+**T7. Combinational tracking of `fd_data`**
+1. With `we = '1'` and a matching port, keep the addresses fixed and change `fd_data` without a clock edge through `0x00000000`, `0xFFFFFFFF` and each of the 32 one-hot values.
+2. The matching output must equal `fd_data` after each change.
+
+*Causal relation:* only `fd_data` varies, so each output bit must follow the same-numbered input bit.
+
+**T8. Commit edge and write enable**
+1. With `F[n] = P(n)`, present `Q(n)` with `we = '1'` across a falling edge only, then set `we = '0'`. The register must still hold `P(n)`.
+2. Present the same write across a rising edge. The matching output must be `Q(n)` before and after the edge, and must remain `Q(n)` after `we = '0'`.
+3. Present different data with `we = '0'` across a rising edge. No register may change.
+4. With `we = '1'`, change `fd_data` between edges. Only the value present at the rising edge may be stored.
+
+*Causal relation:* commit requires both a rising edge and `we = '1'`. Run at least for `n = 0`, `1` and `31`.
+
+**T9. `f0` is ordinary**
+1. Write `0xDEADBEEF` to `f0`, set `we = '0'`, and confirm the value on all three ports.
+2. Write a different value to `f1`, then confirm `f0` is unchanged.
+3. Overwrite `f0` with `0x12345678`, then with `0x00000000`, confirming each stored value.
+
+*Causal relation:* address 0 follows the same write, retention and read rules as every other address.
+
+**T10. Bit-exact data**
+
+Write each value below, then check it through bypass and again from storage with `we = '0'`:
+
+| Value | Class |
+|---|---|
+| `0x00000000`, `0x80000000` | signed zeros |
+| `0x00000001`, `0x807FFFFF` | subnormals |
+| `0x7F800000`, `0xFF800000` | infinities |
+| `0x7FC00000` | canonical qNaN |
+| `0x7FC12345`, `0xFFC00001` | non-canonical qNaNs |
+| `0x7F800001`, `0xFFA5A5A5` | sNaNs |
+
+*Causal relation:* output bits equal input bits, with no interpretation. Run at least on `f0` and `f31`.
+
+**T11. Randomized sequence against the reference model**
+1. Run at least 2,000 cycles with a fixed, reported seed. Randomize `we`, all addresses and `fd_data`.
+2. Force at least one read address to equal `fd_addr` in about half of the cycles, and assert `rst` occasionally between edges.
+3. Check all three outputs before and after each rising edge against the reference model.
+4. At the end, set `rst = '0'` and `we = '0'` and compare all 32 registers on all ports.
+
+This test supplements T1 to T10 and does not replace any of them.
+
+### Acceptance
+
+The component conforms only if every check in T1 to T11 matches exactly. A failure report must identify the test, port, address, expected value and observed value.

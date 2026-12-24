@@ -1,0 +1,240 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        data_read_data : in std_logic_vector(31 downto 0);
+        addr_low : in std_logic_vector(1 downto 0);
+        mem_width : in std_logic_vector(1 downto 0);
+        load_unsigned : in std_logic;
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Combinational load data aligner and extender. Selects from the 32-bit little-endian word data_read_data the byte indicated by addr_low (00 -> 7:0, 01 -> 15:8, 10 -> 23:16, 11 -> 31:24) when mem_width = "00", the halfword indicated by addr_low(1) (0 -> 15:0, 1 -> 31:16) when mem_width = "01", or the full word when mem_width = "10". Sign-extends with resize(signed(...), 32) when load_unsigned = '0' (LB, LH) and zero-extends with resize(unsigned(...), 32) when load_unsigned = '1' (LBU, LHU).
+
+## Timing
+
+- `load_unit` is purely combinational: it has no clock, no state and no memory of earlier inputs.
+- `load_data` depends only on the present values of `data_read_data`, `addr_low`, `mem_width` and `load_unsigned`.
+- A change on any input is reflected on `load_data` in the same simulation time step, after delta cycles settle. No clock edge is needed.
+- Applying the same input combination always gives the same output, whatever the input history.
+- A testbench must wait for combinational settling (for example a 1 ns timer) after driving inputs and before sampling `load_data`.
+
+## Reset
+
+none
+
+There is no reset input. The output is valid whenever all inputs carry `'0'`/`'1'` values.
+
+## Behavior
+
+### Inputs
+
+| Port | Width | Meaning |
+|---|---|---|
+| `data_read_data` | 32 | Little-endian memory word whose base address is the effective address with its two low bits cleared. Bits `7:0` are the byte at offset 0, `15:8` at offset 1, `23:16` at offset 2 and `31:24` at offset 3. |
+| `addr_low` | 2 | Bits `1:0` of the effective byte address (`rs1 + I`). They select the byte or halfword inside `data_read_data`. |
+| `mem_width` | 2 | Access width, with the same encoding as the top-level `data_width`: `"00"` byte, `"01"` halfword, `"10"` word. |
+| `load_unsigned` | 1 | `'0'` selects sign extension (LB, LH) and `'1'` selects zero extension (LBU, LHU). |
+
+### Output
+
+| Port | Width | Meaning |
+|---|---|---|
+| `load_data` | 32 | The value to be written to `rd` by a load instruction: the selected slice, extended to 32 bits. |
+
+### Selection (causal relation)
+
+Let `D = data_read_data`.
+
+| `mem_width` | `addr_low` | Selected slice `S` | Slice width |
+|---|---|---|---|
+| `"00"` | `"00"` | `D(7 downto 0)` | 8 |
+| `"00"` | `"01"` | `D(15 downto 8)` | 8 |
+| `"00"` | `"10"` | `D(23 downto 16)` | 8 |
+| `"00"` | `"11"` | `D(31 downto 24)` | 8 |
+| `"01"` | `"0-"` (`addr_low(1) = '0'`) | `D(15 downto 0)` | 16 |
+| `"01"` | `"1-"` (`addr_low(1) = '1'`) | `D(31 downto 16)` | 16 |
+| `"10"` | any | `D(31 downto 0)` | 32 |
+| `"11"` | any | `D(31 downto 0)` | 32 |
+
+### Extension
+
+- **Byte slice (8 bits):** `load_data(7 downto 0) = S`.
+  - With `load_unsigned = '0'`, every bit of `load_data(31 downto 8)` equals `S(7)`.
+  - With `load_unsigned = '1'`, `load_data(31 downto 8)` is all zeros.
+- **Halfword slice (16 bits):** `load_data(15 downto 0) = S`.
+  - With `load_unsigned = '0'`, every bit of `load_data(31 downto 16)` equals `S(15)`.
+  - With `load_unsigned = '1'`, `load_data(31 downto 16)` is all zeros.
+- **Word slice (32 bits):** `load_data = D` exactly. `load_unsigned` has no effect.
+
+### Independence guarantees
+
+- Bits of `data_read_data` outside the selected slice never influence `load_data`.
+- For halfword accesses, `addr_low(0)` never influences `load_data`.
+- For `mem_width = "10"` or `"11"`, neither `addr_low` nor `load_unsigned` influences `load_data`.
+- The extension bit comes only from the most significant bit of the selected slice. That is bit 7 of the selected byte, or bit 15 of the selected halfword, and never any other bit.
+
+## Operations
+
+The operation is selected by `mem_width` and `load_unsigned`. The position within the word is selected by `addr_low`.
+
+| `mem_width` | `load_unsigned` | RV32I load | `funct3` (informative) | Result |
+|---|---|---|---|---|
+| `"00"` | `'0'` | LB | `000` | byte at `addr_low`, sign-extended |
+| `"00"` | `'1'` | LBU | `100` | byte at `addr_low`, zero-extended |
+| `"01"` | `'0'` | LH | `001` | halfword at `addr_low(1)`, sign-extended |
+| `"01"` | `'1'` | LHU | `101` | halfword at `addr_low(1)`, zero-extended |
+| `"10"` | `'0'` or `'1'` | LW | `010` | full word, unchanged |
+| `"11"` | `'0'` or `'1'` | reserved, not an RV32I load | — | full word, unchanged (same as `"10"`) |
+
+Byte position encoding (`mem_width = "00"`):
+
+| `addr_low` | Source bits |
+|---|---|
+| `"00"` | `7:0` |
+| `"01"` | `15:8` |
+| `"10"` | `23:16` |
+| `"11"` | `31:24` |
+
+Halfword position encoding (`mem_width = "01"`):
+
+| `addr_low(1)` | Source bits |
+|---|---|
+| `'0'` | `15:0` |
+| `'1'` | `31:16` |
+
+`load_unit` does not decode instructions. The party that instantiates it must derive `mem_width` and `load_unsigned` from the instruction and supply `addr_low` from the effective address.
+
+## Edge cases
+
+- **Sign boundary, byte:** a selected byte of `0x7F` gives `0x0000007F` in both modes. A selected byte of `0x80` gives `0xFFFFFF80` signed and `0x00000080` unsigned. `0xFF` gives `0xFFFFFFFF` signed and `0x000000FF` unsigned. `0x00` gives `0x00000000`.
+- **Sign boundary, halfword:** `0x7FFF` gives `0x00007FFF` in both modes. `0x8000` gives `0xFFFF8000` signed and `0x00008000` unsigned. `0xFFFF` gives `0xFFFFFFFF` signed and `0x0000FFFF` unsigned.
+- **Halfword sign source:** a selected halfword of `0x0080` gives `0x00000080` in both modes, because bit 7 is not the sign. A selected halfword of `0x8000` extends as negative when signed.
+- **Non-selected lanes:** all-ones in non-selected bytes or halfwords must not leak into the result. For example, `D = 0xFFFFFF00` with a byte access at `addr_low = "00"` gives `0x00000000` in both modes.
+- **Misaligned halfword (`addr_low(0) = '1'`, `mem_width = "01"`):** not required by the CPU contract. The behavior is still defined: `addr_low(0)` is ignored, so `"01"` behaves as `"00"` and `"11"` behaves as `"10"`.
+- **Misaligned word (`addr_low /= "00"`, `mem_width = "10"`):** `addr_low` is ignored and the full word is returned.
+- **Reserved width `"11"`:** returns the full word, identical to `"10"`.
+- **Word with `load_unsigned = '1'`:** identical to `load_unsigned = '0'`. No bits are cleared.
+- **Non-load cycles:** the output still follows the table above for whatever inputs are present. Whether `load_data` is used is the consumer's decision.
+- **Metavalues:** if any input bit is not `'0'` or `'1'` (`'U'`, `'X'`, `'Z'`, `'-'`, ...), `load_data` is unspecified. Elaboration and simulation must not fail with a fatal error. Tests must not assert output values under such inputs.
+
+## Test strategy
+
+All tests are combinational: drive all four inputs, wait for settling, then compare the full 32-bit `load_data` against the expected value. Every assertion must compare all 32 bits. Every input must be driven to `'0'`/`'1'` before the first check.
+
+### Reference vectors
+
+Two complementary words are used. Every byte lane is distinct within a word, and each byte lane and halfword lane has both sign polarities across the pair.
+
+- `A = 0x8A7B9C5D`: bytes at offsets 0 to 3 are `5D`, `9C`, `7B`, `8A`; halfwords are `9C5D` (low) and `8A7B` (high).
+- `B = 0x758463A2`: bytes at offsets 0 to 3 are `A2`, `63`, `84`, `75`; halfwords are `63A2` (low) and `7584` (high).
+
+### T1 — Byte lane selection and extension (`mem_width = "00"`)
+
+The control classes are `addr_low` in {00, 01, 10, 11}, `load_unsigned` in {0, 1} and the sign of the selected byte in {0, 1}. All 16 rows are required.
+
+| `D` | `addr_low` | `load_unsigned = '0'` | `load_unsigned = '1'` |
+|---|---|---|---|
+| A | `00` | `0x0000005D` | `0x0000005D` |
+| A | `01` | `0xFFFFFF9C` | `0x0000009C` |
+| A | `10` | `0x0000007B` | `0x0000007B` |
+| A | `11` | `0xFFFFFF8A` | `0x0000008A` |
+| B | `00` | `0xFFFFFFA2` | `0x000000A2` |
+| B | `01` | `0x00000063` | `0x00000063` |
+| B | `10` | `0xFFFFFF84` | `0x00000084` |
+| B | `11` | `0x00000075` | `0x00000075` |
+
+- Because all four bytes differ within each word, a wrong lane yields a different low byte.
+- **One-factor variation:** with `D = A` and `load_unsigned = '1'` fixed, step `addr_low` through 00, 01, 10, 11 and check that only the selected byte changes.
+- **One-factor variation:** with `D = A` and `addr_low = "01"` fixed, toggle only `load_unsigned` and check that only bits `31:8` change.
+
+### T2 — Halfword lane selection and extension (`mem_width = "01"`)
+
+The control classes are `addr_low(1)` in {0, 1}, `load_unsigned` in {0, 1} and the sign of the selected halfword in {0, 1}.
+
+| `D` | `addr_low` | `load_unsigned = '0'` | `load_unsigned = '1'` |
+|---|---|---|---|
+| A | `00` | `0xFFFF9C5D` | `0x00009C5D` |
+| A | `10` | `0xFFFF8A7B` | `0x00008A7B` |
+| B | `00` | `0x000063A2` | `0x000063A2` |
+| B | `10` | `0x00007584` | `0x00007584` |
+
+- **Ignored bit:** repeat every row with `addr_low = "01"` (expect the `00` result) and `addr_low = "11"` (expect the `10` result).
+- **One-factor variation:** with `D = A` and `load_unsigned = '1'` fixed, toggle only `addr_low(1)`.
+- **One-factor variation:** with `D = A` and `addr_low = "00"` fixed, toggle only `load_unsigned` and check that only bits `31:16` change.
+
+### T3 — Word pass-through (`mem_width = "10"`)
+
+- For `D` in {A, B, `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FFFFFFF`}, all four `addr_low` values and both `load_unsigned` values, expect `load_data = D`.
+- This proves that neither `addr_low` nor `load_unsigned` affects the word.
+
+### T4 — Reserved width (`mem_width = "11"`)
+
+- For `D` in {A, B}, all `addr_low` values and both `load_unsigned` values, expect `load_data = D`.
+
+### T5 — Width selector isolation
+
+- Fix `D = A`, `addr_low = "10"` and `load_unsigned = '0'`, then vary only `mem_width`.
+- Expected results: `"00"` gives `0x0000007B`, `"01"` gives `0xFFFF8A7B`, `"10"` gives `0x8A7B9C5D` and `"11"` gives `0x8A7B9C5D`.
+- Repeat with `load_unsigned = '1'`: `0x0000007B`, `0x00008A7B`, `0x8A7B9C5D`, `0x8A7B9C5D`.
+- The three distinct results prove that each width encoding selects its own behavior.
+
+### T6 — Sign-bit source and boundaries
+
+Each case is checked in both modes.
+
+**Byte accesses.** For each lane `k` in 0 to 3, place the test byte in lane `k`. Run each case twice: once with all other lanes `0x00`, and once with all other lanes `0xFF`.
+
+| Selected byte | Signed result | Unsigned result |
+|---|---|---|
+| `0x7F` | `0x0000007F` | `0x0000007F` |
+| `0x80` | `0xFFFFFF80` | `0x00000080` |
+| `0xFF` | `0xFFFFFFFF` | `0x000000FF` |
+| `0x00` | `0x00000000` | `0x00000000` |
+
+- The `0x00` byte with other lanes `0xFF`, and the `0x7F` byte with other lanes `0xFF`, prove that non-selected data and non-selected sign bits do not leak.
+- The `0x80` byte with other lanes `0x00` proves that the sign comes from the selected byte's bit 7.
+
+**Halfword accesses.** For each lane (low, high), place the test halfword in that lane. Run each case with the other lane `0x0000` and with the other lane `0xFFFF`.
+
+| Selected halfword | Signed result | Unsigned result |
+|---|---|---|
+| `0x7FFF` | `0x00007FFF` | `0x00007FFF` |
+| `0x8000` | `0xFFFF8000` | `0x00008000` |
+| `0x0080` | `0x00000080` | `0x00000080` |
+| `0xFF7F` | `0xFFFFFF7F` | `0x0000FF7F` |
+| `0xFFFF` | `0xFFFFFFFF` | `0x0000FFFF` |
+| `0x0000` | `0x00000000` | `0x00000000` |
+
+- The `0x0080` and `0xFF7F` cases prove that the halfword sign is bit 15 of the slice, not bit 7.
+
+### T7 — Bit-position integrity (walking one)
+
+For each of the 32 single-bit words `D = 1 << i`:
+
+- **Byte, `load_unsigned = '1'`, each `addr_low`:** expect `1 << (i mod 8)` if `i / 8` (integer division) equals `addr_low`, otherwise `0x00000000`.
+- **Halfword, `load_unsigned = '1'`, `addr_low` in {00, 10}:** expect `1 << (i mod 16)` if `i / 16` (integer division) equals `addr_low(1)`, otherwise `0x00000000`.
+- **Word:** expect `D`.
+- **Byte and halfword, `load_unsigned = '0'`:** when the walking bit is the slice's most significant bit, the upper bits must be all ones (for example `0xFFFFFF80` or `0xFFFF8000`). Otherwise the result is the same as in unsigned mode.
+
+This proves that no bit is permuted or dropped within any slice.
+
+### T8 — Randomized cross-check
+
+- Use at least 2000 random combinations of `D` (uniform 32-bit), `addr_low`, `mem_width` (all four codes) and `load_unsigned`, with a fixed, logged seed.
+- Compare each against a reference model written directly from the tables in `## Behavior`.
+- Any mismatch must report all four inputs together with the expected and actual outputs.
+
+### T9 — Combinational, stateless behavior
+
+- Apply the sequence of input combinations X, Y, X with no clock, where X and Y differ in every input. The output for the second X must equal the output for the first X.
+- Change a single input and check that the output updates after settling alone, with no other event.
+
+### Pass criterion
+
+Every listed vector in T1 to T7 and T9, and every random case in T8, must match exactly on all 32 bits. No test may assert outputs under metavalue inputs.

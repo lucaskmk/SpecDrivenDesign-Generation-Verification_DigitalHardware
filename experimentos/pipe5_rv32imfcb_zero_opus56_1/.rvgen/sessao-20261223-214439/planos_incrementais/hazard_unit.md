@@ -1,0 +1,44 @@
+## Publica — incremento 1
+
+Behavior: When a valid MEM/WB instruction writes a nonzero integer register that matches the first EX source index, and no EX/MEM producer matches, fwd_rs1 selects the MEM/WB result.
+Coverage gap: T1 forward source routing, MEM/WB producer stage: no passing case shows a select producing the MEM/WB result code. The suite only witnesses the EX/MEM result code on fwd_rs1.
+Prerequisites: Integer forwarding to the first EX source from a valid non-load EX/MEM producer, witnessed by test_ex_mem_integer_forward_to_rs1
+New factor: The matching integer producer is located in MEM/WB instead of EX/MEM
+Stimulus: Start from the all-inactive baseline with distinct EX source indices. Present one valid integer-writing producer in MEM/WB whose nonzero destination equals only the first EX source index. Keep EX/MEM invalid, and keep every ID hazard, serialization, wait and redirect input inactive.
+Support/witness path: None needed: the behavior is combinational and directly observable on fwd_rs1 after the inputs settle.
+Public observations: fwd_rs1 reports the MEM/WB result selection; fwd_rs2, fwd_fs1, fwd_fs2 and fwd_fs3 report the ID/EX operand selection; stall_pc, stall_if_id, stall_id_ex, flush_if_id, flush_id_ex and flush_ex_mem are all inactive
+Forbidden: Do not make EX/MEM valid or matching; priority between the two producer stages is a separate behavior; Do not use a floating-point write enable or a zero destination index; Do not add load-use, serialization, wait or redirect stimulus; Do not sweep register indices or repeat the EX/MEM forwarding case with other literals; Do not use a clock or a reset, access internal signals, or reference undeclared ports
+
+## Publica — incremento 2
+
+Behavior: A valid non-load EX/MEM instruction that writes an FP register matching the first EX source index selects the EX/MEM result on fwd_fs1 only. The integer select for the same source index stays at the ID/EX operand, because the register files are separate.
+Coverage gap: T1 forward source routing, FP register-file class: no passing test drives an FP write enable or observes a nonzero FP forward select. Both existing witnesses use integer producers matching the first source.
+Prerequisites: EX/MEM integer forwarding to the first source is witnessed by test_ex_mem_integer_forward_to_rs1.; Single-select routing with all other selects and all control outputs inactive is witnessed by test_mem_wb_integer_forward_to_rs1.
+New factor: The producer's destination register file is FP instead of integer.
+Stimulus: Start from the all-inactive baseline with distinct, nonzero EX source indices. Present one valid, non-load EX/MEM producer with only its FP write enable active and a nonzero destination equal to the first EX source index and different from the other two. Keep MEM/WB invalid, and keep ID hazards, serialization, wait and redirects inactive.
+Support/witness path: None needed: the behavior is directly observable on the combinational forward select outputs.
+Public observations: fwd_fs1 selects the EX/MEM result.; fwd_rs1 stays at the ID/EX operand selection although its source index equals the producer destination.; fwd_rs2, fwd_fs2 and fwd_fs3 stay at the ID/EX operand selection.; stall_pc, stall_if_id, stall_id_ex, flush_if_id, flush_id_ex and flush_ex_mem are all inactive.
+Forbidden: Do not activate the integer write enable of any stage.; Do not use register index zero for the producer destination or the EX sources; f0 behavior is a separate factor.; Do not present a second matching producer or test forwarding priority.; Do not mark the producer as a load.; Do not add load-use, serialization, wait or redirect stimulus.; Do not sweep indices, sources or producer stages.; Do not access internal signals or assume a clock or reset.
+
+## Publica — incremento 3
+
+Behavior: When a valid integer load in ID/EX writes a nonzero register that a valid ID instruction reads as its first integer source, the unit requests an ID stall: PC and IF/ID are held and ID/EX receives a bubble.
+Coverage gap: ID stall conditions / T5 load-use stall: no passing test drives any stall or flush output to its active level. The existing witnesses cover only forwarding (integer EX/MEM to rs1, integer MEM/WB to rs1, FP EX/MEM to fs1) and inactive control outputs. The integer load-use stall and its row 4 pipeline control response have no public-port witness.
+Prerequisites: Control outputs stay inactive when no hazard is present: witnessed by test_mem_wb_integer_forward_to_rs1 and test_ex_mem_fp_forward_to_fs1_only.; Integer register index matching against a nonzero destination: witnessed by test_ex_mem_integer_forward_to_rs1 and test_mem_wb_integer_forward_to_rs1.
+New factor: Integer load-use dependency between the load in ID/EX and the first source of the instruction in ID
+Stimulus: Single combinational scenario equivalent to an integer word load immediately followed by an integer ALU instruction that reads the loaded register as its first source. ID/EX holds a valid, non-serializing integer load with a nonzero destination. ID holds a valid, non-serializing instruction that uses only its first integer source, whose index equals the load destination. The other ID source indices are distinct and unused. The ID/EX source indices are distinct from every producer destination. EX/MEM and MEM/WB are invalid, and there is no multicycle wait and no redirect.
+Support/witness path: None required: the focal behavior is directly observable on the stall and flush outputs in the same combinational evaluation, with no prior state or support transaction.
+Public observations: stall_pc is active; stall_if_id is active; stall_id_ex is inactive; flush_if_id is inactive; flush_id_ex is active; flush_ex_mem is inactive; fwd_rs1, fwd_rs2, fwd_fs1, fwd_fs2 and fwd_fs3 all select the ID/EX operand
+Forbidden: Accessing internal signals or any port not declared in the entity; Assuming a clock, a reset or stored state; Adding FP load-use, second-source, store-data, x0 or f0 variations to this case; Adding serialization, multicycle wait, EX redirect or MEM redirect to this case; Placing a valid producer in EX/MEM or MEM/WB; Sweeping register indices or enumerating operand combinations; Using reserved, illegal, unallocated or malformed instruction encodings; Repeating the forwarding relations already covered by the current suite
+
+## Publica — incremento 4
+
+Behavior: While a multicycle EX operation has not produced done, the unit holds PC, IF/ID and ID/EX and bubbles the instruction entering EX/MEM, without flushing IF/ID or ID/EX.
+Coverage gap: Pipeline control row 2 has no witness: no existing test asserts ex_wait. The suite only covers row 5 (no control action, seen in the forwarding cases) and row 4 (ID stall from integer load-use).
+Prerequisites: Row 5 is witnessed: all stall and flush outputs are inactive when there is no control condition (test_mem_wb_integer_forward_to_rs1, test_ex_mem_fp_forward_to_fs1_only).; Row 4 is witnessed: stall_pc and stall_if_id assert together with flush_id_ex, while stall_id_ex and flush_ex_mem stay inactive (test_integer_load_use_rs1_stalls_id).
+New factor: ex_wait asserted as the only active pipeline control condition
+Stimulus: A valid multicycle integer divide occupies ID/EX and is still waiting for completion. A valid ordinary integer instruction in ID has source registers that do not match the divide destination. The divide is not a load, neither instruction is serializing, EX/MEM and MEM/WB hold bubbles, and neither redirect is requested. All source and destination indices are distinct and nonzero, so there is no forwarding match and no ID stall request.
+Support/witness path: None. The component is combinational, so the focal behavior is directly observable on the stall and flush outputs for a single set of input values. The valid instructions in ID and ID/EX are context only and do not count as new coverage.
+Public observations: stall_pc is active; stall_if_id is active; stall_id_ex is active, unlike in the load-use stall; flush_if_id is inactive; flush_id_ex is inactive, unlike in the load-use stall; flush_ex_mem is active, unlike in the load-use stall; fwd_rs1, fwd_rs2, fwd_fs1, fwd_fs2 and fwd_fs3 all select the ID/EX operand
+Forbidden: Asserting mem_redirect or ex_redirect, or testing priority between control rows; Creating a load-use or serialization stall request at the same time; Creating any forwarding match or testing how forward selects change during the wait; Modeling the duration or completion of the multicycle operation as a sequence; Accessing internal signals or using any port not declared in the entity; Assuming a clock or reset port exists; Using reserved, illegal, unallocated or malformed instruction encodings; Repeating the integer load-use or single-producer forwarding relations with different literals
+
