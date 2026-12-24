@@ -1,0 +1,263 @@
+# Component semantic contract: int_divider
+
+## Public interface
+```vhdl
+entity int_divider is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        kill : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        op_a : in std_logic_vector(31 downto 0);
+        op_b : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end int_divider;
+```
+
+## Responsibility
+Iterative radix-2 DIV, DIVU, REM and REMU selected by funct3[1:0]. A start pulse while idle latches operands; busy is high during iteration; done pulses for one cycle with result valid. Works on magnitudes and corrects signs at the end. Handles divisor zero and 0x80000000 / -1 with the ISA-defined results. kill cancels the operation and has priority over start. Asynchronous reset returns the unit to idle.
+
+## Timing
+
+**Observable states**
+
+| State | `busy` | `done` |
+|---|---:|---:|
+| Idle | `0` | `0` |
+| Iterating | `1` | `0` |
+| Completion | `0` | `1` |
+
+`busy = '1'` together with `done = '1'` never occurs.
+
+**Acceptance**
+
+- An operation is accepted at a rising edge if and only if the unit is idle and `rst = '0'`, `kill = '0'` and `start = '1'`.
+- `funct3`, `op_a` and `op_b` are captured at `E0` only. Later changes to them do not affect the accepted operation.
+
+**Fixed latency**
+
+Latency is the same for all operations and operand values, including division by zero and signed overflow.
+
+| Interval | `busy` | `done` | `result` |
+|---|---:|---:|---|
+| Before `E0` (request presented) | `0` | `0` | not meaningful |
+| Cycles 0 to 31 (exactly 32 cycles) | `1` | `0` | not meaningful |
+| Cycle 32 (exactly 1 cycle) | `0` | `1` | valid |
+| Cycle 33 onward, until a new acceptance | `0` | `0` | not meaningful |
+
+- `done` rises after `E32` and falls after `E33`.
+- `start` sampled at `E1` to `E33` is ignored and is not queued. This includes `E33`, which ends the completion cycle.
+- The earliest next acceptance is `E34`. If `start` is held high continuously, operations are accepted every 34 clock cycles.
+
+**Output dependence**
+
+- `busy` and `done` have no combinational dependence on `start`, `kill`, `funct3`, `op_a` or `op_b`. They change only after a rising edge of `clk` or on assertion of `rst`.
+- During completion, `result` is stable for the whole cycle and does not depend on current values of `start`, `kill`, `funct3`, `op_a` or `op_b`.
+
+**Obligations of dependent components**
+
+- `busy` is still `0` in the cycle that presents the request. A dependent that must stall from that cycle has to include its own request condition in the stall, not `busy` alone.
+- `result` must be consumed or captured during the single cycle in which `done = '1'`.
+- A request may be held high until `done` is observed. It does not retrigger if it is removed or replaced after `E33`. If `start` is still high at `E34`, a new operation begins.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- When `rst` is asserted, the unit becomes idle without waiting for a clock edge: `busy = '0'` and `done = '0'`.
+- Reset cancels any operation in progress or in completion. A cancelled operation never produces `done`.
+- While `rst = '1'`, all other inputs are ignored and no operation is accepted.
+- `rst` has priority over `kill` and `start`.
+- After `rst` is deasserted, an operation can be accepted at the first rising edge with `rst = '0'`, `kill = '0'` and `start = '1'`.
+- `result` has no required value during or after reset until the next `done = '1'`.
+
+## Behavior
+
+**Inputs**
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; rising edge is active. |
+| `rst` | Asynchronous active-high reset. |
+| `start` | Operation request, effective only when the unit is idle. |
+| `kill` | Synchronous cancellation, with priority over `start`. |
+| `funct3` | Operation selector; only bits `[1:0]` are significant. |
+| `op_a` | Dividend (`rs1`). |
+| `op_b` | Divisor (`rs2`). |
+
+**Outputs**
+
+| Port | Meaning |
+|---|---|
+| `busy` | `1` during the 32 iteration cycles. |
+| `done` | `1` for one cycle when an operation completes without being cancelled. |
+| `result` | 32-bit quotient or remainder; meaningful only when `done = '1'`. |
+
+**Arithmetic**
+
+- Signed operations interpret both operands as two's complement. Unsigned operations interpret both as unsigned.
+- Quotients truncate toward zero.
+- A nonzero signed remainder has the sign of the dividend. A zero remainder is `0x00000000`.
+- For a nonzero divisor, `op_a = quotient * op_b + remainder` modulo 2^32, using the quotient and remainder of the same signedness.
+- No exception or error indication exists.
+
+**Kill, sampled at a rising edge with `rst = '0'`**
+
+| State when sampled | Effect of `kill = '1'` |
+|---|---|
+| Idle | The unit remains idle; a simultaneous `start` is discarded. |
+| Iterating | The unit is idle after that edge, and the operation never produces `done`. This includes `E32`. |
+| Completion | The unit is idle after that edge, as it would be without `kill`. The current `done` is not suppressed. |
+
+- A `kill` asserted during the completion cycle does not mask `done` in that cycle. A dependent that is discarding the instruction must ignore `done` itself.
+- After an edge that cancels an iterating operation, a new one can be accepted at the next rising edge with `kill = '0'` and `start = '1'`.
+- While `kill` is held high, no operation is accepted.
+
+**Isolation**
+
+Each result depends only on the `funct3[1:0]`, `op_a` and `op_b` captured for that operation. Earlier completed, killed or reset operations have no effect on it.
+
+## Operations
+
+The selector is `funct3[1:0]`, captured at acceptance.
+
+| `funct3[1:0]` | Canonical `funct3` | Operation | `result` |
+|---|---|---|---|
+| `00` | `100` | DIV | signed quotient, truncated toward zero |
+| `01` | `101` | DIVU | unsigned quotient |
+| `10` | `110` | REM | signed remainder, with the sign of the dividend |
+| `11` | `111` | REMU | unsigned remainder |
+
+`funct3[2]` is ignored: `000`, `001`, `010` and `011` behave as `100`, `101`, `110` and `111` respectively. The unit does not check that the instruction is a division. The dependent must assert `start` only for a valid DIV, DIVU, REM or REMU.
+
+## Edge cases
+
+| Case | DIV | DIVU | REM | REMU |
+|---|---|---|---|---|
+| `op_b = 0`, any `op_a` | `0xFFFFFFFF` | `0xFFFFFFFF` | `op_a` | `op_a` |
+| `op_a = 0x80000000`, `op_b = 0xFFFFFFFF` | `0x80000000` | `0x00000000` | `0x00000000` | `0x80000000` |
+| `op_a = 0`, `op_b /= 0` | `0` | `0` | `0` | `0` |
+
+- For division by zero, the DIV quotient is `0xFFFFFFFF` regardless of the dividend's sign, and REM returns the dividend unchanged, including negative values and `0x80000000`.
+- `0x80000000` is a valid signed operand (-2^31) as either dividend or divisor.
+- All these cases use the normal 32-cycle `busy` interval followed by one `done` cycle.
+- A `start` during iteration or completion does not alter the current operation, its operands, its selector or its latency.
+
+## Test strategy
+
+**Common procedure**
+
+- Drive inputs away from the rising edge, and sample outputs after they settle and before the next rising edge.
+- Unless a test says otherwise, pulse `start` for one cycle, then replace `funct3`, `op_a` and `op_b` with different values immediately after `E0`.
+- For every completed operation, check `busy` and `done` in every cycle from the request through cycle 33. Check `result` only when `done = '1'`.
+- Bound every wait for `done` to 40 cycles, so that a missing pulse fails the test.
+
+**T1. Selector decoding**
+
+- Control classes: the four values of `funct3[1:0]`.
+- Causal relation: with operands fixed, the captured selector alone determines which result appears.
+- Hold `op_a = 0xFFFFFFF9` and `op_b = 0x00000002`, and vary only the selector. All four expected values differ, so any wrong selection fails.
+
+| `funct3` | Expected `result` |
+|---|---|
+| `100` | `0xFFFFFFFD` |
+| `101` | `0x7FFFFFFC` |
+| `110` | `0xFFFFFFFF` |
+| `111` | `0x00000001` |
+
+- Repeat with `funct3` = `000`, `001`, `010` and `011`, expecting the same four values in order. This varies only `funct3[2]`.
+
+**T2. Operand routing**
+
+- Causal relation: `op_a` is the dividend and `op_b` is the divisor.
+- Run all four operations on each ordering. Swapping the operands changes every result.
+
+| `op_a` | `op_b` | DIV / DIVU | REM / REMU |
+|---|---|---|---|
+| `100` | `7` | `14` | `2` |
+| `7` | `100` | `0` | `7` |
+
+**T3. Signedness and sign handling**
+
+- Control classes: dividend sign and divisor sign. Change one operand's sign at a time, with magnitudes fixed at 7 and 2.
+
+| `op_a` | `op_b` | DIV | DIVU | REM | REMU |
+|---|---|---|---|---|---|
+| `0x00000007` | `0x00000002` | `0x00000003` | `0x00000003` | `0x00000001` | `0x00000001` |
+| `0xFFFFFFF9` | `0x00000002` | `0xFFFFFFFD` | `0x7FFFFFFC` | `0xFFFFFFFF` | `0x00000001` |
+| `0x00000007` | `0xFFFFFFFE` | `0xFFFFFFFD` | `0x00000000` | `0x00000001` | `0x00000007` |
+| `0xFFFFFFF9` | `0xFFFFFFFE` | `0x00000003` | `0x00000000` | `0xFFFFFFFF` | `0xFFFFFFF9` |
+
+- Exact negative division: `0xFFFFFFFA` by `0x00000003` gives DIV `0xFFFFFFFE`, DIVU `0x55555553`, REM `0x00000000` and REMU `0x00000001`.
+
+**T4. Division by zero**
+
+- Hold `op_b = 0`. For each `op_a` in `0x00000000`, `0x00000005`, `0xFFFFFFF9`, `0x7FFFFFFF` and `0x80000000`, run all four operations.
+- Expect `0xFFFFFFFF` for DIV and DIVU, and exactly `op_a` for REM and REMU.
+- For each nonzero dividend above, change only `op_b` from `0` to `1`. Expect the quotient to be `op_a` and the remainder to be `0`.
+
+**T5. Overflow and numeric boundaries**
+
+Run all four operations on each row. The first three rows isolate the overflow condition by changing one operand at a time.
+
+| `op_a` | `op_b` | DIV | DIVU | REM | REMU |
+|---|---|---|---|---|---|
+| `0x80000000` | `0xFFFFFFFF` | `0x80000000` | `0x00000000` | `0x00000000` | `0x80000000` |
+| `0x7FFFFFFF` | `0xFFFFFFFF` | `0x80000001` | `0x00000000` | `0x00000000` | `0x7FFFFFFF` |
+| `0x80000000` | `0x00000001` | `0x80000000` | `0x80000000` | `0x00000000` | `0x00000000` |
+| `0x80000000` | `0x00000002` | `0xC0000000` | `0x40000000` | `0x00000000` | `0x00000000` |
+| `0x80000000` | `0x80000000` | `0x00000001` | `0x00000001` | `0x00000000` | `0x00000000` |
+| `0x00000005` | `0x80000000` | `0x00000000` | `0x00000000` | `0x00000005` | `0x00000005` |
+| `0xFFFFFFFF` | `0x80000000` | `0x00000000` | `0x00000001` | `0xFFFFFFFF` | `0x7FFFFFFF` |
+| `0xFFFFFFFF` | `0x00000001` | `0xFFFFFFFF` | `0xFFFFFFFF` | `0x00000000` | `0x00000000` |
+| `0xFFFFFFFF` | `0xFFFFFFFF` | `0x00000001` | `0x00000001` | `0x00000000` | `0x00000000` |
+| `0x00000000` | `0x00000003` | `0x00000000` | `0x00000000` | `0x00000000` | `0x00000000` |
+
+**T6. Bit-position coverage**
+
+- For each `k` from 0 to 31, run DIVU with `op_a = 0xFFFFFFFF` and `op_b = 2^k`. Expect `0xFFFFFFFF >> k`.
+- With the same operands, run REMU. Expect `2^k - 1`.
+- For each `k` from 0 to 31, run DIVU with `op_a = 2^k` and `op_b = 1`. Expect `2^k`.
+
+**T7. Exact latency**
+
+- For each operation, use one ordinary operand pair, one zero divisor and the overflow pair.
+- Expect `busy = '1'` in cycles 0 to 31 only, and `done = '1'` in cycle 32 only.
+- Within the request cycle, raise `start` and check before `E0` that `busy` and `done` remain `0`.
+
+**T8. Capture at acceptance**
+
+- Accept DIV of `0xFFFFFFF9` by `0x00000002`. In separate runs, change only `funct3` to `111`, only `op_a` to `100`, or only `op_b` to `7` after `E0`, and hold the change through completion.
+- Every run must return `0xFFFFFFFD`. During cycle 32, also change the input again and check that `result` does not change.
+
+**T9. Start while not idle**
+
+- Accept DIVU of `100` by `7`. In separate runs, pulse `start` with REMU of `50` by `8` so that it is sampled only at `E1`, `E16`, `E32` or `E33`.
+- Every run must return `14` at cycle 32, and no further `busy` or `done` may appear for at least 40 cycles after cycle 32.
+- Hold `start` high continuously, presenting DIVU of `100` by `7` until `E33` and REMU of `50` by `8` afterwards. Expect the second acceptance at `E34`, then `result = 2` with `done` 32 edges after `E34`.
+
+**T10. Kill**
+
+- Idle priority: assert `start` and `kill` at the same edge. Expect no `busy` or `done` for 40 cycles. Repeat with only `kill` changed to `0`, and expect normal completion.
+- Iteration: in separate runs, assert `kill` for one cycle sampled at `E1`, `E16` or `E32`. Expect `busy = '0'` and `done = '0'` after that edge, and no `done` for 40 cycles.
+- Synchronous behavior: raise `kill` between edges during iteration and check that `busy` stays `1` until the next rising edge.
+- Completion: raise `kill` during cycle 32. Expect `done = '1'` and a correct, stable `result` until `E33`, then idle.
+- Simultaneous kill and start during iteration: expect cancellation and no acceptance at that edge.
+- Recovery: after killing DIV of `0xFFFFFFF9` by `0x00000002`, start REMU of `100` by `7` at the next edge. Expect `2` at normal latency.
+
+**T11. Reset**
+
+- Assert `rst` between clock edges in cycle 16, and in another run in cycle 32. Expect `busy = '0'` and `done = '0'` before the next rising edge.
+- Hold `rst = '1'` with `start = '1'` over several edges. Expect no acceptance.
+- Deassert `rst` between edges with `start = '1'` and `kill = '0'`. Expect acceptance at the next rising edge, with correct latency and result.
+- After resetting an unfinished operation, verify that no `done` from it appears for 40 cycles while `start = '0'`.
+
+**T12. Independence and randomized comparison**
+
+- Run consecutive operations at the minimum 34-cycle spacing, covering all 16 ordered pairs of operations with different operands in each pair. Each result must match its own request.
+- Run at least 1000 operations with a fixed, logged seed. Draw each operand from uniform 32-bit values, small signed values, powers of two and their neighbors, and the boundary values in T4 and T5.
+- Compare against an independent integer model that truncates toward zero and handles a zero divisor explicitly. Python's `//` and `%` must not be applied directly to negative operands, because they round toward negative infinity.
+- On failure, report the seed, `funct3`, `op_a`, `op_b`, and expected and observed results.

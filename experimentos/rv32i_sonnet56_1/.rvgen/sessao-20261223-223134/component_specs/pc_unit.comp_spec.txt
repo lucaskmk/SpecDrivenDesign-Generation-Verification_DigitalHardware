@@ -1,0 +1,217 @@
+# Component semantic contract: pc_unit
+
+## Public interface
+```vhdl
+entity pc_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0);
+        pc_plus4 : out std_logic_vector(31 downto 0)
+    );
+end pc_unit;
+```
+
+## Responsibility
+Holds the PC register and computes the next PC.
+- rst is asynchronous and active high, and forces the PC to 0x00000000. Otherwise the PC updates on the rising edge.
+- Branch condition by funct3: 000 BEQ, 001 BNE, 100 BLT (signed), 101 BGE (signed), 110 BLTU, 111 BGEU. Other values are not taken.
+- Next PC priority: is_jalr gives (rs1_data + imm) with bit 0 cleared, and is_jal gives pc + imm. Then a taken branch (is_branch and condition true) gives pc + imm. Otherwise the next PC is pc + 4.
+- Outputs both pc and pc_plus4 (used as the link value).
+
+## Timing
+
+- `pc_unit` holds one piece of architectural state, the 32-bit PC.
+- `pc` shows the current PC. It changes only on a rising edge of `clk` or through reset.
+- `pc_plus4` is a combinational function of the current `pc`. It follows every change of `pc` without waiting for another clock edge.
+- On each rising edge of `clk` with `rst = '0'`, the PC takes the next-PC value computed from the PC and input values present just before that edge.
+- The new `pc` and `pc_plus4` are visible after that edge. The latency is one edge, and one update occurs per rising edge.
+- Changes on `is_branch`, `is_jal`, `is_jalr`, `funct3`, `rs1_data`, `rs2_data` or `imm` between rising edges do not change `pc` or `pc_plus4`.
+- Falling edges do not change the PC.
+- There is no enable, stall or handshake signal.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- When `rst` becomes `'1'`, `pc` becomes `0x00000000` without a clock edge, and `pc_plus4` becomes `0x00000004`.
+- While `rst = '1'`, the PC stays `0x00000000` across any number of clock edges, whatever the other inputs are.
+- Reset has priority over every next-PC source.
+- Releasing `rst` does not by itself change the PC. The first rising edge with `rst = '0'` updates it from `0x00000000`.
+- The value of `pc` before the first assertion of `rst` is not specified.
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; the rising edge updates the PC. |
+| `rst` | Asynchronous, active-high reset. |
+| `is_branch` | `'1'` requests a conditional branch. |
+| `is_jal` | `'1'` requests a PC-relative jump. |
+| `is_jalr` | `'1'` requests a register-relative jump. |
+| `funct3` | Branch condition selector; it matters only when the branch source is being considered. |
+| `rs1_data` | Left operand of the branch comparison, and base address for `is_jalr`. |
+| `rs2_data` | Right operand of the branch comparison. It is never part of a target address. |
+| `imm` | 32-bit offset, already extended by the producer. It is used as given, with no shifting or further extension. |
+
+### Outputs
+
+| Port | Value |
+|---|---|
+| `pc` | Current PC. |
+| `pc_plus4` | `(pc + 4) mod 2^32`, at all times. It is the link value for jumps. |
+
+During a jump cycle, `pc_plus4` before the edge is the current instruction's address plus 4, not the jump target plus 4.
+
+### Next PC
+
+The first matching row applies.
+
+| Priority | Condition | Next PC |
+|---|---|---|
+| 1 | `is_jalr = '1'` | `(rs1_data + imm) mod 2^32`, then bit 0 forced to `'0'` |
+| 2 | `is_jal = '1'` | `(pc + imm) mod 2^32` |
+| 3 | `is_branch = '1'` and the condition is true | `(pc + imm) mod 2^32` |
+| 4 | otherwise | `(pc + 4) mod 2^32` |
+
+- Bit 0 is cleared only for `is_jalr`, and only after the addition. Bit 1 is preserved.
+- The `is_jal` and branch targets are not masked or aligned.
+- A false branch condition does not suppress `is_jal` or `is_jalr`.
+
+## Operations
+
+The branch condition compares `rs1_data` (left) with `rs2_data` (right).
+
+| `funct3` | Name | Condition is true when |
+|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` |
+| `001` | BNE | `rs1_data /= rs2_data` |
+| `010` | (none) | never |
+| `011` | (none) | never |
+| `100` | BLT | `rs1_data < rs2_data`, two's-complement signed |
+| `101` | BGE | `rs1_data >= rs2_data`, two's-complement signed |
+| `110` | BLTU | `rs1_data < rs2_data`, unsigned |
+| `111` | BGEU | `rs1_data >= rs2_data`, unsigned |
+
+The control inputs `is_jalr`, `is_jal` and `is_branch` are independent bits. Every one of their eight combinations is defined by the priority table above.
+
+## Edge cases
+
+- **Sequential wrap:** at `pc = 0xFFFFFFFC`, `pc_plus4` is `0x00000000`, and a sequential step goes to `0x00000000`.
+- **Target wrap:** all target additions discard the carry out of bit 31.
+- **Negative offsets:** `imm` with bit 31 set moves backward through modulo-2^32 addition.
+- **Self-loop:** `is_jal = '1'` with `imm = 0` keeps the PC unchanged over successive edges.
+- **Misaligned targets:** they are loaded as computed, apart from the `is_jalr` bit 0 clearing. No exception or flag exists.
+- **Signed and unsigned boundaries:** `0x80000000` is the smallest signed value and `0x7FFFFFFF` the largest. Unsigned order treats `0x80000000` as greater than `0x7FFFFFFF`.
+- **Equal operands:** BEQ, BGE and BGEU are true. BNE, BLT and BLTU are false.
+- **Undefined logic values:** behavior with `U`, `X`, `Z`, `W` or `-` on any input is not specified.
+- **Reset release at a clock edge:** releasing `rst` at the same instant as a rising edge is not specified, and tests must avoid it.
+
+## Test strategy
+
+### Procedure
+
+- Drive inputs while `clk` is low.
+- Apply one rising edge, let signals settle, then sample.
+- After every sample, check both `pc` and `pc_plus4 = pc + 4 (mod 2^32)`.
+- Start with a reset pulse.
+- **LOAD(A)**, for even `A`: set `is_jalr=1`, `is_jal=0`, `is_branch=0`, `rs1_data=A`, `imm=0`, then apply one edge and check `pc = A`.
+- Run LOAD before every case that needs a particular starting PC, so that one failure does not affect later cases.
+
+Unless a case says otherwise, the baseline is:
+
+- starting PC `0x00001000`
+- `imm = 0x00000040`
+- all three control bits `0`
+
+### 1. Reset
+
+| Step | Stimulus | Expected |
+|---|---|---|
+| Asynchronous assertion | LOAD(`0x00001234`), then raise `rst` with no clock edge | `pc=0`, `pc_plus4=4` |
+| Hold | Keep `rst=1` for edges with `is_jalr=1`, `rs1_data=0x00002000`, then with `is_jal=1`, then with a true BEQ | `pc=0` after each edge |
+| Release | Lower `rst` while `clk` is low | `pc` stays `0` |
+| First edge | All controls `0`, one edge | `pc=0x00000004` |
+
+### 2. Clocking and sequential flow
+
+- From the baseline, apply three edges with all controls `0`. Expect `0x1004`, `0x1008`, `0x100C`.
+- LOAD(`0x00001000`). Without a rising edge, change one input at a time: each control bit, `funct3`, `rs1_data`, `rs2_data` and `imm`. Expect `pc` and `pc_plus4` unchanged after each change.
+- Apply a falling edge with `is_jal=1`. Expect no change until the next rising edge.
+
+### 3. Branch condition matrix
+
+For each case, LOAD(`0x00001000`), then set `is_branch=1` and `imm=0x40`. Run every `funct3` value against every operand pair. A taken branch (T) gives `0x00001040`; a not-taken branch (N) gives `0x00001004`.
+
+| `rs1_data`, `rs2_data` | 000 | 001 | 010 | 011 | 100 | 101 | 110 | 111 |
+|---|---|---|---|---|---|---|---|---|
+| `5A5A5A5A`, `5A5A5A5A` | T | N | N | N | N | T | N | T |
+| `00000001`, `00000002` | N | T | N | N | T | N | T | N |
+| `00000002`, `00000001` | N | T | N | N | N | T | N | T |
+| `FFFFFFFF`, `00000001` | N | T | N | N | T | N | N | T |
+| `00000001`, `FFFFFFFF` | N | T | N | N | N | T | T | N |
+| `80000000`, `7FFFFFFF` | N | T | N | N | T | N | N | T |
+| `7FFFFFFF`, `80000000` | N | T | N | N | N | T | T | N |
+
+To check that equality uses all bits, run BEQ and BNE with `rs1_data=0x5A5A5A5A` against `rs2_data=0x5A5A5A5B`, then against `0xDA5A5A5A`. BEQ must be N and BNE must be T.
+
+### 4. Source selection and priority
+
+Use `rs1_data = rs2_data = 0x00002001`, `imm=0x40` and `funct3=000`. The three possible results are then distinct:
+
+- register-relative: `0x00002040`
+- PC-relative: `0x00001040`
+- sequential: `0x00001004`
+
+LOAD(`0x00001000`) before each of the eight control combinations.
+
+| `is_jalr` | `is_jal` | `is_branch` | Expected `pc` |
+|---|---|---|---|
+| 0 | 0 | 0 | `0x00001004` |
+| 0 | 0 | 1 | `0x00001040` |
+| 0 | 1 | 0 | `0x00001040` |
+| 0 | 1 | 1 | `0x00001040` |
+| 1 | 0 | 0 | `0x00002040` |
+| 1 | 0 | 1 | `0x00002040` |
+| 1 | 1 | 0 | `0x00002040` |
+| 1 | 1 | 1 | `0x00002040` |
+
+Repeat all eight with only `funct3` changed to `001`, which makes the condition false. The only result that changes is combination `0,0,1`, which becomes `0x00001004`.
+
+### 5. Target arithmetic
+
+LOAD(`0x00001000`) before each row. `rs2_data` is `0xCAFEBABE` unless stated.
+
+| Source | Stimulus | Expected `pc` |
+|---|---|---|
+| jalr, odd immediate | `rs1_data=0x2000`, `imm=1` | `0x00002000` |
+| jalr, odd base | `rs1_data=0x2001`, `imm=0` | `0x00002000` |
+| jalr, clear after add | `rs1_data=0x2001`, `imm=1` | `0x00002002` |
+| jalr, bit 1 preserved | `rs1_data=0x2000`, `imm=3` | `0x00002002` |
+| jalr, negative offset | `rs1_data=0x3000`, `imm=0xFFFFFFF0` | `0x00002FF0` |
+| jal, negative offset | `imm=0xFFFFFFF0` | `0x00000FF0` |
+| jal, no masking | `imm=0x41` | `0x00001041` |
+| jal, large offset | `imm=0x12345678` | `0x12346678` |
+| branch, negative offset | BEQ with equal operands, `imm=0xFFFFFFF0` | `0x00000FF0` |
+| branch, no masking | BEQ with equal operands, `imm=0x41` | `0x00001041` |
+
+For the jalr rows, repeat one case with only `rs2_data` changed and expect the same result.
+
+### 6. Wrap-around and self-loop
+
+| Start PC | Stimulus | Expected |
+|---|---|---|
+| `0xFFFFFFFC` | before any edge | `pc_plus4=0x00000000` |
+| `0xFFFFFFFC` | all controls `0` | `pc=0x00000000` |
+| `0xFFFFFFFC` | `is_jal=1`, `imm=8` | `pc=0x00000004` |
+| `0x00000000` | `is_jal=1`, `imm=0xFFFFFFFC` | `pc=0xFFFFFFFC` |
+| `0x00001000` | `is_jalr=1`, `rs1_data=0xFFFFFFFF`, `imm=6` | `pc=0x00000004` |
+| `0x00001000` | `is_jal=1`, `imm=0`, four edges | `pc=0x00001000` after every edge |

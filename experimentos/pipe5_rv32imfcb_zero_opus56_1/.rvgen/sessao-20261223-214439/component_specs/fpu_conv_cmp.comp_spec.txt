@@ -1,0 +1,395 @@
+# Component semantic contract: fpu_conv_cmp
+
+## Public interface
+```vhdl
+entity fpu_conv_cmp is
+    port(
+        fp_op : in std_logic_vector(3 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        fs1 : in std_logic_vector(31 downto 0);
+        fs2 : in std_logic_vector(31 downto 0);
+        int_rs1 : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_conv_cmp;
+```
+
+## Responsibility
+EX stage, combinational FP misc operations using the FP misc fp_op codes: sign injection, FMIN/FMAX, FEQ/FLT/FLE, FCVT in both directions, FMV in both directions and FCLASS. Integer-to-float conversion uses one fp_round instance, with zero giving +0. Float-to-integer conversion rounds first, then checks range: saturation sets only NV, otherwise inexact sets NX; negative values that round to zero are valid for FCVT.WU.S. FMIN/FMAX order -0 below +0 and set NV only for sNaN; FEQ sets NV only for sNaN, while FLT and FLE set it for any NaN. Raw moves, sign injection and FCLASS return zero flags and never canonicalize NaNs. The result goes to x[rd] or f[rd] according to decoder write enables.
+
+## Timing
+
+- Purely combinational: `result` and `flags` depend only on the current values of `fp_op`, `rm`, `fs1`, `fs2` and `int_rs1`.
+- There is no clock, latency in cycles, handshake or memory of earlier inputs.
+- After any input change, both outputs settle to the values defined here with no further stimulus.
+- `result` and `flags` always describe the same input tuple.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `fp_op` | Operation selector, encoded as in Operations. |
+| `rm` | Resolved rounding mode. It affects only the four FCVT operations. |
+| `fs1` | First FP operand, raw binary32 bits. |
+| `fs2` | Second FP operand, raw binary32 bits. Used only by sign injection, FMIN/FMAX and comparisons. |
+| `int_rs1` | Integer operand `x[rs1]`. Used only by FCVT.S.W, FCVT.S.WU and FMV.W.X. |
+
+An input that the selected operation does not use must not affect either output.
+
+### Outputs
+
+| Port | Meaning |
+|---|---|
+| `result` | 32-bit value for `x[rd]` or `f[rd]`. |
+| `flags[4]` | NV (invalid). |
+| `flags[3]` | DZ, always `0`. |
+| `flags[2]` | OF, always `0`. |
+| `flags[1]` | UF, always `0`. |
+| `flags[0]` | NX (inexact). |
+
+- The only possible flag values are `00000`, `00001` (NX) and `10000` (NV).
+- `flags` contains only the flags raised by the current operation. Accumulation into `fflags` is external.
+- The component does not indicate the destination register file. The decoder's write enables select `x[rd]` or `f[rd]`.
+- The component does not check instruction validity, `mstatus.FS` or illegal rounding modes. Callers handle these.
+
+### Operand classes
+
+| Class | Exponent `[30:23]` | Fraction `[22:0]` |
+|---|---|---|
+| Zero | `0` | `0` |
+| Subnormal | `0` | nonzero |
+| Normal | `1..254` | any |
+| Infinity | `255` | `0` |
+| sNaN | `255` | nonzero, bit 22 = `0` |
+| qNaN | `255` | bit 22 = `1` |
+
+The sign bit does not affect whether a value is a NaN. Subnormals keep their exact value and are never flushed to zero.
+
+### Sign injection and raw moves
+
+- Sign injection copies `fs1[30:0]` to `result[30:0]` and changes only the sign.
+- FMV.X.W copies `fs1`, and FMV.W.X copies `int_rs1`, bit for bit.
+- These operations always return zero flags and never canonicalize NaNs.
+
+### Minimum and maximum
+
+- Numeric operands are ordered by value, with `-0` below `+0`. The selected operand is returned bit for bit.
+- If exactly one operand is a NaN, the result is the other operand.
+- If both are NaNs, the result is `0x7FC00000`.
+- NV is set exactly when at least one operand is an sNaN. NX is never set.
+
+### Comparisons
+
+- The result is `0x00000001` when the relation holds and `0x00000000` otherwise.
+- `-0` and `+0` are equal.
+- If either operand is a NaN, the result is `0`.
+- FEQ sets NV only if an operand is an sNaN. FLT and FLE set NV if either operand is any NaN.
+
+### Integer-to-float conversion
+
+- FCVT.S.W interprets `int_rs1` as signed two's complement. FCVT.S.WU interprets it as unsigned.
+- The exact integer is rounded once to binary32 according to `rm`.
+- NX is set exactly when the rounded value differs from the integer. No other flag is set.
+- Integer zero gives `0x00000000` with zero flags in every mode.
+- The component instantiates `fp_round` exactly once. That instance performs the rounding and packing for both integer-to-float operations, under the `fp_round` contract, and its behavior is not reimplemented.
+
+### Float-to-integer conversion
+
+Apply these steps in order:
+
+1. If `fs1` is a NaN or infinity, return the saturation value below with flags `10000`.
+2. Round the exact value of `fs1` to an integer `n` according to `rm`.
+3. If `n` is outside the destination range, return the saturation value with flags `10000`. NX is not set.
+4. Otherwise return `n` as a 32-bit integer. Flags are `00001` if `n` differs from `fs1`, and `00000` if it does not.
+
+| Operation | Valid range of `n` | Above range or `+∞` | Below range or `-∞` | Any NaN |
+|---|---|---|---|---|
+| FCVT.W.S | `-2^31 .. 2^31 - 1` | `0x7FFFFFFF` | `0x80000000` | `0x7FFFFFFF` |
+| FCVT.WU.S | `0 .. 2^32 - 1` | `0xFFFFFFFF` | `0x00000000` | `0xFFFFFFFF` |
+
+The range check uses the rounded value. For FCVT.WU.S, a negative input that rounds to zero is therefore valid: it returns `0` with NX.
+
+### Classification
+
+FCLASS.S returns a one-hot mask in `result[9:0]`, with `result[31:10] = 0` and zero flags, including for sNaN.
+
+| Bit | Class | Bit | Class |
+|---:|---|---:|---|
+| 0 | `-∞` | 5 | `+subnormal` |
+| 1 | `-normal` | 6 | `+normal` |
+| 2 | `-subnormal` | 7 | `+∞` |
+| 3 | `-0` | 8 | sNaN, either sign |
+| 4 | `+0` | 9 | qNaN, either sign |
+
+## Operations
+
+### `fp_op`
+
+The supplied responsibility names the FP misc codes without giving numeric values. This table fixes them, and every component that drives `fp_op` must use the same values.
+
+| `fp_op` | Operation | `result` | Destination | Possible flags |
+|---|---|---|---|---|
+| `0000` | FSGNJ.S | `fs2[31] & fs1[30:0]` | `f[rd]` | none |
+| `0001` | FSGNJN.S | `(not fs2[31]) & fs1[30:0]` | `f[rd]` | none |
+| `0010` | FSGNJX.S | `(fs1[31] xor fs2[31]) & fs1[30:0]` | `f[rd]` | none |
+| `0011` | FMIN.S | minimum of `fs1`, `fs2` | `f[rd]` | NV |
+| `0100` | FMAX.S | maximum of `fs1`, `fs2` | `f[rd]` | NV |
+| `0101` | FEQ.S | `fs1 = fs2` | `x[rd]` | NV |
+| `0110` | FLT.S | `fs1 < fs2` | `x[rd]` | NV |
+| `0111` | FLE.S | `fs1 <= fs2` | `x[rd]` | NV |
+| `1000` | FCVT.W.S | `fs1` to signed integer | `x[rd]` | NV or NX |
+| `1001` | FCVT.WU.S | `fs1` to unsigned integer | `x[rd]` | NV or NX |
+| `1010` | FCVT.S.W | signed `int_rs1` to float | `f[rd]` | NX |
+| `1011` | FCVT.S.WU | unsigned `int_rs1` to float | `f[rd]` | NX |
+| `1100` | FMV.X.W | `fs1` | `x[rd]` | none |
+| `1101` | FMV.W.X | `int_rs1` | `f[rd]` | none |
+| `1110` | FCLASS.S | class mask of `fs1` | `x[rd]` | none |
+| `1111` | Reserved | `0x00000000` | none | none |
+
+`fp_op` alone selects the operation. `rm` never selects among sign injection, minimum/maximum, comparison, move or classification variants.
+
+### `rm`
+
+| `rm` | Mode | Rounding rule |
+|---|---|---|
+| `000` | RNE | Nearest, ties to even |
+| `001` | RTZ | Toward zero |
+| `010` | RDN | Toward `-∞` |
+| `011` | RUP | Toward `+∞` |
+| `100` | RMM | Nearest, ties away from zero |
+| `101`, `110`, `111` | Reserved | Same outputs as RNE |
+
+Callers must resolve dynamic rounding before driving `rm`. Reserved values behave as RNE only to keep the outputs deterministic, and callers must not rely on this.
+
+## Edge cases
+
+### Minimum, maximum and comparisons
+
+| Operation | `fs1` | `fs2` | `result` | `flags` |
+|---|---|---|---|---|
+| FMIN.S | `0x80000000` | `0x00000000` | `0x80000000` | `00000` |
+| FMIN.S | `0x00000000` | `0x80000000` | `0x80000000` | `00000` |
+| FMAX.S | `0x80000000` | `0x00000000` | `0x00000000` | `00000` |
+| FMAX.S | `0x00000000` | `0x80000000` | `0x00000000` | `00000` |
+| FMIN.S or FMAX.S | `0x7FC00001` | `0x3F800000` | `0x3F800000` | `00000` |
+| FMIN.S or FMAX.S | `0x3F800000` | `0x7F800001` | `0x3F800000` | `10000` |
+| FMIN.S or FMAX.S | `0xFFC12345` | `0x7FC00001` | `0x7FC00000` | `00000` |
+| FMIN.S or FMAX.S | `0x7F800001` | `0x7FC00001` | `0x7FC00000` | `10000` |
+| FEQ.S or FLE.S | `0x80000000` | `0x00000000` | `0x00000001` | `00000` |
+| FLT.S | `0x80000000` | `0x00000000` | `0x00000000` | `00000` |
+| FEQ.S | `0x7FC00000` | `0x3F800000` | `0x00000000` | `00000` |
+| FLT.S or FLE.S | `0x7FC00000` | `0x3F800000` | `0x00000000` | `10000` |
+| FEQ.S, FLT.S or FLE.S | `0x7F800001` | `0x3F800000` | `0x00000000` | `10000` |
+
+### Float to integer
+
+These rows hold in every rounding mode:
+
+| `fs1` | FCVT.W.S | `flags` | FCVT.WU.S | `flags` |
+|---|---|---|---|---|
+| `0x00000000`, `0x80000000` | `0x00000000` | `00000` | `0x00000000` | `00000` |
+| `0xBF800000` (-1) | `0xFFFFFFFF` | `00000` | `0x00000000` | `10000` |
+| `0x4EFFFFFF` | `0x7FFFFF80` | `00000` | `0x7FFFFF80` | `00000` |
+| `0x4F000000` (2^31) | `0x7FFFFFFF` | `10000` | `0x80000000` | `00000` |
+| `0x4F7FFFFF` | `0x7FFFFFFF` | `10000` | `0xFFFFFF00` | `00000` |
+| `0x4F800000` (2^32) | `0x7FFFFFFF` | `10000` | `0xFFFFFFFF` | `10000` |
+| `0xCF000000` (-2^31) | `0x80000000` | `00000` | `0x00000000` | `10000` |
+| `0xCF000001` | `0x80000000` | `10000` | `0x00000000` | `10000` |
+| `0x7F800000` | `0x7FFFFFFF` | `10000` | `0xFFFFFFFF` | `10000` |
+| `0xFF800000` | `0x80000000` | `10000` | `0x00000000` | `10000` |
+| `0x7FC00000`, `0xFFC00000`, `0x7F800001`, `0xFF800001` | `0x7FFFFFFF` | `10000` | `0xFFFFFFFF` | `10000` |
+
+For FCVT.WU.S with small negative inputs, `result` is always `0x00000000` and only the flags vary:
+
+| `fs1` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|
+| `0xBE800000` (-0.25) | `00001` | `00001` | `10000` | `00001` | `00001` |
+| `0xBF000000` (-0.5) | `00001` | `00001` | `10000` | `00001` | `10000` |
+| `0xBF400000` (-0.75) | `10000` | `00001` | `10000` | `00001` | `10000` |
+
+Smallest subnormals:
+
+- `0x00000001` gives `1` in RUP and `0` in the other defined modes, for both destinations, with flags `00001`.
+- `0x80000001` with FCVT.W.S gives `0xFFFFFFFF` in RDN and `0` in the other defined modes, with flags `00001`.
+- `0x80000001` with FCVT.WU.S gives `0` in every mode, with flags `10000` in RDN and `00001` in the other defined modes.
+
+### Integer to float
+
+| Operation | `int_rs1` | `rm` | `result` | `flags` |
+|---|---|---|---|---|
+| FCVT.S.W or FCVT.S.WU | `0x00000000` | any, including RDN | `0x00000000` | `00000` |
+| FCVT.S.W or FCVT.S.WU | `0x00000001` | any | `0x3F800000` | `00000` |
+| FCVT.S.W | `0xFFFFFFFF` | any | `0xBF800000` | `00000` |
+| FCVT.S.WU | `0xFFFFFFFF` | RNE | `0x4F800000` | `00001` |
+| FCVT.S.WU | `0xFFFFFFFF` | RTZ | `0x4F7FFFFF` | `00001` |
+| FCVT.S.W | `0x80000000` | any | `0xCF000000` | `00000` |
+| FCVT.S.WU | `0x80000000` | any | `0x4F000000` | `00000` |
+| FCVT.S.W | `0x7FFFFFFF` | RNE | `0x4F000000` | `00001` |
+| FCVT.S.W | `0x7FFFFFFF` | RTZ | `0x4EFFFFFF` | `00001` |
+
+## Test strategy
+
+Drive all inputs, wait for combinational settling, then compare all 32 bits of `result` and all 5 bits of `flags`. The reference model must use exact integer or rational arithmetic, not host floating-point rounding.
+
+### 1. Operation selection and source routing
+
+Control classes: all 16 `fp_op` values. Causal relation: `fp_op` alone selects the operation and its sources.
+
+Hold `rm=001`, `fs1=0x4B123456`, `fs2=0xC0ABCDEF`, `int_rs1=0x12345678`, and change only `fp_op`:
+
+| `fp_op` | `result` | `flags` |
+|---|---|---|
+| `0000` | `0xCB123456` | `00000` |
+| `0001` | `0x4B123456` | `00000` |
+| `0010` | `0xCB123456` | `00000` |
+| `0011` | `0xC0ABCDEF` | `00000` |
+| `0100` | `0x4B123456` | `00000` |
+| `0101` | `0x00000000` | `00000` |
+| `0110` | `0x00000000` | `00000` |
+| `0111` | `0x00000000` | `00000` |
+| `1000` | `0x00923456` | `00000` |
+| `1001` | `0x00923456` | `00000` |
+| `1010` | `0x4D91A2B3` | `00001` |
+| `1011` | `0x4D91A2B3` | `00001` |
+| `1100` | `0x4B123456` | `00000` |
+| `1101` | `0x12345678` | `00000` |
+| `1110` | `0x00000040` | `00000` |
+| `1111` | `0x00000000` | `00000` |
+
+Operations that share a result here are separated by sections 2 to 6.
+
+- **Unused inputs:** for each operation, hold its used inputs fixed and change each unused input separately through `0x00000000`, `0xFFFFFFFF`, `0x7F800001` and an asymmetric value. For `rm`, use all eight encodings. Neither output may change.
+
+### 2. Sign injection and raw moves
+
+Causal relation: the operand signs determine `result[31]`, and `fs1[30:0]` alone determines `result[30:0]`.
+
+Use magnitudes `0x12345678` for `fs1` and `0x40ABCDEF` for `fs2`, and vary only the signs:
+
+| `fs1[31]` | `fs2[31]` | FSGNJ.S | FSGNJN.S | FSGNJX.S |
+|---|---|---|---|---|
+| 0 | 0 | `0x12345678` | `0x92345678` | `0x12345678` |
+| 0 | 1 | `0x92345678` | `0x12345678` | `0x92345678` |
+| 1 | 0 | `0x12345678` | `0x92345678` | `0x92345678` |
+| 1 | 1 | `0x92345678` | `0x12345678` | `0x12345678` |
+
+- For each sign injection, walk a single one through `fs1[30:0]`. Exactly the same result bit must follow.
+- For FMV.X.W and FMV.W.X, walk a single one through all 32 source bits while the other sources hold its complement.
+- Repeat all five operations with `fs1` (or `int_rs1` for FMV.W.X) set to `0x7F812345` and `0xFFC54321`. The payload must be preserved with flags `00000`.
+
+### 3. Minimum and maximum
+
+Control classes: sign pair, magnitude order, zero pair and NaN pair. Causal relation: the operand order selects which complete operand is returned.
+
+- Test these pairs in both operand positions, so that always selecting one port fails:
+
+| Pair | FMIN.S | FMAX.S |
+|---|---|---|
+| `0x3F800000`, `0x40000000` | `0x3F800000` | `0x40000000` |
+| `0xBF800000`, `0xC0000000` | `0xC0000000` | `0xBF800000` |
+| `0xC0000000`, `0x3F800000` | `0xC0000000` | `0x3F800000` |
+| `0x00000001`, `0x00000002` | `0x00000001` | `0x00000002` |
+| `0x007FFFFF`, `0x00800000` | `0x007FFFFF` | `0x00800000` |
+| `0xFF800000`, `0x7F800000` | `0xFF800000` | `0x7F800000` |
+
+- Run every FMIN/FMAX row in Edge cases, then exchange the operands. Results and flags must be unchanged.
+- **NaN type factor:** with the other operand fixed at `0x3F800000`, change only `0x7FC00001` to `0x7F800001`. The result stays `0x3F800000`, and flags change from `00000` to `10000`.
+
+### 4. Comparisons
+
+Control classes: less, equal, greater and unordered. Causal relation: the relation between the operands determines `result[0]`, while NaN type and operation determine NV.
+
+| `fs1` | `fs2` | FEQ.S | FLT.S | FLE.S |
+|---|---|---|---|---|
+| `0x3F800000` | `0x40000000` | 0 | 1 | 1 |
+| `0x40000000` | `0x40000000` | 1 | 0 | 1 |
+| `0x40000000` | `0x3F800000` | 0 | 0 | 0 |
+| `0xC0000000` | `0xBF800000` | 0 | 1 | 1 |
+| `0xBF800000` | `0xC0000000` | 0 | 0 | 0 |
+| `0xBF800000` | `0x3F800000` | 0 | 1 | 1 |
+
+- All rows have flags `00000`. The first three distinguish the three operations, and the negative rows detect plain magnitude ordering.
+- Test both zero signs in both positions. FEQ.S and FLE.S return `1`, and FLT.S returns `0`.
+- Place `0x7FC00001`, `0xFFC00001`, `0x7F800001` and `0xFF800001` in `fs1` only, `fs2` only, and both. The result is always `0`. Check NV against the rules in Behavior.
+- Compare `0x7FC00001` with itself. FEQ.S must return `0`.
+
+### 5. Float-to-integer conversion
+
+Control classes: rounding mode, sign, magnitude range and destination signedness. Causal relation: `fs1` and `rm` determine `n`, and `n` with the destination type determines saturation and flags.
+
+- **Rounding:** use FCVT.W.S and vary only `rm`. All cases have flags `00001`:
+
+| `fs1` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|
+| `0x40200000` (2.5) | 2 | 2 | 2 | 3 | 3 |
+| `0x40600000` (3.5) | 4 | 3 | 3 | 4 | 4 |
+| `0xC0200000` (-2.5) | -2 | -2 | -3 | -2 | -3 |
+| `0xC0600000` (-3.5) | -4 | -3 | -4 | -3 | -4 |
+
+- **Alignment:** `0x4B123456` gives `0x00923456` and `0x4E123456` gives `0x248D1580` for both destinations. `0x4F123456` gives `0x92345600` for FCVT.WU.S. All have flags `00000`.
+- **Exponent sweep:** with fraction `0x123456`, sweep the exponent field over `0..255` for both signs, both destinations and all defined modes. Compare with the model.
+- **Discarded bits:** for exponent fields `126..149`, start with a zero fraction and set each fraction bit in turn. Check RUP positive and RDN negative with FCVT.W.S. A lost bit gives a wrong integer or a missing NX.
+- **Range and special values:** run every float-to-integer row in Edge cases in all defined modes. Saturated cases must have NX = `0`.
+- **Signedness factor:** at `0x4F000000`, change only `fp_op` from `1000` to `1001`. Expect `0x7FFFFFFF` with `10000`, then `0x80000000` with `00000`.
+- **Rounding before range check:** run the complete small-negative FCVT.WU.S table and both smallest-subnormal cases.
+
+### 6. Integer-to-float conversion
+
+Control classes: signedness, sign, leading-one position and discarded remainder. Causal relation: `int_rs1` and the signedness determine the exact integer, and `rm` determines its rounded representation.
+
+- **Rounding:** use FCVT.S.W and vary only `rm`. All cases have flags `00001`:
+
+| `int_rs1` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|
+| `0x01000001` | `4B800000` | `4B800000` | `4B800000` | `4B800001` | `4B800001` |
+| `0x01000003` | `4B800002` | `4B800001` | `4B800001` | `4B800002` | `4B800002` |
+| `0xFEFFFFFF` | `CB800000` | `CB800000` | `CB800001` | `CB800000` | `CB800001` |
+| `0xFEFFFFFD` | `CB800002` | `CB800001` | `CB800002` | `CB800001` | `CB800002` |
+
+- **Leading-one position:** convert `2^k` for `k = 0..31` with FCVT.S.WU. The exponent field must be `127 + k`, the fraction zero and the flags `00000`. Repeat with FCVT.S.W for `2^k`, `k = 0..30`, and `-2^k`, `k = 0..31`.
+- **Fraction routing:** `0x12345678` gives `0x4D91A2B4` in RNE and `0x4D91A2B3` in RTZ, both with flags `00001`.
+- **Discarded bits:** for FCVT.S.WU, start from `0x80000000` and set each of bits `0..7` in turn. RUP must give `0x4F000001` with flags `00001` every time.
+- **Half boundary:** in RNE, FCVT.S.WU of `0x80000080` gives `0x4F000000`, and `0x80000081` gives `0x4F000001`, both with flags `00001`.
+- **Signedness factor:** at `0xFFFFFFFF` and at `0x80000000`, change only `fp_op` between `1010` and `1011`, and check the values in Edge cases.
+- **Zero:** use both operations and all eight `rm` encodings. Expect `0x00000000` with flags `00000`.
+
+### 7. Classification
+
+Causal relation: the sign, exponent and fraction class of `fs1` determine exactly one mask bit.
+
+| `fs1` | `result` | `fs1` | `result` |
+|---|---|---|---|
+| `0xFF800000` | `0x001` | `0x00000001`, `0x007FFFFF` | `0x020` |
+| `0x80800000`, `0xFF7FFFFF` | `0x002` | `0x00800000`, `0x7F7FFFFF` | `0x040` |
+| `0x80000001`, `0x807FFFFF` | `0x004` | `0x7F800000` | `0x080` |
+| `0x80000000` | `0x008` | `0x7F800001`, `0xFFBFFFFF` | `0x100` |
+| `0x00000000` | `0x010` | `0x7FC00000`, `0xFFFFFFFF` | `0x200` |
+
+- Check flags `00000` in every case.
+- With exponent fields `0` and `255`, set each fraction bit alone, for both signs. This proves that every fraction bit contributes to the zero, infinity and NaN distinction.
+
+### 8. Reserved encodings
+
+- For `fp_op = 1111`, vary every other input. Outputs must stay `0x00000000` and `00000`.
+- For `rm` in `{101, 110, 111}`, repeat the rounding tables in sections 5 and 6 and the small-negative FCVT.WU.S table. Outputs must equal those for RNE.
+
+### 9. Combinational response
+
+- For each operation, change each used input between two values that require different outputs, then restore it. Outputs must follow each change and return to their original values.
+- Apply the same tuple after different preceding tuples, including preceding tuples that raise NV or NX. Outputs must be identical.
+
+### 10. Randomized model comparison
+
+- Use a fixed, logged seed and at least 2,000 tuples for each of the 16 `fp_op` values, with all eight `rm` encodings.
+- Draw `fs1` and `fs2` in comparable shares from zeros, subnormals, normals, infinities, sNaNs, qNaNs and uniformly random words. Include equal operands and operands that differ by one unit in the last place.
+- For float-to-integer conversions, oversample exponent fields `120..160`, exact halves, and values adjacent to `2^31` and `2^32` in magnitude.
+- For integer-to-float conversions, choose the leading-one position uniformly and oversample ties and all-ones patterns.
+- For every tuple, compare both outputs with the exact model. Also check that `flags[3:1] = 000`, that NV and NX are never both set, that comparison results are `0` or `1`, and that FCLASS.S results are one-hot within bits `9:0`.
+- On failure, report all inputs and the expected and observed outputs.

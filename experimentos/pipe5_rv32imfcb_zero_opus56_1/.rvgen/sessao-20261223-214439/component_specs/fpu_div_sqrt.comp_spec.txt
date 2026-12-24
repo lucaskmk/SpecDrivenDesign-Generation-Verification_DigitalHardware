@@ -1,0 +1,376 @@
+# Component semantic contract: fpu_div_sqrt
+
+## Public interface
+```vhdl
+entity fpu_div_sqrt is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        kill : in std_logic;
+        fp_op : in std_logic_vector(3 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        fs1 : in std_logic_vector(31 downto 0);
+        fs2 : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_div_sqrt;
+```
+
+## Responsibility
+Iterative FDIV.S (fp_op=0) and FSQRT.S (fp_op=1) with the same start, busy, done and kill protocol as fpu_fma. Normalizes subnormal operands, generates one quotient or root bit per cycle down to G/R, and derives sticky from the nonzero remainder before one fp_round instance. Finite nonzero / 0 gives signed infinity with DZ; 0/0, inf/inf, sNaN and square root of negative nonzero values give NV and 0x7FC00000; sqrt(-0) returns -0; qNaN gives the canonical NaN without NV.
+
+## Timing
+
+All sampling is on the rising edge of `clk` with `rst = '0'`. "After an edge" means once the outputs have settled following that edge.
+
+### States visible at the interface
+
+| `busy` | `done` | Meaning |
+|---|---|---|
+| `0` | `0` | Idle, can accept an operation. |
+| `1` | `0` | Operation in progress. |
+| `0` | `1` | Completion cycle: `result` and `flags` are valid. |
+| `1` | `1` | Never occurs. |
+
+### Acceptance
+
+- An operation is accepted on an edge where `start = 1`, `kill = 0`, `busy = 0` and `done = 0`.
+- `fp_op`, `rm`, `fs1` and `fs2` are sampled only on the acceptance edge. Later changes do not affect the operation.
+- After the acceptance edge, `busy = 1` and `done = 0`.
+- `start` is ignored on any edge where `busy = 1` or `done = 1`. It is not queued.
+
+### Completion
+
+- Call the acceptance edge E0. `busy` is `1` after each of the edges E0 to E(N-1). After EN, `busy = 0` and `done = 1`.
+- `N` satisfies `1 <= N <= 64` for every operation, including special values. Its exact value is not part of the contract and may depend on the operands. Dependents must wait for `done`.
+- `done` lasts exactly one clock cycle. After E(N+1), `busy = 0` and `done = 0`.
+- `start` may remain high from the request through the completion cycle without causing a second operation. If it is still high on the first edge after `done` returns to `0`, a new operation is accepted.
+- The earliest acceptance edge for the next operation is therefore E(N+2).
+
+### Kill
+
+- `kill` is sampled synchronously. After an edge with `kill = 1`, `busy = 0` and `done = 0`, whatever the previous state.
+- A killed operation never produces `done`, even if `kill` is sampled on the edge that would have started its completion cycle.
+- `kill` has priority over `start`: a request on the same edge is not accepted.
+- If `kill` is asserted during a completion cycle, `done` stays `1` until the next edge. The dependent must discard that result itself.
+- A new operation can be accepted on the first following edge with `kill = 0`.
+
+### Output timing
+
+- `busy` and `done` do not respond combinationally to `start`, `kill`, `fp_op`, `rm`, `fs1` or `fs2`. In particular, `busy` is still `0` during the cycle in which a request is first presented, so a dependent must include its own request in its stall condition.
+- `result` and `flags` are valid and stable throughout the cycle in which `done = 1`. They are unspecified whenever `done = 0`.
+
+## Reset
+
+- `rst` is asynchronous, active high, and has priority over every other input.
+- While `rst = 1`, `busy = 0` and `done = 0`, without waiting for a clock edge.
+- Any operation in progress is discarded and never produces `done`.
+- `start` is ignored while `rst = 1`. An operation can be accepted on the first rising edge with `rst = 0`.
+- `result` and `flags` are unspecified during reset, because `done = 0`.
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `start` | Requests an operation. |
+| `kill` | Cancels the current operation and any simultaneous request. |
+| `fp_op` | Operation selector, encoded as in Operations. |
+| `rm` | Resolved rounding mode, encoded as in Operations. |
+| `fs1` | Binary32 dividend for FDIV.S, radicand for FSQRT.S. |
+| `fs2` | Binary32 divisor for FDIV.S. Ignored for FSQRT.S. |
+
+### Outputs
+
+| Port | Meaning |
+|---|---|
+| `busy` | Operation in progress. |
+| `done` | One-cycle completion indication. |
+| `result` | Binary32 result. |
+| `flags` | Exceptions raised by this operation only, not accumulated. |
+
+| Bit | `flags[4]` | `flags[3]` | `flags[2]` | `flags[1]` | `flags[0]` |
+|---|---|---|---|---|---|
+| Flag | NV | DZ | OF | UF | NX |
+
+### Operand classes
+
+| Class | Exponent field | Fraction field |
+|---|---|---|
+| Zero | `0` | zero |
+| Subnormal | `0` | nonzero |
+| Normal | `1..254` | any |
+| Infinity | `255` | zero |
+| qNaN | `255` | nonzero, bit 22 is `1` |
+| sNaN | `255` | nonzero, bit 22 is `0` |
+
+Subnormal operands are used at their exact value and are never treated as zero. Every NaN result is exactly `0x7FC00000`; NaN sign and payload are not propagated.
+
+### FDIV.S
+
+Let `s = fs1[31] XOR fs2[31]`. The first matching row applies.
+
+| Priority | Condition | `result` | `flags` |
+|---:|---|---|---|
+| 1 | Either operand is sNaN | `0x7FC00000` | `10000` |
+| 2 | Either operand is qNaN | `0x7FC00000` | `00000` |
+| 3 | Infinity / infinity, or zero / zero | `0x7FC00000` | `10000` |
+| 4 | Infinity / any finite value, including zero | Infinity with sign `s` | `00000` |
+| 5 | Finite nonzero / zero | Infinity with sign `s` | `01000` |
+| 6 | Finite / infinity, or zero / finite nonzero | Zero with sign `s` | `00000` |
+| 7 | Finite nonzero / finite nonzero | Exact quotient, rounded once | From rounding |
+
+### FSQRT.S
+
+The first matching row applies.
+
+| Priority | Condition on `fs1` | `result` | `flags` |
+|---:|---|---|---|
+| 1 | sNaN, either sign | `0x7FC00000` | `10000` |
+| 2 | qNaN, either sign | `0x7FC00000` | `00000` |
+| 3 | `+0` or `-0` | `fs1` unchanged | `00000` |
+| 4 | Negative nonzero, including subnormals and `-infinity` | `0x7FC00000` | `10000` |
+| 5 | `+infinity` | `0x7F800000` | `00000` |
+| 6 | Positive finite nonzero | Exact square root, rounded once | From rounding |
+
+### Rounding
+
+- `fpu_div_sqrt` instantiates `fp_round` exactly once and does not reimplement its behavior. That instance rounds and packs every finite nonzero quotient and root.
+- `result` and `flags` for these cases are those defined by the `fp_round` contract for the exact mathematical value, the captured `rm` and the result sign.
+- Any nonzero difference between the exact value and the retained guard and round precision is represented by sticky, however small it is.
+- Tininess is detected after rounding, as defined by `fp_round`.
+- FDIV.S can raise OF, UF and NX from rounding. FSQRT.S can raise only NX from rounding.
+
+## Operations
+
+### `fp_op`
+
+| `fp_op` | Operation | Operands |
+|---|---|---|
+| `0000` | FDIV.S | `fs1 / fs2` |
+| `0001` | FSQRT.S | `sqrt(fs1)` |
+| `0010` to `1111` | Reserved | Not applicable |
+
+Callers must not request a reserved encoding. If one is accepted, the timing, kill and reset rules still apply, but `result` and `flags` are unspecified.
+
+### `rm`
+
+| `rm` | Mode |
+|---|---|
+| `000` | RNE: nearest, ties to even |
+| `001` | RTZ: toward zero |
+| `010` | RDN: toward negative infinity |
+| `011` | RUP: toward positive infinity |
+| `100` | RMM: nearest, ties to maximum magnitude |
+| `101`, `110`, `111` | Reserved: same outputs as RNE |
+
+The caller resolves dynamic rounding and traps illegal modes before requesting an operation. The behavior of reserved encodings only makes the outputs deterministic. `rm` has no effect on special-value rows or on exact results.
+
+## Edge cases
+
+### FDIV.S
+
+RNE applies unless stated.
+
+| `fs1` | `fs2` | `result` | `flags` | Reason |
+|---|---|---|---|---|
+| `0x3F800000` | `0x00000000` | `0x7F800000` | `01000` | Division by zero |
+| `0x3F800000` | `0x80000000` | `0xFF800000` | `01000` | Sign of zero is used |
+| `0x00000001` | `0x00000000` | `0x7F800000` | `01000` | Subnormal is nonzero |
+| `0x7F800000` | `0x80000000` | `0xFF800000` | `00000` | Infinity / zero is not DZ |
+| `0x00000000` | `0x80000000` | `0x7FC00000` | `10000` | Zero / zero |
+| `0xFF800000` | `0x7F800000` | `0x7FC00000` | `10000` | Infinity / infinity |
+| `0x7FC00001` | `0x00000000` | `0x7FC00000` | `00000` | qNaN has priority over DZ |
+| `0x7FC00001` | `0x7F800001` | `0x7FC00000` | `10000` | sNaN has priority over qNaN |
+| `0xBF800000` | `0x7F800000` | `0x80000000` | `00000` | Signed zero |
+| `0x00000001` | `0x00000001` | `0x3F800000` | `00000` | Both subnormal, exact |
+| `0x007FFFFF` | `0x00800000` | `0x3F7FFFFE` | `00000` | Subnormal / normal, exact |
+| `0x00800000` | `0x40000000` | `0x00400000` | `00000` | Exact subnormal result |
+| `0x00800000` | `0x40400000` | `0x002AAAAB` | `00011` | Inexact subnormal result |
+| `0x00FFFFFF` | `0x40000000` | `0x00800000` | `00011` | Exact tie; rounds up to the smallest normal, still tiny |
+| `0x00000001` | `0x7F7FFFFF` | `0x00000000` | `00011` | Extreme underflow; RUP gives `0x00000001` |
+| `0x7F7FFFFF` | `0x00000001` | `0x7F800000` | `00101` | Extreme overflow; RTZ gives `0x7F7FFFFF` |
+
+### FSQRT.S
+
+RNE applies unless stated.
+
+| `fs1` | `result` | `flags` | Reason |
+|---|---|---|---|
+| `0x00000000` | `0x00000000` | `00000` | Positive zero |
+| `0x80000000` | `0x80000000` | `00000` | Negative zero is preserved |
+| `0x80000001` | `0x7FC00000` | `10000` | Negative subnormal |
+| `0xBF800000` | `0x7FC00000` | `10000` | Negative normal |
+| `0xFF800000` | `0x7FC00000` | `10000` | Negative infinity |
+| `0x7F800000` | `0x7F800000` | `00000` | Positive infinity |
+| `0xFFC00000` | `0x7FC00000` | `00000` | Negative qNaN is not NV |
+| `0xFF800001` | `0x7FC00000` | `10000` | Negative sNaN |
+| `0x00000001` | `0x1A3504F3` | `00001` | Smallest subnormal |
+| `0x00000002` | `0x1A800000` | `00000` | Exact subnormal radicand |
+| `0x7F7FFFFF` | `0x5F7FFFFF` | `00001` | Largest finite; RUP gives `0x5F800000` |
+
+### Exact ties
+
+A tie means that the exact value lies exactly halfway between two adjacent candidates at the `fp_round` rounding quantum.
+
+- An FDIV.S tie can occur only when the magnitude of the exact quotient is nonzero and below `2^-126`. This is a condition on the exact quotient, not on the delivered result, and it is necessary but not sufficient.
+- After an FDIV.S tie, the delivered magnitude may be zero, subnormal or the smallest normal (`0x00800000`). Implementations and tests must not infer from a zero or normal result that no tie occurred.
+- Every FDIV.S tie is inexact and tiny after rounding, so its flags are `00011` in every mode, including when the delivered magnitude is `0x00800000`.
+- An inexact FSQRT.S result is never a tie, so RNE and RMM always agree for FSQRT.S.
+
+The following exact ties, in units of `2^-149`, cover all three delivered classes in RNE:
+
+| `fs1` | `fs2` | Exact quotient | RNE `result` | Delivered class | `flags` |
+|---|---|---|---|---|---|
+| `0x00000001` | `0x40000000` | 0.5 units | `0x00000000` | Zero | `00011` |
+| `0x00000003` | `0x40000000` | 1.5 units | `0x00000002` | Subnormal | `00011` |
+| `0x00FFFFFF` | `0x40000000` | 8388607.5 units | `0x00800000` | Smallest normal | `00011` |
+
+## Test strategy
+
+For each operation, drive the inputs, record the acceptance edge, wait for `done` with a 64-edge limit, and compare all 32 bits of `result` and all 5 bits of `flags` during the completion cycle. Do not check `result` or `flags` while `done = 0`. Expected values must come from an exact integer model, not host floating-point rounding. Unless stated, tests use RNE.
+
+### 1. Operation selection
+
+Control classes: FDIV.S and FSQRT.S. Causal relation: `fp_op` alone selects the operation for fixed operands.
+
+- With `fs1 = 0x40800000` (4.0) and `fs2 = 0x41000000` (8.0), expect `0x3F000000` for `0000` and `0x40000000` for `0001`, flags `00000`.
+- With `fs1 = 0xBF800000` and `fs2 = 0x00000000`, expect `0xFF800000`, flags `01000` for `0000`, and `0x7FC00000`, flags `10000` for `0001`.
+- For each reserved encoding, check only that the protocol completes and that a following legal operation is correct.
+
+### 2. Operand routing
+
+Control classes: dividend, divisor, radicand and ignored operand. Causal relation: `fs1` is the dividend or radicand, and `fs2` affects only FDIV.S.
+
+- **Order:** `0x40C00000 / 0x40400000` gives `0x40000000`. Swapping only the operands gives `0x3F000000`.
+- **Dividend factor:** hold `fs2 = 0x40400000`. `fs1 = 0x3F800000` gives `0x3EAAAAAB` and `fs1 = 0x40A00000` gives `0x3FD55555`, both with flags `00001`.
+- **Divisor factor:** hold `fs1 = 0x3F800000`. `fs2 = 0x40000000` gives `0x3F000000` and `fs2 = 0x40400000` gives `0x3EAAAAAB`.
+- **Ignored `fs2`:** for FSQRT.S with `fs1 = 0x41100000`, sweep `fs2` over `0x00000000`, `0x80000000`, `0x3F800000`, `0x7F800000`, `0x7FC00000` and `0x7F800001`. The result is always `0x40400000`, flags `00000`.
+
+### 3. Sign transformation
+
+Causal relation: the FDIV.S sign is the XOR of the operand signs. Vary one sign at a time.
+
+- With magnitudes `0x40C00000` and `0x40400000`, apply all four sign pairs. The magnitude stays `0x40000000` and bit 31 equals the XOR.
+- Repeat the four pairs for zero / finite, finite / infinity, infinity / finite, and finite / zero.
+- For FSQRT.S, change only `fs1[31]` for magnitudes `0x00000000`, `0x00000001`, `0x40800000` and `0x7F800000`, and compare with the FSQRT.S table.
+
+### 4. Special-value classification
+
+Control classes: the six operand classes with each sign. Causal relation: the class and priority tables select `result` and `flags`.
+
+- For FDIV.S, run the full cross product of these values on both operands: `0x00000000`, `0x00000001`, `0x007FFFFF`, `0x00800000`, `0x3F800000`, `0x7F7FFFFF`, `0x7F800000`, `0x7F800001`, `0x7FBFFFFF`, `0x7FC00000`, `0x7FC00001`, plus the same values with bit 31 set.
+- For FSQRT.S, run every value in that list.
+- **NaN type factor:** with `fs2 = 0x3F800000`, change only bit 22 of `fs1` from `0x7F800001` to `0x7FC00001`. The result stays `0x7FC00000` and flags change from `10000` to `00000`. Repeat with the NaN on `fs2`, and for FSQRT.S.
+- **Fraction decoding:** for each fraction bit from 0 to 21, use a NaN with only that bit set and expect NV. This proves that every bit distinguishes NaN from infinity.
+- **DZ factor:** with `fs2 = 0x00000000`, change `fs1` through `0x00000000`, `0x3F800000`, `0x7F800000` and `0x7FC00000`. Expected flags are `10000`, `01000`, `00000` and `00000`.
+- Run every row of Edge cases, and repeat all special-value rows with every `rm` encoding. The special-value outputs must not change.
+
+### 5. Subnormal operands and exponent transformation
+
+Causal relation: a subnormal operand contributes its exact value, and the operand exponents determine the result exponent.
+
+- **Dividend position:** for `k` in `0..22`, use `fs1 = 2^k` as an integer bit pattern and `fs2 = 0x00000001`. The result exponent field is `127 + k`, with zero fraction and flags.
+- **Divisor position:** for the same `k`, use `fs1 = 0x00000001` and `fs2 = 2^k` as a bit pattern. The exponent field is `127 - k`, with zero fraction and flags.
+- **Fraction preservation:** `0x00000003 / 0x00000001` gives `0x40400000`, flags `00000`. Swapping only the operands gives `0x3EAAAAAB`, flags `00001`.
+- **Normal exponents:** with `fs2 = 0x3F800000`, sweep the exponent of `fs1` over `1..254` with fraction `0x123456`. The result equals `fs1`, flags `00000`.
+- **Radicand exponent parity:** check each row below. Adjacent powers of two must alternate between exact and inexact results.
+
+| FSQRT.S `fs1` | `result` | `flags` |
+|---|---|---|
+| `0x3E800000` | `0x3F000000` | `00000` |
+| `0x3F000000` | `0x3F3504F3` | `00001` |
+| `0x3F800000` | `0x3F800000` | `00000` |
+| `0x40000000` | `0x3FB504F3` | `00001` |
+| `0x00000004` | `0x1AB504F3` | `00001` |
+| `0x00000008` | `0x1B000000` | `00000` |
+| `0x00400000` | `0x1FB504F3` | `00001` |
+| `0x00800000` | `0x20000000` | `00000` |
+
+- Run every power-of-two radicand from `2^-149` to `2^127` against the model.
+
+### 6. Rounding mode selection
+
+Causal relation: for fixed operands, only `rm` changes the rounding of an inexact value. The first four rows are exact ties, distinguish every pair of defined modes and have flags `00011`. The others have flags `00001`.
+
+| Operation | `fs1` | `fs2` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|---|---|
+| FDIV.S | `00000001` | `40000000` | `00000000` | `00000000` | `00000000` | `00000001` | `00000001` |
+| FDIV.S | `80000001` | `40000000` | `80000000` | `80000000` | `80000001` | `80000000` | `80000001` |
+| FDIV.S | `00000003` | `40000000` | `00000002` | `00000001` | `00000001` | `00000002` | `00000002` |
+| FDIV.S | `80000003` | `40000000` | `80000002` | `80000001` | `80000002` | `80000001` | `80000002` |
+| FDIV.S | `3F800000` | `40400000` | `3EAAAAAB` | `3EAAAAAA` | `3EAAAAAA` | `3EAAAAAB` | `3EAAAAAB` |
+| FDIV.S | `BF800000` | `40400000` | `BEAAAAAB` | `BEAAAAAA` | `BEAAAAAB` | `BEAAAAAA` | `BEAAAAAB` |
+| FDIV.S | `40A00000` | `40400000` | `3FD55555` | `3FD55555` | `3FD55555` | `3FD55556` | `3FD55555` |
+| FSQRT.S | `40000000` | ignored | `3FB504F3` | `3FB504F3` | `3FB504F3` | `3FB504F4` | `3FB504F3` |
+| FSQRT.S | `40A00000` | ignored | `400F1BBD` | `400F1BBC` | `400F1BBC` | `400F1BBD` | `400F1BBD` |
+
+For each reserved `rm`, repeat every row and expect the RNE column.
+
+**Tie at the normal boundary:** for `0x00FFFFFF / 0x40000000`, RNE, RUP and RMM give `0x00800000`, while RTZ and RDN give `0x007FFFFF`. Flags are `00011` in all five modes.
+
+### 7. Exactness and sticky
+
+Causal relation: any nonzero tail, however small, affects NX and directed rounding. All inexact rows below have flags `00001`.
+
+| Operation | `fs1` | `fs2` | RNE | RTZ | RUP | What a lost tail would give |
+|---|---|---|---|---|---|---|
+| FDIV.S | `3F800000` | `3F7FFFFE` | `3F800001` | `3F800001` | `3F800002` | No NX, and RUP `3F800001` |
+| FDIV.S | `3F800000` | `3F7FFFFF` | `3F800001` | `3F800000` | `3F800001` | False tie, and RNE `3F800000` |
+| FSQRT.S | `3F800001` | ignored | `3F800000` | `3F800000` | `3F800001` | Model mismatch near half |
+| FSQRT.S | `3F800002` | ignored | `3F800001` | `3F800000` | `3F800001` | Model mismatch near a representable value |
+
+- **Exactness factor:** with `fs1 = 0x3F800000`, change only `fs2` from `0x3F7FFFFE` to `0x3F800000`. Expect `0x3F800000`, flags `00000`.
+- **Exact roots:** for every integer `n` in `1..4095`, FSQRT.S of the binary32 value `n^2` returns exactly `n`, flags `00000`, in all five modes.
+
+### 8. Overflow and underflow
+
+Causal relation: the rounded magnitude selects OF or UF, then `rm` and the sign select the delivered value.
+
+- `0x7F7FFFFF / 0x3F000000` has flags `00101`. RNE, RUP and RMM give `0x7F800000`; RTZ and RDN give `0x7F7FFFFF`.
+- Change only the sign of `fs1`. RNE, RDN and RMM give `0xFF800000`; RTZ and RUP give `0xFF7FFFFF`.
+- Change only the divisor of the first case to `0x3F800000`. Every mode gives `0x7F7FFFFF`, flags `00000`.
+- With `fs1 = 0x00800000`, change only `fs2` from `0x40000000` to `0x40400000`. Flags change from `00000` to `00011`, separating a tiny exact result from a tiny inexact one.
+- Check the extreme overflow and underflow rows of Edge cases in all five modes and with both result signs.
+
+### 9. Handshake
+
+- **Basic sequence:** request one operation. Check that `busy = 0` before the acceptance edge, `busy = 1` after it, and `busy` stays `1` until a single-cycle `done` with `busy = 0`. Assert on every cycle that `busy` and `done` are never both `1`.
+- **No combinational response:** toggle `start` and `kill` between edges, restoring them before the next edge. `busy` and `done` must not change.
+- **Input capture:** accept `0x40C00000 / 0x40400000` with RNE. On every later cycle, change `fp_op`, `rm`, `fs1` and `fs2` to values with different expected results. Expect `0x40000000`, flags `00000`. Repeat changing only one of these inputs at a time, using inexact operands for `rm`.
+- **Ignored start:** pulse `start` with different operands on each busy cycle in turn. Only the original operation completes.
+- **Held start:** keep `start = 1` through completion. The next acceptance must occur exactly two edges after the edge that raised `done`, never one.
+- **Start only in the completion cycle:** pulse `start` so that it is sampled only while `done = 1`. No operation begins.
+- **Independence:** run an operation raising NV, one raising DZ, one raising OF, and an exact one in sequence. The exact one must have flags `00000`.
+
+### 10. Kill
+
+Causal relation: a sampled `kill` removes the operation without affecting later ones.
+
+- For each operation, first measure `N` for fixed operands. Then repeat it with `kill` sampled on each edge E1 to EN in turn. After that edge, `busy = 0` and `done = 0`, and with no new request no `done` appears for 65 edges.
+- In a separate repetition of each kill, request a different operation on the next edge. It must be accepted and give the correct `result` and `flags`.
+- Assert `start` and `kill` on the same idle edge. Nothing is accepted. Drop only `kill` on the next edge and the operation is accepted.
+- Assert `kill` during the completion cycle. `done` stays `1` until the next edge, then both outputs are `0`.
+- Assert `kill` while idle. `busy` and `done` remain `0`.
+
+### 11. Reset
+
+- Assert `rst` between clock edges while idle, at several points while busy, and during the completion cycle. `busy` and `done` must become `0` before the next edge.
+- Hold `start = 1` during reset. No operation begins until the first edge with `rst = 0`, when it is accepted.
+- After reset of a busy component, no `done` from the discarded operation appears, and a different new operation gives correct outputs.
+
+### 12. Randomized model comparison
+
+- Use a fixed, logged seed and at least 20,000 FDIV.S and 20,000 FSQRT.S operations.
+- Draw operands from comparable shares of uniform 32-bit patterns, subnormals, normals with exponents near 1, 127 and 254, fractions of all zeros or all ones, and special values. Use all `rm` encodings and random idle gaps.
+- Include FDIV.S exponent pairs concentrated near the overflow and subnormal boundaries.
+- The FDIV.S model uses exact integer ratios. The FSQRT.S model uses an integer square root and its exact remainder. Both apply the `fp_round` contract with one rounding.
+- The model must detect ties from the exact quotient and remainder, never from the class of the delivered result.
+- For every operation, check `N <= 64`, that every NaN result is `0x7FC00000`, that OF and UF each imply NX, that NV and DZ each appear alone, and that FSQRT.S never sets DZ, OF or UF.
+- In a separate run, inject random `kill` and `rst` events and compare acceptance and completion with a cycle-level protocol model.
+- On failure, report the seed, operation, `rm`, operands, latency, and expected and observed outputs.

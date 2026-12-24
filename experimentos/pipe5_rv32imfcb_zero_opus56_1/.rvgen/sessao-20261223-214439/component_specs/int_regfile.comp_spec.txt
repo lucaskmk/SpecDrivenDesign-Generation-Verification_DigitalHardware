@@ -1,0 +1,235 @@
+# Component semantic contract: int_regfile
+
+## Public interface
+```vhdl
+entity int_regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0);
+        we : in std_logic;
+        rd_addr : in std_logic_vector(4 downto 0);
+        rd_data : in std_logic_vector(31 downto 0)
+    );
+end int_regfile;
+```
+
+## Responsibility
+Integer register file x0..x31 with two asynchronous reads and one rising-edge write. x0 always reads zero and ignores writes. Asynchronous reset clears all registers. Includes WB-to-ID bypass when we=1, rd /= 0 and rd matches the read address; reads return zero while rst=1.
+
+## Timing
+
+**Ports**
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clk` | in | Clock. Only the rising edge commits writes. |
+| `rst` | in | Asynchronous reset, active high. |
+| `rs1_addr` | in | Register index for read port 1. |
+| `rs2_addr` | in | Register index for read port 2. |
+| `rs1_data` | out | Read port 1 result. |
+| `rs2_data` | out | Read port 2 result. |
+| `we` | in | Write enable, active high. |
+| `rd_addr` | in | Register index for the write port. |
+| `rd_data` | in | 32-bit value to write. |
+
+**Reads**
+
+- Reads are combinational, with zero clock cycles of latency and no read enable.
+- Each output responds, without a clock edge, to changes in its own read address, `rst`, `we`, `rd_addr`, `rd_data` and the addressed register value.
+
+**Writes**
+
+- A write commits only on a rising edge of `clk` with `rst = '0'`, `we = '1'` and `rd_addr /= "00000"`.
+- The committed value is `rd_data` as sampled at that edge.
+- At most one register changes per rising edge.
+- The falling edge and steady clock levels never change `X[n]`.
+
+**Bypass**
+
+- The bypass is combinational. A qualifying pending write is visible on a matching read port before the rising edge that commits it, regardless of the level of `clk`.
+- After the commit, the same value is read from `X[rd_addr]`, even if `we` is deasserted.
+
+## Reset
+
+- Reset is asynchronous and active high. Asserting `rst` clears `X[0]..X[31]` to `0x00000000` without a clock edge.
+- While `rst = '1'`:
+  - `rs1_data = 0x00000000` and `rs2_data = 0x00000000` for every address;
+  - the bypass is suppressed for every value of `we`, `rd_addr` and `rd_data`;
+  - rising edges of `clk` commit no write.
+- After `rst` returns to `'0'`, every register holds `0x00000000` until a later qualifying rising edge writes it.
+- Releasing `rst` does not itself commit a write. If a qualifying write is already presented on release, the bypass becomes visible combinationally, and the write commits only at the next rising edge with `rst = '0'`.
+- Register contents before the first assertion of `rst` are unspecified, except that `x0` reads as zero. Users must apply reset before relying on any other register.
+
+## Behavior
+
+**Read value**
+
+Each read port independently follows this priority, where `rsN` is `rs1` or `rs2`:
+
+| Priority | Condition | `rsN_data` |
+|---:|---|---|
+| 1 | `rst = '1'` | `0x00000000` |
+| 2 | `rsN_addr = "00000"` | `0x00000000` |
+| 3 | `we = '1'` and `rd_addr = rsN_addr` | `rd_data` |
+| 4 | otherwise | `X[rsN_addr]` |
+
+Priority 3 can only apply to a nonzero `rd_addr`, because priority 2 has already handled address zero.
+
+**Next register state**
+
+| Priority | Condition | Effect |
+|---:|---|---|
+| 1 | `rst = '1'` | All registers become `0x00000000`, asynchronously |
+| 2 | Rising edge of `clk`, `we = '1'`, `rd_addr /= "00000"` | `X[rd_addr]` becomes `rd_data`; all others hold |
+| 3 | otherwise | All registers hold |
+
+**General rules**
+
+- `X[0]` is always `0x00000000`.
+- The two read ports are functionally identical and do not affect each other. They may address the same register or different registers.
+- Reads have no side effects.
+- All 32 bits are written and read together. There are no partial writes, and no sign extension, zero extension or reordering.
+- Neither the outputs nor the registers depend on any instruction encoding.
+
+## Operations
+
+none
+
+The component has no encoded operation selector. `we` is a single-bit enable, and the address ports are register indices.
+
+## Edge cases
+
+| Case | Required result |
+|---|---|
+| Write to `x0` with nonzero `rd_data` | Ignored; no register changes |
+| Read `x0` while `we = '1'` and `rd_addr = "00000"` | `0x00000000`; no bypass |
+| `we = '0'` with `rd_addr` equal to a read address | The stored value is read; no bypass and no commit |
+| `we = '1'` with `rd_addr` different from a read address | That port reads its stored value |
+| Both read addresses equal a nonzero `rd_addr`, `we = '1'` | Both ports return `rd_data` |
+| Only one read address matches the pending write | Only that port returns `rd_data`; the other returns its stored value |
+| `rd_data` changes before the edge while the bypass is active | The matching output follows it; the edge commits the value sampled there |
+| `we` is asserted then deasserted with no rising edge between | The bypass appears then disappears; the stored value is unchanged |
+| Consecutive writes to the same register | The most recently committed value is retained |
+| `rst` asserted between clock edges | Registers clear and outputs become zero without waiting for an edge |
+| Rising edge with `rst = '1'` and a qualifying write presented | The write is discarded |
+| Write to `x31` | Behaves as an ordinary register |
+
+- All 32 address values are valid, so there is no out-of-range address.
+- Results for inputs containing metavalues (`'U'`, `'X'`, `'Z'`, `'W'`, `'-'`) are unspecified. Tests must not check outputs under those conditions.
+- Changing `rst`, `we`, `rd_addr` or `rd_data` simultaneously with a rising edge is outside this contract. Tests must keep these inputs stable around the edge.
+
+## Test strategy
+
+**Common procedure**
+
+- Drive all inputs to defined values before checking anything, then apply reset.
+- Change inputs away from the rising edge, for example after the falling edge.
+- After each input change or clock edge, wait a nonzero settling time (for example 1 ns) before sampling.
+- To observe stored values, set `we = '0'` first so that the bypass cannot hide a missing commit.
+- Use only the public ports for stimulus and checking.
+- Use the distinguishable pattern `P(n) = 0xA5000000 + n * 0x00010101` for `n` in `1..31`. These values are nonzero and pairwise distinct.
+- "Fill" means writing `P(n)` to every register `1..31`, one per rising edge, then setting `we = '0'`.
+
+**T1: Reset clears state and masks outputs**
+
+- Control classes: `rst` high or low; bypass condition present or absent.
+- Causal relation: `rst = '1'` forces zero outputs and clears all registers without a clock edge.
+- Steps:
+  1. Fill, then confirm that `x1` and `x31` read `P(1)` and `P(31)`.
+  2. With no rising edge occurring, assert `rst`. Sweep all 32 addresses on both ports and require zero.
+  3. Keep `rst = '1'` and present `we = '1'`, `rd_addr = 5`, `rd_data = 0xDEADBEEF`, with both read addresses at 5. Require zero before and after a rising edge.
+  4. Set `we = '0'`, then release `rst`. Before any further rising edge, sweep all addresses on both ports and require zero.
+
+**T2: Write address selection**
+
+- Control classes: each destination `1..31`.
+- Causal relation: a qualifying edge changes only `X[rd_addr]`.
+- Steps:
+  1. Fill.
+  2. For each `n` in `1..31`, write `not P(n)` to register `n` and set `we = '0'`.
+  3. After each write, read all 32 registers. Require `not P(n)` at `n`, zero at `x0`, and the previously expected value everywhere else.
+- The distinct contents expose aliased, swapped or multiple writes.
+
+**T3: Read address selection and port independence**
+
+- Control classes: each address on each port; equal and different address pairs.
+- Causal relation: `rsN_data` depends on `rsN_addr`, not on the other port's address.
+- Steps:
+  1. Fill and keep `we = '0'`.
+  2. Apply all 1024 pairs `(rs1_addr, rs2_addr)`, without requiring a clock edge between pairs.
+  3. Require `P(rs1_addr)` on port 1 and `P(rs2_addr)` on port 2, with zero for address 0.
+- Unequal pairs expose swapped or shared read ports.
+
+**T4: Data bit routing**
+
+- Control classes: each of the 32 bit positions, plus all zeros and all ones.
+- Causal relation: output bit `i` equals written bit `i`.
+- Steps:
+  1. With the destination fixed at `x10`, write each one-hot value `1 << i`, then `0x00000000`, `0xFFFFFFFF`, `0x12345678` and `0x80000001`.
+  2. For each value, check both ports through the bypass before the edge.
+  3. Commit, set `we = '0'`, and check both ports again from stored state.
+
+**T5: `x0` invariance**
+
+- Control classes: destination zero or nonzero; before and after the edge.
+- Causal relation: address zero always reads zero, and a write to it has no effect.
+- Steps:
+  1. Fill. Present `we = '1'`, `rd_addr = 0`, `rd_data = 0xFFFFFFFF`, with both read addresses at 0. Require zero before and after the edge.
+  2. Set `we = '0'` and sweep all registers. Require zero at `x0` and `P(n)` elsewhere.
+
+**T6: Bypass selection**
+
+- Control classes: match on neither port, port 1 only, port 2 only, or both.
+- Causal relation: a port returns `rd_data` exactly when `rst = '0'`, `we = '1'`, `rd_addr /= 0` and its own address equals `rd_addr`.
+- Steps:
+  1. Fill. For each `d` in `1..31`, choose a nonzero `q /= d`, and use `rd_data = not P(d)`.
+  2. Holding `we = '1'` and `rd_addr = d`, apply the address pairs `(q, q)`, `(d, q)`, `(q, d)` and `(d, d)` before any rising edge.
+  3. Require `not P(d)` on matching ports and `P(q)` on the others.
+  4. Set `we = '0'` before the edge and require `P(d)` when reading `d`.
+- For near-miss addresses, also use each `q` that differs from `d` in exactly one address bit, skipping `q = 0`. This exposes incomplete address comparison.
+
+**T7: Write enable and bypass qualification**
+
+- Control classes: `we` low or high, all other inputs held constant.
+- Causal relation: `we` alone determines whether the presented write is bypassed and committed.
+- Steps:
+  1. Store `0x11111111` in `x7`. Present `rd_addr = 7`, `rd_data = 0x22222222`, with both read addresses at 7.
+  2. With `we = '0'`, require `0x11111111` before and after a rising edge.
+  3. Change only `we` to `'1'`. Require `0x22222222` before the edge.
+  4. Apply the rising edge, set `we = '0'`, and require `0x22222222`.
+
+**T8: Edge sensitivity and sampled value**
+
+- Control classes: clock high, falling edge, clock low, rising edge.
+- Causal relation: only a rising edge commits, and it commits the `rd_data` value present at that edge.
+- Steps:
+  1. Store `0x33333333` in `x12`.
+  2. While `clk` is high, after the rising edge, present a write of `0x44444444` to `x12`. Let the falling edge pass, then set `we = '0'` while `clk` is low. Require `0x33333333`.
+  3. While `clk` is low, set `we = '1'` with `rd_data = 0x55555555`, and require that value through the bypass. Change `rd_data` to `0x66666666` and require the output to follow.
+  4. Apply the rising edge, set `we = '0'`, and require `0x66666666`.
+
+**T9: Reset release with a pending write**
+
+- Control classes: `rst` high, `rst` low before the edge, `rst` low after the edge.
+- Causal relation: releasing reset enables the bypass immediately, but the commit still needs a rising edge.
+- Steps:
+  1. During reset, present `we = '1'`, `rd_addr = 9`, `rd_data = 0x77777777`, with both read addresses at 9. Require zero.
+  2. Release `rst` while `clk` is low. Require `0x77777777` before the edge.
+  3. Set `we = '0'` before the edge and require zero, which shows that no commit occurred.
+  4. Set `we = '1'` again, apply a rising edge, set `we = '0'`, and require `0x77777777`.
+
+**T10: Randomized sequence against a reference model**
+
+- Control classes: random combinations of `rst`, `we`, `rd_addr`, `rd_data`, `rs1_addr` and `rs2_addr`.
+- Causal relation: outputs match the read priority table, and state matches the next-state table.
+- Steps:
+  1. Use a fixed, logged seed and at least 2000 cycles.
+  2. Bias the stimulus so that each port's address equals `rd_addr` in at least 25% of cycles, `rd_addr = 0` in at least 5%, and `rst` is asserted occasionally.
+  3. Compare both outputs with the model before and after every rising edge.
+  4. Finish with `rst = '0'` and `we = '0'`, then sweep all 32 registers on both ports against the model.
+
+**Acceptance:** every check in T1 to T10 must match exactly on all 32 bits. Any mismatch is a contract violation.

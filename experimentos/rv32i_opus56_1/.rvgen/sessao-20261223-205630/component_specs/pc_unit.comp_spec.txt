@@ -1,0 +1,215 @@
+# Component semantic contract: pc_unit
+
+## Public interface
+```vhdl
+entity pc_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        branch_taken : in std_logic;
+        imm : in std_logic_vector(31 downto 0);
+        jalr_sum : in std_logic_vector(31 downto 0);
+        pc : out std_logic_vector(31 downto 0);
+        pc_plus4 : out std_logic_vector(31 downto 0);
+        pc_target : out std_logic_vector(31 downto 0)
+    );
+end pc_unit;
+```
+
+## Responsibility
+Holds the 32-bit PC and computes the next PC. Asynchronous active-high rst forces pc to 0x00000000 without waiting for a clock edge. Outputs pc_plus4 = pc + 4 and pc_target = pc + imm. On each rising edge outside reset, the next PC is selected with this priority: is_jalr = 1 selects jalr_sum with bit 0 cleared; is_jal = 1 selects pc_target; branch_taken = 1 selects pc_target; otherwise pc_plus4. JAL with a zero offset therefore holds the PC.
+
+## Timing
+
+- `pc` is registered state. Outside reset it changes only on a rising edge of `clk`, exactly once per rising edge. A falling edge, a stable clock level, or a change on any other input except `rst` never changes `pc`.
+- At each rising edge with `rst = '0'`, `pc` takes the next-PC value determined by `is_jalr`, `is_jal`, `branch_taken`, `imm`, `jalr_sum` and `pc` as they were immediately before the edge. The new value is visible after the edge, once simulation deltas settle.
+- `pc_plus4` and `pc_target` are combinational and have no clock latency:
+  - `pc_plus4` depends only on `pc`.
+  - `pc_target` depends only on `pc` and `imm`, and follows a change in either without a clock edge.
+- The control inputs, `imm` and `jalr_sum` must be stable and hold defined values (`'0'` or `'1'`) around each rising edge outside reset.
+- There is no enable, stall or handshake.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- When `rst` becomes `'1'`, `pc` becomes `0x00000000` without waiting for a clock edge.
+- While `rst = '1'`, `pc` stays `0x00000000`, regardless of clock edges or any other input. Reset has priority over every next-PC selection.
+- `pc_plus4` and `pc_target` keep their combinational definitions during reset, so `pc_plus4 = 0x00000004` and `pc_target = imm`.
+- Deasserting `rst` does not itself change `pc`. It remains `0x00000000` until the first rising edge with `rst = '0'`, which performs a normal update.
+- `rst` must not be deasserted coincident with a rising edge of `clk`. Behavior for that coincidence is not specified.
+- The value of `pc` before the first reset assertion is not specified. Consumers must apply reset before relying on it.
+
+## Behavior
+
+All arithmetic is 32-bit modulo 2^32. Carry out of bit 31 is discarded, and no overflow is signalled.
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; the rising edge is active. |
+| `rst` | Asynchronous active-high reset. |
+| `is_jal` | `'1'` when the current instruction is `JAL`. |
+| `is_jalr` | `'1'` when the current instruction is `JALR`. |
+| `branch_taken` | `'1'` when the current instruction is a conditional branch whose condition is true. It is the final decision; this component evaluates no condition. |
+| `imm` | Complete 32-bit byte offset, already sign-extended and including the implicit zero bit for B and J formats. It is used as supplied, with no further shift or extension. |
+| `jalr_sum` | Complete 32-bit value of `rs1 + I`, before bit 0 is cleared. |
+
+### Outputs
+
+| Port | Definition |
+|---|---|
+| `pc` | Byte address of the current instruction. |
+| `pc_plus4` | `(pc + 4) mod 2^32`: the sequential address, also the link value for `JAL` and `JALR`. |
+| `pc_target` | `(pc + imm) mod 2^32`: the `JAL` and branch target, also the `AUIPC` result when `imm` holds the U immediate. |
+
+- `pc_plus4` and `pc_target` always hold these values, whichever next PC is selected. The control inputs and `jalr_sum` never affect them.
+- `pc_target` is not masked or aligned. All 32 bits of the sum are exposed.
+- Both outputs are relative to the current `pc`, not the next PC.
+
+## Operations
+
+The next PC is selected by three one-bit controls in strict priority order. `-` means either `'0'` or `'1'`.
+
+| Priority | `is_jalr` | `is_jal` | `branch_taken` | Next `pc` at the rising edge, `rst = '0'` |
+|---:|:---:|:---:|:---:|---|
+| 1 | `1` | `-` | `-` | `jalr_sum AND 0xFFFFFFFE` |
+| 2 | `0` | `1` | `-` | `pc_target` |
+| 3 | `0` | `0` | `1` | `pc_target` |
+| 4 | `0` | `0` | `0` | `pc_plus4` |
+
+- These rows cover all eight control combinations. In normal CPU operation at most one control is `'1'`, but the priority remains normative for every combination.
+- For `JALR`, only bit 0 is cleared. Bits `31:1`, including bit 1, are taken unchanged from `jalr_sum`.
+- `imm` does not affect the next PC in rows 1 and 4. `jalr_sum` does not affect it in rows 2, 3 and 4.
+- The component receives no opcode, `funct3` or `funct7` and defines no encoding for them.
+
+## Edge cases
+
+- **Halt loop:** with `is_jalr = '0'`, `is_jal = '1'` and `imm = 0x00000000`, `pc` keeps the same value across any number of successive rising edges.
+- **Taken branch with zero offset:** `pc` also holds its value.
+- **Negative offset:** `pc = 0x00000100`, `imm = 0xFFFFFFFC` gives `pc_target = 0x000000FC`.
+- **Sequential wraparound:** `pc = 0xFFFFFFFC` gives `pc_plus4 = 0x00000000`.
+- **Target wraparound upward:** `pc = 0xFFFFFFF0`, `imm = 0x00000020` gives `pc_target = 0x00000010`.
+- **Target wraparound downward:** `pc = 0x00000000`, `imm = 0xFFFFFFFC` gives `pc_target = 0xFFFFFFFC`.
+- **Odd `JALR` sum:** `jalr_sum = 0x00000205` selects `0x00000204`.
+- **`JALR` sum with bit 1 set:** `jalr_sum = 0x00000207` selects `0x00000206`. Bit 1 is not cleared.
+- **Misaligned targets:** the component does not detect, correct or report them. Valid programs in this profile do not produce them.
+- **Reset between clock edges:** `pc` becomes zero immediately, and any pending update is lost.
+
+## Test strategy
+
+### General procedure
+
+- Drive inputs away from the rising edge, for example after a falling edge. Check combinational outputs after settling and before the next rising edge, then check `pc` after the rising edge and settling.
+- Observe only public ports. Compare all 32 bits of each output exactly.
+- To establish a starting address `P`, apply one rising edge with `rst = '0'`, `is_jalr = '1'` and `jalr_sum = P`, where `P` is even. Confirm `pc = P` before continuing.
+- Drive every input to a defined value from the start of the test.
+
+### T1: Asynchronous reset
+
+- **Control class:** `rst`.
+- **Causal relation:** `rst = '1'` causes `pc = 0x00000000` without a clock edge.
+- **Stimulus and evidence:**
+  1. Establish `pc = 0x12345678`. Between rising edges, assert `rst` and check `pc = 0x00000000` before any further clock edge.
+  2. Hold `rst = '1'` with `imm = 0x00000040` and `jalr_sum = 0x00000200`. Apply one rising edge for each of the eight control combinations and require `pc = 0x00000000`, `pc_plus4 = 0x00000004` and `pc_target = 0x00000040` each time.
+  3. Set all controls to `'0'` and deassert `rst` away from a rising edge. Require `pc = 0x00000000` before the next edge and `0x00000004` after it.
+
+### T2: Sequential update and edge sensitivity
+
+- **Control class:** all selection controls `'0'`.
+- **Causal relation:** each rising edge advances `pc` by exactly 4.
+- **Stimulus and evidence:**
+  1. From reset, require `0x00000004`, `0x00000008`, `0x0000000C` and `0x00000010` on four successive rising edges.
+  2. Require `pc` to be unchanged after each falling edge.
+  3. Between edges, change each control, `imm` and `jalr_sum` one at a time. Require `pc` to stay unchanged, then restore the inputs before the next rising edge.
+
+### T3: Next-PC selection and priority
+
+- **Control class:** all eight values of (`is_jalr`, `is_jal`, `branch_taken`).
+- **Causal relation:** the controls alone choose among three distinguishable sources.
+- **Fixed data:** before each case, re-establish `pc = 0x00000100`. Use `imm = 0x00000040` and `jalr_sum = 0x00000205`. The sources are `pc_plus4 = 0x00000104`, `pc_target = 0x00000140` and cleared `jalr_sum = 0x00000204`.
+
+| `is_jalr` | `is_jal` | `branch_taken` | Required next `pc` |
+|:---:|:---:|:---:|---|
+| `0` | `0` | `0` | `0x00000104` |
+| `0` | `0` | `1` | `0x00000140` |
+| `0` | `1` | `0` | `0x00000140` |
+| `0` | `1` | `1` | `0x00000140` |
+| `1` | `0` | `0` | `0x00000204` |
+| `1` | `0` | `1` | `0x00000204` |
+| `1` | `1` | `0` | `0x00000204` |
+| `1` | `1` | `1` | `0x00000204` |
+
+Before the rising edge of every case, also require `pc_plus4 = 0x00000104` and `pc_target = 0x00000140`, which proves that the controls do not affect these outputs.
+
+### T4: `JALR` bit clearing
+
+- **Control class:** `is_jalr = '1'`, other controls `'0'`.
+- **Causal relation:** next `pc` equals `jalr_sum` with only bit 0 forced to zero.
+- **Stimulus and evidence:** keep `imm = 0x00000040` and vary only `jalr_sum`. Re-establish `pc = 0x00000100` before each case.
+
+| `jalr_sum` | Required next `pc` | Distinguishes |
+|---|---|---|
+| `0x00000204` | `0x00000204` | even value unchanged |
+| `0x00000205` | `0x00000204` | bit 0 cleared |
+| `0x00000206` | `0x00000206` | bit 1 preserved |
+| `0x00000207` | `0x00000206` | only bit 0 cleared |
+| `0xFFFFFFFF` | `0xFFFFFFFE` | all upper bits preserved |
+| `0x80000001` | `0x80000000` | bit 31 preserved |
+
+Additionally, apply `jalr_sum = 2^k` for every `k` from 0 to 31. Require next `pc = 0x00000000` for `k = 0` and `2^k` otherwise.
+
+### T5: Combinational `pc_target`
+
+- **Control class:** all selection controls `'0'`.
+- **Causal relation:** `pc_target = (pc + imm) mod 2^32`, without a clock edge.
+- **Vary `imm` only:** hold `pc = 0x00000100` and, within one clock phase and with no rising edge, apply:
+
+| `imm` | Required `pc_target` | Distinguishes |
+|---|---|---|
+| `0x00000000` | `0x00000100` | zero offset |
+| `0x00000040` | `0x00000140` | positive offset |
+| `0xFFFFFFFC` | `0x000000FC` | negative offset |
+| `0x00000002` | `0x00000102` | no alignment or extra shift |
+| `0x00000001` | `0x00000101` | bit 0 not masked |
+| `0x12345000` | `0x12345100` | upper-immediate use |
+| `0x80000000` | `0x80000100` | bit 31 used |
+
+After every change, require `pc = 0x00000100` and `pc_plus4 = 0x00000104`.
+
+- **Vary `pc` only:** hold `imm = 0x00000040` and establish `pc` as `0x00000100`, `0x00000200` and `0x80000000`. Require `pc_target` of `0x00000140`, `0x00000240` and `0x80000040`.
+- **Vary `jalr_sum` only:** with `pc` and `imm` held, change `jalr_sum` from `0x00000205` to `0xFFFFFFFF`. Require all three outputs to remain unchanged.
+
+### T6: Selected targets and independence from unselected data
+
+- **`JAL` and branch, separately:** from `pc = 0x00000100` with `jalr_sum = 0x00000205`, require next `pc = 0x00000140` for `imm = 0x00000040` and `0x000000FC` for `imm = 0xFFFFFFFC`. Repeat the first case with `jalr_sum = 0xFFFFFFFF` and require the same result.
+- **Sequential:** from `pc = 0x00000100`, require next `pc = 0x00000104` in each of these cases: baseline `imm = 0x00000040`, `jalr_sum = 0x00000205`; only `imm` changed to `0xFFFFFFFC`; only `jalr_sum` changed to `0xFFFFFFFF`.
+- **`JALR`:** from `pc = 0x00000100` with `jalr_sum = 0x00000205`, require next `pc = 0x00000204` for both `imm = 0x00000040` and `imm = 0xFFFFFFFC`.
+
+### T7: Zero-offset hold
+
+- Establish `pc = 0x00000100`. Set `is_jal = '1'`, `imm = 0x00000000` and `jalr_sum = 0x00000205`, with the other controls `'0'`. Require `pc = 0x00000100` after each of at least five rising edges.
+- Change only `is_jal` to `'0'` and require `pc = 0x00000104` after the next rising edge, which proves the hold was caused by the selected target.
+- Re-establish `pc = 0x00000100` and repeat the hold with only `branch_taken = '1'`.
+
+### T8: Wraparound
+
+| Starting `pc` | Selection | `imm` | Required result before the edge | Required next `pc` |
+|---|---|---|---|---|
+| `0xFFFFFFFC` | sequential | `0x00000040` | `pc_plus4 = 0x00000000` | `0x00000000` |
+| `0xFFFFFFF0` | `is_jal = '1'` | `0x00000020` | `pc_target = 0x00000010` | `0x00000010` |
+| `0x00000000` | `branch_taken = '1'` | `0xFFFFFFFC` | `pc_target = 0xFFFFFFFC` | `0xFFFFFFFC` |
+
+Also establish `pc = 0x0000FFFC` and require `pc_plus4 = 0x00010000`, proving carry propagation across the halfword boundary.
+
+### T9: Randomized reference check
+
+- Run at least 1000 rising edges with a fixed, reported seed. Randomize the three controls, `imm` and `jalr_sum` independently, and assert `rst` occasionally between edges.
+- Compute expected values from the equations in `## Behavior` and the table in `## Operations`, using a reference PC updated only by those rules.
+- Check `pc_plus4` and `pc_target` before each edge and all three outputs after each edge. Require every one of the eight control combinations to occur at least once outside reset.
+
+### Pass criterion
+
+The component conforms only if every check in T1 through T9 passes. A failure report must state the test identifier, the applied inputs, the starting `pc`, and the expected and observed values.

@@ -1,0 +1,158 @@
+# Component semantic contract: load_unit
+
+## Public interface
+```vhdl
+entity load_unit is
+    port(
+        read_word : in std_logic_vector(31 downto 0);
+        offset : in std_logic_vector(1 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        load_data : out std_logic_vector(31 downto 0)
+    );
+end load_unit;
+```
+
+## Responsibility
+Selects the byte or halfword from the 32-bit word returned by the memory using the low address bits, then applies sign extension for LB and LH or zero extension for LBU and LHU. LW passes the word through unchanged.
+
+## Timing
+
+- `load_unit` is purely combinational. It has no clock input and no internal state.
+- `load_data` is a function of `read_word`, `offset`, and `funct3` only. After any change of these inputs, `load_data` must equal the value defined in `## Behavior` and `## Operations` without any clock edge.
+- Latency from input change to output is zero clock cycles.
+
+## Reset
+
+`load_unit` has no reset input and no internal state. Its output is defined for every input combination and is not affected by reset assertion or deassertion.
+
+## Behavior
+
+Inputs:
+
+- `read_word[31:0]`: the 32-bit word returned by memory for the aligned word address (`effective address & 0xFFFFFFFC`). Bit 0 is the least significant bit of the word.
+- `offset[1:0]`: the low two bits of the effective byte address. `00` selects the byte or halfword at bits `7:0` or `15:0`, respectively. Byte and halfword selectors are defined in `## Operations`.
+- `funct3[2:0]`: the load-type selector. Its encoding is private to `load_unit` and is defined in `## Operations`. The parent supplies it directly as `instr[14:12]`, which is the RV32I `funct3` field. No re-encoding or adaptation is applied between the parent and this unit.
+
+Output:
+
+- `load_data[31:0]`: the 32-bit value written to the destination register for the load.
+
+Rules:
+
+1. **Byte loads (`LB`, `LBU`):** select the byte at `offset` from `read_word` (see the byte table in `## Operations`). The selected 8 bits form `load_data[7:0]`.
+   - `LB`: `load_data[31:8]` equals bit 7 of the selected byte, replicated.
+   - `LBU`: `load_data[31:8]` is all zeros.
+2. **Halfword loads (`LH`, `LHU`):** select the halfword at `offset` from `read_word` (see the halfword table in `## Operations`). The selected 16 bits form `load_data[15:0]`.
+   - `LH`: `load_data[31:16]` equals bit 15 of the selected halfword, replicated.
+   - `LHU`: `load_data[31:16]` is all zeros.
+3. **Word load (`LW`):** `load_data` equals `read_word` unchanged. The `offset` input is not used for `LW`; the output is the same for all four `offset` values.
+4. Bits of `read_word` that are not selected by rules 1–2 do not affect `load_data`.
+5. Each output bit depends only on the inputs named above.
+
+## Operations
+
+Selector encoding (`funct3`, which equals `instr[14:12]`):
+
+| `funct3` | Load | Selected field | Extension |
+|---|---|---|---|
+| `000` | LB | byte | sign |
+| `001` | LH | halfword | sign |
+| `010` | LW | word | none (pass-through) |
+| `100` | LBU | byte | zero |
+| `101` | LHU | halfword | zero |
+| `011`, `110`, `111` | not a RV32I load | unspecified | unspecified |
+
+For `funct3` values `011`, `110`, and `111`, the output is not specified by this contract.
+
+Byte selection (`LB`, `LBU`):
+
+| `offset` | Selected bits of `read_word` |
+|---|---|
+| `00` | `[7:0]` |
+| `01` | `[15:8]` |
+| `10` | `[23:16]` |
+| `11` | `[31:24]` |
+
+Halfword selection (`LH`, `LHU`):
+
+| `offset` | Selected bits of `read_word` |
+|---|---|
+| `00` | `[15:0]` |
+| `10` | `[31:16]` |
+| `01`, `11` | unspecified (misaligned) |
+
+Word selection (`LW`): all bits `[31:0]`, for every `offset` value.
+
+## Edge cases
+
+- **Sign boundary, byte:** `LB` of `0x7F` yields `0x0000007F`; `LB` of `0x80` yields `0xFFFFFF80`.
+- **Sign boundary, halfword:** `LH` of `0x7FFF` yields `0x00007FFF`; `LH` of `0x8000` yields `0xFFFF8000`.
+- **All-ones byte and halfword:** `LB` and `LH` of `0xFF` and `0xFFFF` yield `0xFFFFFFFF`; `LBU` of `0xFF` yields `0x000000FF`; `LHU` of `0xFFFF` yields `0x0000FFFF`.
+- **Zero source:** every load of an all-zero `read_word` yields `0x00000000`.
+- **Unselected bits:** changing any bit of `read_word` outside the selected field does not change `load_data`.
+- **Halfword offset `10` versus `00`:** the same halfword content in the two positions yields different results when the halves differ; the selection must use the upper half for `offset = 10`.
+- **`LW` with nonzero `offset`:** `LW` returns `read_word` for every `offset` value.
+- **Misaligned halfword (`offset` `01` or `11`):** outside the contract; do not test the output value.
+- **Undefined `funct3` values (`011`, `110`, `111`):** outside the contract; do not test the output value.
+
+## Test strategy
+
+Harness: drive `read_word`, `offset`, and `funct3`, wait `Timer(1, 'ns')`, then sample `load_data`. Because the unit is combinational, every check is made after this settle time, with no clock.
+
+Reference word used in all tests unless stated otherwise: `W = 0x807FFE01`.
+
+- Byte fields: `[7:0]=0x01` (sign bit 0), `[15:8]=0xFE` (sign bit 1), `[23:16]=0x7F` (sign bit 0), `[31:24]=0x80` (sign bit 1). The sign bits differ across fields, so a wrong byte selection or a wrong extension rule changes the result.
+- Halfword fields: low half `0xFE01` (sign bit 1), high half `0x807F` (sign bit 1).
+
+**Test T1 — byte selection with sign extension (`LB`, `funct3 = 000`), vary `offset` only:**
+- `offset=00` → `0x00000001`
+- `offset=01` → `0xFFFFFFFE`
+- `offset=10` → `0x0000007F`
+- `offset=11` → `0xFFFFFF80`
+
+**Test T2 — byte selection with zero extension (`LBU`, `funct3 = 100`), vary `offset` only:**
+- `offset=00` → `0x00000001`
+- `offset=01` → `0x000000FE`
+- `offset=10` → `0x0000007F`
+- `offset=11` → `0x00000080`
+
+Comparing T1 and T2 at the same `offset` isolates the extension rule: only the upper 24 bits may differ, and they must differ exactly when the selected sign bit is 1.
+
+**Test T3 — halfword selection with sign extension (`LH`, `funct3 = 001`), vary `offset` only:**
+- `offset=00` → `0xFFFFFE01`
+- `offset=10` → `0xFFFF807F`
+
+**Test T4 — halfword selection with zero extension (`LHU`, `funct3 = 101`), vary `offset` only:**
+- `offset=00` → `0x0000FE01`
+- `offset=10` → `0x0000807F`
+
+**Test T5 — word pass-through (`LW`, `funct3 = 010`), vary `offset` over all four values:**
+- every `offset` → `0x807FFE01`
+
+**Test T6 — non-interference (explicit bit lists):**
+
+Case T6a, `LB` (`funct3 = 000`), `offset = 01`. The selected field is `[15:8]`, which is `0xFE` in `W`. Expected output for every variant: `0xFFFFFFFE`.
+- Keep `[15:8] = 0xFE`. Change only `[31:16]` and `[7:0]`. Variants:
+  - `0x0000FE00`: `[31:16] = 0x0000`, `[7:0] = 0x00`
+  - `0xFFFFFEFF`: `[31:16] = 0xFFFF`, `[7:0] = 0xFF`
+  - `0x55AAFE55`: `[31:16] = 0x55AA`, `[7:0] = 0x55`
+
+Case T6b, `LHU` (`funct3 = 101`), `offset = 10`. The selected field is `[31:16]`, which is `0x807F` in `W`. Expected output for every variant: `0x0000807F`.
+- Keep `[31:16] = 0x807F`. Change only `[15:0]`. Variants:
+  - `0x807F0000`: `[15:0] = 0x0000`
+  - `0x807FFFFF`: `[15:0] = 0xFFFF`
+  - `0x807F1234`: `[15:0] = 0x1234`
+
+**Test T7 — boundary values:**
+- `LB`, `offset=00`, `read_word=0x0000007F` → `0x0000007F`; with `read_word=0x00000080` → `0xFFFFFF80`.
+- `LH`, `offset=00`, `read_word=0x00007FFF` → `0x00007FFF`; with `read_word=0x00008000` → `0xFFFF8000`.
+- Each load type (`LB`, `LBU`, `LH`, `LHU`, `LW`) with `read_word=0x00000000` → `0x00000000`; with `read_word=0xFFFFFFFF` → `0xFFFFFFFF` for `LB`, `LH`, `LW`, and `0x000000FF` / `0x0000FFFF` for `LBU` / `LHU` with offset `00`.
+
+**Test T8 — isolation of the selection:** for each byte `offset` (`00`, `01`, `10`, `11`) in `LB` and `LBU`, perform two runs:
+- The selected byte is held at its `W` value in both runs: `0x01` for `offset=00`, `0xFE` for `offset=01`, `0x7F` for `offset=10`, `0x80` for `offset=11`.
+- Run A: set the other three bytes of `W` to `0x00`.
+- Run B: set the other three bytes of `W` to `0xFF`.
+
+The output must be identical across Run A and Run B for the same `offset` and `funct3`. Because the selected byte is the same in both runs, a difference could only come from a non-selected byte, so this check isolates selection.
+
+Excluded from pass/fail: misaligned halfword offsets (`01`, `11`) and `funct3` values `011`, `110`, `111`.

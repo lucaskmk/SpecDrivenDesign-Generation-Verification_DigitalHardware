@@ -1,0 +1,338 @@
+# Component semantic contract: csr_unit
+
+## Public interface
+```vhdl
+entity csr_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        valid : in std_logic;
+        pc : in std_logic_vector(31 downto 0);
+        raw_instr : in std_logic_vector(31 downto 0);
+        mem_addr : in std_logic_vector(31 downto 0);
+        is_csr : in std_logic;
+        csr_write : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        csr_addr : in std_logic_vector(11 downto 0);
+        csr_wdata : in std_logic_vector(31 downto 0);
+        csr_rdata : out std_logic_vector(31 downto 0);
+        illegal : in std_logic;
+        is_ecall : in std_logic;
+        is_ebreak : in std_logic;
+        is_mret : in std_logic;
+        load_misaligned : in std_logic;
+        store_misaligned : in std_logic;
+        fp_we : in std_logic;
+        fp_flags_we : in std_logic;
+        fp_flags : in std_logic_vector(4 downto 0);
+        frm : out std_logic_vector(2 downto 0);
+        fs : out std_logic_vector(1 downto 0);
+        trap : out std_logic;
+        redirect : out std_logic;
+        redirect_pc : out std_logic_vector(31 downto 0)
+    );
+end csr_unit;
+```
+
+## Responsibility
+MEM-stage commit point for CSRs, FP flags, traps, MRET and counters. Implements fflags, frm, fcsr, mstatus, misa, mtvec, mscratch, mepc, mcause, mtval, mcycle/h, minstret/h, cycle/h, instret/h and mhartid. Reads combinationally and writes on the rising edge; csr_wdata is forwarded rs1 or zero-extended zimm, and funct3[1:0] selects write, set or clear. Raises illegal instruction for nonexistent CSRs, csr_write to read-only CSRs, and FP CSR access with FS=00. Trap causes: illegal 2, EBREAK 3, load misaligned 4, store misaligned 6, ECALL 11. mtval is raw_instr for illegal, pc for EBREAK, mem_addr for misalignment and 0 for ECALL. On trap, records mepc, mcause and mtval, copies MIE to MPIE, clears MIE, and redirects to the mtvec base. MRET redirects to mepc, restores MIE and sets MPIE. redirect covers trap or MRET; trap is asserted only for traps. When valid and not trapped, ORs fp_flags if fp_flags_we=1, sets FS to 11 on fp_we, actual flag updates or FP CSR writes, and increments minstret. Explicit counter writes win over increments. mepc[0] is always 0 and MPP is always 11. Asynchronous reset gives FS=01, MPP=11 and zero in all other writable state.
+
+## Timing
+
+- All state updates occur on the rising edge of `clk` while `rst = '0'`. Reset is asynchronous.
+- `csr_rdata`, `trap`, `redirect` and `redirect_pc` are combinational. They depend on the current inputs and on the state before the next rising edge.
+- `frm` and `fs` always show the current `frm` and `mstatus.FS` state. They never show a value that is still pending for the next edge.
+- `csr_rdata` always returns the old CSR value. A value written on edge N is visible after edge N, with no same-cycle write-to-read bypass.
+- Every rising edge with `valid = '1'` commits one instruction. The instantiating component must present each instruction with `valid = '1'` for exactly one rising edge.
+- `mcycle` advances on every rising edge outside reset, regardless of `valid` or `trap`, except on an edge with an explicit write to either of its halves.
+
+## Reset
+
+`rst` is asynchronous and active high. While it is high, all state holds the values below without waiting for a clock edge.
+
+| State | Reset value | Read value |
+|---|---|---|
+| `mstatus` | `MIE=0`, `MPIE=0`, `MPP=11`, `FS=01` | `0x00003800` |
+| `fflags`, `frm`, `fcsr` | 0 | `0x00000000` |
+| `mtvec`, `mscratch`, `mepc`, `mcause`, `mtval` | 0 | `0x00000000` |
+| `mcycle`, `minstret` (64 bits each) | 0 | `0x00000000` in each half |
+
+- `misa` and `mhartid` are constants, unaffected by reset.
+- During reset, `frm = "000"` and `fs = "01"`.
+- Reset does not mask the combinational outputs. The instantiating component must hold `valid = '0'` during reset, which gives `trap = '0'`, `redirect = '0'` and `redirect_pc = 0x00000000`.
+- The first rising edge with `rst = '0'` changes `mcycle` from 0 to 1.
+
+## Behavior
+
+### Input semantics
+
+| Input | Meaning |
+|---|---|
+| `valid` | A real instruction is at the commit point. When `'0'`, all other instruction inputs have no effect on state, `trap`, `redirect` or `redirect_pc`. |
+| `pc` | Address of the committing instruction |
+| `raw_instr` | Value recorded in `mtval` for illegal instructions, used unmodified |
+| `mem_addr` | Effective data address, recorded in `mtval` for misalignment |
+| `is_csr` | The instruction is one of the six `CSRR*` instructions |
+| `csr_write` | The CSR instruction performs a write. The instantiating component has already applied the `rs1 = x0` / `zimm = 0` suppression rule for set and clear. Ignored when `is_csr = '0'`. |
+| `funct3` | `funct3[1:0]` selects the write operation. `funct3[2]` is ignored. |
+| `csr_addr` | CSR address |
+| `csr_wdata` | Final operand: forwarded `rs1` or zero-extended `zimm` |
+| `illegal` | The instruction was already found illegal upstream |
+| `is_ecall`, `is_ebreak`, `is_mret` | The instruction is `ECALL`, `EBREAK`/`C.EBREAK` or `MRET` |
+| `load_misaligned`, `store_misaligned` | The instruction is a misaligned load or store |
+| `fp_we` | The instruction writes a floating-point register |
+| `fp_flags_we` | `fp_flags` is meaningful for this instruction |
+| `fp_flags` | `NV, DZ, OF, UF, NX` in bits 4 down to 0 |
+
+### Input preconditions
+
+When `valid = '1'`:
+
+- `is_csr = '1'` must not be combined with `fp_we = '1'` or `fp_flags_we = '1'`.
+- `is_mret = '1'` must not be combined with `is_csr`, `fp_we` or `fp_flags_we`.
+- An FP instruction reaching this unit with `fs = "00"` must have `illegal = '1'`.
+
+Behavior outside these preconditions is unspecified and must not be tested, unless a trap is asserted. In that case the trap rules apply in full.
+
+### CSR read
+
+- `csr_rdata` depends only on `csr_addr` and current state. It does not depend on `valid`, `is_csr`, `csr_write`, `funct3` or `trap`.
+- A nonexistent address reads `0x00000000`.
+- FP CSRs return their stored value even when `FS = 00`. The access restriction is expressed only through `trap`.
+
+### CSR-generated illegal instruction
+
+With `valid = '1'` and `is_csr = '1'`, an illegal instruction is raised when any of these holds:
+
+1. `csr_addr` is not in the CSR map in `## Operations`.
+2. `csr_write = '1'` and the CSR is read-only.
+3. `csr_addr` is `0x001`, `0x002` or `0x003`, and `FS = 00`. This applies to reads and writes.
+
+### Trap
+
+`trap = '1'` exactly when `valid = '1'` and at least one cause is active: illegal (from the input or generated by the CSR access), EBREAK, ECALL, load misaligned or store misaligned.
+
+If several causes are active, the first in this table wins:
+
+| Priority | Cause | `mcause` | `mtval` |
+|---:|---|---:|---|
+| 1 | Illegal instruction | 2 | `raw_instr` |
+| 2 | EBREAK | 3 | `pc` |
+| 3 | ECALL | 11 | `0x00000000` |
+| 4 | Load misaligned | 4 | `mem_addr` |
+| 5 | Store misaligned | 6 | `mem_addr` |
+
+On the rising edge with `trap = '1'`:
+
+- `mepc` receives `pc` with bit 0 cleared and bit 1 preserved.
+- `mcause` and `mtval` receive the values above.
+- `MPIE` receives the old `MIE`, and `MIE` becomes 0. `MPP` stays `11` and `FS` is unchanged.
+- The CSR write, FP flag accumulation, FS update, MRET effect and `minstret` increment are all suppressed.
+- `mcycle` still increments.
+
+### MRET
+
+MRET takes effect when `valid = '1'`, `is_mret = '1'` and `trap = '0'`. On the rising edge, `MIE` receives the old `MPIE`, `MPIE` becomes 1, and `MPP` stays `11`. MRET counts as a completed instruction in `minstret`.
+
+### Redirect
+
+| Condition | `trap` | `redirect` | `redirect_pc` |
+|---|---:|---:|---|
+| Trap | 1 | 1 | `mtvec[31:2] & "00"` |
+| MRET without trap | 0 | 1 | `mepc` |
+| Otherwise | 0 | 0 | `0x00000000` |
+
+`redirect_pc` uses the state before the edge. The `mtvec` MODE bits never affect the target.
+
+### CSR write
+
+A CSR write takes effect when `valid`, `is_csr` and `csr_write` are all `'1'`, `trap = '0'`, and `funct3[1:0]` is not `00`. The new value is computed from the full 32-bit read value of the CSR, then restricted to its writable fields.
+
+### FP state
+
+For a valid, non-trapping instruction:
+
+- If `fp_flags_we = '1'`, `fflags` becomes `fflags OR fp_flags`. If `fp_flags_we = '0'`, `fp_flags` is ignored.
+- `FS` becomes `11` when any of these holds:
+  - `fp_we = '1'`.
+  - `fp_flags_we = '1'` and at least one `fflags` bit changes from 0 to 1.
+  - A CSR write to `fflags`, `frm` or `fcsr` takes effect, even if the value is unchanged.
+- An explicit write to `mstatus` stores exactly the requested `FS` value, without promotion to `11`.
+
+### Counters
+
+- `mcycle` and `minstret` are 64-bit counters that wrap modulo 2^64, with carry from the low half into the high half.
+- `minstret` increments by 1 on each edge with `valid = '1'` and `trap = '0'`, except when that instruction explicitly writes `minstret` or `minstreth`.
+- An explicit write to either half of a counter suppresses that counter's entire increment on that edge. The selected half receives the new value and the other half is unchanged.
+- Writing one counter does not affect the other counter's increment.
+
+## Operations
+
+### Write selector `funct3[1:0]`
+
+| `funct3[1:0]` | Operation | New value before field restriction |
+|---|---|---|
+| `01` | Write | `csr_wdata` |
+| `10` | Set | `old OR csr_wdata` |
+| `11` | Clear | `old AND NOT csr_wdata` |
+| `00` | None | No CSR write and no resulting FS update |
+
+`funct3 = "001"` and `"101"` are equivalent here, as are `"010"`/`"110"` and `"011"`/`"111"`. The `00` selector does not itself raise a trap, and the access checks still apply.
+
+### CSR address map
+
+| Address | CSR | Access | Read value and writable fields |
+|---:|---|---|---|
+| `0x001` | `fflags` | RW, needs `FS /= 00` | Flags in `[4:0]`, other bits 0 |
+| `0x002` | `frm` | RW, needs `FS /= 00` | Rounding mode in `[2:0]`, other bits 0 |
+| `0x003` | `fcsr` | RW, needs `FS /= 00` | `frm` in `[7:5]`, `fflags` in `[4:0]`, other bits 0 |
+| `0x300` | `mstatus` | RW | Writable: `MIE` bit 3, `MPIE` bit 7, `FS` bits `[14:13]`. `MPP` bits `[12:11]` always read `11`. All others, including bit 31, read 0. |
+| `0x301` | `misa` | RW, writes ignored | Constant `0x40001126` (RV32 with I, M, F, C, B) |
+| `0x305` | `mtvec` | RW | All 32 bits stored and read back |
+| `0x340` | `mscratch` | RW | All 32 bits |
+| `0x341` | `mepc` | RW | Bits `[31:1]`, bit 0 always 0 |
+| `0x342` | `mcause` | RW | All 32 bits |
+| `0x343` | `mtval` | RW | All 32 bits |
+| `0xB00` / `0xB80` | `mcycle` / `mcycleh` | RW | Bits `[31:0]` / `[63:32]` of `mcycle` |
+| `0xB02` / `0xB82` | `minstret` / `minstreth` | RW | Bits `[31:0]` / `[63:32]` of `minstret` |
+| `0xC00` / `0xC80` | `cycle` / `cycleh` | RO | Same values as `mcycle` / `mcycleh` |
+| `0xC02` / `0xC82` | `instret` / `instreth` | RO | Same values as `minstret` / `minstreth` |
+| `0xF14` | `mhartid` | RO | Constant `0x00000000` |
+
+Every other address is nonexistent.
+
+## Edge cases
+
+- `valid = '0'` with any combination of other inputs gives no trap, no redirect and no state change except the `mcycle` increment.
+- A read-only CSR access with `csr_write = '0'` is legal. With `csr_write = '1'` it traps, whatever the value of `csr_wdata`.
+- A write to `misa` is legal, has no effect on `misa`, and increments `minstret`.
+- `frm` accepts all eight encodings, including `101`, `110` and `111`. This unit does not trap on reserved rounding modes.
+- Writing `fflags` preserves `frm`, and writing `frm` preserves `fflags`.
+- With `FS = 00`, `mstatus` remains accessible, so software can re-enable FP state. Setting `FS` to `00` preserves `frm` and `fflags`.
+- If `fp_flags_we = '1'` and no new flag bit is set, `FS` does not change unless `fp_we = '1'`.
+- A trap concurrent with `is_mret`, `fp_we`, `fp_flags_we` or a CSR write produces only the trap effects.
+- A `pc` ending in binary `10` is recorded in `mepc` unchanged. MRET can therefore redirect to an address with bit 1 set.
+- `mtvec = 0x00000103` redirects traps to `0x00000100` and still reads back `0x00000103`.
+- When `MIE = 0`, a trap sets `MPIE = 0`. A nested trap overwrites `mepc`, `mcause`, `mtval` and `MPIE`.
+- `0x00000000_FFFFFFFF` increments to `0x00000001_00000000`, and all ones increments to zero.
+- Set or clear on a counter uses the value before the edge, with no added increment.
+
+## Test strategy
+
+### Common procedure
+
+1. Start `clk`, hold `valid = '0'`, pulse `rst`, and release it away from a rising edge.
+2. Drive inputs after a falling edge, wait 1 ns, and check the combinational outputs before the rising edge.
+3. After the rising edge, wait 1 ns, set `valid = '0'`, and read state by changing `csr_addr`. These reads need no clock edge.
+4. Maintain expected `mcycle` by counting every rising edge outside reset, and expected `minstret` by counting non-trapping commits.
+5. After each test, compare every CSR not intended to change against its expected value.
+
+### Reset
+
+- Load nonzero values into all writable state, then assert `rst` between edges. Before any edge, require every reset value in `## Reset`.
+- Release reset, apply one edge, and require `mcycle = 1` and `minstret = 0`.
+
+### CSR read selection
+
+- Write distinct values: `mtvec = 0x11111100`, `mscratch = 0x22222222`, `mepc = 0x33333332`, `mcause = 0x44444444`, `mtval = 0x55555555`.
+- Write distinct values to all four counter halves. Vary only `csr_addr` and require the value owned by each address.
+- At one instant without an intervening edge, require `cycle/h` to equal `mcycle/h` and `instret/h` to equal `minstret/h`.
+- Require `misa = 0x40001126` and `mhartid = 0`.
+- Hold `csr_addr` fixed and toggle `valid`, `is_csr`, `csr_write` and `funct3` without an edge. `csr_rdata` must not change.
+
+### Write operation selection
+
+Before each row, set `mscratch = 0xA5A50F0F`. Use `csr_wdata = 0x0FF000FF` and vary only `funct3`:
+
+| `funct3` | Required `mscratch` |
+|---|---|
+| `001`, `101` | `0x0FF000FF` |
+| `010`, `110` | `0xAFF50FFF` |
+| `011`, `111` | `0xA0050F00` |
+| `000`, `100` | `0xA5A50F0F` |
+
+- For each active operation, require `csr_rdata = 0xA5A50F0F` before the edge.
+- From the same baseline, clear `valid`, `is_csr` and `csr_write` one at a time. `mscratch` must stay unchanged each time.
+
+### Write routing and field masks
+
+- Write a unique value to each writable CSR in turn, and require that only that CSR and its defined aliases change.
+
+| Write | Required read |
+|---|---|
+| `mstatus <- 0xFFFFFFFF` | `0x00007888` |
+| `mstatus <- 0x00000000` | `0x00001800` |
+| `mepc <- 0xFFFFFFFF` | `0xFFFFFFFE` |
+| `mtvec <- 0x00000103` | `0x00000103` |
+| `misa <- 0x00000000` | `0x40001126` |
+| `fcsr <- 0xFFFFFFB2` | `fcsr=0xB2`, `frm=5`, `fflags=0x12` |
+
+- From `fcsr = 0xB2`, write `fflags <- 0x0D` and require `fcsr = 0xAD`. Then write `frm <- 2` and require `fcsr = 0x4D`.
+- Write each `frm` value from 0 to 7 and require the `frm` output to match only after the edge.
+- Write each `FS` value from 0 to 3 through `mstatus` and require the exact value on `fs`.
+
+### CSR legality
+
+- Sweep all 4096 addresses with `is_csr = '1'`, `csr_write = '0'` and `FS = 01`. Require `trap = '1'` exactly for addresses outside the map, and `csr_rdata = 0` for those addresses.
+- For each read-only CSR, change only `csr_write`. Require no trap for 0, and a trap with cause 2 for 1.
+- For each FP CSR, test read and write under all four `FS` values. Require a trap only for `FS = 00`. Under `FS = 00`, `mstatus` must stay accessible.
+- Repeat one illegal access with `is_csr = '0'` and with `valid = '0'`. Neither may trap.
+
+### Trap cause and data routing
+
+Use `pc = 0x12345676`, `raw_instr = 0xDEADBEEF`, `mem_addr = 0xCAFEBAB1` and `mtvec = 0x00000103`. Activate one cause at a time:
+
+| Cause | `mcause` | `mtval` |
+|---|---:|---|
+| Input `illegal` | 2 | `0xDEADBEEF` |
+| Nonexistent CSR access | 2 | `0xDEADBEEF` |
+| `is_ebreak` | 3 | `0x12345676` |
+| `load_misaligned` | 4 | `0xCAFEBAB1` |
+| `store_misaligned` | 6 | `0xCAFEBAB1` |
+| `is_ecall` | 11 | `0x00000000` |
+
+- In every row, require `trap = '1'`, `redirect = '1'` and `redirect_pc = 0x00000100` before the edge, then `mepc = 0x12345676` after it. Preload `mtval` with a nonzero value so that the ECALL zero is observable.
+- Repeat each row with `valid = '0'` and require no trap, no redirect and no trap state change.
+- For each adjacent pair in the priority table, assert both causes and require the higher-priority one.
+
+### Status stack and MRET
+
+- From reset, set `MIE` and require `mstatus = 0x00003808`. Take a trap and require `0x00003880`. Execute MRET and require `0x00003888`.
+- From reset with `MIE = 0` and `MPIE = 0`, execute MRET and require `0x00003880`.
+- With `mepc = 0x33333332` and `mtvec = 0x11111100`, MRET must give `trap = '0'`, `redirect = '1'` and `redirect_pc = 0x33333332`.
+- Assert `is_mret` with `illegal`. Require the trap target and trap status update.
+- Commit an ordinary instruction and require `redirect = '0'` and `redirect_pc = 0`.
+
+### FP flags and FS
+
+- For each flag bit, clear `fflags`, commit a one-hot `fp_flags`, and require only that bit. Commit all five in sequence without clearing and require accumulation to `0x1F`.
+- Before each row, set `fflags = 0x01` and then set `FS = 01` through `mstatus`:
+
+| `fp_we` | `fp_flags_we` | `fp_flags` | Required `fflags` | Required `FS` |
+|---:|---:|---:|---:|---:|
+| 0 | 0 | `0x10` | `0x01` | `01` |
+| 0 | 1 | `0x00` | `0x01` | `01` |
+| 0 | 1 | `0x01` | `0x01` | `01` |
+| 0 | 1 | `0x10` | `0x11` | `11` |
+| 1 | 0 | `0x10` | `0x01` | `11` |
+
+- Repeat the last two rows with `valid = '0'`, then with `illegal = '1'`. Neither may change `fflags` or `FS`.
+- With `FS = 01`, rewrite each FP CSR with its current value and require `FS = 11`. Read each with `csr_write = '0'` and require `FS = 01`.
+
+### Trap suppression
+
+- Combine `illegal = '1'` with a legal `mscratch` write. Require `mscratch` and `minstret` unchanged and `mcycle` incremented.
+- Combine `load_misaligned = '1'` with `fp_we = '1'`. Require `FS` and `minstret` unchanged.
+
+### Counters
+
+- Run edges with `valid = '0'`, valid non-trapping and trapping instructions. `mcycle` must advance on all of them, and `minstret` only on the non-trapping commits.
+- For each counter, set the high half to `0x00000000` and the low half to `0xFFFFFFFF`, with the low half written last. After one increment, require `0x00000001_00000000`.
+- Set both halves to `0xFFFFFFFF`, writing the low half last. After one increment, require zero in both.
+- Write each half with a distinct value. Immediately after the edge, require the exact written half and an unchanged other half.
+- Write a low half while it holds `0xFFFFFFFF` and require no carry into the high half.
+- Write `mcycle` and require `minstret` to increment. Write `minstret` and require `mcycle` to increment.
+
+### Randomized sequence
+
+Run at least 10,000 cycles from a logged seed against a reference model of this contract, honoring the input preconditions. Include all CSR addresses in the map, nonexistent addresses, all operations, all trap causes, MRET, FP updates, idle cycles and occasional resets. Compare all outputs before every edge and all CSRs after every edge.

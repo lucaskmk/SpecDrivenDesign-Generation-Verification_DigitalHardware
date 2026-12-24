@@ -1,0 +1,262 @@
+# Component semantic contract: decoder
+
+## Public interface
+```vhdl
+entity decoder is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        rs1_addr : out std_logic_vector(4 downto 0);
+        rs2_addr : out std_logic_vector(4 downto 0);
+        rd_addr : out std_logic_vector(4 downto 0);
+        funct3 : out std_logic_vector(2 downto 0);
+        imm : out std_logic_vector(31 downto 0);
+        alu_op : out std_logic_vector(3 downto 0);
+        alu_a_sel : out std_logic_vector(1 downto 0);
+        alu_b_sel : out std_logic;
+        wb_sel : out std_logic_vector(1 downto 0);
+        reg_write : out std_logic;
+        mem_write : out std_logic;
+        is_mem : out std_logic;
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic
+    );
+end decoder;
+```
+
+## Responsibility
+Purely combinational decode of the instruction into register addresses, funct3, the sign-extended immediate and control signals. Immediates follow the RV32I I/S/B/U/J bit mappings, using resize(signed(...)) for sign extension.
+
+alu_op is instr(30) & funct3: 0000 ADD, 1000 SUB, 0001 SLL, 0010 SLT, 0011 SLTU, 0100 XOR, 0101 SRL, 1101 SRA, 0110 OR, 0111 AND.
+- For OP, bit 3 is instr(30).
+- For OP-IMM, bit 3 is instr(30) only when funct3 = 101, otherwise 0, so ADDI never becomes SUB.
+- For loads, stores, LUI and AUIPC, alu_op is 0000.
+
+alu_a_sel: 00 rs1, 01 pc, 10 zero (LUI).
+alu_b_sel: '0' rs2 (OP only), '1' imm.
+wb_sel: 00 ALU result, 01 load data, 10 pc+4 (JAL/JALR).
+reg_write is '1' for LUI, AUIPC, JAL, JALR, loads, OP-IMM and OP.
+mem_write is '1' only for stores (opcode 0100011).
+is_branch, is_jal and is_jalr flag control transfers.
+is_mem is '1' for loads and stores.
+
+Unknown opcodes produce no register write, no memory write and no jump.
+
+## Timing
+
+- `decoder` is purely combinational. It has no clock and holds no state.
+- Every output is a function of the current value of `instr` only. Earlier values of `instr` have no effect.
+- Outputs reflect a new `instr` value after combinational settling, within the same simulation time step. No clock edge is needed.
+- Behavior is specified only when all 32 bits of `instr` are `'0'` or `'1'`. Outputs for other values (`U`, `X`, `Z` and so on) are unspecified.
+
+## Reset
+
+none
+
+## Behavior
+
+### Notation
+
+- `opcode = instr(6 downto 0)`.
+- A "recognized opcode" is one of the nine in the table under `## Operations`. All seven opcode bits take part in the match.
+- Every other opcode value is "unknown".
+
+### Raw field outputs
+
+These outputs are driven from fixed bit positions for **every** instruction, including unknown opcodes and formats that do not use the field.
+
+| Output | Value |
+|---|---|
+| `rs1_addr` | `instr(19 downto 15)` |
+| `rs2_addr` | `instr(24 downto 20)` |
+| `rd_addr` | `instr(11 downto 7)` |
+| `funct3` | `instr(14 downto 12)` |
+
+They are never forced to zero. A consumer must use `reg_write`, `mem_write`, `is_mem` and the other control outputs to decide whether a field is meaningful.
+
+### Immediate (`imm`)
+
+The opcode alone selects the format.
+
+| Format | Used by | 32-bit value |
+|---|---|---|
+| I | OP-IMM, LOAD, JALR | sign extension of `instr(31 downto 20)` |
+| S | STORE | sign extension of `instr(31 downto 25) & instr(11 downto 7)` |
+| B | BRANCH | sign extension of `instr(31) & instr(7) & instr(30 downto 25) & instr(11 downto 8) & '0'` |
+| U | LUI, AUIPC | `instr(31 downto 12)` followed by twelve `'0'` bits |
+| J | JAL | sign extension of `instr(31) & instr(19 downto 12) & instr(20) & instr(30 downto 21) & '0'` |
+| none | OP, unknown | `0x00000000` |
+
+For OP-IMM shifts, `imm` is the ordinary I immediate. The shift amount is `imm(4 downto 0)`. For SRAI, `imm(10)` is `'1'` because it equals `instr(30)`; it is not masked off.
+
+### ALU operation (`alu_op`)
+
+| Instruction class | `alu_op` |
+|---|---|
+| OP | `instr(30) & instr(14 downto 12)` |
+| OP-IMM with `funct3 = "101"` | `instr(30) & "101"` |
+| OP-IMM with any other `funct3` | `'0' & instr(14 downto 12)` |
+| All other recognized opcodes and unknown | `"0000"` |
+
+### ALU operand selectors
+
+`alu_a_sel` selects the first ALU operand:
+
+| `alu_a_sel` | Meaning | Driven for |
+|---|---|---|
+| `"00"` | rs1 value | OP, OP-IMM, LOAD, STORE, JALR, unknown |
+| `"01"` | current pc | AUIPC, JAL, BRANCH |
+| `"10"` | zero | LUI |
+| `"11"` | not used | never driven |
+
+`alu_b_sel` selects the second ALU operand:
+
+| `alu_b_sel` | Meaning | Driven for |
+|---|---|---|
+| `'0'` | rs2 value | OP only |
+| `'1'` | `imm` | every other instruction, including BRANCH and unknown |
+
+For BRANCH, these selectors describe the target sum `pc + imm`. They do not describe the branch condition, which compares the rs1 and rs2 values according to `funct3`. The decoder does not evaluate that condition.
+
+### Write-back selector (`wb_sel`)
+
+| `wb_sel` | Meaning | Driven for |
+|---|---|---|
+| `"00"` | ALU result | every instruction not listed below, including unknown |
+| `"01"` | load data | LOAD |
+| `"10"` | pc + 4 | JAL, JALR |
+| `"11"` | not used | never driven |
+
+`wb_sel` has an effect only when `reg_write = '1'`.
+
+### Control flags
+
+| Output | `'1'` exactly when the opcode is | Otherwise |
+|---|---|---|
+| `reg_write` | LUI, AUIPC, JAL, JALR, LOAD, OP-IMM, OP | `'0'` |
+| `mem_write` | STORE (`0100011`) | `'0'` |
+| `is_mem` | LOAD or STORE | `'0'` |
+| `is_branch` | BRANCH | `'0'` |
+| `is_jal` | JAL | `'0'` |
+| `is_jalr` | JALR | `'0'` |
+
+`is_branch` means "this is a conditional branch", not "the branch is taken".
+
+## Operations
+
+### Opcode selector
+
+| Class | `opcode` | `imm` | `alu_op` | `alu_a_sel` | `alu_b_sel` | `wb_sel` | `reg_write` | `mem_write` | `is_mem` | `is_branch` | `is_jal` | `is_jalr` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| LUI | `0110111` | U | `0000` | `10` | `1` | `00` | 1 | 0 | 0 | 0 | 0 | 0 |
+| AUIPC | `0010111` | U | `0000` | `01` | `1` | `00` | 1 | 0 | 0 | 0 | 0 | 0 |
+| JAL | `1101111` | J | `0000` | `01` | `1` | `10` | 1 | 0 | 0 | 0 | 1 | 0 |
+| JALR | `1100111` | I | `0000` | `00` | `1` | `10` | 1 | 0 | 0 | 0 | 0 | 1 |
+| BRANCH | `1100011` | B | `0000` | `01` | `1` | `00` | 0 | 0 | 0 | 1 | 0 | 0 |
+| LOAD | `0000011` | I | `0000` | `00` | `1` | `01` | 1 | 0 | 1 | 0 | 0 | 0 |
+| STORE | `0100011` | S | `0000` | `00` | `1` | `00` | 0 | 1 | 1 | 0 | 0 | 0 |
+| OP-IMM | `0010011` | I | per `funct3` | `00` | `1` | `00` | 1 | 0 | 0 | 0 | 0 | 0 |
+| OP | `0110011` | zero | per `funct3`, `instr(30)` | `00` | `0` | `00` | 1 | 0 | 0 | 0 | 0 | 0 |
+| unknown | any other | zero | `0000` | `00` | `1` | `00` | 0 | 0 | 0 | 0 | 0 | 0 |
+
+### `alu_op` encoding
+
+| `alu_op` | Operation | Legal in OP | Legal in OP-IMM |
+|---|---|---|---|
+| `0000` | ADD | ADD | ADDI |
+| `1000` | SUB | SUB | none |
+| `0001` | SLL | SLL | SLLI |
+| `0010` | SLT | SLT | SLTI |
+| `0011` | SLTU | SLTU | SLTIU |
+| `0100` | XOR | XOR | XORI |
+| `0101` | SRL | SRL | SRLI |
+| `1101` | SRA | SRA | SRAI |
+| `0110` | OR | OR | ORI |
+| `0111` | AND | AND | ANDI |
+
+## Edge cases
+
+- **`rd = x0`:** `reg_write` is still `'1'` for writing classes. Discarding the write is the consumer's responsibility. Example: `0x0000006F` (`jal x0, 0`) gives `is_jal='1'`, `reg_write='1'`, `rd_addr="00000"`, `wb_sel="10"`, `imm=0`.
+- **ADDI with `instr(30) = '1'`:** `alu_op` stays `0000`. The same applies to SLTI, SLTIU, XORI, ORI, ANDI and SLLI, where bit 3 is always `'0'`.
+- **Reserved `funct7` values:** the decoder does not check them. In OP, only `instr(30)` affects `alu_op`, so reserved combinations such as `1001` are passed through unchanged. `instr(31)`, `instr(29 downto 25)` never affect `alu_op`.
+- **RV32M encodings** (OP with `instr(25) = '1'`): not detected. They decode as ordinary OP.
+- **Reserved `funct3` in LOAD, STORE, BRANCH or JALR:** not checked. Control outputs follow the opcode alone, so a STORE with `funct3 = "111"` still gives `mem_write='1'`.
+- **FENCE (`0001111`) and SYSTEM (`1110011`, including ECALL, EBREAK and CSR):** unknown.
+- **`0x00000000` and `0xFFFFFFFF`:** unknown. All control outputs are inactive and `imm=0`. The raw fields are all zeros and all ones respectively.
+- **Immediate ranges:**
+
+| Format | Minimum | Maximum |
+|---|---|---|
+| I, S | `0xFFFFF800` | `0x000007FF` |
+| B | `0xFFFFF000` | `0x00000FFE` |
+| J | `0xFFF00000` | `0x000FFFFE` |
+| U | `0x00000000` | `0xFFFFF000` (bit pattern, no extension) |
+
+- **B and J:** `imm(0)` is always `'0'`. `imm(1)` may be `'1'`; the decoder neither aligns nor rejects such targets.
+
+## Test strategy
+
+The Cocotb test drives `instr`, waits for combinational settling (for example 1 ns), and compares **all sixteen outputs** against a reference model written from this contract. The test uses no clock and no reset. A failure message must report `instr` and the output name.
+
+### 1. Anchor vectors
+
+Outputs not listed are still checked against the reference model.
+
+| `instr` | Assembly | Key expected values |
+|---|---|---|
+| `0xFFF00093` | `addi x1,x0,-1` | `imm=FFFFFFFF`, `alu_op=0000`, `alu_b_sel=1` |
+| `0x40335293` | `srai x5,x6,3` | `imm=00000403`, `alu_op=1101`, `rs1=6`, `rd=5` |
+| `0x403100B3` | `sub x1,x2,x3` | `imm=0`, `alu_op=1000`, `alu_b_sel=0`, `rs1=2`, `rs2=3`, `rd=1` |
+| `0xFE512E23` | `sw x5,-4(x2)` | `imm=FFFFFFFC`, `mem_write=1`, `reg_write=0`, `rs1=2`, `rs2=5`, `funct3=010` |
+| `0xFE208EE3` | `beq x1,x2,-4` | `imm=FFFFFFFC`, `is_branch=1`, `alu_a_sel=01` |
+| `0x800000B7` | `lui x1,0x80000` | `imm=80000000`, `alu_a_sel=10` |
+| `0xFFDFF0EF` | `jal x1,-4` | `imm=FFFFFFFC`, `is_jal=1`, `wb_sel=10` |
+
+### 2. Opcode decode
+
+- **Control classes:** all 128 values of `instr(6 downto 0)`.
+- **Causal relation:** the opcode alone selects the control outputs and the immediate format.
+- **Procedure:** keep `instr(31 downto 7)` fixed and sweep only the opcode. Repeat with at least these upper-bit patterns: all zeros, all ones, `0xA5A5A5` and `0x5A5A5A`, plus seeded random values.
+- **Distinguishability:** the non-zero patterns make the I, S, B, U and J results differ from one another, so a wrong format selection fails.
+- **Required result:** the 119 unknown opcodes show no register write, no memory write, no jump or branch, and `imm=0`.
+
+### 3. Register address and `funct3` slicing
+
+- **Control classes:** each of the nine recognized opcodes, plus at least one unknown opcode.
+- **Causal relation:** each output copies only its own bit range.
+- **Distinct sources:** use a baseline with `rd=00001`, `rs1=00010`, `rs2=00100`.
+- **Procedure:** vary one field at a time over all 32 values (`funct3` over all 8), holding the other fields fixed. Check that the varied output follows and the other three raw outputs do not change.
+
+### 4. Immediate bit mapping
+
+- **Control classes:** I (once each for OP-IMM, LOAD and JALR), S, B, U (once each for LUI and AUIPC), J.
+- **Causal relation:** each source bit of `instr` drives exactly the listed `imm` bit or bits.
+- **Procedure:** start from a word that contains only the opcode. Set one source bit at a time.
+
+| Format | Source bit to `imm` bit | Sign bit case |
+|---|---|---|
+| I | `instr(20+k)` to `imm(k)`, k = 0..10 | `instr(31)` gives `FFFFF800` |
+| S | `instr(7+k)` to `imm(k)`, k = 0..4; `instr(20+k)` to `imm(k)`, k = 5..10 | `instr(31)` gives `FFFFF800` |
+| B | `instr(7+k)` to `imm(k)`, k = 1..4; `instr(20+k)` to `imm(k)`, k = 5..10; `instr(7)` to `imm(11)` | `instr(31)` gives `FFFFF000` |
+| U | `instr(k)` to `imm(k)`, k = 12..31 | bit 31 gives `80000000` |
+| J | `instr(20+k)` to `imm(k)`, k = 1..10; `instr(20)` to `imm(11)`; `instr(k)` to `imm(k)`, k = 12..19 | `instr(31)` gives `FFF00000` |
+
+- **Unrelated bits:** for each format, also set only the bits that are not immediate sources and check that `imm` stays 0.
+- **Extremes:** drive the minimum and maximum of every row in the immediate range table, and the all-ones immediate for each signed format.
+
+### 5. `alu_op` decode
+
+- **Control classes:** OP, OP-IMM, and every other class including unknown.
+- **Causal relation:** `alu_op` depends on the opcode class, `funct3` and, only where stated, `instr(30)`.
+- **Procedure:** for every recognized opcode and one unknown opcode, sweep all 8 `funct3` values with `instr(30)=0` and then `instr(30)=1`, holding all other bits fixed.
+- **Independence:** repeat the OP and OP-IMM sweeps while toggling `instr(31)` and each of `instr(29 downto 25)` individually. `alu_op` must not change.
+
+### 6. Flags independent of non-opcode bits
+
+- **Causal relation:** `alu_a_sel`, `alu_b_sel`, `wb_sel` and all one-bit control flags depend on the opcode only.
+- **Procedure:** for each recognized opcode, apply at least 100 seeded random values of `instr(31 downto 7)`. These outputs must stay equal to their row in the opcode table.
+
+### 7. Statelessness
+
+- **Causal relation:** outputs depend only on the current `instr`.
+- **Procedure:** apply a STORE, JAL, BRANCH or LOAD word, then an unknown word, and check that no flag stays asserted. Then apply the same list of vectors in forward and reverse order and check that each vector gives identical outputs.
