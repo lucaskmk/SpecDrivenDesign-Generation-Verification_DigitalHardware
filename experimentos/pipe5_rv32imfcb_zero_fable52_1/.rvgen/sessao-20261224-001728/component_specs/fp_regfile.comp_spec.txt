@@ -1,0 +1,191 @@
+# Component semantic contract: fp_regfile
+
+## Public interface
+```vhdl
+entity fp_regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        rs1_addr : in std_logic_vector(4 downto 0);
+        rs2_addr : in std_logic_vector(4 downto 0);
+        rs3_addr : in std_logic_vector(4 downto 0);
+        rs1_data : out std_logic_vector(31 downto 0);
+        rs2_data : out std_logic_vector(31 downto 0);
+        rs3_data : out std_logic_vector(31 downto 0);
+        we : in std_logic;
+        rd_addr : in std_logic_vector(4 downto 0);
+        wdata : in std_logic_vector(31 downto 0)
+    );
+end fp_regfile;
+```
+
+## Responsibility
+Floating-point register bank f0..f31 as a 1-D array of 32-bit words. It has three combinational read ports (fs1, fs2, fs3) and one synchronous write port, with asynchronous reset clearing all registers. f0 is an ordinary writable register with no zero special case. Internal WB->ID bypass on all three read ports.
+
+## Timing
+
+- **Clock:** `clk`, rising-edge active. The falling edge has no effect.
+- **Write port (synchronous):** `we`, `rd_addr` and `wdata` are sampled on each rising edge of `clk`. If `rst = '0'` and `we = '1'` at that edge, register `f[rd_addr]` takes the value `wdata`, and the other 31 registers keep their values. If `we = '0'`, no register changes.
+- **Read ports (combinational):** `rs1_data`, `rs2_data` and `rs3_data` have zero clock latency. Each depends only on its own address input, the current register contents, `rst`, and the write-port inputs `we`, `rd_addr`, `wdata`. A change on any of these is reflected without waiting for a clock edge.
+- **Write-to-read bypass (combinational):** while `rst = '0'`, `we = '1'` and `rsN_addr = rd_addr`, port N outputs `wdata` in the same cycle, before the edge that commits the write. After that edge the same value is read from the stored register, so a matching read never shows the pre-write value while `we = '1'`.
+- **Reset:** asynchronous. It takes effect when `rst` rises, independent of `clk`.
+- The three read ports are mutually independent and identical in behaviour. No port has priority over or interacts with another.
+
+## Reset
+
+- `rst` is active high and asynchronous.
+- While `rst = '1'`:
+  - All 32 registers `f0..f31` hold `0x00000000`, with no clock edge required.
+  - `rs1_data`, `rs2_data` and `rs3_data` are all `0x00000000` for every address, regardless of `we`, `rd_addr` and `wdata`. The bypass is not observable during reset.
+  - Writes are ignored: a rising edge of `clk` with `rst = '1'` and `we = '1'` modifies no register.
+- After `rst` returns to `'0'`, all registers read `0x00000000` until written. The first rising edge of `clk` with `rst = '0'` and `we = '1'` performs a normal write.
+- No register, including `f0`, has a reset value other than `0x00000000`.
+
+## Behavior
+
+**State.** There are 32 registers `f0..f31`, each a 32-bit word. If the testbench observes this state directly, it must be a 1-D array of 32-bit words indexed `0..31`, where index `i` is register `f[i]`. All normative checks use the ports only.
+
+**Inputs**
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; writes commit on the rising edge. |
+| `rst` | Asynchronous active-high reset (see Reset). |
+| `rs1_addr`, `rs2_addr`, `rs3_addr` | Unsigned 5-bit register index (`0..31`) for read ports 1, 2 and 3. |
+| `we` | Write enable: `'1'` requests a write of `wdata` to `f[rd_addr]`, `'0'` requests none. |
+| `rd_addr` | Unsigned 5-bit index (`0..31`) of the write destination. Significant only when `we = '1'`. |
+| `wdata` | 32-bit word to write. Significant only when `we = '1'`. |
+
+**Outputs.** For each N in {1, 2, 3}, with `rst = '0'`:
+
+```text
+rsN_data = wdata              if we = '1' and rsN_addr = rd_addr
+rsN_data = f[rsN_addr]        otherwise
+```
+
+With `rst = '1'`, `rsN_data = 0x00000000`.
+
+**State update.** On each rising edge of `clk` with `rst = '0'`:
+
+```text
+if we = '1': f[rd_addr] <- wdata      (all 32 bits, all other registers unchanged)
+if we = '0': no change
+```
+
+**Data transparency.** Words are stored and returned bit-exactly: bit `i` of `wdata` becomes bit `i` of the register and of the read output. There is no masking, extension, NaN canonicalization, byte reordering or interpretation of the contents.
+
+**`f0`.** `f0` is an ordinary register. It is written, stored, bypassed and read exactly like `f1..f31`, and it is not forced to zero.
+
+**Input domain.** `we`, `rst` and all address bits are expected to be `'0'` or `'1'`. Behaviour for other values (`'U'`, `'X'`, `'Z'`, ...) on those inputs is unspecified, and tests shall not drive them. `wdata` only needs to be defined when `we = '1'`.
+
+## Operations
+
+There is no opcode. The encoded selectors are:
+
+| Selector | Encoding | Effect |
+|---|---|---|
+| `rs1_addr` | unsigned binary `00000`..`11111` | Selects `f0`..`f31` for `rs1_data`. |
+| `rs2_addr` | unsigned binary `00000`..`11111` | Selects `f0`..`f31` for `rs2_data`. |
+| `rs3_addr` | unsigned binary `00000`..`11111` | Selects `f0`..`f31` for `rs3_data`. |
+| `rd_addr` | unsigned binary `00000`..`11111` | Selects `f0`..`f31` as the write destination and as the bypass match address. |
+| `we` | `'0'` | No write and no bypass; `rd_addr` and `wdata` are ignored. |
+| `we` | `'1'` | Write `wdata` to `f[rd_addr]` at the next rising edge (if `rst = '0'`), and bypass `wdata` to every read port whose address equals `rd_addr`. |
+
+All 32 address codes are valid on every address port, and address bit 4 is the most significant. No address is reserved or special.
+
+## Edge cases
+
+- **Write to `f0`:** stores `wdata`, and later reads of address `00000` return it. A non-zero value in `f0` persists until overwritten or reset.
+- **Bypass on `f0`:** with `we = '1'` and `rd_addr = 00000`, a read of address `00000` returns `wdata`, never a forced zero.
+- **`we = '0'` with matching address:** no bypass. The read returns the stored `f[rsN_addr]` even if `rd_addr = rsN_addr` and `wdata` differs.
+- **`we = '1'` with non-matching address:** the read returns the stored `f[rsN_addr]`, and `wdata` does not appear on that port.
+- **Several ports matching:** any subset of the three ports whose address equals `rd_addr` gets `wdata` at once, while the remaining ports return their stored registers.
+- **All read ports on one address:** all three outputs are identical.
+- **Bypass is combinational in `wdata` and `rd_addr`:** with `we = '1'` held and no clock edge, changing `wdata` changes the matching outputs immediately. Changing `rd_addr` away from a port's address returns that port to the stored (old) value.
+- **Overwrite:** successive writes to the same register leave the most recent value. Writes on consecutive edges to different registers all take effect.
+- **Extreme data values:** `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FC00000`, signaling-NaN patterns such as `0x7F800001`, and arbitrary patterns are all stored and returned unchanged.
+- **Reset with a write in progress:** a rising edge with `rst = '1'` and `we = '1'` writes nothing, outputs remain `0x00000000`, and after reset is released the target register reads `0x00000000`.
+- **Asynchronous reset without a clock:** asserting `rst` between clock edges clears all registers and outputs immediately. If `rst` is deasserted with no intervening rising edge, all registers still read `0x00000000`.
+- **No write on other events:** the falling edge of `clk`, or changes of `we`, `rd_addr` and `wdata` between rising edges, modify no register.
+
+## Test strategy
+
+All checks drive and observe ports only. "Settle" means waiting a small delay with no clock edge before sampling outputs. Every expected value comes from a reference model of 32 words, zeroed by reset and updated only by a rising edge with `rst = '0'` and `we = '1'`.
+
+**Distinguishable data rule.** Before any selection check, all 32 registers must hold pairwise-distinct, non-zero words. Each word must have four different bytes, must differ from its own index, and must differ from the `wdata` used in the check. An example is `V(i) = 0xC3A50F00 + 0x01020304 * (i + 1)`, with uniqueness verified in the test. Bypass `wdata` values must not equal any stored value. This way a wrong register, a wrong port, a stale value, a forced zero, or a sliced or byte-swapped word cannot pass by coincidence.
+
+1. **Reset values (class: `rst = '1'`).**
+   - Assert `rst` with no clock edge. For every address `0..31` on each of the three ports, settle and expect `0x00000000`.
+   - Release `rst` and repeat with `we = '0'`; expect `0x00000000` everywhere.
+
+2. **Reset masks bypass and write (factor: `rst`).**
+   - With `rst = '1'`, `we = '1'`, `rd_addr = A` and non-zero `wdata`, set all three read addresses to `A`. Expect `0x00000000` both before and after a rising edge.
+   - Release `rst` with `we = '0'` and expect `f[A] = 0x00000000`.
+   - Repeat for `A = 0` and at least one `A ≠ 0`.
+
+3. **Write-address decode (class: `rd_addr` one at a time).**
+   - From reset, for each `i` in `0..31`: write `V(i)` to `f[i]` with one rising edge, then set `we = '0'` and read all 32 addresses on one port.
+   - Expect `V(j)` for `j ≤ i` and `0x00000000` for `j > i`. This shows that each write changes exactly one register.
+   - Repeat the fill in descending or shuffled order to break correlation between address order and time order.
+
+4. **Read-address decode per port (class: each `rsN_addr`, one port at a time).**
+   - With all registers holding `V(i)` and `we = '0'`, sweep `rsN_addr` over `0..31` for each port N while the other two addresses stay fixed at a constant address.
+   - Expect `rsN_data = V(rsN_addr)`, and expect the two other outputs to stay at their fixed register's value.
+   - Include single-bit address walks (`00001`, `00010`, `00100`, `01000`, `10000`) and their complements so every address bit is shown to matter.
+
+5. **Port independence and routing (class: port identity).**
+   - Drive three different addresses (`a`, `b`, `c`) and expect `(V(a), V(b), V(c))` on `(rs1_data, rs2_data, rs3_data)`.
+   - Apply all six permutations of the three addresses across the ports to detect swapped or shared ports.
+   - Set all three addresses equal and expect three identical outputs.
+
+6. **`f0` is ordinary.**
+   - Write a non-zero distinct word to address 0 and read it back on each of the three ports.
+   - Perform unrelated writes to other registers and clock several idle cycles, then check that `f0` is still intact.
+   - Overwrite `f0` with a second distinct word and check it.
+   - Check the bypass with `rd_addr = 0` (item 8) explicitly.
+
+7. **Write-enable gating (factor: `we` only).**
+   - With `f[A] = V(A)`, drive `rd_addr = A`, `wdata = W ≠ V(A)` and `we = '0'`, and read `A` on all ports.
+   - Expect `V(A)` before the rising edge (no bypass) and `V(A)` after it (no write).
+   - Change only `we` to `'1'`: expect `W` before the edge (bypass) and `W` after the edge with `we` back at `'0'` (committed).
+
+8. **Bypass match classes (factor: address equality, one port at a time).**
+   - With `we = '1'`, `rd_addr = A` and `wdata = W` distinct from all stored values, and no clock edge, drive each port N in turn to `A` while the other two read addresses `B ≠ A` and `C ≠ A`.
+   - Expect `W` on port N only, and `V(B)`, `V(C)` on the others.
+   - Also cover two ports matching, all three matching, and none matching.
+   - Run this for `A = 0`, `A = 31`, and at least four other addresses, including pairs differing from the non-matching address in a single bit (for example `A = 01000` against `B = 01001`, and `A = 10000` against `B = 00000`). This shows that the full 5-bit comparison is used.
+
+9. **Bypass is combinational (factor: `wdata`, then `rd_addr`, no clock edge).**
+   - With a port matching and `we = '1'`, change `wdata` from `W1` to `W2` without a clock edge; expect the output to follow to `W2`.
+   - Change `rd_addr` to a non-matching address; expect the output to return to the stored `V(A)`, proving nothing was committed.
+   - Change `we` to `'0'` with matching addresses; expect `V(A)`.
+
+10. **Commit after bypass.**
+    - After a rising edge with `we = '1'`, `rd_addr = A` and `wdata = W`, set `we = '0'` and change `wdata` to another value.
+    - Expect `f[A] = W` on all three ports and every other register unchanged, by sweeping all 32 addresses.
+
+11. **Data transparency (factor: data pattern, fixed address, then varied address).**
+    - Write and read back, via both bypass and stored read, on all three ports: `0x00000000`, `0xFFFFFFFF`, `0x80000000`, `0x7FC00000`, `0x7F800001`, `0xFFC00001`, `0x00000001`, `0xAAAAAAAA`, `0x55555555`, `0x01234567`.
+    - Also use walking-one and walking-zero patterns across all 32 bit positions.
+    - Expect bit-exact equality in every case.
+
+12. **Overwrite and sequencing.**
+    - Write `W1` then `W2` to the same register on consecutive edges and expect `W2`.
+    - Write to different registers on consecutive edges and expect both values present.
+    - Rewrite a register with zero after a non-zero value and expect zero, so zero is shown to be a storable value and not a reset artifact.
+
+13. **Edge sensitivity.**
+    - With `we = '1'` and a non-matching read of the target, expect no change across a falling edge.
+    - Pulse `we` to `'1'` and back to `'0'` entirely between rising edges, then read the target with `we = '0'` after the next rising edge; expect the old value.
+
+14. **Asynchronous reset mid-operation.**
+    - Fill all registers with `V(i)`. Assert `rst` away from any clock edge, and expect all outputs `0x00000000` after settling without a clock edge.
+    - Deassert `rst` before any rising edge, sweep all 32 addresses on all ports, and expect `0x00000000`.
+    - Then perform a write and check that normal operation resumes.
+
+15. **Randomized regression.**
+    - Run at least 2000 cycles with random `we` (about 50%), `rd_addr`, `wdata` and three read addresses, biased so that roughly 30% of reads match `rd_addr`, with occasional asynchronous reset pulses.
+    - Each cycle, compare all three outputs against the reference model both before the rising edge (bypass view) and after it (committed view, with new stimulus applied).
+    - Report the seed on failure.
+
+**Pass criterion.** Every comparison is an exact 32-bit equality, and any mismatch on any port in any step fails the component.

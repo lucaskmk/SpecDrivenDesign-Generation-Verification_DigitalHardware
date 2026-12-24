@@ -1,0 +1,224 @@
+# Component semantic contract: load_store_unit
+
+## Public interface
+```vhdl
+entity load_store_unit is
+    port(
+        funct3 : in std_logic_vector(2 downto 0);
+        addr : in std_logic_vector(31 downto 0);
+        mem_read : in std_logic;
+        mem_write : in std_logic;
+        store_data_in : in std_logic_vector(31 downto 0);
+        read_data : in std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        store_data_out : out std_logic_vector(31 downto 0);
+        load_data : out std_logic_vector(31 downto 0);
+        misaligned_load : out std_logic;
+        misaligned_store : out std_logic
+    );
+end load_store_unit;
+```
+
+## Responsibility
+Combinational MEM-stage data-bus adapter. From funct3 derives data_width ("00" byte, "01" half, "10" word; FLW/FSW use funct3 010, so word). Detects misalignment: half with addr(0)='1' or word with addr(1 downto 0) /= "00" gives misaligned_load (when mem_read='1') or misaligned_store (when mem_write='1'). Store path: store_data_out carries the store value unshifted (low 8/16/32 bits of rs2 or raw fs2 bits). Load path: read_data is the little-endian word at addr and 0xFFFFFFFC; selects the byte by addr(1 downto 0) or the halfword by addr(1), sign-extends for LB/LH with resize(signed), zero-extends for LBU/LHU, passes the word for LW/FLW.
+
+## Timing
+
+- The component is purely combinational. It has no clock, no enable and no stored state.
+- Every output is a function of the current input values only. The same inputs always give the same outputs, regardless of earlier inputs.
+- Outputs settle with no clock edge after any input change. A testbench must drive inputs, wait a non-zero simulation time (for example 1 ns) and then sample.
+- Dependencies per output (no other input may influence it):
+
+| Output | Depends on |
+|---|---|
+| `data_width` | `funct3(1 downto 0)` |
+| `store_data_out` | `store_data_in` |
+| `load_data` | `funct3`, `addr(1 downto 0)`, `read_data` |
+| `misaligned_load` | `funct3(1 downto 0)`, `addr(1 downto 0)`, `mem_read` |
+| `misaligned_store` | `funct3(1 downto 0)`, `addr(1 downto 0)`, `mem_write` |
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `funct3` | Bits `[14:12]` of the load/store instruction in MEM. `funct3(1 downto 0)` selects the access size and `funct3(2)` selects zero-extension for byte and halfword loads. |
+| `addr` | Effective byte address of the access, unmasked. Only `addr(1 downto 0)` affects any output. |
+| `mem_read` | `'1'` when the MEM instruction is a load (`LB`/`LH`/`LW`/`LBU`/`LHU`/`FLW`). It only qualifies `misaligned_load`. |
+| `mem_write` | `'1'` when the MEM instruction is a store (`SB`/`SH`/`SW`/`FSW`). It only qualifies `misaligned_store`. |
+| `store_data_in` | Store value: integer `rs2`, or the raw `fs2` bits for `FSW`. |
+| `read_data` | Little-endian 32-bit word at `addr and 0xFFFFFFFC`. `read_data(7 downto 0)` is the byte at the aligned address and `read_data(31 downto 24)` is the byte at aligned address + 3. |
+
+### Size class
+
+The size class comes from `funct3(1 downto 0)` alone:
+
+| `funct3(1 downto 0)` | Size class | `data_width` |
+|---|---|---|
+| `"00"` | byte | `"00"` |
+| `"01"` | half | `"01"` |
+| `"10"` | word | `"10"` |
+| `"11"` | word | `"10"` |
+
+`data_width` is never `"11"`. It is not gated by `mem_read` or `mem_write`.
+
+### Misalignment
+
+`misaligned` is defined as:
+
+- byte: `'0'` always;
+- half: `'1'` if and only if `addr(0) = '1'`;
+- word: `'1'` if and only if `addr(1 downto 0) /= "00"`.
+
+The two flags are:
+
+- `misaligned_load = mem_read and misaligned`
+- `misaligned_store = mem_write and misaligned`
+
+Each flag is qualified independently. If both `mem_read` and `mem_write` are `'1'` on a misaligned access, both flags are `'1'`. If both are `'0'`, both flags are `'0'`.
+
+### Store path
+
+`store_data_out = store_data_in`, bit for bit, for every input combination. The value is not shifted to a byte lane, the upper bits are not masked, and it is not gated by `mem_write`, `funct3`, `addr` or misalignment. The external memory uses `data_width` to take the low 8, 16 or 32 bits.
+
+### Load path
+
+`load_data` is always driven by the rule below. It is not gated by `mem_read` or by misalignment.
+
+- **Byte** — the selected byte `B` is:
+
+| `addr(1 downto 0)` | `B` |
+|---|---|
+| `"00"` | `read_data(7 downto 0)` |
+| `"01"` | `read_data(15 downto 8)` |
+| `"10"` | `read_data(23 downto 16)` |
+| `"11"` | `read_data(31 downto 24)` |
+
+  If `funct3(2) = '0'`, `load_data` is `B` sign-extended to 32 bits. If `funct3(2) = '1'`, `load_data` is `B` zero-extended to 32 bits.
+
+- **Half** — the selected halfword `H` depends on `addr(1)` only; `addr(0)` is ignored:
+
+| `addr(1)` | `H` |
+|---|---|
+| `'0'` | `read_data(15 downto 0)` |
+| `'1'` | `read_data(31 downto 16)` |
+
+  If `funct3(2) = '0'`, `load_data` is `H` sign-extended to 32 bits. If `funct3(2) = '1'`, `load_data` is `H` zero-extended to 32 bits.
+
+- **Word** — `load_data = read_data`, bit for bit, whatever `addr` and `funct3(2)` are. NaN payloads and all other bit patterns are preserved.
+
+## Operations
+
+The selector is `funct3`. All eight encodings are defined.
+
+| `funct3` | Instruction(s) | `data_width` | `load_data` | Misaligned condition |
+|---|---|---|---|---|
+| `000` | `LB` / `SB` | `"00"` | sign-extended byte selected by `addr(1 downto 0)` | never |
+| `001` | `LH` / `SH` | `"01"` | sign-extended halfword selected by `addr(1)` | `addr(0) = '1'` |
+| `010` | `LW` / `SW` / `FLW` / `FSW` (and compressed forms) | `"10"` | `read_data` | `addr(1 downto 0) /= "00"` |
+| `011` | not a valid load/store | `"10"` | `read_data` | `addr(1 downto 0) /= "00"` |
+| `100` | `LBU` | `"00"` | zero-extended byte selected by `addr(1 downto 0)` | never |
+| `101` | `LHU` | `"01"` | zero-extended halfword selected by `addr(1)` | `addr(0) = '1'` |
+| `110` | not a valid load/store | `"10"` | `read_data` | `addr(1 downto 0) /= "00"` |
+| `111` | not a valid load/store | `"10"` | `read_data` | `addr(1 downto 0) /= "00"` |
+
+`data_width` encodings are `"00"` for byte, `"01"` for halfword and `"10"` for word.
+
+Qualifier encodings:
+
+| `mem_read` | `mem_write` | `misaligned_load` | `misaligned_store` |
+|---|---|---|---|
+| `0` | `0` | `0` | `0` |
+| `1` | `0` | `misaligned` | `0` |
+| `0` | `1` | `0` | `misaligned` |
+| `1` | `1` | `misaligned` | `misaligned` |
+
+## Edge cases
+
+- **Upper address bits:** `addr(31 downto 2)` never affects any output. `addr = 0xFFFFFFFF` behaves exactly like `addr = 0x00000003`.
+- **Byte access:** it is never misaligned, for any `addr`.
+- **Misaligned halfword** (`addr(0) = '1'`): `load_data` still follows the half rule using `addr(1)`. Consumers must ignore `load_data` when a misalignment flag is set.
+- **Misaligned word:** `load_data` is still `read_data`.
+- **Sign-extension boundaries:**
+  - byte `0x80` gives `0xFFFFFF80` for `LB` and `0x00000080` for `LBU`;
+  - byte `0x7F` gives `0x0000007F` for both;
+  - halfword `0x8000` gives `0xFFFF8000` for `LH` and `0x00008000` for `LHU`;
+  - halfword `0x7FFF` gives `0x00007FFF` for both.
+- **Neighbouring bits:** only the most significant bit of the selected byte or halfword decides the extension. Bits of `read_data` outside the selected field never appear in `load_data`.
+- **Store with wide data:** with `funct3 = 000` and `store_data_in = 0xDEADBEEF`, `store_data_out = 0xDEADBEEF`. The value is not masked and not shifted for any `addr`.
+- **`funct3(2)` on stores and word accesses:** it has no effect on `data_width`, `store_data_out` or the misalignment flags, and no effect on `load_data` in the word class.
+- **Idle stage** (`mem_read = mem_write = '0'`): both flags are `'0'`. The other outputs still follow their rules.
+- **Undefined inputs:** behaviour for input bits other than `'0'` or `'1'` is unspecified and must not be tested. For fully defined inputs every output bit is `'0'` or `'1'`.
+
+## Test strategy
+
+All tests are combinational: drive, wait a non-zero time, sample. Expected values come from a Python reference model of the rules above. Unless a test is varying it, hold each input at a fixed non-trivial baseline so that exactly one semantic factor changes per check.
+
+1. **`data_width` decode**
+   - Control classes: all 8 `funct3` values.
+   - Relation: `funct3(1 downto 0)` → `data_width`, with `"11"` mapping to `"10"`.
+   - For each `funct3`, assert the table value.
+   - Invariance: for each `funct3`, toggle one at a time `mem_read`, `mem_write`, each of `addr(1 downto 0)`, `addr(31 downto 2)` (all zeros versus all ones), `store_data_in` and `read_data`. `data_width` must not change.
+   - Assert `data_width` is never `"11"`.
+
+2. **Byte lane selection**
+   - Control classes: `funct3` in {`000`, `100`} × `addr(1 downto 0)` in {`00`, `01`, `10`, `11`}.
+   - Relation: `addr(1 downto 0)` chooses which byte of `read_data` reaches `load_data(7 downto 0)`.
+   - Use `read_data` with four pairwise distinct bytes so a wrong lane is detected: `0x11223344` (all byte MSBs 0) and `0x81A2C3E4` (all byte MSBs 1).
+   - Assert the full 32-bit `load_data`.
+   - With `read_data` fixed, vary only `addr(1 downto 0)` and check the output follows the lane.
+   - With `addr` fixed, change only the selected byte and check the output changes; change only one non-selected byte at a time and check the output does not change.
+
+3. **Halfword selection**
+   - Control classes: `funct3` in {`001`, `101`} × `addr(1)` in {`0`, `1`} × `addr(0)` in {`0`, `1`}.
+   - Relation: `addr(1)` chooses the lower or upper halfword; `addr(0)` has no effect on `load_data`.
+   - Use `read_data` with distinct halves: `0x12345678`, `0x9ABCDEF0`, and `0x1234F678` / `0xF2345678`, where the two halves have different MSBs.
+   - Assert the full 32-bit `load_data`.
+   - Vary only `addr(1)`: the output switches half. Vary only `addr(0)`: `load_data` is unchanged. Modify only the non-selected half: the output is unchanged.
+
+4. **Extension (signed versus unsigned)**
+   - Relation: `funct3(2)` → sign-extension or zero-extension of the selected field.
+   - For each byte lane, use a `read_data` in which only the selected byte has its MSB set (`0x00000080`, `0x00008000`, `0x00800000`, `0x80000000`) and the complement in which only the selected byte has its MSB clear (`0xFFFFFF7F`, `0xFFFF7FFF`, `0xFF7FFFFF`, `0x7FFFFFFF`). This shows the extension bit comes from the selected byte, not from a neighbour or from `read_data(31)`.
+   - Do the same for each halfword position: `0x00008000`, `0x80000000`, `0xFFFF7FFF`, `0x7FFFFFFF`.
+   - For each pattern, toggle only `funct3(2)`. Assert the upper bits are all ones exactly when `funct3(2) = '0'` and the selected MSB is 1, and all zeros otherwise. The low field must be identical in both cases.
+   - Check the boundary values `0x7F`/`0x80`/`0xFF`/`0x00` in every byte lane and `0x7FFF`/`0x8000`/`0xFFFF`/`0x0000` in each halfword position.
+
+5. **Word pass-through**
+   - Control classes: `funct3` in {`010`, `011`, `110`, `111`} × all four `addr(1 downto 0)`.
+   - Relation: `load_data = read_data` exactly.
+   - Use `0x00000000`, `0xFFFFFFFF`, `0x12345678`, `0x7FC00000`, `0x7F800001` (an sNaN, which must not be canonicalised), `0x80000000`, walking-one patterns across all 32 bits, and random words.
+   - Vary only `addr(1 downto 0)`: `load_data` is unchanged.
+
+6. **Load path is ungated**
+   - For one representative of each size class, toggle only `mem_read`, then only `mem_write`, then only `store_data_in`, then only `addr(31 downto 2)`. `load_data` must not change.
+
+7. **Store pass-through**
+   - Relation: `store_data_out = store_data_in`.
+   - Use `0xDEADBEEF`, `0x00000000`, `0xFFFFFFFF`, walking-one over all 32 bits, and random words.
+   - Sweep each of the following one at a time, holding the others: all 8 `funct3` values, all four `addr(1 downto 0)`, `mem_write` in {0, 1}, `mem_read` in {0, 1}, `read_data` in two distinct values. `store_data_out` must equal `store_data_in` every time.
+   - Explicitly check the byte class at `addr(1 downto 0) = "11"` with `0xDEADBEEF`, to rule out both lane shifting and masking.
+
+8. **Misalignment detection**
+   - Exhaustive over `funct3` (8) × `addr(1 downto 0)` (4) × `mem_read` (2) × `mem_write` (2), 128 cases. Assert both flags against the reference model.
+   - Within that sweep, assert explicitly:
+     - byte class: both flags are `'0'` for all 4 offsets, even with both qualifiers at `'1'`;
+     - half class: the flag follows `addr(0)` only (offsets `01` and `11` misaligned, `00` and `10` aligned), so toggling only `addr(1)` leaves the flags unchanged;
+     - word class: offsets `01`, `10` and `11` are misaligned and `00` is aligned;
+     - toggling only `mem_read` changes only `misaligned_load`, and toggling only `mem_write` changes only `misaligned_store`;
+     - with both qualifiers at `'1'` on a misaligned access, both flags are `'1'`; with both at `'0'`, both are `'0'`;
+     - toggling only `funct3(2)` leaves the flags unchanged.
+   - Invariance: repeat a misaligned and an aligned case with `addr(31 downto 2)` all zeros, all ones and random, and with `read_data` and `store_data_in` changed. The flags must not change.
+
+9. **Randomised cross-check**
+   - At least 2000 fully random input vectors, with all inputs drawn from defined `'0'`/`'1'` bits and a fixed, logged seed.
+   - Compare all five outputs against the Python reference model.
+   - On failure, report the complete input vector.
+
+10. **Statelessness**
+    - Apply vector A, then B, then A again. The outputs for the two applications of A must be identical.
+    - Repeat for several pairs in which A and B differ in size class and qualifiers.

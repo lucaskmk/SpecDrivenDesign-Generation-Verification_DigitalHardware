@@ -1,0 +1,200 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        rs1_val : in std_logic_vector(31 downto 0);
+        rs2_val : in std_logic_vector(31 downto 0);
+        is_compressed : in std_logic;
+        taken : out std_logic;
+        target : out std_logic_vector(31 downto 0);
+        link : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+Combinational EX-stage control transfer. It evaluates the branch condition from funct3 (BEQ, BNE, BLT, BGE, BLTU, BGEU). taken = is_jal or is_jalr or (is_branch and condition). target = (rs1 + imm) with bit 0 cleared for JALR, else pc + imm. link = pc + 2 if is_compressed, else pc + 4.
+
+## Timing
+
+`branch_unit` is purely combinational. It has no clock, no handshake and no stored state.
+
+- `taken`, `target` and `link` depend only on the current input values. They settle within the same simulation time step (delta cycles only) after any input change, with a latency of zero clock cycles.
+- Identical inputs always produce identical outputs, regardless of earlier inputs.
+- A test drives all inputs, waits a nonzero settling time (for example 1 ns) and then samples all outputs.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `is_branch` | `'1'` marks a conditional branch. |
+| `is_jal` | `'1'` marks a direct unconditional jump. |
+| `is_jalr` | `'1'` marks an indirect unconditional jump. |
+| `funct3` | Selects the branch condition (see Operations). |
+| `pc` | 32-bit address of the current instruction. |
+| `imm` | 32-bit offset, already sign-extended (and already expanded for compressed instructions). The unit uses all 32 bits as given and applies no further extension or shift. |
+| `rs1_val` | First comparison operand, and the base address for JALR. |
+| `rs2_val` | Second comparison operand. |
+| `is_compressed` | `'1'` if the current instruction is 16 bits long, `'0'` if it is 32 bits long. |
+
+### `taken`
+
+`taken = is_jal OR is_jalr OR (is_branch AND condition)`
+
+- `condition` is defined in Operations.
+- With all three class flags `'0'`, `taken = '0'` for every `funct3` and operand value.
+- `funct3`, `rs1_val` and `rs2_val` cannot make `taken` `'0'` when `is_jal` or `is_jalr` is `'1'`.
+
+### `target`
+
+All additions are 32-bit modulo 2^32, with the carry out discarded.
+
+- If `is_jalr = '1'`: `target = (rs1_val + imm) AND 0xFFFFFFFE`. Bit 0 is cleared after the addition. Bit 1 and all higher bits are preserved.
+- If `is_jalr = '0'`: `target = pc + imm`. No bit is cleared or forced, including bit 0.
+
+`target` is always driven with this value, whether or not `taken` is `'1'`, and also when all class flags are `'0'`. It does not depend on `is_branch`, `is_jal`, `funct3`, `rs2_val` or `is_compressed`.
+
+### `link`
+
+- If `is_compressed = '1'`: `link = pc + 2`.
+- If `is_compressed = '0'`: `link = pc + 4`.
+
+The addition is modulo 2^32. `link` is always driven, for every instruction class and whether or not the transfer is taken. It depends only on `pc` and `is_compressed`.
+
+### Scope
+
+The unit does not select the next sequential PC, write registers, flush anything or raise exceptions. A consumer uses `target` only when `taken = '1'`, and uses `link` only when the instruction writes a link register.
+
+Behavior for input values other than `'0'` and `'1'` is unspecified.
+
+## Operations
+
+`condition` is selected by `funct3`:
+
+| `funct3` | Name | `condition` is true when |
+|---|---|---|
+| `000` | BEQ | `rs1_val = rs2_val` (all 32 bits) |
+| `001` | BNE | `rs1_val /= rs2_val` (any of the 32 bits) |
+| `010` | reserved | never |
+| `011` | reserved | never |
+| `100` | BLT | `rs1_val < rs2_val`, both two's-complement signed |
+| `101` | BGE | `rs1_val >= rs2_val`, both two's-complement signed |
+| `110` | BLTU | `rs1_val < rs2_val`, both unsigned |
+| `111` | BGEU | `rs1_val >= rs2_val`, both unsigned |
+
+The class flags have these encodings:
+
+| `is_jalr` | `is_jal` | `is_branch` | `taken` | `target` form |
+|---|---|---|---|---|
+| 0 | 0 | 0 | `0` | `pc + imm` |
+| 0 | 0 | 1 | `condition` | `pc + imm` |
+| 0 | 1 | any | `1` | `pc + imm` |
+| 1 | any | any | `1` | `(rs1_val + imm)` with bit 0 cleared |
+
+## Edge cases
+
+- **Reserved `funct3` (`010`, `011`):** a branch is not taken. Jumps are still taken.
+- **Multiple class flags:** every combination is defined by the table above. `is_jalr` alone decides the `target` form.
+- **Equal operands:** BEQ, BGE and BGEU are true. BNE, BLT and BLTU are false.
+- **Sign boundary:** `0x80000000` is the smallest signed value and is greater than `0x7FFFFFFF` when unsigned.
+- **All ones:** `0xFFFFFFFF` is -1 when signed and the maximum value when unsigned.
+- **Negative offset:** `imm = 0xFFFFFFFC` subtracts 4 through modular addition.
+- **Wraparound:** `target` and `link` wrap past `0xFFFFFFFF` to low addresses.
+- **JALR with an odd sum:** only bit 0 is cleared, and only after adding. A result with bit 1 set is valid.
+- **Halfword-aligned `pc`:** `pc` with bit 1 set is used unchanged.
+- **Zero offset:** `target = pc` for JAL or a branch. This is valid for a self-loop.
+
+## Test strategy
+
+All checks are black-box Cocotb tests. For every vector, drive all nine inputs, wait 1 ns, and compare all three outputs with the values required by this contract. Values below are hexadecimal.
+
+### 1. Condition selection and signedness
+
+Set `is_branch=1`, `is_jal=0`, `is_jalr=0`. For each operand pair, apply all eight `funct3` values while holding everything else constant. `taken` must equal the table entry. Reserved codes `010` and `011` must give 0 for every pair.
+
+| `rs1_val` | `rs2_val` | BEQ | BNE | BLT | BGE | BLTU | BGEU |
+|---|---|---|---|---|---|---|---|
+| 00000005 | 00000005 | 1 | 0 | 0 | 1 | 0 | 1 |
+| 00000003 | 00000007 | 0 | 1 | 1 | 0 | 1 | 0 |
+| 00000007 | 00000003 | 0 | 1 | 0 | 1 | 0 | 1 |
+| FFFFFFFF | 00000001 | 0 | 1 | 1 | 0 | 0 | 1 |
+| 00000001 | FFFFFFFF | 0 | 1 | 0 | 1 | 1 | 0 |
+| 80000000 | 7FFFFFFF | 0 | 1 | 1 | 0 | 0 | 1 |
+| 7FFFFFFF | 80000000 | 0 | 1 | 0 | 1 | 1 | 0 |
+| 80000000 | 80000000 | 1 | 0 | 0 | 1 | 0 | 1 |
+| FFFFFFFE | FFFFFFFF | 0 | 1 | 1 | 0 | 1 | 0 |
+| 00010000 | 00000000 | 0 | 1 | 0 | 1 | 0 | 1 |
+
+### 2. Full-width equality
+
+Set `rs1_val = A5A5A5A5`. For each `i` from 0 to 31, set `rs2_val = rs1_val XOR (1 << i)`. BEQ must give `taken=0` and BNE must give `taken=1`. With `rs2_val = rs1_val`, the results must be reversed.
+
+### 3. Class flags control `taken`
+
+Run all eight combinations of `is_branch`, `is_jal` and `is_jalr` with `funct3=000`, once with equal operands (5, 5) and once with unequal operands (5, 6). `taken` must follow the class table. Repeat with `funct3=010` to show that jumps ignore a reserved selector.
+
+### 4. Target base selection
+
+Use `pc=00001000`, `rs1_val=00002000`, `rs2_val=00003000`, `imm=00000010`. These distinct values expose a wrong source.
+
+- For all four combinations with `is_jalr=0`, `target` must be `00001010`.
+- For all four combinations with `is_jalr=1`, `target` must be `00002010`.
+
+Change only `imm` to `FFFFFFFC`. The results must become `00000FFC` and `00001FFC` respectively.
+
+### 5. Target arithmetic and bit 0
+
+| `is_jalr` | `pc` | `rs1_val` | `imm` | Required `target` |
+|---|---|---|---|---|
+| 1 | 00001000 | 00002001 | 00000000 | 00002000 |
+| 1 | 00001000 | 00002000 | 00000003 | 00002002 |
+| 1 | 00001000 | 00002001 | 00000001 | 00002002 |
+| 1 | 00001000 | FFFFFFFF | 00000002 | 00000000 |
+| 1 | 00001000 | 12345678 | 80000000 | 92345678 |
+| 0 | 00001000 | 00002000 | 00000003 | 00001003 |
+| 0 | 00001002 | 00002000 | 00000000 | 00001002 |
+| 0 | FFFFFFFE | 00002000 | 00000004 | 00000002 |
+| 0 | 12345678 | 00002000 | 80000000 | 92345678 |
+
+### 6. Link selection and arithmetic
+
+For each `pc` below, toggle only `is_compressed`.
+
+| `pc` | `link` when compressed | `link` when not compressed |
+|---|---|---|
+| 00001000 | 00001002 | 00001004 |
+| 00001002 | 00001004 | 00001006 |
+| 0000FFFE | 00010000 | 00010002 |
+| FFFFFFFC | FFFFFFFE | 00000000 |
+| FFFFFFFE | 00000000 | 00000002 |
+
+Repeat the `00001000` row under each of the eight class-flag combinations. `link` must not change.
+
+### 7. Output independence
+
+Start from a JAL vector, a JALR vector, a taken branch and a not-taken branch. Change one input at a time and check these relations:
+
+- `is_compressed` changes `link` only.
+- `rs2_val` never changes `target` or `link`.
+- `imm` changes `target` only.
+- `pc` never changes `taken`. It changes `link`, and changes `target` only when `is_jalr=0`.
+- `rs1_val` never changes `link`. It changes `target` only when `is_jalr=1`.
+- `funct3` never changes `target` or `link`.
+
+### 8. Randomized comparison
+
+Run at least 5000 vectors with a fixed, logged seed. Randomize all inputs, including all class-flag combinations and all `funct3` codes. Draw operands from a mix of uniform 32-bit values, the boundary values `0`, `1`, `7FFFFFFF`, `80000000` and `FFFFFFFF`, and forced-equal pairs. Compare all three outputs with an independent Python model of the Behavior and Operations sections. A failure message must report the seed, all inputs, and the expected and actual outputs.

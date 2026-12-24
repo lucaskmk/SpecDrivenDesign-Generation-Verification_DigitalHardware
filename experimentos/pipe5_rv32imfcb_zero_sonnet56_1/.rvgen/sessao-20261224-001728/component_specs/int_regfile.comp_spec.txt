@@ -1,0 +1,176 @@
+# Component semantic contract: int_regfile
+
+## Public interface
+```vhdl
+entity int_regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        waddr : in std_logic_vector(4 downto 0);
+        wdata : in std_logic_vector(31 downto 0);
+        raddr1 : in std_logic_vector(4 downto 0);
+        raddr2 : in std_logic_vector(4 downto 0);
+        rdata1 : out std_logic_vector(31 downto 0);
+        rdata2 : out std_logic_vector(31 downto 0)
+    );
+end int_regfile;
+```
+
+## Responsibility
+32 x 32-bit integer registers with two asynchronous read ports and one synchronous write port. x0 always reads zero and ignores writes. Includes a same-cycle WB->ID write-through bypass. Asynchronous reset clears all registers.
+
+## Timing
+
+- **Reads** (`rdata1`, `rdata2`) are combinational, with zero clock latency. A change on `raddr1`, `raddr2`, `we`, `waddr`, `wdata` or `rst` is reflected on the affected outputs without a clock edge.
+- **Writes** are synchronous to the rising edge of `clk`. A write is committed at a rising edge when, at that edge, `rst = '0'`, `we = '1'` and `waddr /= "00000"`. The stored value is the `wdata` present at that edge.
+- **Write-through bypass:** while a write is pending (`rst = '0'`, `we = '1'`, `waddr /= "00000"`), a read port addressing `waddr` presents `wdata` in the same cycle, before the edge that commits it.
+- The falling edge of `clk`, and the level of `clk`, have no effect on stored values.
+- Callers must keep `we`, `waddr` and `wdata` stable around the rising edge, and must not release `rst` coincidentally with a rising edge. Behavior under such a violation is not defined by this contract.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+- On assertion, all registers are cleared to `0x00000000` without requiring a clock edge.
+- While `rst = '1'`, `rdata1` and `rdata2` are `0x00000000` for every read address, regardless of `we`, `waddr`, `wdata` and `clk`. Reset takes priority over the bypass.
+- While `rst = '1'`, no write is committed, including at rising edges.
+- After release, every register reads `0x00000000` until it is written. A write attempted during reset is not remembered or applied later.
+- The first rising edge with `rst = '0'` can commit a write.
+
+## Behavior
+
+The component holds 32 architectural registers, `x0` to `x31`, each 32 bits wide. `waddr`, `raddr1` and `raddr2` are unsigned register numbers, with bit 4 the most significant.
+
+**Inputs**
+
+| Port | Meaning |
+|---|---|
+| `clk` | Write clock, rising edge active. |
+| `rst` | Asynchronous reset, active high. |
+| `we` | Write enable. `'1'` requests a write. |
+| `waddr` | Destination register number. |
+| `wdata` | 32-bit value to write. |
+| `raddr1` | Register number selected by read port 1. |
+| `raddr2` | Register number selected by read port 2. |
+
+**Outputs**
+
+For each port `n` in {1, 2}, `rdatan` is determined by the first matching rule:
+
+1. If `rst = '1'`, then `0x00000000`.
+2. Else if `raddrn = "00000"`, then `0x00000000`.
+3. Else if `we = '1'` and `waddr = raddrn`, then `wdata`.
+4. Else the value most recently committed to register `raddrn` since the last reset, or `0x00000000` if there is none.
+
+**State update**
+
+At a rising edge of `clk` with `rst = '0'`, `we = '1'` and `waddr /= "00000"`, register `waddr` takes the value of `wdata`, all 32 bits unchanged. All other registers keep their values. In every other case without reset, all registers keep their values.
+
+The two read ports are independent and identical in behavior. Reading has no side effects. Data is not extended, masked, reordered or otherwise transformed.
+
+## Operations
+
+none
+
+## Edge cases
+
+| Condition | Required result |
+|---|---|
+| `we = '1'`, `waddr = 0`, any `wdata` | The write is ignored. No register changes. |
+| `raddrn = 0` while `we = '1'`, `waddr = 0`, `wdata /= 0` | `rdatan = 0`, both before and after the edge. The bypass never applies to `x0`. |
+| `raddr1 = raddr2` | Both ports return the same value, including a bypassed value. |
+| `raddr1 = raddr2 = waddr /= 0`, `we = '1'` | Both ports return `wdata`. |
+| Only one read address matches `waddr` | Only that port is bypassed. The other returns its own register. |
+| `we = '0'`, `raddrn = waddr` | No bypass and no write. The port returns the stored value. |
+| `wdata` changes between edges while a write is pending | A matching read port follows `wdata`. Only the value present at the rising edge is stored. |
+| `we` deasserted before the rising edge | A matching port returns to the old stored value. Nothing is written. |
+| Consecutive writes to one register | The last committed value wins. |
+| `x31` | An ordinary writable register. |
+| `rst` asserted while a write is pending | Outputs become zero immediately, and the write is not committed. |
+
+Behavior for inputs containing values other than `'0'` and `'1'` is not specified.
+
+## Test strategy
+
+All items below are required. Tests observe only the public ports.
+
+**Method**
+
+- Drive `clk` manually, not with a free-running clock, so that "no edge" can be proven.
+- After changing inputs, wait 1 ns before sampling.
+- "Write `r = v`" means: with `clk` low, set `we = 1`, `waddr = r`, `wdata = v`; raise `clk`; lower `clk`; set `we = 0`.
+- Verify stored values only with `we = 0`, so the bypass cannot hide a failed write.
+- Use these source values for `i` in 1..31: `V(i) = (i << 24) | (i << 16) | ((31 - i) << 8) | 0x5A` and `W(i) = V(i) XOR 0xFFFFFFFF`. All 62 values are distinct and nonzero.
+
+**T1. Reset state and priority**
+
+1. Without any clock edge, assert `rst`. Read all 32 addresses on both ports and expect zero.
+2. With `rst = 1`, set `we = 1`, `waddr = 5`, `raddr1 = raddr2 = 5`, `wdata = V(5)`. Expect zero on both ports before and after a rising edge.
+3. Set `we = 0`, release `rst`, and read `x5`. Expect zero.
+
+**T2. Write and read address selection**
+
+1. Write `x_i = V(i)` for all `i` in 1..31.
+2. With `we = 0`, sweep `raddr1 = 0..31` while `raddr2 = 31 - raddr1`. Each port must return the value for its own address, with `x0` returning zero.
+3. Repeat the writes with `W(i)` in descending order, then repeat the sweep.
+
+This detects wrong selection, address aliasing and swapped ports.
+
+**T3. Write isolation**
+
+1. Preload `x_i = V(i)`.
+2. For each target `k` in 1..31, write `x_k = W(k)`.
+3. After each write, read all 32 registers. Only `x_k` may have changed by that write.
+4. Restore `x_k = V(k)` before the next target.
+
+**T4. Data path integrity**
+
+For one register, write and read back on both ports, one value at a time: `0x00000000`, `0xFFFFFFFF`, `0xAAAAAAAA`, `0x55555555`, and every walking-one value `1 << b` for `b` in 0..31.
+
+**T5. Write timing**
+
+With `x7 = V(7)` and `raddr1 = 7`:
+
+1. With `we = 1`, `waddr = 7`, `wdata = W(7)` and `clk` low, remove `we` without an edge. Expect `V(7)`.
+2. Raise `clk` with `we = 0`, then set `we = 1` while `clk` stays high, then set `we = 0`. Lower `clk`. Expect `V(7)`.
+3. Raise `clk`, then set `we = 1` while high, lower `clk` (falling edge with `we = 1`), then set `we = 0`. Expect `V(7)`.
+4. Set `we = 1` with `wdata = 0x11111111`, then change it to `0x22222222` before the rising edge. After the edge with `we = 0`, expect `0x22222222`.
+
+**T6. Write enable**
+
+With `x_i = V(i)` preloaded, apply rising edges with `we = 0`, `waddr = i`, `wdata = W(i)` for all `i`. All registers must still read `V(i)`.
+
+**T7. Bypass, one factor at a time**
+
+Preload `x9 = V(9)` and `x10 = V(10)`. The base case is `we = 1`, `waddr = 9`, `wdata = W(9)`, `raddr1 = 9`, `raddr2 = 10`, with no edge. Expect `rdata1 = W(9)` and `rdata2 = V(10)`. From the base case, vary only one factor per step and restore it afterwards:
+
+| Change | Expected `rdata1`, `rdata2` |
+|---|---|
+| `we = 0` | `V(9)`, `V(10)` |
+| `waddr = 10` | `V(9)`, `W(9)` |
+| `waddr = 11` | `V(9)`, `V(10)` |
+| `raddr1 = 10` | `V(10)`, `V(10)` |
+| `raddr2 = 9` | `W(9)`, `W(9)` |
+| `wdata = 0x13579BDF` | `0x13579BDF`, `V(10)` |
+
+Also repeat the match case for every `waddr` in 1..31 on each port separately, with stored `V(i)` and pending `W(i)`.
+
+For address-bit discrimination, for each `waddr = a` in 1..31 and each bit `b` in 0..4, set the read address to `a XOR (1 << b)` with a write pending. Expect the stored value of that address (zero for `x0`), not `wdata`.
+
+**T8. `x0`**
+
+1. With `we = 1`, `waddr = 0`, `wdata = 0xFFFFFFFF` and `raddr1 = raddr2 = 0`, expect zero before and after a rising edge.
+2. With `x1..x31` preloaded with `V(i)`, perform that write. All other registers must be unchanged, and `x0` must read zero with `we = 0`.
+
+**T9. Asynchronous clear of stored state**
+
+1. Preload all registers with `V(i)` and set `we = 0`.
+2. With no clock edge, pulse `rst` high and then low.
+3. Read all addresses on both ports and expect zero.
+4. Repeat the pulse with `clk` held high.
+5. After release, write `x3 = V(3)` on the first rising edge and read it back.
+
+**T10. Randomized comparison**
+
+Run at least 2000 cycles with a fixed, reported seed against a reference model of the output rules above. Randomize `we`, `waddr`, `wdata`, `raddr1` and `raddr2`, with read addresses forced equal to `waddr` often enough to exercise the bypass. Include occasional reset pulses. Compare both outputs before and after each rising edge.

@@ -1,0 +1,338 @@
+# Component semantic contract: fpu_misc
+
+## Public interface
+```vhdl
+entity fpu_misc is
+    port(
+        fp_op : in std_logic_vector(4 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        x_src : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0);
+        to_round : out std_logic;
+        sign : out std_logic;
+        exp : out signed(11 downto 0);
+        mant : out std_logic_vector(26 downto 0);
+        special : out std_logic;
+        special_result : out std_logic_vector(31 downto 0);
+        special_flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_misc;
+```
+
+## Responsibility
+Combinational FP unit for fp_op 9 to 23: sign injection, min/max, compares, classify, raw moves and conversions.
+
+x_src is the integer rs1 value, used by CVT_S_W, CVT_S_WU and MV_W_X. result is the final value for every operation except CVT_S_W and CVT_S_WU, and flags holds its flags.
+
+FCVT.W and FCVT.WU round internally using rm, saturate with NV, and otherwise set NX if inexact.
+
+Int-to-float conversions drive sign, exp, mant, special and special_result in the fp_round input format (zero uses special = '1'). to_round = '1' tells cpu to take the value and flags from fp_round.
+
+## Timing
+
+- `fpu_misc` is purely combinational. It has no clock, no handshake and no state.
+- Every output is a function of the current values of `fp_op`, `rm`, `a`, `b` and `x_src` only.
+- Outputs settle in the same cycle as the inputs. Zero clock edges of latency are permitted.
+- Every output has a defined value for every input combination, including unused opcodes and invalid `rm` values.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Input | Meaning |
+|---|---|
+| `fp_op` | Operation selector. See `## Operations`. |
+| `rm` | Effective rounding mode, with `DYN` already resolved by the caller. Used only by `CVT_W_S` and `CVT_WU_S`. |
+| `a` | Raw binary32 `rs1` value from the FP register file. |
+| `b` | Raw binary32 `rs2` value from the FP register file. |
+| `x_src` | Integer `rs1` value. Used only by `CVT_S_W`, `CVT_S_WU` and `MV_W_X`. |
+
+An input not listed as used by the selected operation has no effect on any output.
+
+### Outputs
+
+| Output | Meaning |
+|---|---|
+| `result` | Final 32-bit value of every supported operation except `CVT_S_W` and `CVT_S_WU`. |
+| `flags` | Flags belonging to `result`, ordered `NV, DZ, OF, UF, NX` from bit 4 down to bit 0. |
+| `to_round` | `'1'` only for `CVT_S_W` and `CVT_S_WU`. It tells the CPU to take both value and flags from `fp_round`. |
+| `sign`, `exp`, `mant`, `special`, `special_result`, `special_flags` | Request to `fp_round`. Meaningful only when `to_round = '1'`. |
+
+`DZ`, `OF` and `UF` are always `'0'` on `flags` and `special_flags`.
+
+### Values of outputs that do not apply
+
+- When `to_round = '0'`: `sign = '0'`, `exp = 0`, `mant = 0`, `special = '0'`, `special_result = 0x00000000` and `special_flags = "00000"`.
+- When `to_round = '1'`: `result = 0x00000000` and `flags = "00000"`.
+- For an unsupported `fp_op` (0 to 8 and 24 to 31), every output is zero, including `to_round`.
+
+### `fp_round` request format
+
+This contract fixes the format as follows, and `fp_round` must use the same definition.
+
+- `sign` is the sign of the value, where `'1'` means negative.
+- `exp` is a signed, **unbiased** binary exponent.
+- `mant` is a 27-bit significand with the leading one at bit 26.
+  - Bits `26 downto 3` are the 24 significand bits.
+  - Bit 2 is guard, bit 1 is round, and bit 0 is sticky.
+- When `special = '0'`, the exact value to be rounded is represented by `(-1)^sign * (mant / 2^26) * 2^exp`, with bit 0 also recording any discarded nonzero bits.
+- When `special = '1'`, `special_result` and `special_flags` are the final value and flags.
+
+### Binary32 classes used below
+
+| Class | Exponent `[30:23]` | Fraction `[22:0]` |
+|---|---|---|
+| Zero | 0 | 0 |
+| Subnormal | 0 | nonzero |
+| Normal | 1 to 254 | any |
+| Infinity | 255 | 0 |
+| Signaling NaN (`sNaN`) | 255 | nonzero, bit 22 = 0 |
+| Quiet NaN (`qNaN`) | 255 | bit 22 = 1 |
+
+The canonical NaN is `0x7FC00000`. Subnormals keep their exact values and are never flushed to zero.
+
+## Operations
+
+The `fp_op` numbering below is assigned by this contract. Decoders and other dependent components must use it.
+
+| `fp_op` (decimal) | Binary | Name | Uses | Output |
+|---:|---|---|---|---|
+| 9 | `01001` | `SGNJ` | `a`, `b` | `result = b[31] & a[30:0]` |
+| 10 | `01010` | `SGNJN` | `a`, `b` | `result = (not b[31]) & a[30:0]` |
+| 11 | `01011` | `SGNJX` | `a`, `b` | `result = (a[31] xor b[31]) & a[30:0]` |
+| 12 | `01100` | `MIN` | `a`, `b` | smaller operand |
+| 13 | `01101` | `MAX` | `a`, `b` | larger operand |
+| 14 | `01110` | `EQ` | `a`, `b` | 1 if `a = b`, else 0 |
+| 15 | `01111` | `LT` | `a`, `b` | 1 if `a < b`, else 0 |
+| 16 | `10000` | `LE` | `a`, `b` | 1 if `a <= b`, else 0 |
+| 17 | `10001` | `CLASS` | `a` | 10-bit one-hot class mask, zero-extended |
+| 18 | `10010` | `MV_X_W` | `a` | `result = a` |
+| 19 | `10011` | `MV_W_X` | `x_src` | `result = x_src` |
+| 20 | `10100` | `CVT_W_S` | `a`, `rm` | signed 32-bit integer |
+| 21 | `10101` | `CVT_WU_S` | `a`, `rm` | unsigned 32-bit integer |
+| 22 | `10110` | `CVT_S_W` | `x_src` as signed | `fp_round` request |
+| 23 | `10111` | `CVT_S_WU` | `x_src` as unsigned | `fp_round` request |
+
+`SGNJ`, `SGNJN`, `SGNJX`, `CLASS`, `MV_X_W` and `MV_W_X` always give `flags = "00000"` and never canonicalize NaNs.
+
+### `MIN` and `MAX`
+
+- If both operands are NaN, `result = 0x7FC00000`.
+- If exactly one operand is NaN, `result` is the other operand, bit for bit.
+- Otherwise the operands are ordered numerically, with `-0.0` less than `+0.0`.
+- `NV = '1'` if and only if at least one operand is an `sNaN`.
+
+### `EQ`, `LT` and `LE`
+
+- `result` is `0x00000000` or `0x00000001`.
+- If either operand is NaN, `result = 0`.
+- `+0.0` and `-0.0` are equal.
+- `EQ` sets `NV` only when at least one operand is an `sNaN`.
+- `LT` and `LE` set `NV` when either operand is any NaN.
+- `NX` is never set.
+
+### `CLASS` mask
+
+| `result` | Class of `a` | `result` | Class of `a` |
+|---|---|---|---|
+| `0x001` | negative infinity | `0x020` | positive subnormal |
+| `0x002` | negative normal | `0x040` | positive normal |
+| `0x004` | negative subnormal | `0x080` | positive infinity |
+| `0x008` | `-0.0` | `0x100` | `sNaN`, either sign |
+| `0x010` | `+0.0` | `0x200` | `qNaN`, either sign |
+
+### `rm` encoding for `CVT_W_S` and `CVT_WU_S`
+
+| `rm` | Mode | Rounding of the exact value to an integer |
+|---|---|---|
+| `000` | RNE | nearest, ties to even |
+| `001` | RTZ | toward zero |
+| `010` | RDN | toward negative infinity |
+| `011` | RUP | toward positive infinity |
+| `100` | RMM | nearest, ties away from zero |
+| `101`, `110`, `111` | invalid here | same as RTZ; the CPU is responsible for trapping |
+
+### `CVT_W_S` and `CVT_WU_S`
+
+The exact value of `a` is rounded to an integer according to `rm`. The range check applies to that rounded integer.
+
+| Condition | `CVT_W_S` `result` | `CVT_WU_S` `result` | `flags` |
+|---|---|---|---|
+| NaN, either sign | `0x7FFFFFFF` | `0xFFFFFFFF` | `10000` |
+| `+inf`, or rounded value above the maximum | `0x7FFFFFFF` | `0xFFFFFFFF` | `10000` |
+| `-inf`, or rounded value below the minimum | `0x80000000` | `0x00000000` | `10000` |
+| In range, rounded value differs from `a` | rounded value | rounded value | `00001` |
+| In range, rounded value equals `a` | rounded value | rounded value | `00000` |
+
+- The signed range is `-2^31` to `2^31 - 1`. Negative results are two's complement.
+- The unsigned range is `0` to `2^32 - 1`.
+- `NV` and `NX` are never both set.
+
+### `CVT_S_W` and `CVT_S_WU`
+
+`to_round = '1'`. The input integer `v` is `x_src` read as signed (`CVT_S_W`) or unsigned (`CVT_S_WU`).
+
+If `v = 0`:
+
+- `special = '1'`, `special_result = 0x00000000` and `special_flags = "00000"`.
+- `sign = '0'`, `exp = 0` and `mant = 0`.
+
+If `v /= 0`:
+
+- `special = '0'`, `special_result = 0x00000000` and `special_flags = "00000"`.
+- `sign = '1'` if and only if `v < 0`.
+- Let `m = |v|`. `exp` is the bit position of the most significant one of `m`, from 0 to 31.
+- If `exp <= 26`, `mant = m * 2^(26 - exp)`.
+- If `exp > 26`, let `n = exp - 26`. `mant = floor(m / 2^n)`, with bit 0 additionally ORed with 1 when any of the `n` discarded bits is nonzero.
+
+The request does not depend on `rm`. Rounding and the `NX` flag belong to `fp_round`.
+
+## Edge cases
+
+- `-2^31` in `CVT_S_W` (`x_src = 0x80000000`): `sign = '1'`, `exp = 31`, `mant = 0x4000000`.
+- `CVT_W_S` of `0xCF000000` (`-2^31`) gives `0x80000000` with no flags.
+- `CVT_W_S` of `0x4F000000` (`2^31`) gives `0x7FFFFFFF` with `NV`.
+- `CVT_W_S` of `0xCF000001` gives `0x80000000` with `NV`.
+- `CVT_WU_S` of `0x4F800000` (`2^32`) gives `0xFFFFFFFF` with `NV`.
+- `CVT_WU_S` of a negative input that rounds to zero gives 0 with `NX`, not `NV`.
+- `CVT_WU_S` of a negative input that rounds to `-1` or lower gives 0 with `NV`.
+- Either float-to-integer conversion of `+0.0` or `-0.0` gives 0 with no flags.
+- A nonzero subnormal converts to 0 or `±1` according to `rm`, and is inexact or, for unsigned `-1`, invalid.
+- `MIN(-0.0, +0.0) = -0.0` and `MAX(-0.0, +0.0) = +0.0`, in either operand order.
+- `LT(-0.0, +0.0) = 0`, `LE(+0.0, -0.0) = 1` and `EQ(-0.0, +0.0) = 1`.
+- Bit-identical NaN operands never compare equal.
+
+## Test strategy
+
+### Common harness
+
+1. For every vector, drive all five inputs, wait for combinational settling without any clock, and compare **all nine outputs**. This includes the zero values of outputs that do not apply.
+2. Read `exp` as a signed integer.
+3. Use a Python reference model built from exact integers or `fractions.Fraction`. Do not use host floating-point arithmetic for rounding decisions.
+4. Run the directed vectors below first. Their expected values are literals and do not rely on the reference model.
+
+### 1. Opcode selection
+
+- **Control classes:** each supported code 9 to 23, and each unsupported code 0 to 8 and 24 to 31.
+- **Relation:** only `fp_op` chooses the operation.
+- **Vectors:** hold `a = 0xBF9E0419`, `b = 0x40490FDB`, `x_src = 0x89ABCDEF` and `rm = 000`, then sweep `fp_op` from 0 to 31.
+- **Distinctness:** `a`, `b` and `x_src` differ, so a wrong source selection is visible.
+- Add the targeted vectors in the sections below to separate operations that coincide on this input.
+
+### 2. Sign injection
+
+- **Control classes:** `SGNJ`, `SGNJN`, `SGNJX`, each with the four combinations of `a[31]` and `b[31]`.
+- **Relation:** magnitude comes only from `a`, and the sign follows the operation table.
+- **Vectors:** `a[30:0] = 0x3F812345` and `b[30:0] = 0x40654321`.
+- **Single-factor variation:** flip only `a[31]`, then only `b[31]`, then only `b[30:0]`. Changing `b[30:0]` must have no effect.
+- **NaN preservation:** repeat with `a = 0x7F801234` and `a = 0xFFC05678`. Payloads must be unchanged and flags zero.
+
+### 3. `MIN` and `MAX`
+
+- **Control classes:** ordered positives, ordered negatives, mixed signs, equal values, signed zeros, infinities, subnormals, one `qNaN`, one `sNaN`, two NaNs.
+- **Relation:** numeric order selects the source operand, and NaN status overrides order.
+- **Directed pairs:**
+
+| `a`, `b` | `MIN` | `MAX` | `flags` |
+|---|---|---|---|
+| `3F800000`, `40000000` | `3F800000` | `40000000` | `00000` |
+| `BF800000`, `C0000000` | `C0000000` | `BF800000` | `00000` |
+| `80000000`, `00000000` | `80000000` | `00000000` | `00000` |
+| `00000001`, `00800000` | `00000001` | `00800000` | `00000` |
+| `FF800000`, `7F7FFFFF` | `FF800000` | `7F7FFFFF` | `00000` |
+| `7FC00001`, `3F800000` | `3F800000` | `3F800000` | `00000` |
+| `7F800001`, `40000000` | `40000000` | `40000000` | `10000` |
+| `7FC00001`, `FFC00002` | `7FC00000` | `7FC00000` | `00000` |
+| `7F800001`, `FFC00002` | `7FC00000` | `7FC00000` | `10000` |
+
+- **Single-factor variation:** swap `a` and `b` for every pair. The result must not change.
+
+### 4. Comparisons
+
+- **Control classes:** `a < b`, `a = b`, `a > b` for each sign combination, signed zeros, infinities, subnormals, `qNaN` and `sNaN` in each operand position.
+- **Relation:** `result[0]` follows the numeric relation, and `NV` follows the NaN type and opcode.
+- **Vectors:** run `EQ`, `LT` and `LE` on each `MIN`/`MAX` pair, on the swapped pair and on `a = b`.
+- **Single-factor variation:**
+  - Change only `fp_op` to separate the three predicates.
+  - Change only fraction bit 22 of a NaN to separate quiet from signaling.
+  - Change only one operand by one least significant bit, for positive values (`3F800000` and `3F800001`) and negative values (`BF800000` and `BF800001`).
+
+### 5. `CLASS`
+
+- **Control classes:** all ten classes and their exponent and fraction boundaries.
+- **Relation:** only `a` determines which single bit is set.
+- **Vectors:**
+  - `FF800000`, `FF7FFFFF`, `80800000`, `807FFFFF`, `80000001`, `80000000`
+  - `00000000`, `00000001`, `007FFFFF`, `00800000`, `7F7FFFFF`, `7F800000`
+  - `7F800001`, `7FBFFFFF`, `FF800001`, `7FC00000`, `FFFFFFFF`
+- **Check:** compare the full 32-bit mask. Repeat two vectors with different `b` and `x_src` values, which must have no effect.
+
+### 6. Raw moves
+
+- **Control classes:** `MV_X_W` and `MV_W_X`.
+- **Relation:** `result` is a bit-exact copy of `a` or of `x_src` respectively.
+- **Vectors:** `a = 0x7F800123`, `x_src = 0xFF80ABCD`, `b = 0x13579BDF`, then walking ones across all 32 bits of the selected source while the other sources stay fixed.
+
+### 7. Float to integer
+
+- **Control classes:** two opcodes, five valid `rm` values and three invalid ones, sign, exact or inexact, tie or non-tie, in range or saturated, NaN or infinity.
+- **Relation:** `a` gives the exact value, `rm` gives the rounding, and `fp_op` gives the integer range.
+- **Directed `CVT_W_S` rounding, all with `NX`:**
+
+| `a` | RNE | RTZ | RDN | RUP | RMM |
+|---|---:|---:|---:|---:|---:|
+| `3FC00000` (1.5) | 2 | 1 | 1 | 2 | 2 |
+| `40200000` (2.5) | 2 | 2 | 2 | 3 | 3 |
+| `BFC00000` (-1.5) | -2 | -1 | -2 | -1 | -2 |
+| `C0200000` (-2.5) | -2 | -2 | -3 | -2 | -3 |
+
+- **Directed `CVT_WU_S` negatives** (result is always 0):
+
+| `a` | RNE | RTZ | RDN | RUP | RMM |
+|---|---|---|---|---|---|
+| `BE800000` (-0.25) | `NX` | `NX` | `NV` | `NX` | `NX` |
+| `BF000000` (-0.5) | `NX` | `NX` | `NV` | `NX` | `NV` |
+| `BF400000` (-0.75) | `NV` | `NX` | `NV` | `NX` | `NV` |
+
+- **Range boundaries:** `4EFFFFFF`, `4F000000`, `4F7FFFFF`, `4F800000`, `CF000000`, `CF000001`, `7F800000`, `FF800000`, `7F800001`, `FFC00000`, run under both opcodes.
+- **Tiny values:** `00000000`, `80000000`, `00000001`, `80000001`, under all `rm` values and both opcodes.
+- **Single-factor variation:** for each vector, change only `rm`, then only `fp_op`.
+- **Invalid `rm`:** `101`, `110` and `111` must match `001`.
+
+### 8. Integer to float
+
+- **Control classes:** signed or unsigned, zero or nonzero, sign bit of `x_src`, `exp <= 26` or `exp > 26`, discarded bits zero or nonzero.
+- **Relation:** `x_src` and signedness determine `sign`, `exp` and `mant`.
+- **Directed vectors** (all have `to_round = '1'` and `special = '0'`):
+
+| `x_src` | `CVT_S_W` (`sign`, `exp`, `mant`) | `CVT_S_WU` (`sign`, `exp`, `mant`) |
+|---|---|---|
+| `00000001` | 0, 0, `4000000` | 0, 0, `4000000` |
+| `00000005` | 0, 2, `5000000` | 0, 2, `5000000` |
+| `FFFFFFFB` | 1, 2, `5000000` | 0, 31, `7FFFFFF` |
+| `01000001` | 0, 24, `4000004` | 0, 24, `4000004` |
+| `01000003` | 0, 24, `400000C` | 0, 24, `400000C` |
+| `08000001` | 0, 27, `4000001` | 0, 27, `4000001` |
+| `7FFFFFFF` | 0, 30, `7FFFFFF` | 0, 30, `7FFFFFF` |
+| `80000000` | 1, 31, `4000000` | 0, 31, `4000000` |
+| `80000001` | 1, 30, `7FFFFFF` | 0, 31, `4000001` |
+| `80000010` | 1, 30, `7FFFFFF` | 0, 31, `4000001` |
+| `80000020` | 1, 30, `7FFFFFE` | 0, 31, `4000001` |
+
+- **Zero:** `x_src = 0` under both opcodes must give the zero request defined in `## Operations`.
+- **Bit placement:** walk a single one through bits 0 to 31. Then add a second low one to each, so that every shift distance and every discarded position is observed.
+- **Single-factor variation:** change only `rm`, `a` or `b`. No output may change.
+
+### 9. Randomized comparison
+
+- Run at least 2,000 seeded random vectors per supported opcode against the reference model.
+- Bias `a` and `b` toward exponents 0, 1, 126 to 159, 254 and 255.
+- Include equal and sign-flipped operand pairs.
+- On failure, report the seed, all inputs, and the expected and actual value of each output.

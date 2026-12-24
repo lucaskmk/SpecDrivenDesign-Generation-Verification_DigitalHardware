@@ -1,0 +1,337 @@
+# Component semantic contract: alu
+
+## Public interface
+```vhdl
+entity alu is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0)
+    );
+end alu;
+```
+
+## Responsibility
+Combinational EX-stage integer unit. Re-decodes instr (opcode, funct3, funct7, instr(24:20)) and computes on operands a and b (b is already rs2 or the immediate, a is rs1 or pc, as selected by the cpu). Covers ADD/SUB/SLL/SLT/SLTU/XOR/SRL/SRA/OR/AND and the immediate forms, LUI (result = b), AUIPC and load/store/FP-load/FP-store address (a + b), MUL/MULH/MULHSU/MULHU (single-cycle multiplier, 33x33 signed for MULHSU), Zba (SH1ADD/SH2ADD/SH3ADD), Zbb (ANDN, ORN, XNOR, MIN, MINU, MAX, MAXU, ZEXT.H, ROL, ROR, RORI, CLZ, CTZ, CPOP, SEXT.B, SEXT.H, ORC.B, REV8), Zbs (BCLR/BEXT/BINV/BSET and immediate forms) and Zicond (CZERO.EQZ/CZERO.NEZ). For any other opcode the default result is a + b. DIV/REM are NOT computed here.
+
+## Timing
+
+- Purely combinational. There is no clock, enable, or internal state.
+- `result` is a function of the current values of `instr`, `a` and `b` only. After any input change, `result` settles to the value defined here with no clock edge required.
+- The output never depends on earlier input values. Applying the same input triple always gives the same `result`, regardless of what was applied before.
+- Testbenches must wait a non-zero simulation time (for example 1 ns) after driving inputs before sampling `result`.
+
+## Reset
+
+none
+
+## Behavior
+
+### Ports
+
+| Port | Dir | Meaning |
+|---|---|---|
+| `instr` | in | The 32-bit (already decompressed) instruction word of the instruction in EX. Used only to select the operation and, for immediate shift/rotate/single-bit forms, the 5-bit amount. |
+| `a` | in | First operand, chosen by the cpu: the rs1 value, or the pc for pc-relative uses. |
+| `b` | in | Second operand, chosen by the cpu: the rs2 value, or the already built 32-bit immediate. |
+| `result` | out | 32-bit result of the selected operation. |
+
+### Fields of `instr` examined
+
+| Name | Bits |
+|---|---|
+| `opcode` | `instr(6 downto 0)` |
+| `funct3` | `instr(14 downto 12)` |
+| `funct7` | `instr(31 downto 25)` |
+| `sh` | `instr(24 downto 20)` |
+
+- `instr(11 downto 7)` and `instr(19 downto 15)` never influence `result`.
+- No other input exists. The ALU does not know register numbers, the pc, or instruction validity.
+
+### General rules
+
+- All arithmetic is modulo 2^32. There is no overflow indication.
+- The unit never signals illegality. Every 32-bit `instr` value produces a defined `result`.
+- **Default:** whenever `instr` does not match a row of the tables in `## Operations`, `result = a + b`. This covers AUIPC, integer and FP loads and stores, JAL, JALR, branches, SYSTEM, FP opcodes, DIV/DIVU/REM/REMU, and every reserved or unrecognized encoding.
+- The sum is not masked: bit 0 of `a + b` is returned as computed, including for JALR.
+- **Shift, rotate and bit-index amount (`amt`):**
+  - for `opcode = 0110011` (register forms), `amt = b(4 downto 0)`; bits `b(31 downto 5)` are ignored;
+  - for `opcode = 0010011` (immediate forms), `amt = sh = instr(24 downto 20)`; `b` is entirely ignored by these operations.
+- Unary operations (CLZ, CTZ, CPOP, SEXT.B, SEXT.H, ORC.B, REV8, ZEXT.H) ignore `b` entirely.
+- LUI ignores `a` entirely.
+- Signed interpretation is two's complement. "Unsigned" means the 32-bit natural number.
+- If any examined input bit is not `'0'` or `'1'`, `result` is unspecified. Tests drive only `'0'`/`'1'`.
+
+## Operations
+
+Encodings are normative. A row matches only when every listed field matches exactly; "—" means the field is not examined. Anything not matching a row gives `a + b`.
+
+### `opcode = 0110111` (LUI)
+
+| funct3 | funct7 | sh | Operation | `result` |
+|---|---|---|---|---|
+| — | — | — | LUI | `b` |
+
+### `opcode = 0110011` (OP)
+
+`sh` is never examined for this opcode. `amt = b(4 downto 0)`.
+
+| funct7 | funct3 | Operation | `result` |
+|---|---|---|---|
+| `0000000` | `000` | ADD | `a + b` |
+| `0000000` | `001` | SLL | `a << amt` (zeros shifted in) |
+| `0000000` | `010` | SLT | `1` if signed `a < b` else `0` |
+| `0000000` | `011` | SLTU | `1` if unsigned `a < b` else `0` |
+| `0000000` | `100` | XOR | `a xor b` |
+| `0000000` | `101` | SRL | `a >> amt` (zeros shifted in) |
+| `0000000` | `110` | OR | `a or b` |
+| `0000000` | `111` | AND | `a and b` |
+| `0100000` | `000` | SUB | `a - b` |
+| `0100000` | `100` | XNOR | `not (a xor b)` |
+| `0100000` | `101` | SRA | `a >> amt` (copies of `a(31)` shifted in) |
+| `0100000` | `110` | ORN | `a or (not b)` |
+| `0100000` | `111` | ANDN | `a and (not b)` |
+| `0000001` | `000` | MUL | bits `[31:0]` of `a × b` |
+| `0000001` | `001` | MULH | bits `[63:32]` of signed(`a`) × signed(`b`) |
+| `0000001` | `010` | MULHSU | bits `[63:32]` of signed(`a`) × unsigned(`b`) |
+| `0000001` | `011` | MULHU | bits `[63:32]` of unsigned(`a`) × unsigned(`b`) |
+| `0000001` | `100`..`111` | DIV/DIVU/REM/REMU (not computed here) | `a + b` (default) |
+| `0010000` | `010` | SH1ADD | `(a << 1) + b` |
+| `0010000` | `100` | SH2ADD | `(a << 2) + b` |
+| `0010000` | `110` | SH3ADD | `(a << 3) + b` |
+| `0000101` | `100` | MIN | signed minimum of `a`, `b` |
+| `0000101` | `101` | MINU | unsigned minimum of `a`, `b` |
+| `0000101` | `110` | MAX | signed maximum of `a`, `b` |
+| `0000101` | `111` | MAXU | unsigned maximum of `a`, `b` |
+| `0000100` | `100` | ZEXT.H | `x"0000" & a(15 downto 0)` |
+| `0110000` | `001` | ROL | `a` rotated left by `amt` |
+| `0110000` | `101` | ROR | `a` rotated right by `amt` |
+| `0100100` | `001` | BCLR | `a and not (1 << amt)` |
+| `0100100` | `101` | BEXT | `0…0 & a(amt)` (value 0 or 1) |
+| `0110100` | `001` | BINV | `a xor (1 << amt)` |
+| `0010100` | `001` | BSET | `a or (1 << amt)` |
+| `0000111` | `101` | CZERO.EQZ | `0` if `b = 0` else `a` |
+| `0000111` | `111` | CZERO.NEZ | `0` if `b /= 0` else `a` |
+| any other pair | | — | `a + b` |
+
+### `opcode = 0010011` (OP-IMM)
+
+For `funct3` in {`000`,`010`,`011`,`100`,`110`,`111`}, `funct7` and `sh` are **not** examined. They are part of the immediate and must not alter the operation.
+
+| funct3 | funct7 | sh | Operation | `result` |
+|---|---|---|---|---|
+| `000` | — | — | ADDI | `a + b` |
+| `010` | — | — | SLTI | `1` if signed `a < b` else `0` |
+| `011` | — | — | SLTIU | `1` if unsigned `a < b` else `0` |
+| `100` | — | — | XORI | `a xor b` |
+| `110` | — | — | ORI | `a or b` |
+| `111` | — | — | ANDI | `a and b` |
+| `001` | `0000000` | amt | SLLI | `a << sh` |
+| `001` | `0110000` | `00000` | CLZ | number of leading zero bits of `a` (0..32) |
+| `001` | `0110000` | `00001` | CTZ | number of trailing zero bits of `a` (0..32) |
+| `001` | `0110000` | `00010` | CPOP | number of `1` bits in `a` (0..32) |
+| `001` | `0110000` | `00100` | SEXT.B | `a(7 downto 0)` sign-extended to 32 bits |
+| `001` | `0110000` | `00101` | SEXT.H | `a(15 downto 0)` sign-extended to 32 bits |
+| `001` | `0100100` | amt | BCLRI | `a and not (1 << sh)` |
+| `001` | `0110100` | amt | BINVI | `a xor (1 << sh)` |
+| `001` | `0010100` | amt | BSETI | `a or (1 << sh)` |
+| `101` | `0000000` | amt | SRLI | `a >> sh` (logical) |
+| `101` | `0100000` | amt | SRAI | `a >> sh` (arithmetic) |
+| `101` | `0110000` | amt | RORI | `a` rotated right by `sh` |
+| `101` | `0100100` | amt | BEXTI | `0…0 & a(sh)` |
+| `101` | `0010100` | `00111` | ORC.B | each byte of `a` becomes `0xFF` if non-zero, else `0x00` |
+| `101` | `0110100` | `11000` | REV8 | `a(7:0) & a(15:8) & a(23:16) & a(31:24)` |
+| `001` / `101` | any other funct7/sh combination | | — | `a + b` |
+
+### All other opcodes
+
+`result = a + b`, regardless of `funct3`, `funct7`, `sh`. This includes `0010111` (AUIPC), `0000011`, `0100011`, `0000111`, `0100111`, `1101111`, `1100111`, `1100011`, `1110011`, `0001111`, `1010011`, `100xx11`, and any undefined opcode, including those with `instr(1 downto 0) /= "11"`.
+
+## Edge cases
+
+**Shifts, rotates and bit indices**
+- With `amt = 0`, SLL/SRL/SRA/ROL/ROR and their immediate forms return exactly `a`.
+- With `amt = 31`:
+  - SLL gives `a(0) & 31 zeros`.
+  - SRL gives `a(31)` in bit 0.
+  - SRA gives all bits equal to `a(31)`.
+- Register forms use only `b(4:0)`. For example `b = 0x00000020` behaves as amount 0, and `b = 0xFFFFFFE1` behaves as amount 1.
+- Immediate forms use `instr(24:20)` even if `b(4:0)` differs.
+- BEXT/BEXTI: bits `[31:1]` of the result are always zero.
+- BSET with amount 31 on `a = 0` gives `0x80000000`.
+- BCLR with amount 0 on `0xFFFFFFFF` gives `0xFFFFFFFE`.
+
+**Comparisons and min/max**
+- For `a = 0x80000000`, `b = 0x7FFFFFFF`:
+  - SLT = 1, SLTU = 0.
+  - MIN = `0x80000000`, MAX = `0x7FFFFFFF`.
+  - MINU = `0x7FFFFFFF`, MAXU = `0x80000000`.
+- With equal operands, SLT/SLTU give 0 and MIN/MAX/MINU/MAXU give that value.
+- SLTIU with `b = 0xFFFFFFFF` gives 1 for every `a` except `0xFFFFFFFF`.
+
+**Add, subtract and shift-add**
+- ADD and SUB wrap: `0xFFFFFFFF + 1 = 0`, and `0 - 1 = 0xFFFFFFFF`.
+- SHxADD discards bits shifted beyond bit 31 before the modular add. For example SH3ADD with `a = 0xE0000001`, `b = 1` gives `0x00000009`.
+
+**Multiplication**
+- MULH `0x80000000 × 0x80000000` = `0x40000000`.
+- MULHSU `0xFFFFFFFF × 0xFFFFFFFF` = `0xFFFFFFFF`.
+- MULHU `0xFFFFFFFF × 0xFFFFFFFF` = `0xFFFFFFFE`.
+- MUL `7 × 0xFFFFFFFD` = `0xFFFFFFEB`.
+- MULHSU is asymmetric. With `a = 1`, `b = 0xFFFFFFFF` it gives `0x00000000`; with `a = 0xFFFFFFFF`, `b = 1` it gives `0xFFFFFFFF`.
+
+**Unary bit operations**
+- CLZ(0) = 32, CLZ(`0x80000000`) = 0, CLZ(`0x00100000`) = 11.
+- CTZ(0) = 32, CTZ(1) = 0, CTZ(`0x00100000`) = 20.
+- CPOP(0) = 0, CPOP(`0xFFFFFFFF`) = 32, CPOP(`0xA5A5000F`) = 12.
+- SEXT.B(`0x12345680`) = `0xFFFFFF80` and SEXT.B(`0xFFFFFF7F`) = `0x0000007F`.
+- SEXT.H(`0x12348000`) = `0xFFFF8000`.
+- ZEXT.H(`0xFFFF8001`) = `0x00008001`.
+- ORC.B(`0x00010080`) = `0x00FF00FF`. Bytes are independent.
+- REV8(`0x12345678`) = `0x78563412`.
+
+**Zicond**
+- With `b = 0x80000000` (non-zero), CZERO.EQZ returns `a` and CZERO.NEZ returns 0.
+- With `a = 0`, both return 0.
+
+**Immediate-field aliasing (OP-IMM, funct3 not `001`/`101`)**
+
+The upper immediate bits may equal any `funct7` pattern without changing the operation:
+- ADDI with `instr(31:25) = 0100000` is still `a + b`, not SUB.
+- ADDI with `instr(31:25) = 0000001` is still `a + b`, not MUL.
+- XORI, ORI and ANDI with `0100000` are still XOR, OR and AND, not XNOR, ORN and ANDN.
+- SLTI with `0010000` is still SLT, not SH1ADD.
+- ANDI with `0000111` is still AND, not CZERO.NEZ.
+
+**OP versus OP-IMM separation**
+- Encodings defined only for OP-IMM do not exist under OP. There is no CLZ under OP, so `0110000/001` under OP is ROL.
+- Encodings defined only for OP do not exist under OP-IMM. `0000001`, `0010000`, `0000101`, `0000100`, `0000111` with funct3 `001`/`101` under OP-IMM give `a + b`.
+
+**Near-miss unary encodings (default `a + b`)**
+- `0110000/001` with `sh` in {3, 6..31}.
+- `0010100/101` with `sh /= 7`.
+- `0110100/101` with `sh /= 24`.
+- `0100000/001` under OP-IMM.
+
+**Other**
+- DIV/DIVU/REM/REMU encodings return `a + b`, with no dependence on division semantics. `b = 0` is harmless.
+- With a zero divisor the true REM/REMU value is `a`, which equals `a + b`. That operand pair therefore cannot show that the ALU is not dividing; it only shows that `b = 0` is harmless.
+- For LUI, `result = b` for every `a`. For AUIPC and all other opcodes, `result = a + b`.
+
+## Test strategy
+
+All tests are combinational: drive `instr`, `a`, `b`, wait a non-zero time, compare `result` with a Python reference model written independently from the tables above, masked to 32 bits. Instruction words are built from fields `(funct7, sh, rs1_field, funct3, rd_field, opcode)`. Every mismatch report must include the field values, `a`, `b`, expected and actual.
+
+### Changes in this revision (test rules only)
+
+No encoding, result definition or edge-case value changed. Four test requirements that could not be satisfied were replaced:
+
+- **T1:** rows defined as `a + b` are exempt from the "differs from default" clause, and the distinguishing rule is now pairwise.
+- **T5:** the "must differ from true quotient/remainder" rule applies only to the listed distinguishing vectors. The `b = 0` vector is kept as a harmlessness check only.
+- **T3 compare:** signed and unsigned outcomes are asserted to differ only where the reference says they differ.
+- **T3 LUI and amount source:** `a = 0` is allowed if at least one pair has `a /= 0`, and the "every amount gives a distinct result" claim is limited to shifts and rotates.
+
+### T1. One test per operation row (selection)
+
+- **Control classes:** every row in the three tables of `## Operations`.
+- **Causal relation:** the (`opcode`, `funct3`, `funct7`, `sh`) tuple selects the function applied to (`a`, `b`).
+- **Stimulus:** for every row, apply at least the directed vectors of T3 plus 200 or more random (`a`, `b`) pairs.
+- **Row classes:**
+  - *Default-valued rows* are those whose defined result is exactly `a + b`: ADD, ADDI, the DIV/DIVU/REM/REMU row, the "any other pair/combination" rows, and all other opcodes.
+  - *Non-default rows* are all the others.
+- **Representative encoding:** each row is exercised with one fixed instruction word.
+  - OP-IMM rows marked `amt` use a non-zero `sh` (for example 4).
+  - Unary rows use their exact `sh`.
+- **Distinguishing vectors**, asserted programmatically from the reference model, not by eye:
+  - *Non-default versus default:* every non-default row must have at least one applied (`a`, `b`) whose expected result differs from `a + b`.
+  - *Pairwise within an opcode:* for every pair of rows sharing an `opcode` whose result functions are not identical, at least one applied (`a`, `b`) must give different expected results for the two representative words. One vector need not separate a row from all others at once.
+  - *Default-valued rows* are not required to differ from `a + b`, nor from each other. They must only be separated pairwise from every non-default row of the same opcode.
+  - If the applied set fails to separate a required pair, the test adds vectors. The requirement is never waived.
+- **Example:** `a = 0xF0F000FF`, `b = 0x00FF000F` separates AND, ANDN, OR, ORN, XOR, XNOR, ADD and SUB.
+
+### T2. One-factor-at-a-time selector variation
+
+Hold (`a`, `b`) fixed at a distinguishing pair and vary exactly one field.
+
+- **funct7 only** (OP, each funct3): sweep all 128 `funct7` values and check against the reference, defined rows and default alike.
+- **funct3 only** (OP, each defined funct7): sweep all 8 values.
+- **opcode only:** with `funct3`/`funct7` fixed to several defined OP rows (SUB, MUL, ANDN, ROL), sweep all 128 `opcode` values. Expect the row function only for `0110011`, the OP-IMM interpretation for `0010011`, `b` for `0110111`, and `a + b` otherwise.
+- **sh only** (OP-IMM, funct3 `001` and `101`, each funct7 used there): sweep all 32 `sh` values. This verifies the CLZ/CTZ/CPOP/SEXT.B/SEXT.H/ORC.B/REV8 exact matches and the near-miss defaults.
+- **Don't-care fields:** for at least one row per opcode class, sweep `instr(11:7)` and `instr(19:15)` through `00000`, `11111`, `10101`, `01010`. Result must not change. For OP rows, also sweep `sh` over all 32 values (including ZEXT.H) and expect no change.
+
+### T3. Directed operand vectors per operation family
+
+- **Add/sub/default:** (0,0), (`0xFFFFFFFF`,1), (0,1), (`0x7FFFFFFF`,1), (`0x80000000`,`0x80000000`), and an odd sum to confirm bit 0 is not masked (for example under opcode `1100111`).
+- **Compare/min/max:**
+  - pairs: (`0x80000000`,`0x7FFFFFFF`), its swap, (-1,1), (1,-1), equal pairs, (0,0);
+  - each pair is applied to both the signed and the unsigned variant and checked against the reference;
+  - for the four mixed-sign pairs, the test also asserts that signed and unsigned outcomes differ;
+  - for equal pairs and (0,0), the outcomes are identical and no difference is asserted.
+- **Shifts/rotates:**
+  - `a` in {`0x80000001`, `0x12345678`, `0xFFFFFFFF`, `0x00000001`};
+  - amounts 0, 1, 4, 15, 16, 31;
+  - SRL versus SRA must be checked with `a(31) = 1`;
+  - ROL versus SLL, and ROR versus SRL, must use an `a` with non-zero bits that wrap.
+- **Amount source:**
+  - *Register forms:* keep `b(4:0)` fixed while varying `b(31:5)` (0, all ones, random) and expect no change. Then set `sh` different from `b(4:0)` and expect the result to follow `b`.
+  - *Immediate forms:* keep `sh` fixed while varying `b` across values whose `b(4:0)` differs from `sh` (including 0 and `0xFFFFFFFF`) and expect no change. Then vary `sh` with `b` fixed and expect the result to follow `sh`.
+  - For shifts and rotates use `a = 0x80000001`, for which every amount 0..31 gives a distinct result.
+  - For single-bit operations use `a = 0xA5A5A5A5`. Choose the two compared amounts so the reference results differ (for BEXT/BEXTI, one index where the bit is 1 and one where it is 0).
+- **Single-bit ops:**
+  - walk the index 0..31 for BCLR, BSET, BINV, BEXT and their immediate forms;
+  - use `a = 0x00000000` and `a = 0xFFFFFFFF`;
+  - also use a mixed pattern (`0xA5A5A5A5`) so set, clear and invert are mutually distinguishable.
+- **Multiply:** the four reference examples in `## Edge cases`, the asymmetric MULHSU pair, (0, x), (1, x), (`0x80000000`, `0xFFFFFFFF`), plus 500 random pairs per operation. The reference uses Python integers with explicit signed/unsigned interpretation.
+- **SHxADD:** `a = 0xE0000001`, `b = 1` for all three, plus the example `SH2ADD(3, 0x10) = 0x1C`. Use a random `b` to show it is added unshifted.
+- **CLZ/CTZ/CPOP:**
+  - `a = 0`;
+  - `a = 0xFFFFFFFF`;
+  - every one-hot value `1 << k` for k = 0..31 (expected CLZ `31-k`, CTZ `k`, CPOP 1);
+  - every value `(1 << k) - 1`;
+  - random values.
+  - Vary `b` to show it has no effect.
+- **SEXT.B/SEXT.H/ZEXT.H:**
+  - use an `a` whose upper bits contradict the sign bit: `0xFFFFFF7F`, `0x00000080`, `0xFFFF7FFF`, `0x00008000`;
+  - use `0x12345680` to show all four bytes are distinct and the correct slice is used.
+- **ORC.B:** all 16 combinations of zero and non-zero bytes. For non-zero bytes use values such as `0x01`, `0x80`, `0x10`, with a different value in each byte position.
+- **REV8:** `0x12345678` and `0x01020380`, with all bytes distinct so any wrong byte routing is visible.
+- **CZERO:** `b` in {0, 1, `0x80000000`, `0xFFFFFFFF`, `0x00010000`} against `a` in {0, `0x12345678`, `0xDEADBEEF`}.
+- **LUI:** `b` random with `a` in {0, `0xFFFFFFFF`, random}. Expect `result = b` for all of them. At least one pair must have `a /= 0` so `b` is distinguishable from `a + b`; the `a = 0` pair is a plain correctness check.
+
+### T4. Immediate aliasing (OP-IMM, funct3 in {000, 010, 011, 100, 110, 111})
+
+- For each such funct3, sweep all 128 `funct7` values and all 32 `sh` values, one factor at a time and jointly at random.
+- Use (`a`, `b`) = (`0xF0F000FF`, `0x00FF000F`) and a second random pair.
+- Expect the base operation every time.
+- The aliasing cases listed in `## Edge cases` must appear as named directed cases.
+
+### T5. Default path
+
+- **All non-OP/OP-IMM/LUI opcodes:** for every 7-bit `opcode` other than `0110011`, `0010011`, `0110111`, use randomized `funct3`/`funct7`/`sh` and 20 or more random operand pairs. Expect `a + b`.
+- **Named directed cases:** AUIPC, LB/LW, SB/SW, FLW, FSW, JAL, JALR, BEQ, CSRRW, FADD.S, FMADD.S, FENCE.
+- **DIV/DIVU/REM/REMU** (`0000001` with funct3 `100`..`111` under OP): expect `a + b` for all four encodings on every vector below.
+  - *Distinguishing vectors.* For these the test asserts, from the reference model, that `a + b` differs from the true RV32M result of each of the four operations:
+
+    | `a` | `b` | `a + b` | DIV | DIVU | REM | REMU |
+    |---|---|---|---|---|---|---|
+    | `0x80000000` | `0xFFFFFFFF` | `0x7FFFFFFF` | `0x80000000` | `0x00000000` | `0x00000000` | `0x80000000` |
+    | `0x00000007` | `0x00000002` | `0x00000009` | `0x00000003` | `0x00000003` | `0x00000001` | `0x00000001` |
+    | `0xFFFFFFF9` | `0x00000002` | `0xFFFFFFFB` | `0xFFFFFFFD` | `0x7FFFFFFC` | `0xFFFFFFFF` | `0x00000001` |
+
+  - *Zero-divisor harmlessness vector.* `a = 0x80000000`, `b = 0`, expected `0x80000000` for all four encodings. It confirms that a zero divisor causes no error and still yields `a + b`. It carries no "must differ" assertion, because true REM/REMU by zero equal `a = a + b`.
+
+### T6. Randomized cross-check
+
+- At least 20 000 fully random (`instr`, `a`, `b`) triples against the reference model.
+- At least 20 000 triples with `opcode` constrained to `0110011`/`0010011` and `funct7` drawn from the set of defined values. Within those, `sh` is biased toward {0, 1, 2, 4, 5, 7, 24}.
+- Fixed seed, logged.
+
+### T7. Statelessness
+
+- Apply a sequence of 100 or more random triples. Then re-apply an earlier triple and confirm the identical result.
+- Change only `a` (then only `b`, then only `instr`) between two samples and confirm `result` reflects the new inputs without any clock.
+
+### Pass criterion
+
+Every comparison in T1–T7 matches exactly on all 32 bits. No test may be waived on the grounds that the cpu never produces that encoding.

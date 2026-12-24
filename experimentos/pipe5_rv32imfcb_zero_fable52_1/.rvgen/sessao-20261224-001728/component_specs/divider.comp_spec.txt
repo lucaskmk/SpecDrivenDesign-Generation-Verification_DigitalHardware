@@ -1,0 +1,230 @@
+# Component semantic contract: divider
+
+## Public interface
+```vhdl
+entity divider is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        flush : in std_logic;
+        op : in std_logic_vector(1 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic
+    );
+end divider;
+```
+
+## Responsibility
+Sequential iterative (one bit per cycle, restoring) 32-bit integer divider for DIV/DIVU/REM/REMU. start latches the operands and op; busy is high while iterating; done pulses for one cycle with a valid result (result is held until the next start). Divisor = 0 gives quotient 0xFFFFFFFF and remainder = dividend. 0x80000000 / -1 gives quotient 0x80000000 and remainder 0. Sign correction follows truncation toward zero, with the remainder taking the dividend's sign. flush aborts a running operation. Asynchronous reset makes it idle (busy = '0'). It uses no '/' or 'rem' operators.
+
+## Timing
+
+- Single clock domain. All inputs (`start`, `flush`, `op`, `a`, `b`) are sampled only on the rising edge of `clk`.
+- `result`, `busy` and `done` depend only on registered state. They change only as a consequence of a rising edge of `clk` or of asserting `rst`. No input has a combinational path to any output.
+- **Acceptance.** A start is *accepted* at a rising edge where `rst = '0'`, `flush = '0'`, `start = '1'` and `busy = '0'` (the `busy` value visible before that edge). Call this edge `E0`, and the following rising edges `E1`, `E2`, and so on.
+- **Fixed latency.** The timing below is the same for every operand value and every `op`, including division by zero and signed overflow, provided no flush or reset occurs.
+
+| Interval | `busy` | `done` | `result` |
+|---|---|---|---|
+| After `E0` until `E33` (33 clock periods) | `'1'` | `'0'` | unspecified |
+| After `E33` until `E34` (1 clock period) | `'0'` | `'1'` | valid |
+| After `E34` onward | `'0'` (if no new start is accepted) | `'0'` | held |
+
+- **Result validity.** `result` is valid and stable from the period in which `done = '1'` until the next edge at which a start is accepted.
+- **Throughput.** `E34` is the earliest edge at which a new start can be accepted (it is sampled while `done = '1'`, `busy = '0'`). With `start` held permanently high, a start is accepted every 34 edges.
+- `busy` and `done` are never `'1'` at the same time.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- While `rst = '1'`, without waiting for a clock edge: `busy = '0'`, `done = '0'`, `result = x"00000000"`. Any running operation is discarded.
+- While `rst = '1'`, `start` and `flush` are ignored.
+- After `rst` is released, the component is idle. `result` stays `x"00000000"` and `done` stays `'0'` until the first operation completes.
+- The first start can be accepted at the first rising edge at which `rst = '0'`.
+
+## Behavior
+
+**Inputs**
+
+- `start`: request to begin an operation. It takes effect only when accepted (see Timing).
+  - It is ignored at any edge where `busy = '1'`, including edge `E33`, and at any edge where `flush = '1'`.
+  - It is level-sampled: if it is still `'1'` at an edge where `busy = '0'` and `flush = '0'`, a new operation is accepted, including the edge that ends the `done` period.
+  - The parent is responsible for not re-requesting the same operation during the `done` period.
+- `op`, `a`, `b`: sampled only at the acceptance edge. Their values at every other edge have no effect on any output.
+  - `a` is the dividend (RISC-V `rs1`).
+  - `b` is the divisor (RISC-V `rs2`).
+- `flush`: synchronous abort with priority over `start`. At a rising edge with `flush = '1'` and `rst = '0'`:
+  - If an operation is running (`busy = '1'`), it is aborted: after that edge `busy = '0'` and `done = '0'`. This holds at every edge `E1` to `E33`. The aborted operation never produces a `done` pulse, and `result` is unspecified until the next operation completes.
+  - If idle (`busy = '0'`), `busy` stays `'0'`, `done` is `'0'` after the edge, and `result` keeps its value. A previously completed valid result remains valid.
+  - A `start` at the same edge is not accepted.
+  - A start can be accepted at the very next edge with `flush = '0'`. The new operation is unaffected by the aborted one.
+
+**Outputs**
+
+- `busy`: `'1'` exactly during the 33 clock periods following an accepted start, unless cut short by `flush` or `rst`. Otherwise `'0'`.
+- `done`: `'1'` for exactly one clock period per completed operation. Never `'1'` for an aborted operation.
+- `result`: the 32-bit value selected by the latched `op`, computed from the latched `a` and `b`. It is valid as defined in Timing.
+
+**Arithmetic definition** (general case: `b /= 0` and not signed overflow)
+
+- Unsigned (`DIVU`, `REMU`): with `a`, `b` as unsigned 32-bit integers, `q = floor(a / b)` and `r = a - q*b`, so `0 <= r < b`.
+- Signed (`DIV`, `REM`): with `a`, `b` as two's-complement 32-bit integers, `q` is the quotient truncated toward zero and `r = a - q*b`.
+  - `r` is zero or has the sign of `a`, and `|r| < |b|`.
+  - `q` is negative only when the signs of `a` and `b` differ and `|a| >= |b|`.
+- In all cases `q*b + r = a` (mod 2^32).
+
+## Operations
+
+`op` is latched at acceptance. It equals the two low bits of the RISC-V `funct3` field of the M-extension divide instructions.
+
+| `op` | Name | Operand interpretation | `result` |
+|---|---|---|---|
+| `"00"` | DIV | signed | quotient `q` |
+| `"01"` | DIVU | unsigned | quotient `q` |
+| `"10"` | REM | signed | remainder `r` |
+| `"11"` | REMU | unsigned | remainder `r` |
+
+- `op(0)` selects unsigned (`'1'`) or signed (`'0'`) interpretation.
+- `op(1)` selects remainder (`'1'`) or quotient (`'0'`).
+
+## Edge cases
+
+| Case | DIV | DIVU | REM | REMU |
+|---|---|---|---|---|
+| `b = x"00000000"` (any `a`, including `a = 0`) | `x"FFFFFFFF"` | `x"FFFFFFFF"` | `a` | `a` |
+| `a = x"80000000"`, `b = x"FFFFFFFF"` | `x"80000000"` | `x"00000000"` | `x"00000000"` | `x"80000000"` |
+
+The second row is a special case only for the signed operations; the `DIVU` and `REMU` values there are the ordinary unsigned results.
+
+Other boundary results, all following the general definition:
+
+- `a = x"80000000"`, `b = x"00000001"`: DIV gives `x"80000000"`, REM gives `0`.
+- `a = x"80000000"`, `b = x"80000000"`: DIV gives `1`, REM gives `0`.
+- `a = x"00000000"`, `b /= 0`: all four operations give `0`.
+- `|a| < |b|` (signed) or `a < b` (unsigned): the quotient is `0` and the remainder is `a`.
+- `a = b /= 0`: the quotient is `1` and the remainder is `0`.
+- `a = x"FFFFFFFF"`, `b = x"00000001"`: DIVU gives `x"FFFFFFFF"`, REMU gives `0`, DIV gives `x"FFFFFFFF"`, REM gives `0`.
+
+Control boundaries:
+
+- `start` and `flush` both `'1'` at the same edge: no operation begins.
+- `flush` at edge `E33`: no `done` pulse, and `busy` falls.
+- `start = '1'` at edge `E33`: ignored. It is accepted at `E34` if still high.
+- `rst` asserted mid-operation: the outputs go to their reset values immediately, and no `done` pulse occurs after release.
+- Changes of `a`, `b` or `op` while `busy = '1'` or while idle with `start = '0'`: no effect.
+
+## Test strategy
+
+**Reference model.** A Python function computes the expected `result` from `(op, a, b)`. It applies the two rows of the Edge cases table first, then uses truncating integer arithmetic on signed or unsigned interpretations, masked to 32 bits. Every check compares against this model. All checks sample outputs after each rising edge, with `E0` as the acceptance edge.
+
+**T1 — Reset**
+
+- Assert `rst` without toggling `clk`. Require `busy = '0'`, `done = '0'`, `result = 0` before any clock edge.
+- Hold `rst = '1'` with `start = '1'` across several edges. Outputs must remain at reset values.
+- Release `rst` with `start = '0'` for several edges. Outputs must be unchanged.
+
+**T2 — Exact latency and handshake**
+
+- For one ordinary case, the divide-by-zero case and the signed-overflow case, pulse `start` for one cycle and require all of:
+  - `busy = '1'` and `done = '0'` after each of `E0` to `E32`;
+  - `busy = '0'`, `done = '1'` and `result` equal to the model after `E33`;
+  - `busy = '0'` and `done = '0'` after `E34`.
+- Count over the whole test: exactly one `done` period per accepted start, and `busy` and `done` never simultaneously `'1'`.
+
+**T3 — Operation selection (vary only `op`)**
+
+- Fixed operands `a = x"FFFFFFF9"`, `b = x"00000002"`, where the four results are pairwise distinct:
+  - DIV gives `x"FFFFFFFD"`.
+  - DIVU gives `x"7FFFFFFC"`.
+  - REM gives `x"FFFFFFFF"`.
+  - REMU gives `x"00000001"`.
+- Run all four `op` values. Each must give its own value, proving both `op` bits are decoded independently.
+- Repeat with a second vector whose four results are also pairwise distinct (for example `a = x"80000005"`, `b = x"FFFFFFFD"`).
+
+**T4 — Operand routing (vary one operand at a time)**
+
+- Use asymmetric operands where swapping `a` and `b` changes every result, for example `a = 100, b = 7` against `a = 7, b = 100`, for all four ops.
+- Hold `b` fixed and vary `a` over several values. Then hold `a` fixed and vary `b`. Each must match the model.
+- Walking patterns for all four ops, to prove every bit of each operand contributes:
+  - `a` with a single bit set at each of the 32 positions, with `b = 3`.
+  - `b` with a single bit set at each of the 32 positions, with `a = x"DEADBEEF"`.
+
+**T5 — Sign handling (vary one sign at a time)**
+
+- For magnitudes 7 and 2, run the four sign combinations of `(a, b)` on DIV and REM:
+
+| `(a, b)` | DIV | REM |
+|---|---|---|
+| `(+7, +2)` | `3` | `1` |
+| `(+7, -2)` | `-3` | `1` |
+| `(-7, +2)` | `-3` | `-1` |
+| `(-7, -2)` | `3` | `-1` |
+
+- Run the same bit patterns on DIVU and REMU. Results must match the unsigned model and differ from the signed results wherever an operand has bit 31 set.
+- Include an exact-division case with mixed signs (`-8 / 2`), where the remainder must be `0`, not negative zero or `b`.
+
+**T6 — Edge cases**
+
+- Every row of both tables in Edge cases, for all four `op` values.
+- Division by zero with these values of `a`, all four ops, checking that REM and REMU return exactly `a`:
+  - `0`
+  - `1`
+  - `x"7FFFFFFF"`
+  - `x"80000000"`
+  - `x"FFFFFFFF"`
+  - `x"12345678"`
+- All remaining boundary bullets from Edge cases: `|a| < |b|`, `a = b`, `b = 1`, `b = x"FFFFFFFF"` unsigned, `a = 0`.
+
+**T7 — Operand latching**
+
+- After the acceptance edge, drive `a`, `b` and `op` to different values on every subsequent cycle until `done`. The alternative values must be ones that would give a different result for every op.
+- The result must match the model for the values present at `E0` only.
+
+**T8 — Start ignored while busy**
+
+- During `busy`, at early, middle and `E33` positions, pulse `start` with different operands and op.
+- The latency and the result of the original operation must be unchanged.
+- No additional `done` may appear, except for a start that is still high at `E34`. That start must be accepted, with its result checked after its own 33-period latency.
+
+**T9 — Back-to-back**
+
+- Hold `start = '1'` continuously, presenting new `(op, a, b)` during each `done` period.
+- Require `done` pulses exactly 34 edges apart.
+- Each result must match the model for the operands present at its acceptance edge.
+
+**T10 — Result hold**
+
+- After `done`, keep `start = '0'` for at least 10 cycles while toggling `a`, `b` and `op`. `result` must be unchanged and `done = '0'`.
+- Then assert `flush` while idle. `result` must still be unchanged, with `busy = '0'` and `done = '0'`.
+
+**T11 — Flush abort**
+
+- Assert `flush` for one cycle at each of `E1`, a middle edge (around `E16`), `E32` and `E33` of separate operations. Require:
+  - `busy = '0'` and `done = '0'` immediately after the flush edge;
+  - no `done` pulse in the following 40 cycles.
+- Then start a new operation with different operands and op. Its latency must be exactly as in T2 and its result must match the model, with no residue of the aborted operation.
+- Choose the aborted operands so that their result differs from the new one.
+
+**T12 — Flush and start priority**
+
+- With the component idle, assert `flush = '1'` and `start = '1'` at the same edge. `busy` must stay `'0'` and no `done` may ever follow.
+- At the next edge, with `flush = '0'` and `start = '1'`, the operation must be accepted and complete correctly.
+
+**T13 — Reset mid-operation**
+
+- Assert `rst` between clock edges while `busy = '1'`. Require `busy = '0'`, `done = '0'` and `result = 0` before the next edge.
+- After release, no stale `done` may appear, and a fresh operation must complete correctly with exact latency.
+
+**T14 — Randomized**
+
+- At least 200 random `(a, b)` pairs per `op`, checked against the model, including latency. The stimulus is biased so that it includes:
+  - small divisors;
+  - divisors larger than the dividend;
+  - operands with bit 31 set;
+  - equal operands;
+  - a 5% share of `b = 0`.
+- Randomly interleave `flush` pulses and spurious `start` pulses during `busy` in a second randomized run. A scoreboard predicts which starts are accepted and which operations are aborted.

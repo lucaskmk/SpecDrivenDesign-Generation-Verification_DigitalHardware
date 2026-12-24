@@ -1,0 +1,250 @@
+# Component semantic contract: fpu_divsqrt
+
+## Public interface
+```vhdl
+entity fpu_divsqrt is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        fp_op : in std_logic_vector(4 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        sign : out std_logic;
+        exp : out signed(11 downto 0);
+        mant : out std_logic_vector(26 downto 0);
+        special : out std_logic;
+        special_result : out std_logic_vector(31 downto 0);
+        special_flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_divsqrt;
+```
+
+## Responsibility
+Iterative FDIV.S (fp_op 7) and FSQRT.S (fp_op 8, operand a only). Subnormal inputs are pre-normalized. It generates one quotient or root bit per cycle, at least 26 significant bits plus a remainder-based sticky, then normalizes to the fp_round format.
+
+Special cases: x/0 gives infinity with DZ (finite nonzero x only); 0/0 and inf/inf give NaN with NV; sqrt of a negative nonzero value gives canonical NaN with NV; sqrt(-0) = -0; sNaN sets NV. The handshake is identical to muldiv, and outputs are held valid while done = '1'.
+
+## Timing
+
+`fpu_divsqrt` is a sequential, multicycle unit clocked on the rising edge of `clk`. It processes one operation at a time.
+
+**Handshake (the same protocol applies to `muldiv`)**
+
+| State | `busy` | `done` |
+|---|---|---|
+| Idle | `0` | `0` |
+| Computing | `1` | `0` |
+| Completion (one cycle) | `0` | `1` |
+
+- **Acceptance.** An operation is accepted at a rising edge `E0` when all of these hold just before the edge: `rst = '0'`, the unit is idle, `start = '1'`, and `fp_op` is `00111` or `01000`.
+- **Sampling.** `fp_op`, `a` and `b` are sampled only at `E0`. Later changes to them, or to `start`, do not affect the accepted operation. Deasserting `start` does not cancel it.
+- **Latency.** Let `E_N` be the edge after which `done` first reads `1`.
+  - From after `E0` until `E_N`, `busy = '1'` and `done = '0'`.
+  - For a non-special result, `26 <= N <= 80`.
+  - For a special result, `1 <= N <= 80`.
+  - The exact value of `N` is not part of the contract. Consumers must wait for `done`.
+- **Completion.** `done = '1'` and `busy = '0'` for exactly one clock cycle, from `E_N` to `E_(N+1)`. All result outputs are valid and stable for that whole cycle.
+- **Return to idle.** After `E_(N+1)`, `busy = '0'` and `done = '0'`.
+- **No acceptance in the completion cycle.** `start` is ignored at `E_(N+1)`. If `start` stays `1`, the earliest next acceptance is `E_(N+2)`, using the values of `fp_op`, `a` and `b` present at that edge.
+- **Start while computing.** `start` is ignored while `busy = '1'`. No request is queued.
+- `busy` and `done` are never `1` at the same time.
+- `busy` does not rise combinationally with `start`. It is `0` in the idle cycle in which the request is first presented.
+
+Outside the completion cycle (and outside reset), `sign`, `exp`, `mant`, `special`, `special_result` and `special_flags` are unspecified and must not be consumed.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+While `rst = '1'`, without requiring a clock edge:
+
+- `busy = '0'` and `done = '0'`.
+- `sign = '0'`, `exp = 0` and `mant` is all zeros.
+- `special = '0'`, `special_result = x"00000000"` and `special_flags = "00000"`.
+- `start` is ignored.
+
+Asserting `rst` during an operation, including the completion cycle, aborts it. No `done` is ever produced for an aborted operation. After `rst` is deasserted the unit is idle and can accept a request at the first rising edge.
+
+## Behavior
+
+**Operand classes** (IEEE 754 binary32)
+
+| Class | Exponent field | Fraction field |
+|---|---|---|
+| Zero | 0 | 0 |
+| Subnormal | 0 | nonzero |
+| Normal | 1 to 254 | any |
+| Infinity | 255 | 0 |
+| qNaN | 255 | nonzero, bit 22 = 1 |
+| sNaN | 255 | nonzero, bit 22 = 0 |
+
+Subnormal operands keep their exact value, `fraction × 2^-149` with the operand's sign. They are never flushed to zero. "Finite nonzero" includes subnormals.
+
+**Operand roles**
+
+- Division computes `a / b`.
+- Square root computes `sqrt(a)`. `b` has no effect on any output or on the flags.
+
+**Result forms**
+
+A completed operation delivers exactly one of two forms, selected by `special`.
+
+*Numeric result (`special = '0'`)*
+
+This form is used when the exact result is finite and nonzero: finite nonzero divided by finite nonzero, or the square root of a positive finite nonzero value. The unit does not round, and does not apply overflow or underflow handling.
+
+Write the exact magnitude of the result as `M × 2^E`, with `1 <= M < 2`.
+
+- `sign` is `a(31) xor b(31)` for division and `0` for square root.
+- `exp` is `E + 127`, the biased exponent, in two's complement. It is **not** clamped. It may be zero, negative or greater than 254.
+- `mant(26)` is the integer bit and is always `1`.
+- `mant(25 downto 3)` holds the first 23 fraction bits of `M`.
+- `mant(2)` is the guard bit (fraction bit 24).
+- `mant(1)` is the round bit (fraction bit 25).
+- `mant(0)` is the sticky bit. It is `1` if and only if the exact `M` has any nonzero bit below fraction bit 25.
+- Equivalently, with `T = floor(M × 2^25)`, `mant = 2T + s`, where `s = 0` if `M × 2^25 = T` and `s = 1` otherwise.
+- `special_result = x"00000000"` and `special_flags = "00000"`.
+
+This `(sign, exp, mant)` triple is the `fp_round` input format. Its value is `(-1)^sign × (mant / 2^26) × 2^(exp - 127)`, subject to the sticky meaning of `mant(0)`.
+
+*Special result (`special = '1'`)*
+
+This form is used for every other case (NaN, infinity or zero operands, and square roots of negative values).
+
+- `special_result` is the final binary32 result.
+- `special_flags` holds the final exception flags.
+- `sign = '0'`, `exp = 0` and `mant` is all zeros.
+
+**Flags**
+
+`special_flags` is ordered `(4..0) = NV, DZ, OF, UF, NX`. This unit only produces `00000`, `10000` (NV) or `01000` (DZ). OF, UF and NX are always `0` here. Flags are per operation and do not accumulate across operations.
+
+**Special results for division**, applied in priority order (first match wins). `s = a(31) xor b(31)`.
+
+| Priority | Condition | `special_result` | `special_flags` |
+|---|---|---|---|
+| 1 | `a` or `b` is sNaN | `7FC00000` | `10000` |
+| 2 | `a` or `b` is qNaN | `7FC00000` | `00000` |
+| 3 | zero / zero, or infinity / infinity | `7FC00000` | `10000` |
+| 4 | `a` is infinity | infinity with sign `s` | `00000` |
+| 5 | `b` is infinity | zero with sign `s` | `00000` |
+| 6 | `b` is zero (`a` finite nonzero) | infinity with sign `s` | `01000` |
+| 7 | `a` is zero (`b` finite nonzero) | zero with sign `s` | `00000` |
+
+**Special results for square root**, applied in priority order.
+
+| Priority | Condition on `a` | `special_result` | `special_flags` |
+|---|---|---|---|
+| 1 | sNaN, either sign | `7FC00000` | `10000` |
+| 2 | qNaN, either sign | `7FC00000` | `00000` |
+| 3 | `+0` or `-0` | `a` unchanged | `00000` |
+| 4 | negative nonzero, including subnormals and `-inf` | `7FC00000` | `10000` |
+| 5 | `+inf` | `7F800000` | `00000` |
+
+## Operations
+
+| `fp_op` | Decimal | Operation | Operands used |
+|---|---|---|---|
+| `00111` | 7 | `FDIV.S`, `a / b` | `a`, `b` |
+| `01000` | 8 | `FSQRT.S`, `sqrt(a)` | `a` |
+
+All other 30 values are not accepted. With `start = '1'` and such a value in idle, the unit stays idle (`busy = '0'`, `done = '0'`) and retains no request.
+
+The rounding mode is not an input. Rounding is the consumer's responsibility.
+
+## Edge cases
+
+All values below are hexadecimal unless noted. `exp` is shown in decimal.
+
+**Numeric results (`special = '0'`)**
+
+| Op | `a` | `b` | `sign` | `exp` | `mant` |
+|---|---|---|---|---|---|
+| div | `3F800000` | `3F800000` | 0 | 127 | `4000000` |
+| div | `40400000` | `40000000` | 0 | 127 | `6000000` |
+| div | `40000000` | `40400000` | 0 | 126 | `5555555` |
+| div | `3F800000` | `40400000` | 0 | 125 | `5555555` |
+| div | `40A00000` | `40400000` | 0 | 127 | `6AAAAAB` |
+| div | `3F800001` | `3F800000` | 0 | 127 | `4000008` |
+| div | `3F800000` | `3F800001` | 0 | 126 | `7FFFFF1` |
+| div | `00000001` | `3F800000` | 0 | -22 | `4000000` |
+| div | `3F800000` | `00000001` | 0 | 276 | `4000000` |
+| div | `00000003` | `00000001` | 0 | 128 | `6000000` |
+| div | `00400000` | `3F800000` | 0 | 0 | `4000000` |
+| div | `7F7FFFFF` | `00000001` | 0 | 403 | `7FFFFF8` |
+| div | `00000001` | `7F7FFFFF` | 0 | -150 | `4000005` |
+| sqrt | `3F800000` | any | 0 | 127 | `4000000` |
+| sqrt | `40800000` | any | 0 | 128 | `4000000` |
+| sqrt | `41100000` | any | 0 | 128 | `6000000` |
+| sqrt | `3E800000` | any | 0 | 126 | `4000000` |
+| sqrt | `40000000` | any | 0 | 127 | `5A82799` |
+| sqrt | `00000001` | any | 0 | 52 | `5A82799` |
+| sqrt | `00000002` | any | 0 | 53 | `4000000` |
+
+**Special results (`special = '1'`)**
+
+| Op | `a` | `b` | `special_result` | `special_flags` |
+|---|---|---|---|---|
+| div | `3F800000` | `00000000` | `7F800000` | `01000` |
+| div | `BF800000` | `00000000` | `FF800000` | `01000` |
+| div | `3F800000` | `80000000` | `FF800000` | `01000` |
+| div | `00000001` | `00000000` | `7F800000` | `01000` |
+| div | `00000000` | `80000000` | `7FC00000` | `10000` |
+| div | `7F800000` | `FF800000` | `7FC00000` | `10000` |
+| div | `7F800000` | `80000000` | `FF800000` | `00000` |
+| div | `80000000` | `7F800000` | `80000000` | `00000` |
+| div | `BF800000` | `7F800000` | `80000000` | `00000` |
+| div | `80000000` | `40000000` | `80000000` | `00000` |
+| div | `7FC00001` | `00000000` | `7FC00000` | `00000` |
+| div | `3F800000` | `7F800001` | `7FC00000` | `10000` |
+| div | `7FC00001` | `FF800001` | `7FC00000` | `10000` |
+| sqrt | `80000000` | any | `80000000` | `00000` |
+| sqrt | `00000000` | any | `00000000` | `00000` |
+| sqrt | `7F800000` | any | `7F800000` | `00000` |
+| sqrt | `BF800000` | any | `7FC00000` | `10000` |
+| sqrt | `80000001` | any | `7FC00000` | `10000` |
+| sqrt | `FF800000` | any | `7FC00000` | `10000` |
+| sqrt | `FFC00001` | any | `7FC00000` | `00000` |
+| sqrt | `FF800001` | any | `7FC00000` | `10000` |
+
+## Test strategy
+
+**Method**
+
+- Drive inputs away from the rising edge and sample outputs after it.
+- Wait for `done` with a timeout of 80 cycles.
+- Check the outputs only in the completion cycle, apart from the handshake and reset checks.
+- In every completion, check all six result outputs, including the fields required to be zero.
+
+**Reference model**
+
+The model uses only exact Python integers and `Fraction`; it does not use floating-point arithmetic.
+
+- Decode each finite operand to its exact rational value.
+- Apply the special tables first.
+- For division, let `q = |a| / |b|`. Choose `E` such that `1 <= q / 2^E < 2`. Let `x = q × 2^(25-E)`. Then `mant = 2·floor(x) + (x is not an integer)`.
+- For square root, choose `E` such that `4^E <= a < 4^(E+1)`. Let `n = a × 4^(25-E)`, which is an integer, and `r = isqrt(n)`. Then `mant = 2r + (r² ≠ n)`.
+- In both cases `exp = E + 127`.
+
+**Evidence plan**
+
+| # | Behavior | Control classes | Stimulus (one factor varied at a time) | Required causal evidence |
+|---|---|---|---|---|
+| 1 | Opcode selection | `00111`, `01000` | Hold `a = 41100000`, `b = 40000000`; change only `fp_op`. | Division gives `exp = 129`, `mant = 4800000`. Square root gives `exp = 128`, `mant = 6000000`. |
+| 2 | Opcode rejection | The 30 other values | For each, hold `start = 1` for 100 cycles with the operands of row 1. Then change only `fp_op` to a valid value. | `busy` and `done` stay `0` throughout. The valid request then completes with its own result. |
+| 3 | Division operand order | `a`, `b` | Run `40400000 / 40000000`, then swap the operands. | Results are `(127, 6000000)` and `(126, 5555555)`. |
+| 4 | Square root ignores `b` | `b` normal, zero, infinity, sNaN, negative | Hold `a = 41100000` and change only `b`. Repeat with `a = BF800000` and `a = 80000000`. | All outputs are identical for every `b`. No NV or DZ comes from `b`. |
+| 5 | Sign routing | Four sign pairs | Divide magnitudes `40A00000` and `40400000`, flipping one sign at a time. Repeat for each of the special rows 4 to 7 with nonzero-magnitude or zero operands as that row requires. | Only `sign`, or bit 31 of `special_result`, changes, and it equals the XOR. |
+| 6 | Exponent transform | Positive, zero, negative, above 254 | Keep `b` fixed and change only the exponent field of `a`, then the reverse. For square root, use consecutive even and odd exponents. | `exp` moves by the same delta as `a`, and by the opposite delta to `b`, with `mant` unchanged. Square root alternates between the two expected `mant` patterns. |
+| 7 | Mantissa packing and sticky | Exact, inexact | Run all numeric rows of the edge-case table. | All 27 bits match. Exact results have `mant(0) = 0` and inexact ones `mant(0) = 1`. The asymmetric patterns `6AAAAAB`, `7FFFFF1`, `4000008`, `4000005` and `5A82799` expose shifted or swapped bits. |
+| 8 | Subnormal inputs | `a` only, `b` only, both, square root | For each single set fraction bit 0 to 22, run it as `a`, as `b` against a fixed normal value, and as a square-root operand. Also run fractions `7FFFFF` and `555555`. | Each matches the reference model exactly. |
+| 9 | Special decode and priority | Zero, subnormal, normal, infinity, qNaN, sNaN, each with both signs | Run all ordered `(a, b)` class pairs for division and all classes of `a` for square root. Use NaN payloads other than `400000`. | `special`, `special_result` and `special_flags` match the tables. No NaN payload or sign propagates. |
+| 10 | Special and numeric transitions | Both forms | Alternate special and numeric operations without reset. | No stale `mant`, `exp`, `sign`, result or flag appears from the previous operation. |
+| 11 | Random values | Uniform 32-bit patterns, plus patterns biased to exponents 0, 1, 254, 255 | At least 2000 divisions and 2000 square roots with a fixed seed. | Every output matches the reference model. |
+| 12 | Operand sampling | `a`, `b`, `fp_op`, `start` | After acceptance, change one of these per run to a value with a different expected result, both while `busy` and in the completion cycle. | The result matches the values sampled at `E0`, and the latency bound holds. |
+| 13 | Handshake shape | Numeric and special; `start` pulsed or held | Record `busy` and `done` on every cycle. | The sequence is idle, busy for `N` cycles, one `done` cycle, idle, with `N` in range. Outputs are identical at the start and end of the completion cycle. |
+| 14 | Back-to-back requests | `start` held across completion | Keep `start = 1`. Present operation X, then switch to a distinct operation Y during X's completion cycle. | No acceptance happens at `E_(N+1)`. Y is accepted at `E_(N+2)` and returns Y's result. |
+| 15 | Reset | Idle, early, middle and late busy, completion cycle | Assert `rst` between clock edges. Hold `start = 1` during reset. | All outputs take their reset values immediately. No stale `done` follows within 100 cycles after release with `start = 0`. A new distinct operation then completes correctly. |

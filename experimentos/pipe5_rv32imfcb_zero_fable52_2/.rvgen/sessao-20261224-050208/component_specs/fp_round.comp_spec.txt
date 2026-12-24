@@ -1,0 +1,328 @@
+# Component semantic contract: fp_round
+
+## Public interface
+```vhdl
+entity fp_round is
+    port(
+        sign : in std_logic;
+        exp : in signed(11 downto 0);
+        sig : in std_logic_vector(26 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_round;
+```
+
+## Responsibility
+Shared combinational IEEE-754 binary32 round-and-pack stage. Input is a finite nonzero-or-zero magnitude in normalized form: sig(26) is the leading one (hidden bit), sig(25 downto 3) the 23 fraction bits, sig(2) guard, sig(1) round, sig(0) sticky; exp is the signed BIASED exponent of that leading one (may be <= 0 or >= 255). If sig is all zero the output is a signed zero with no flags. If exp <= 0 the significand is denormalized by shifting right (1 - exp) places collecting sticky (subnormal support, never flush-to-zero). Rounds per rm (000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM), handles carry-out of rounding (including subnormal-to-normal promotion), detects overflow (result +/-inf or largest finite according to rm and sign; flags OF and NX) and underflow (tininess detected after rounding, UF only when the result is also inexact), sets NX whenever discarded bits are nonzero. flags = NV & DZ & OF & UF & NX (bits 4..0); NV and DZ are always '0' here.
+
+## Timing
+
+- Purely combinational: there is no clock, no enable and no internal state.
+- `result` and `flags` depend only on the current values of `sign`, `exp`, `sig` and `rm`.
+- After any input change, the outputs settle to the values defined here within the same delta-cycle chain; no clock edge is needed.
+- Identical inputs always give identical outputs, with no dependence on input history.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `sign` | Sign of the value (`'1'` = negative). Always copied to `result(31)`. |
+| `exp` | Signed 12-bit **biased** exponent (bias 127) of the bit at `sig(26)`. Full range `-2048..2047` is legal. |
+| `sig` | Magnitude: `sig(26)` leading one (hidden bit), `sig(25 downto 3)` 23 fraction bits, `sig(2)` guard, `sig(1)` round, `sig(0)` sticky. |
+| `rm` | Rounding mode, already resolved by the caller (never `DYN`). See `## Operations`. |
+
+Precondition: either `sig` is all zeros, or `sig(26) = '1'`. The input never represents NaN or infinity.
+
+### Represented value
+
+`M = sig × 2^(exp − 153)`, taking `sig` as a 27-bit unsigned integer, so `sig(26)` has weight `2^(exp−127)`. The signed value is `(−1)^sign × M`. Bit `sig(0)` takes part as an ordinary bit of weight `2^(exp−153)`; this gives it the sticky meaning.
+
+### Outputs
+
+- `result(31) = sign` in every case.
+- `result(30 downto 0)` is the binary32 exponent field and fraction of `M` correctly rounded per `rm` and `sign`, including subnormals, signed zero, largest finite and infinity.
+- `flags = NV & DZ & OF & UF & NX`, with `flags(4)` = NV and `flags(0)` = NX. `flags(4)` and `flags(3)` are always `'0'`.
+
+### Rounding rule
+
+For any rounding position, let `L` be the least significant kept bit, `G` the most significant discarded bit and `T` the OR of all lower discarded bits. The kept magnitude is incremented by one unit when:
+
+| Mode | Increment condition |
+|---|---|
+| RNE | `G and (T or L)` |
+| RTZ | never |
+| RDN | `sign and (G or T)` |
+| RUP | `(not sign) and (G or T)` |
+| RMM | `G` |
+
+### Case 1: zero (`sig` all zeros)
+
+`result = sign` followed by 31 zero bits, and `flags = "00000"`, for every `exp` and `rm`.
+
+### Case 2: normal range (`sig(26) = '1'`, `1 <= exp <= 254`)
+
+- Kept value `K = sig(26 downto 3)`, `L = sig(3)`, `G = sig(2)`, `T = sig(1) or sig(0)`.
+- `R = K + increment`.
+- If `R < 2^24`: exponent field is `exp`, fraction is `R(22 downto 0)`.
+- If `R = 2^24` (rounding carry): exponent field is `exp + 1`, fraction is 0. If `exp + 1 = 255`, this is overflow (Case 4).
+- `NX = G or T`; `UF = 0`; `OF = 0` unless overflow.
+
+### Case 3: subnormal range (`sig(26) = '1'`, `exp <= 0`)
+
+- Let `d = 1 − exp` (`1 <= d <= 2049`). The value is rounded at the fixed position of weight `2^−149`.
+- `K = floor(sig / 2^(3+d))`, so `0 <= K < 2^23`, and `L = K(0)` (`L = '0'` when `3+d > 26`).
+- `G` is bit `2+d` of `sig`, or `'0'` when `2+d > 26`.
+- `T` is the OR of all `sig` bits below bit `2+d`; it is the OR of all 27 bits when `2+d > 26`.
+- `R = K + increment`, and `result(30 downto 0)` is `R` as a 31-bit unsigned integer. Hence:
+  - `R = 0` gives signed zero;
+  - `R = 2^23` gives the smallest normal (exponent field 1, fraction 0), which is subnormal-to-normal promotion.
+- The result is never flushed to zero unless the rounding rule yields `R = 0`.
+- `NX = G or T`; `OF = 0`.
+- `UF = NX and tiny`. Tininess is detected **after rounding**: `tiny` is true when `M`, rounded to 24 significant bits with unbounded exponent under the same `rm` and `sign`, is below `2^−126`. Concretely:
+  - `exp < 0`: always tiny.
+  - `exp = 0`: tiny **unless** `sig(26 downto 3)` is all ones **and** the rounding rule applied to `L = sig(3)`, `G = sig(2)`, `T = sig(1) or sig(0)` requires an increment.
+- Consequently a result of `0x00800000` (with sign) can have `UF = 1` or `UF = 0`, depending on the tininess test alone.
+
+### Case 4: overflow
+
+Overflow occurs when `sig(26) = '1'` and either `exp >= 255`, or `exp = 254` with a rounding carry (Case 2). Then `flags = "00101"` (OF and NX), even if guard, round and sticky are all zero.
+
+| Mode | `sign = 0` | `sign = 1` |
+|---|---|---|
+| RNE | `0x7F800000` | `0xFF800000` |
+| RTZ | `0x7F7FFFFF` | `0xFF7FFFFF` |
+| RDN | `0x7F7FFFFF` | `0xFF800000` |
+| RUP | `0x7F800000` | `0xFF7FFFFF` |
+| RMM | `0x7F800000` | `0xFF800000` |
+
+### Flag summary
+
+Only these `flags` values can occur: `"00000"`, `"00001"`, `"00011"`, `"00101"`.
+
+## Operations
+
+`rm` selector (unchanged by this revision):
+
+| `rm` | Mode | Meaning |
+|---|---|---|
+| `000` | RNE | Nearest, ties to even |
+| `001` | RTZ | Toward zero |
+| `010` | RDN | Toward −∞ |
+| `011` | RUP | Toward +∞ |
+| `100` | RMM | Nearest, ties away from zero |
+| `101`, `110`, `111` | — | Not legal here; callers resolve `DYN` and trap on invalid modes. The component behaves exactly as RNE (`000`). |
+
+## Edge cases
+
+- **Zero with any exponent:** `sig = 0` gives a signed zero and no flags, even for `exp >= 255` or `exp <= 0`. The sign of an exact-zero sum is the caller's responsibility.
+- **Exact inputs:** guard, round and sticky all zero with `1 <= exp <= 254` gives `flags = "00000"` and no change to the kept bits.
+- **Exact subnormals:** for `exp <= 0`, if all discarded bits are zero then `flags = "00000"`, however tiny the value is. This is only possible for `0 >= exp >= −22`.
+- **Carry in the normal range:** `sig(26 downto 3)` all ones plus an increment gives fraction 0 and exponent `exp + 1`.
+- **`exp = 254`, kept bits all ones, no increment:** the result is the largest finite value with `flags = "00001"` or `"00000"`; this is not overflow.
+- **`exp >= 255` (up to 2047):** always overflow, for any nonzero `sig`.
+- **`exp = 1`:** a normal result with exponent field 1 and no denormalization; UF is never set.
+- **Deep denormalization:**
+  - `exp = −22` places `sig(26)` at the `2^−149` position, so `K = 1`, `L = 1`, and the guard is `sig(25)`.
+  - `exp = −23` places `sig(26)` at the guard position, so `K = 0`, `L = 0`, `G = sig(26) = '1'` always, and `T` is the OR of `sig(25 downto 0)`. Every legal nonzero input is therefore inexact, with `flags = "00011"`. A tie occurs exactly when `sig(25 downto 0)` is all zero.
+  - `exp <= −24` (down to `−2048`): every bit is sticky. The result is the smallest subnormal `0x00000001` (with sign) for RUP positive and RDN negative, and signed zero otherwise. `flags = "00011"`.
+- **Unnormalized nonzero `sig` (`sig(26) = '0'`, `sig /= 0`):** precondition violation; outputs are unspecified.
+- **Metavalues (`U`, `X`, `Z`, …) on any input:** outputs are unspecified.
+
+### Normative reference vectors
+
+`sig` is written as a 27-bit hex value.
+
+| `sign` | `exp` | `sig` | `rm` | `result` | `flags` |
+|---|---:|---|---|---|---|
+| 0 | 127 | `4000000` | any | `3F800000` | `00000` |
+| 1 | 127 | `4000000` | any | `BF800000` | `00000` |
+| 0 | 127 | `4000004` | RNE | `3F800000` | `00001` |
+| 0 | 127 | `4000004` | RMM | `3F800001` | `00001` |
+| 0 | 127 | `4000004` | RUP | `3F800001` | `00001` |
+| 0 | 127 | `4000004` | RDN | `3F800000` | `00001` |
+| 1 | 127 | `4000004` | RDN | `BF800001` | `00001` |
+| 1 | 127 | `4000004` | RUP | `BF800000` | `00001` |
+| 0 | 127 | `400000C` | RNE | `3F800002` | `00001` |
+| 0 | 127 | `400000C` | RTZ | `3F800001` | `00001` |
+| 0 | 127 | `4000005` | RNE | `3F800001` | `00001` |
+| 0 | 127 | `4000003` | RNE | `3F800000` | `00001` |
+| 0 | 127 | `4000001` | RUP | `3F800001` | `00001` |
+| 1 | 127 | `4000001` | RDN | `BF800001` | `00001` |
+| 0 | 127 | `7FFFFFC` | RNE | `40000000` | `00001` |
+| 0 | 127 | `7FFFFFC` | RTZ | `3FFFFFFF` | `00001` |
+| 0 | 254 | `7FFFFF8` | any | `7F7FFFFF` | `00000` |
+| 0 | 254 | `7FFFFFC` | RNE | `7F800000` | `00101` |
+| 0 | 254 | `7FFFFFC` | RTZ | `7F7FFFFF` | `00001` |
+| 0 | 254 | `7FFFFFC` | RDN | `7F7FFFFF` | `00001` |
+| 0 | 254 | `7FFFFFC` | RUP | `7F800000` | `00101` |
+| 1 | 254 | `7FFFFFC` | RUP | `FF7FFFFF` | `00001` |
+| 1 | 254 | `7FFFFFC` | RDN | `FF800000` | `00101` |
+| 0 | 255 | `4000000` | RNE | `7F800000` | `00101` |
+| 0 | 255 | `4000000` | RTZ | `7F7FFFFF` | `00101` |
+| 0 | 255 | `4000000` | RDN | `7F7FFFFF` | `00101` |
+| 1 | 255 | `4000000` | RDN | `FF800000` | `00101` |
+| 1 | 255 | `4000000` | RUP | `FF7FFFFF` | `00101` |
+| 0 | 2047 | `4000000` | RMM | `7F800000` | `00101` |
+| 0 | 1 | `4000000` | any | `00800000` | `00000` |
+| 0 | 0 | `4000000` | any | `00400000` | `00000` |
+| 0 | −22 | `4000000` | any | `00000001` | `00000` |
+| 0 | 0 | `4000008` | RNE | `00400000` | `00011` |
+| 0 | 0 | `4000008` | RMM | `00400001` | `00011` |
+| 0 | 0 | `4000018` | RNE | `00400002` | `00011` |
+| 0 | 0 | `7FFFFF8` | RNE | `00800000` | `00011` |
+| 0 | 0 | `7FFFFF8` | RTZ | `007FFFFF` | `00011` |
+| 0 | 0 | `7FFFFFC` | RNE | `00800000` | `00001` |
+| 0 | 0 | `7FFFFFC` | RTZ | `007FFFFF` | `00011` |
+| 0 | 0 | `7FFFFFC` | RUP | `00800000` | `00001` |
+| 1 | 0 | `7FFFFFC` | RDN | `80800000` | `00001` |
+| 1 | 0 | `7FFFFFC` | RUP | `807FFFFF` | `00011` |
+| 0 | 0 | `7FFFFFA` | RNE | `00800000` | `00011` |
+| 0 | 0 | `7FFFFFA` | RUP | `00800000` | `00001` |
+| 0 | 0 | `7FFFFF9` | RNE | `00800000` | `00011` |
+| 0 | −1 | `7FFFFFC` | RNE | `00400000` | `00011` |
+| 0 | −22 | `6000000` | RNE | `00000002` | `00011` |
+| 0 | −22 | `6000000` | RTZ | `00000001` | `00011` |
+| 0 | −23 | `4000000` | RNE | `00000000` | `00011` |
+| 0 | −23 | `4000000` | RMM | `00000001` | `00011` |
+| 0 | −23 | `4000001` | RNE | `00000001` | `00011` |
+| 0 | −24 | `7FFFFFF` | RNE | `00000000` | `00011` |
+| 0 | −24 | `7FFFFFF` | RMM | `00000000` | `00011` |
+| 0 | −24 | `7FFFFFF` | RUP | `00000001` | `00011` |
+| 1 | −24 | `7FFFFFF` | RDN | `80000001` | `00011` |
+| 1 | −2048 | `4000000` | RNE | `80000000` | `00011` |
+| 1 | 300 | `0000000` | any | `80000000` | `00000` |
+| 0 | −50 | `0000000` | any | `00000000` | `00000` |
+
+## Test strategy
+
+All checks are combinational: drive the inputs, wait one simulator time step with no clock, then compare both `result` and `flags` in full (all 32 bits and all 5 bits). A test that checks only one output is insufficient.
+
+Tests drive only legal `std_logic` values `'0'`/`'1'` and only inputs that meet the precondition. Every driven vector has either `sig = 0` or `sig(26) = '1'`; no test, directed or random, may clear `sig(26)` while leaving other bits set.
+
+**Change in this revision:** only the sticky-collection test changed. Item 10 no longer includes `exp = −23`, and a new item 11 covers that exponent with `sig(26)` held at `'1'`. The old item 10 could not be run there without violating the precondition. Later items are renumbered. No behavior, encoding or reference vector changed.
+
+### Reference model
+
+The testbench contains an independent Python model that works from the mathematical definition, not from bit-shifting steps:
+
+- It computes `M = sig × 2^(exp − 153)` with exact rational or integer arithmetic.
+- It rounds to the binary32 grid under `rm`/`sign` and derives overflow from the unbounded-exponent rounding.
+- It derives tininess from the unbounded-exponent 24-bit rounding and `NX` from `rounded ≠ M`.
+- It must reproduce every row of the normative vector table before being used as an oracle.
+
+### Directed evidence
+
+Each item is a separate test.
+
+1. **Normative vectors.**
+   - Apply every row of the table and compare exactly.
+   - Expand rows marked "any" over all five legal `rm` values.
+
+2. **Sign routing.**
+   - For at least one vector of each case (zero, normal exact, normal inexact, subnormal, overflow), toggle only `sign`.
+   - `result(31)` must follow `sign`.
+   - Magnitude and flags may differ between the two signs only for RDN and RUP. For RNE, RTZ and RMM, `result(30 downto 0)` and `flags` must be identical for both signs.
+
+3. **Exponent field packing.**
+   - With `sig = 4000000`, sweep `exp` over every value `1..254`.
+   - `result(30 downto 23)` must equal `exp`, the fraction must be 0 and flags `00000`.
+   - This distinguishes every exponent bit.
+
+4. **Fraction packing.**
+   - With `exp = 127` and guard, round and sticky zero, drive a walking one and a walking zero through `sig(25 downto 3)`, keeping `sig(26) = '1'`.
+   - Also drive two asymmetric patterns, fractions `0x2AAAAA` and `0x123456`.
+   - `result(22 downto 0)` must equal `sig(25 downto 3)` bit for bit, so any swapped, shifted or dropped bit is detected.
+
+5. **Guard, round and sticky classification, one factor at a time.**
+   - Hold `exp = 127`.
+   - For both `L = 0` and `L = 1` (fractions `0x000000` and `0x000001`), enumerate all 8 values of `sig(2 downto 0)`, all 5 modes and both signs: 160 cases.
+   - Expected results follow the rounding rule table.
+   - The set must contain pairs differing only in `L` (RNE tie), only in `G`, only in round versus sticky position (`010` versus `001`, which must behave identically), and only in `rm`.
+
+6. **Mode selector decode.**
+   - For the fixed stimulus `exp = 127`, `sig = 400000C` and its `sign = 1` twin, plus `sig = 4000004` and `sig = 4000001`, apply all 8 `rm` codes.
+   - The five legal modes must each give their specified result; the vector set distinguishes every pair of modes.
+   - `101`, `110` and `111` must match `000` on both outputs. Repeat this for one subnormal and one overflow vector.
+
+7. **Rounding carry.**
+   - With `sig(26 downto 3)` all ones and guard, round, sticky in {`000`, `100`, `001`}, apply each mode and sign at `exp` in {1, 127, 253}.
+   - Whenever the rule increments, expect exponent field `exp + 1` and fraction 0; otherwise expect the unchanged all-ones fraction.
+
+8. **Overflow boundary.**
+   - Use `exp` in {253, 254, 255, 256, 2047}.
+   - Use `sig` in {`4000000`, `7FFFFF8`, `7FFFFFC`, `7FFFFF9`}.
+   - Apply all five modes and both signs.
+   - Check that OF appears exactly when the contract says, including the cases at `exp = 254` where no increment means no overflow.
+   - Check that the result is infinity or `7F7FFFFF` per the overflow table, with OF and NX both set even when guard, round and sticky are zero at `exp >= 255`.
+
+9. **Denormalization shift amount.**
+   - With `sig = 4000000`, sweep `exp` from 1 down to −22.
+   - The result must be a single one bit moving from `result(23)` down to `result(0)`, one position per step, with flags `00000`.
+   - Repeat with `sig = 5555550` and `sig = 6AAAAA8` (distinguishable patterns), comparing against the model, so a wrong shift distance or wrong sticky collection cannot pass.
+
+10. **Sticky collection under denormalization (`0 >= exp >= −22`).**
+    - Use each `exp` in {0, −1, −5, −12, −21, −22}. With `d = 1 − exp`, the discarded bits are `sig(2+d downto 0)`, the guard position is `sig(2+d)` and `L = sig(3+d)`. For all these exponents `2+d <= 25`, so `sig(26)` is never a discarded bit.
+    - Base vectors have `sig(26) = '1'` and `sig(2+d downto 0)` all zero. Use one base with `L = 0` and one with `L = 1`. At `exp = −22`, `L` is `sig(26)` itself, so only `L = 1` exists.
+    - Each base vector alone must give `flags = "00000"` and `result(30 downto 0) = K`.
+    - Then set exactly one discarded bit at a time, covering every position `0..2+d`, with `sig(26)` and all kept bits unchanged.
+    - For each such vector, NX and UF must both be 1 (`flags = "00011"`) in all five modes and both signs.
+    - RUP positive and RDN negative must give `K + 1`. RTZ, RUP negative and RDN positive must give `K`.
+    - RMM must give `K + 1` exactly when the single bit is the guard position.
+    - RNE must give `K + 1` exactly when the single bit is the guard position and `L = 1`.
+
+11. **Sticky collection with the leading one at the guard position (`exp = −23`).**
+    - Here `d = 24`, all 27 bits are discarded, and `sig(26)` is the guard. `sig(26)` stays `'1'` in every vector; only positions `sig(25 downto 0)` are walked.
+    - Base vector `sig = 4000000`: `K = 0`, `L = 0`, `G = 1`, `T = 0`. NX and UF are already 1, so `flags = "00011"` in every mode. Expected `result(30 downto 0)`: RNE 0 (tie to even), RTZ 0, RMM 1, RUP positive 1, RUP negative 0, RDN positive 0, RDN negative 1.
+    - Then set exactly one bit of `sig(25 downto 0)` at a time, covering all 26 positions, so `G = 1`, `T = 1`.
+    - `flags` must stay `"00011"` for every vector; the flags do not change relative to the base.
+    - RNE must now give 1 for every walked position (above the tie). This change from 0 to 1 is the evidence that each position is collected into sticky.
+    - RMM, RTZ, RUP and RDN results must equal the base-vector results for the same sign.
+    - `result(31)` must equal `sign` throughout.
+
+12. **Tininess after rounding.**
+    - At `exp = 0` with `sig(26 downto 3)` all ones, enumerate all 8 guard/round/sticky values, 5 modes and both signs: 80 cases.
+    - Check `result` and specifically `flags(1)` against the model.
+    - The set must include pairs with identical `result = 00800000` but different UF.
+    - Repeat with `sig(26 downto 3) = FFFFFE` (not all ones) to show UF is then always equal to NX.
+    - Repeat at `exp = −1` with all ones to show UF = NX.
+    - Repeat at `exp = 1` with all ones to show UF = 0.
+
+13. **Deep underflow.**
+    - Use `exp` in {−23, −24, −25, −100, −2047, −2048}.
+    - Use `sig` in {`4000000`, `4000001`, `7FFFFFF`}.
+    - Apply all modes and both signs.
+    - The result must be signed zero or signed `00000001` per the contract, with flags `00011`.
+
+14. **Zero input.**
+    - Hold `sig = 0`.
+    - Use `exp` in {−2048, −1, 0, 1, 127, 254, 255, 2047}, all 8 `rm` codes and both signs.
+    - The result must be `sign` followed by 31 zeros, with flags `00000`.
+    - Do not drive unnormalized nonzero values such as `sig = 0000001` as a "near-zero" contrast. The smallest legal nonzero inputs are those of item 13.
+
+15. **Flag invariants.** On every vector of every test, assert `flags(4) = '0'`, `flags(3) = '0'`, and that `flags` is one of `00000`, `00001`, `00011`, `00101`.
+
+### Randomized evidence
+
+- Run at least 20 000 random vectors with a fixed, logged seed against the reference model.
+- Stratify so each class gets at least 2 000 vectors:
+  - normal `exp` in `1..254`;
+  - `exp` in `−30..1`;
+  - `exp` in `250..260`;
+  - full-range `exp`.
+- Draw `sig` with `sig(26) = '1'` always.
+- Mix uniform random bits with biased patterns (long runs of ones, guard/round/sticky forced to each of the 8 values).
+- Choose `rm` uniformly over the 5 legal codes and `sign` uniformly.
+- Report a failure with the full input tuple and both expected and actual outputs.
+
+### Combinational check
+
+- Apply two different vectors back to back with no clock activity anywhere, and check that the outputs match the second vector after one time step.
+- Then re-apply the first vector and check that its original outputs return, showing there is no history dependence.

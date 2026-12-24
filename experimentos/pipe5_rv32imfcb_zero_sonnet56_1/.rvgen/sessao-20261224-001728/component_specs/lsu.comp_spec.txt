@@ -1,0 +1,194 @@
+# Component semantic contract: lsu
+
+## Public interface
+```vhdl
+entity lsu is
+    port(
+        ex_funct3 : in std_logic_vector(2 downto 0);
+        ex_addr_lo : in std_logic_vector(1 downto 0);
+        ex_misaligned : out std_logic;
+        mem_funct3 : in std_logic_vector(2 downto 0);
+        mem_addr_lo : in std_logic_vector(1 downto 0);
+        mem_store_value : in std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0);
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        load_result : out std_logic_vector(31 downto 0)
+    );
+end lsu;
+```
+
+## Responsibility
+Combinational load/store formatting with two independent sides.
+
+EX side: from ex_funct3 and ex_addr_lo it flags misaligned (halfword with bit 0 set; word with bits 1:0 not "00").
+
+MEM side: data_width = mem_funct3(1 downto 0). Store data is passed with the value in the low bits, without lane shifting. load_result selects the byte or halfword from data_read_data (an aligned word) using mem_addr_lo, then sign-extends or zero-extends. LW and FLW pass the word through.
+
+## Timing
+
+- `lsu` is purely combinational. It has no clock, no state, no handshake and zero cycles of latency.
+- Every output is a function of the current input values only. It settles after any input change, without a clock edge.
+- The two sides are independent:
+
+| Output | Depends only on |
+|---|---|
+| `ex_misaligned` | `ex_funct3`, `ex_addr_lo` |
+| `data_width` | `mem_funct3` |
+| `data_write_data` | `mem_store_value` |
+| `load_result` | `mem_funct3`, `mem_addr_lo`, `data_read_data` |
+
+## Reset
+
+none
+
+## Behavior
+
+Bit 31 is the most significant bit of every 32-bit value. Data is little-endian: byte offset 0 is bits `7:0`.
+
+The **access size** of a `funct3` value is given by its bits `1:0`. This applies to both `ex_funct3` and `mem_funct3`.
+
+| `funct3(1 downto 0)` | Access size |
+|---|---|
+| `"00"` | byte |
+| `"01"` | halfword |
+| `"10"` | word |
+| `"11"` | reserved |
+
+### EX side: `ex_misaligned`
+
+`ex_misaligned` is `'1'` in exactly these two cases, and `'0'` otherwise:
+
+- The access size is halfword and `ex_addr_lo(0) = '1'`.
+- The access size is word and `ex_addr_lo /= "00"`.
+
+Byte and reserved sizes are never misaligned. `ex_funct3(2)` has no effect.
+
+The output does not say whether an instruction is a load or a store, or whether one is present at all. The user of `lsu` must qualify it.
+
+### MEM side: `data_width`
+
+`data_width = mem_funct3(1 downto 0)` for all eight values, including the reserved size `"11"`. `mem_funct3(2)` and the address have no effect.
+
+### MEM side: `data_write_data`
+
+`data_write_data = mem_store_value`, all 32 bits, unchanged.
+
+- There is no lane shifting, byte replication, masking or zeroing of upper bits.
+- A byte store value stays in bits `7:0`, and a halfword store value in bits `15:0`, for every address offset.
+- `mem_funct3` and `mem_addr_lo` have no effect.
+
+`lsu` does not produce a write enable. The output is driven whether or not a store is in progress.
+
+### MEM side: `load_result`
+
+`data_read_data` is the aligned 32-bit word that contains the addressed location.
+
+**Byte size** selects one byte using both bits of `mem_addr_lo`:
+
+| `mem_addr_lo` | Selected byte |
+|---|---|
+| `"00"` | `data_read_data(7 downto 0)` |
+| `"01"` | `data_read_data(15 downto 8)` |
+| `"10"` | `data_read_data(23 downto 16)` |
+| `"11"` | `data_read_data(31 downto 24)` |
+
+**Halfword size** selects one halfword using `mem_addr_lo(1)` only:
+
+| `mem_addr_lo(1)` | Selected halfword |
+|---|---|
+| `'0'` | `data_read_data(15 downto 0)` |
+| `'1'` | `data_read_data(31 downto 16)` |
+
+**Extension** of a selected byte or halfword is controlled by `mem_funct3(2)`:
+
+- `'0'`: sign-extend to 32 bits, copying the top bit of the selected byte or halfword.
+- `'1'`: zero-extend to 32 bits.
+
+**Word and reserved sizes** give `load_result = data_read_data`. `mem_addr_lo` and `mem_funct3(2)` have no effect.
+
+`load_result` is driven for every input combination, including during stores and non-memory instructions.
+
+## Operations
+
+The same `funct3` encoding is used on both sides. The `ex_misaligned` column lists the value for `ex_addr_lo` = `00`, `01`, `10`, `11`, in that order.
+
+| `funct3` | Instructions | `ex_misaligned` | `data_width` | `load_result` |
+|---|---|---|---|---|
+| `000` | LB, SB | 0, 0, 0, 0 | `00` | selected byte, sign-extended |
+| `001` | LH, SH | 0, 1, 0, 1 | `01` | selected halfword, sign-extended |
+| `010` | LW, SW, FLW, FSW | 0, 1, 1, 1 | `10` | full word |
+| `011` | reserved | 0, 0, 0, 0 | `11` | full word |
+| `100` | LBU | 0, 0, 0, 0 | `00` | selected byte, zero-extended |
+| `101` | LHU | 0, 1, 0, 1 | `01` | selected halfword, zero-extended |
+| `110` | reserved | 0, 1, 1, 1 | `10` | full word |
+| `111` | reserved | 0, 0, 0, 0 | `11` | full word |
+
+Compressed loads and stores use the `funct3` of their 32-bit equivalents.
+
+## Edge cases
+
+- **Misaligned MEM inputs:** `load_result` stays defined. A halfword access ignores `mem_addr_lo(0)`, so offset `01` acts as `00` and offset `11` acts as `10`. A word access ignores both bits. No access crosses into another word.
+- **Sign boundaries:** a byte `0x7F` gives `0x0000007F`. A byte `0x80` gives `0xFFFFFF80` (LB) or `0x00000080` (LBU). A halfword `0x7FFF` gives `0x00007FFF`. A halfword `0x8000` gives `0xFFFF8000` (LH) or `0x00008000` (LHU).
+- **Sign source:** only the top bit of the selected byte or halfword matters. Neighboring bytes and bit 31 of the word have no effect unless they are part of the selection.
+- **All zeros and all ones:** a zero word loads as zero for every encoding. For `0xFFFFFFFF`, LB and LH give `0xFFFFFFFF`, LBU gives `0x000000FF`, and LHU gives `0x0000FFFF`.
+- **Floating-point words:** FLW passes all bit patterns unchanged, including NaN payloads, subnormals and `-0.0`. FSW data is likewise unchanged on `data_write_data`.
+- **Simultaneous activity:** EX and MEM may carry different encodings and offsets in the same instant. Neither affects the other.
+
+## Test strategy
+
+All tests use only the public ports. For each vector, drive all six inputs with defined values, wait a nonzero delay such as `Timer(1, "ns")`, and check all four outputs against a reference model of this contract. No clock or reset is used. Any `U`, `X` or other non-binary output value is a failure.
+
+### 1. Misalignment decode (exhaustive)
+
+- **Control classes:** byte, halfword, word and reserved sizes, each with `funct3(2)` = 0 and 1, at each of four offsets.
+- **Causal relation:** size and offset alone determine `ex_misaligned`.
+- **Vectors:** all 8 × 4 = 32 combinations, checked against the Operations table.
+- **One factor at a time:** sweep `ex_addr_lo` with `ex_funct3` fixed, then sweep `ex_funct3` with `ex_addr_lo` fixed. MEM inputs stay constant.
+
+### 2. Width decode (exhaustive)
+
+- **Causal relation:** `data_width` equals `mem_funct3(1 downto 0)`.
+- **Vectors:** all 8 values of `mem_funct3`, each with all 4 offsets and at least two different data and store words.
+- **Cross-side separation:** hold `ex_funct3` at a value whose bits `1:0` differ from those of `mem_funct3`.
+
+### 3. Store pass-through
+
+- **Causal relation:** bit *i* of `data_write_data` equals bit *i* of `mem_store_value`.
+- **Vectors:**
+  - walking one and walking zero over all 32 bit positions;
+  - `0x00000000`, `0xFFFFFFFF` and `0x44332211`, whose four bytes are distinct and so expose lane shifting, replication or masking.
+- **Controls:** repeat `0x44332211` for all 8 `mem_funct3` values and all 4 offsets. The output must not change.
+- **Source separation:** drive `data_read_data = 0xF4E3D2C1`, so a swap between the load and store sources is visible.
+
+### 4. Load selection and extension (exhaustive controls)
+
+- **Causal relation:** size picks the width, offset picks the lane, and `funct3(2)` picks the extension.
+- **Data words:**
+
+| Word | Purpose |
+|---|---|
+| `0x44332211` | distinct lanes, all sign bits clear |
+| `0xF4E3D2C1` | distinct lanes, all sign bits set |
+| `0x7F80FF01` | adjacent lanes with differing signs |
+| `0x80017FFE` | halfwords with opposite signs, and byte signs that differ from their halfword |
+
+- **Vectors:** every word × all 8 `mem_funct3` × all 4 offsets.
+- **One factor at a time:**
+  - change only the offset (lane selection);
+  - change only `mem_funct3(2)` (extension);
+  - change only `mem_funct3(1 downto 0)` (width).
+
+### 5. Load bit routing and noninterference
+
+- **Byte loads:** for each offset, walk a one through all 32 bits of `data_read_data`, using both LB and LBU. A bit outside the selected lane must leave the result at zero. A bit inside must appear at its position within the byte, with extension when it is the top bit under LB.
+- **Halfword loads:** repeat with LH and LHU for all four offsets.
+- **Word loads:** repeat with `010` for all four offsets. The result must equal the input.
+- **Boundaries:** place `0x7F`, `0x80`, `0x7FFF` and `0x8000` in each legal lane. Fill the other bits first with zeros, then with ones.
+- **NaN and signed zero:** check word pass-through for `0x7FC00001`, `0x7F800001` and `0x80000000`.
+
+### 6. Side independence and statelessness
+
+- Hold all MEM inputs fixed and toggle `ex_funct3` and `ex_addr_lo` through all 32 combinations. All three MEM outputs must stay constant.
+- Hold the EX inputs at a misaligned case (`010`, `01`), then at an aligned case (`010`, `00`). Sweep all MEM inputs each time. `ex_misaligned` must stay constant.
+- Run a seeded random sequence of full input vectors and compare every output with the reference model. Replaying a vector after unrelated vectors must give identical outputs.

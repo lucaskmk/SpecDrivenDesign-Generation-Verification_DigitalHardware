@@ -1,0 +1,259 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        pc : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        taken : out std_logic;
+        target : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+Combinational EX-stage control-transfer resolver. It evaluates BEQ/BNE/BLT/BGE/BLTU/BGEU on the forwarded rs1/rs2 and computes the target: pc + imm for branches and JAL, (rs1 + imm) with bit 0 cleared for JALR (bit 1 preserved, IALIGN = 16). It outputs taken (redirect request) and target. The link value pc + 2/4 is computed by the cpu from is_compressed.
+
+## Timing
+
+- Purely combinational. There is no clock, no enable, and no internal state.
+- `taken` and `target` are functions of the current input values only. After any input change, the outputs settle within the same delta-cycle chain, with no dependence on previous input values.
+- Tests must apply inputs, wait a small non-zero simulation time (e.g. 1 ns) and then sample; no clock edge is required or meaningful.
+- The outputs are valid continuously, including while the surrounding CPU is in reset or stalled; the consumer decides when the outputs are used.
+
+## Reset
+
+none
+
+The component has no reset input and no state. During CPU reset its outputs simply reflect its inputs.
+
+## Behavior
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `rs1_data` | Final (already forwarded) value of integer register `rs1` for the instruction in EX. It is the first comparison operand for branches and the base address for JALR. |
+| `rs2_data` | Final (already forwarded) value of integer register `rs2`. It is the second comparison operand for branches and is not used otherwise. |
+| `pc` | Address of the instruction in EX (the instruction's own PC, not the next PC). It is the base for branch and JAL targets. |
+| `imm` | 32-bit sign-extended immediate, already decoded: B-immediate for branches, J-immediate for JAL, I-immediate for JALR. For compressed instructions it is the immediate of the expanded 32-bit equivalent. |
+| `funct3` | `instr[14:12]` of the (expanded) instruction. It selects the branch condition and is only meaningful when `is_branch = '1'`. |
+| `is_branch` | `'1'` when the EX instruction is a conditional branch (opcode `1100011`, including expanded `C.BEQZ`/`C.BNEZ`). |
+| `is_jal` | `'1'` when the EX instruction is JAL (including expanded `C.J`/`C.JAL`). |
+| `is_jalr` | `'1'` when the EX instruction is JALR (including expanded `C.JR`/`C.JALR`). |
+
+The caller is expected to assert at most one of `is_branch`, `is_jal`, `is_jalr`, and to drive all three to `'0'` for bubbles, flushed or invalid instructions and all non-control-transfer instructions. The unit has no notion of instruction validity, stall or trap; any such qualification of `taken` is the caller's responsibility.
+
+### Output `taken` (redirect request)
+
+```
+taken = is_jal OR is_jalr OR (is_branch AND cond(funct3, rs1_data, rs2_data))
+```
+
+- `taken = '1'` means "the next PC of this instruction is `target`".
+- `taken = '0'` means "this instruction continues sequentially" (the caller computes `pc + 2` or `pc + 4`).
+- `cond` is defined in `## Operations`.
+- `funct3`, `rs1_data` and `rs2_data` do not influence `taken` when `is_jal = '1'` or `is_jalr = '1'`.
+- `pc` and `imm` never influence `taken`.
+
+### Output `target`
+
+All arithmetic is 32-bit modular (wraps modulo 2^32, with no overflow indication).
+
+```
+if is_jalr = '1':  target = (rs1_data + imm) AND 0xFFFFFFFE
+else:              target = pc + imm
+```
+
+- JALR target: bit 0 of the sum is forced to `'0'`. Bits 31..1, including bit 1, are the unmodified sum bits (IALIGN = 16).
+- Branch and JAL target: this is the plain sum `pc + imm`. No bit is masked or forced, and whatever bit 0 results from the sum is passed through. In legal use `pc(0) = '0'` and `imm(0) = '0'`, so the result is even.
+- `target` is defined for every input combination, independent of `taken`. When `taken = '0'` (branch not taken, or no control-transfer flag asserted), `target` still equals the formula above and the caller must ignore it.
+- `funct3` and `rs2_data` never influence `target`.
+- `rs1_data` influences `target` only when `is_jalr = '1'`.
+- `pc` influences `target` only when `is_jalr = '0'`.
+
+### Out of scope
+
+The unit does not do any of the following:
+
+- compute the link value (`pc + 2` or `pc + 4`);
+- know `is_compressed`;
+- detect misaligned targets or raise exceptions;
+- handle trap or `MRET` redirects;
+- gate its outputs by validity or flush.
+
+## Operations
+
+`funct3` is the only encoded selector, and it is meaningful only when `is_branch = '1'`.
+
+| `funct3` | Instruction | `cond` is true when |
+|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` (all 32 bits equal) |
+| `001` | BNE | `rs1_data /= rs2_data` |
+| `010` | (reserved) | never, `cond = false` |
+| `011` | (reserved) | never, `cond = false` |
+| `100` | BLT | `signed(rs1_data) < signed(rs2_data)` |
+| `101` | BGE | `signed(rs1_data) >= signed(rs2_data)` |
+| `110` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` |
+| `111` | BGEU | `unsigned(rs1_data) >= unsigned(rs2_data)` |
+
+Instruction-class selection uses the one-hot flags:
+
+| `is_branch` | `is_jal` | `is_jalr` | `taken` | `target` |
+|---|---|---|---|---|
+| 0 | 0 | 0 | `0` | `pc + imm` (ignored by the caller) |
+| 1 | 0 | 0 | `cond(funct3, rs1_data, rs2_data)` | `pc + imm` |
+| 0 | 1 | 0 | `1` | `pc + imm` |
+| 0 | 0 | 1 | `1` | `(rs1_data + imm) AND 0xFFFFFFFE` |
+
+Combinations with more than one flag asserted are not legal in use, but they are deterministic and follow the general formulas:
+
+- `taken = '1'` whenever `is_jal` or `is_jalr` is `'1'`;
+- `target` uses the JALR formula whenever `is_jalr = '1'`, and `pc + imm` otherwise.
+
+## Edge cases
+
+- **No flag asserted:** `taken = '0'` for all values of `funct3`, `rs1_data`, `rs2_data`, `pc` and `imm`, including values that would satisfy a branch condition.
+- **Reserved `funct3` (`010`, `011`) with `is_branch = '1'`:** `taken = '0'` regardless of operands; `target = pc + imm`.
+- **Equal operands:** BEQ, BGE and BGEU are taken; BNE, BLT and BLTU are not taken.
+- **Signed versus unsigned boundary:**
+
+  | `rs1_data` | `rs2_data` | BLT | BGE | BLTU | BGEU |
+  |---|---|---|---|---|---|
+  | `0x80000000` | `0x7FFFFFFF` | taken | not taken | not taken | taken |
+  | `0xFFFFFFFF` | `0x00000001` | taken | not taken | not taken | taken |
+  | `0x00000000` | `0xFFFFFFFF` | not taken | taken | taken | not taken |
+
+- **Equality over the full width:** operands that differ only in bit 31, or only in bit 0, are unequal.
+- **Negative immediate (backward target):** `pc = 0x00000100`, `imm = 0xFFFFFFF0` gives `target = 0x000000F0`.
+- **Wrap-around:**
+  - `pc = 0xFFFFFFFE`, `imm = 0x00000004` gives `target = 0x00000002`.
+  - `pc = 0x00000000`, `imm = 0xFFFFFFFE` gives `target = 0xFFFFFFFE`.
+  - JALR with `rs1_data = 0xFFFFFFFF`, `imm = 0x00000001` gives `target = 0x00000000`.
+- **JALR bit 0 clearing happens after the addition:**
+  - `rs1_data = 0x00001001`, `imm = 0x00000001` gives sum `0x00001002` and `target = 0x00001002`.
+  - `rs1_data = 0x00001001`, `imm = 0x00000000` gives `target = 0x00001000`.
+  - `rs1_data = 0x00001000`, `imm = 0x00000003` gives `target = 0x00001002`.
+- **JALR bit 1 preserved:** `rs1_data = 0x00002002`, `imm = 0` gives `target = 0x00002002`; `rs1_data = 0x00002003`, `imm = 0` gives `target = 0x00002002`.
+- **Half-word-aligned PC:** `pc = 0x00000006`, `imm = 0x00000008` gives `target = 0x0000000E`; bit 1 is preserved for branch and JAL targets.
+- **`pc + imm` is not masked:** with the out-of-contract stimulus `pc = 0x00000100`, `imm = 0x00000001` and `is_jalr = '0'`, `target = 0x00000101`.
+- **Zero offset (halt loop):** `is_jal = '1'`, `imm = 0` gives `taken = '1'` and `target = pc`.
+- **JAL and JALR ignore `funct3`:** `taken = '1'` for all eight `funct3` values.
+- **Metavalues (`'U'`, `'X'`, `'Z'`, etc.) on inputs:** output values are unspecified. Tests drive only `'0'` and `'1'`.
+
+## Test strategy
+
+All tests are combinational: drive all ten inputs with `'0'`/`'1'` values, wait 1 ns, then compare `taken` and `target` against a Python reference model implementing the formulas in `## Behavior` and `## Operations` (32-bit masking with `& 0xFFFFFFFF`). Every check asserts both outputs.
+
+To expose wrong source selection, the default stimulus uses pairwise-distinct values for `rs1_data`, `rs2_data`, `pc` and `imm`, chosen so that the following are all different from each other and from each individual input:
+
+- `pc + imm`
+- `rs1_data + imm`
+- `rs2_data + imm`
+- `pc + rs1_data`
+
+Example: `rs1_data = 0x12345679`, `rs2_data = 0x0BADF00C`, `pc = 0x40000A06`, `imm = 0x00000154`.
+
+### T1 — Instruction-class selection of `taken`
+
+Control classes are none, branch, JAL and JALR. Hold the operands fixed and vary only the flags.
+
+1. With all flags `0`, sweep all 8 `funct3` values with operand pairs that satisfy every condition family (equal pair, signed-less pair, unsigned-less pair). Expect `taken = 0` in all cases.
+2. With `is_jal = 1` only, sweep all 8 `funct3` values with both an equal and an unequal operand pair. Expect `taken = 1` always.
+3. With `is_jalr = 1` only, repeat the same sweep. Expect `taken = 1` always.
+4. With `is_branch = 1` only, `taken` must follow `cond` (covered in T2).
+
+### T2 — Branch condition decode (`funct3` to comparison)
+
+Use `is_branch = 1` and the other flags `0`. For each of the 8 `funct3` codes, apply every operand pair in the discriminating set below and compare `taken` to the table in `## Operations`.
+
+| Pair | `rs1_data` | `rs2_data` | Purpose |
+|---|---|---|---|
+| P1 | `0x00000005` | `0x00000005` | equal |
+| P2 | `0x00000003` | `0x00000007` | less in both signed and unsigned order |
+| P3 | `0x00000007` | `0x00000003` | greater in both orders |
+| P4 | `0x80000000` | `0x7FFFFFFF` | signed-less, unsigned-greater |
+| P5 | `0x7FFFFFFF` | `0x80000000` | signed-greater, unsigned-less |
+| P6 | `0xFFFFFFFF` | `0x00000001` | signed-less, unsigned-greater |
+| P7 | `0x00000000` | `0xFFFFFFFF` | signed-greater, unsigned-less |
+| P8 | `0x80000000` | `0x00000000` | differ only in bit 31 |
+| P9 | `0x00000001` | `0x00000000` | differ only in bit 0 |
+| P10 | `0x80000000` | `0x80000000` | equal negative |
+
+Required evidence:
+
+- Each of the six legal codes must be observed both taken and not taken.
+- P4–P7 must separate signed codes from unsigned codes: BLT and BLTU must give opposite results, and BGE and BGEU must give opposite results.
+- P1 and P10 must separate the strict codes (BLT, BLTU are not taken) from the non-strict codes (BGE, BGEU are taken).
+- Codes `010` and `011` must give `taken = 0` for all ten pairs.
+- For one pair (P2), step `funct3` through all 8 values with nothing else changing, and confirm that only `funct3` causes `taken` to change.
+
+Operand order (one-factor variation): for BLT and BLTU, swapping `rs1_data` and `rs2_data` in P2/P3 must invert `taken`. This proves that `rs1` is the left operand.
+
+Independence: for a fixed pair and `funct3`, change `pc` and `imm` to several distinct values. `taken` must not change.
+
+### T3 — Target source selection
+
+Use the default distinct operand set. For each class, check `target` against the formula, then vary one input at a time:
+
+| Class | Change `pc` | Change `rs1_data` | Change `rs2_data` | Change `funct3` | Change `imm` |
+|---|---|---|---|---|---|
+| Branch (taken and not taken), JAL, no-flag | `target` changes by the same delta | no change | no change | no change (`taken` may change for branch) | changes by the same delta |
+| JALR | no change | `target` changes accordingly | no change | no change | changes accordingly |
+
+- For the branch class, check the target with a taken condition and with a not-taken condition. `target = pc + imm` in both.
+- For the no-flag class, `target = pc + imm`.
+- Switching only `is_jalr` from 0 to 1, with the other inputs fixed and `pc /= rs1_data`, must move `target` from `pc + imm` to `(rs1_data + imm) & 0xFFFFFFFE`.
+
+### T4 — JALR bit handling
+
+Use `is_jalr = 1`.
+
+- Run every combination of `rs1_data[1:0]` in {00, 01, 10, 11} and `imm[1:0]` in {00, 01, 10, 11}, with distinct upper bits (e.g. `rs1_data = 0x0000A5A0 | lo`, `imm = 0x00000100 | lo`). Expect `target = (rs1_data + imm) & 0xFFFFFFFE`.
+- The following cases must be present:
+  - a carry from bit 0 into bit 1 (odd + odd);
+  - bit 1 set in the result (to prove it is not cleared);
+  - an odd sum (to prove bit 0 is cleared after the addition, not on the operands before it).
+- Negative immediate: `rs1_data = 0x00001000`, `imm = 0xFFFFFFFC` gives `0x00000FFC`.
+- Wrap: `rs1_data = 0xFFFFFFFF`, `imm = 0x00000001` gives `0x00000000`.
+
+### T5 — `pc + imm` arithmetic
+
+Use `is_jal = 1`, then repeat with `is_branch = 1`.
+
+- Positive and negative immediates: `imm` in {`0`, `2`, `4`, `0x000007FE`, `0xFFFFFFFE`, `0xFFFFF000`, `0x000FFFFE`, `0xFFF00000`}.
+- Carry propagation across all bits: `pc = 0x0000FFFE`, `imm = 2`; and `pc = 0x7FFFFFFE`, `imm = 2`.
+- Wrap-around: the wrap-around cases listed in `## Edge cases`.
+- `pc` with bit 1 set (`0x00000006`, `0x4000000A`): bit 1 must propagate arithmetically.
+- No masking: `pc = 0x00000100`, `imm = 0x00000001` with `is_jalr = 0` gives `target = 0x00000101`.
+- Zero offset: `target = pc`.
+
+### T6 — Multi-flag determinism
+
+For each of the four combinations with two or more flags asserted, using the default distinct operands and a branch condition that is false:
+
+- `taken = 1` if `is_jal` or `is_jalr` is asserted;
+- `target` uses the JALR formula if and only if `is_jalr = 1`.
+
+### T7 — Randomized cross-check
+
+Run at least 2000 random vectors against the reference model:
+
+- uniform 32-bit operands;
+- uniform `funct3`;
+- flags drawn mostly one-hot or none, with a small fraction of arbitrary combinations;
+- 25% of vectors with `rs1_data = rs2_data` forced;
+- 25% of vectors with operands drawn from the corner set {`0`, `1`, `0x7FFFFFFF`, `0x80000000`, `0xFFFFFFFE`, `0xFFFFFFFF`}.
+
+On failure, report the full input vector together with the expected and actual values of both outputs.
+
+### T8 — Statelessness
+
+Apply vector A, then B, then A again, where A and B differ in class and operands. The outputs for the second application of A must equal those of the first. Additionally, apply the T2 vectors in two different orders and require identical per-vector results.

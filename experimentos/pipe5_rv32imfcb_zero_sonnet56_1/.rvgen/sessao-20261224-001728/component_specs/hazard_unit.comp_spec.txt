@@ -1,0 +1,241 @@
+# Component semantic contract: hazard_unit
+
+## Public interface
+```vhdl
+entity hazard_unit is
+    port(
+        id_rs1 : in std_logic_vector(4 downto 0);
+        id_rs2 : in std_logic_vector(4 downto 0);
+        id_rs3 : in std_logic_vector(4 downto 0);
+        id_use_rs1 : in std_logic;
+        id_use_rs2 : in std_logic;
+        id_use_frs1 : in std_logic;
+        id_use_frs2 : in std_logic;
+        id_use_frs3 : in std_logic;
+        ex_rs1 : in std_logic_vector(4 downto 0);
+        ex_rs2 : in std_logic_vector(4 downto 0);
+        ex_rs3 : in std_logic_vector(4 downto 0);
+        ex_use_frs1 : in std_logic;
+        ex_use_frs2 : in std_logic;
+        ex_rd : in std_logic_vector(4 downto 0);
+        ex_is_load : in std_logic;
+        ex_x_we : in std_logic;
+        ex_f_we : in std_logic;
+        mem_rd : in std_logic_vector(4 downto 0);
+        mem_x_we : in std_logic;
+        mem_f_we : in std_logic;
+        wb_rd : in std_logic_vector(4 downto 0);
+        wb_x_we : in std_logic;
+        wb_f_we : in std_logic;
+        fwd_a : out std_logic_vector(1 downto 0);
+        fwd_b : out std_logic_vector(1 downto 0);
+        fwd_c : out std_logic_vector(1 downto 0);
+        load_use_stall : out std_logic
+    );
+end hazard_unit;
+```
+
+## Responsibility
+Combinational forwarding and load-use detection, with integer and FP register spaces kept separate.
+
+Forward selects per EX source: "00" ID/EX value, "01" EX/MEM result, "10" MEM/WB result. EX/MEM has priority. Integer matches require rd /= 0; FP matches do not, so f0 forwards normally. fwd_a and fwd_b use the integer or FP space according to ex_use_frs1 and ex_use_frs2 (otherwise integer). fwd_c is FP only.
+
+load_use_stall = '1' when the instruction in EX is a load whose destination (x with rd /= 0, or any f) matches a source that the ID instruction actually uses.
+
+## Timing
+
+- The component is purely combinational. It has no clock and holds no state.
+- Every output depends only on the current input values. Input history has no effect.
+- Outputs settle in the same simulation time step as an input change, after delta cycles only. There is zero cycles of latency.
+
+## Reset
+
+none
+
+## Behavior
+
+### Inputs
+
+All 5-bit indices are unsigned register numbers from 0 to 31. All single-bit inputs are active high.
+
+| Input | Meaning |
+|---|---|
+| `id_rs1`, `id_rs2`, `id_rs3` | Source indices of the instruction in ID |
+| `id_use_rs1`, `id_use_rs2` | ID instruction reads integer register `id_rs1` / `id_rs2` |
+| `id_use_frs1`, `id_use_frs2`, `id_use_frs3` | ID instruction reads FP register `id_rs1` / `id_rs2` / `id_rs3` |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | Source indices of the instruction in EX |
+| `ex_use_frs1`, `ex_use_frs2` | Select the FP space (`'1'`) or integer space (`'0'`) for matching `ex_rs1` / `ex_rs2` |
+| `ex_rd` | Destination index of the instruction in EX |
+| `ex_is_load` | Instruction in EX is a load |
+| `ex_x_we`, `ex_f_we` | Instruction in EX writes `ex_rd` in the integer / FP space |
+| `mem_rd` | Destination index held in EX/MEM |
+| `mem_x_we`, `mem_f_we` | EX/MEM instruction writes `mem_rd` in the integer / FP space |
+| `wb_rd` | Destination index held in MEM/WB |
+| `wb_x_we`, `wb_f_we` | MEM/WB instruction writes `wb_rd` in the integer / FP space |
+
+### Destination match
+
+For a source index `s` and a producer with destination `rd` and write enables `x_we` and `f_we`:
+
+- **Integer match:** `x_we = '1'` and `rd = s` and `rd /= 0`.
+- **FP match:** `f_we = '1'` and `rd = s`. Index 0 is included.
+
+### Forwarding outputs
+
+| Output | EX source | Match space |
+|---|---|---|
+| `fwd_a` | `ex_rs1` | FP if `ex_use_frs1 = '1'`, otherwise integer |
+| `fwd_b` | `ex_rs2` | FP if `ex_use_frs2 = '1'`, otherwise integer |
+| `fwd_c` | `ex_rs3` | Always FP |
+
+Each output is chosen independently, in this priority order:
+
+1. `"01"` if EX/MEM (`mem_*`) matches the source in the selected space.
+2. Otherwise `"10"` if MEM/WB (`wb_*`) matches the source in the selected space.
+3. Otherwise `"00"`.
+
+It follows that a channel in the integer space with source index 0 always yields `"00"`, whatever either stage holds.
+
+There is no integer "use" qualifier for EX sources. When `ex_use_frsN = '0'`, integer matching applies even if the EX instruction does not read that operand.
+
+Forwarding does not depend on any `id_*` input, `ex_rd`, `ex_is_load`, `ex_x_we` or `ex_f_we`. The component does not know whether the EX/MEM instruction is a load, so a match there yields `"01"` regardless.
+
+### Load-use output
+
+`load_use_stall = '1'` if and only if `ex_is_load = '1'` and at least one of these holds:
+
+| Destination condition | Consumer condition |
+|---|---|
+| `ex_x_we = '1'` and `ex_rd /= 0` | `id_use_rs1 = '1'` and `id_rs1 = ex_rd` |
+| `ex_x_we = '1'` and `ex_rd /= 0` | `id_use_rs2 = '1'` and `id_rs2 = ex_rd` |
+| `ex_f_we = '1'` | `id_use_frs1 = '1'` and `id_rs1 = ex_rd` |
+| `ex_f_we = '1'` | `id_use_frs2 = '1'` and `id_rs2 = ex_rd` |
+| `ex_f_we = '1'` | `id_use_frs3 = '1'` and `id_rs3 = ex_rd` |
+
+Otherwise `load_use_stall = '0'`.
+
+`id_rs3` has no integer consumer. The stall does not depend on any `ex_rs*`, `ex_use_frs*`, `mem_*` or `wb_*` input, and it does not alter the forwarding outputs.
+
+## Operations
+
+Forwarding selector, used identically by `fwd_a`, `fwd_b` and `fwd_c`:
+
+| Code | Selected operand source |
+|---|---|
+| `"00"` | ID/EX value (no forwarding) |
+| `"01"` | EX/MEM result |
+| `"10"` | MEM/WB result |
+| `"11"` | Never produced |
+
+`load_use_stall`: `'0'` means no load-use dependency; `'1'` means a load-use dependency is present.
+
+There are no opcode inputs.
+
+## Edge cases
+
+- **`x0`:** integer source 0 is never forwarded and always yields `"00"`, whatever either stage holds. An integer load to `x0` never causes a stall, even with `ex_x_we = '1'`.
+- **`f0`:** forwarded and causes stalls like any other FP register.
+- **Cross-space equality:** an integer write never satisfies an FP source, and an FP write never satisfies an integer source.
+- **Both producers match:** EX/MEM wins (`"01"`).
+- **EX/MEM index equal but not writing the selected space:** it does not block a valid MEM/WB match (`"10"`). This applies to nonzero integer sources and to any FP source, including `f0`. It does not apply to integer source 0, which has no valid match in either stage.
+- **Both write enables of one producer set:** each space is evaluated independently by the rules above. The `rd /= 0` restriction applies only to the integer space.
+- **Both `id_use_rsN` and `id_use_frsN` set:** each is evaluated against its own space.
+- **Load with no write enable:** `ex_is_load = '1'` with `ex_x_we = ex_f_we = '0'` gives no stall.
+- **Repeated source indices:** channels with the same index and space produce the same code.
+- **Several matching ID sources:** the stall is a single `'1'`.
+- **Non-binary inputs** (`U`, `X`, `Z`, `W`, `-`): output values are unspecified and are not tested.
+
+## Test strategy
+
+### Method
+
+Test the `hazard_unit` entity directly. Drive all inputs on every vector, wait for combinational settling (for example 1 ns), and compare **all four outputs** with an independent reference model of the Behavior section. Also assert that no forwarding output is `"11"`. Report the full input vector on failure.
+
+### Baseline vector
+
+All single-bit inputs are `'0'`, and:
+
+| Signal | Value |
+|---|---|
+| `id_rs1`, `id_rs2`, `id_rs3` | 9, 18, 20 |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | 9, 18, 20 |
+| `ex_rd` | 3 |
+| `mem_rd` | 3 |
+| `wb_rd` | 12 |
+
+The expected outputs are `"00"`, `"00"`, `"00"`, `'0'`. The three source indices are distinct and differ in at least two bits, so a swapped source or a single-bit comparison error is observable. Each directed case starts from this baseline and changes one semantic factor per step.
+
+### T1: forwarding routing and index comparison
+
+Control classes: channel (a, b, c), stage (MEM, WB), space (integer, FP; c is FP only).
+
+For each valid combination, with `s` the channel's source index:
+
+1. Set the stage's `rd = s`, set the matching write enable, and set `ex_use_frsN` for FP channels a and b. Expect `"01"` (MEM) or `"10"` (WB) on that channel and `"00"` on the other two.
+2. Clear the write enable. Expect `"00"`.
+3. Set only the other space's write enable. Expect `"00"`.
+4. Restore the match, then set `rd = s xor 2^i` for each `i` in 0..4. Expect `"00"` each time.
+
+### T2: space selection
+
+- For channels a and b, hold a stage match with only the integer write enable set, then toggle `ex_use_frsN`. Expect the stage code, then `"00"`.
+- Repeat with only the FP write enable set. Expect `"00"`, then the stage code.
+- Toggle the other channel's `ex_use_frs*` and confirm the tested channel does not change.
+- For channel c, toggle `ex_use_frs1` and `ex_use_frs2`. An FP match stays forwarded and an integer-only write stays `"00"`.
+
+### T3: priority and independent channels
+
+For each channel and space, using the nonzero baseline source index:
+
+1. Make both stages match. Expect `"01"`.
+2. Clear only the MEM write enable. Expect `"10"`.
+3. Restore it and change only `mem_rd`. Expect `"10"`.
+4. Restore it and clear only the WB write enable. Expect `"01"`.
+
+For integer source 0 on channels a and b, set `ex_rsN = mem_rd = wb_rd = 0` with `ex_use_frsN = '0'`, and try all four combinations of `mem_x_we` and `wb_x_we`. Expect `"00"` on the tested channel every time.
+
+Also drive `mem_rd = ex_rs1` and `wb_rd = ex_rs2` with suitable write enables and expect `fwd_a = "01"`, `fwd_b = "10"`, `fwd_c = "00"`. Swap the two destinations and expect the codes to swap.
+
+### T4: exhaustive forwarding control
+
+For each channel, and for source index 0 and a nonzero index, enumerate every combination of:
+
+- MEM index match or mismatch
+- WB index match or mismatch
+- `mem_x_we`, `mem_f_we`, `wb_x_we`, `wb_f_we`
+- the channel's `ex_use_frsN` (a and b only)
+
+In addition, sweep every source index 0..31 through each channel, stage and valid space. Integer index 0 must give `"00"`. FP index 0 must give the stage code.
+
+### T5: load-use routing and comparison
+
+Control classes: the five consumers (`rs1`, `rs2`, `frs1`, `frs2`, `frs3`).
+
+For each consumer:
+
+1. Set `ex_is_load`, the matching space's `ex_*_we`, the consumer's use flag, and `ex_rd` equal to its ID index. Expect `'1'`.
+2. Separately clear `ex_is_load`, then the use flag, then the write enable. Expect `'0'` each time.
+3. Replace the write enable with the other space's enable. Expect `'0'`.
+4. With `ex_rd` and all flags held, set the consumer's ID index to `ex_rd xor 2^i` for each `i` in 0..4. Expect `'0'`.
+
+Also sweep `ex_rd` over 0..31 for each consumer, with the consumer's ID index equal to `ex_rd`. Integer index 0 gives `'0'`; FP index 0 gives `'1'`.
+
+### T6: exhaustive load-use control
+
+With `ex_rd = 0` and with `ex_rd` nonzero, enumerate all combinations of:
+
+- the five `id_use_*` flags
+- `ex_is_load`, `ex_x_we`, `ex_f_we`
+- match or mismatch for each of `id_rs1`, `id_rs2`, `id_rs3`
+
+This covers multiple simultaneous consumers and both write enables set.
+
+### T7: output independence
+
+- Hold a vector with `load_use_stall = '1'`. Vary each `ex_rs*`, `ex_use_frs*`, `mem_*` and `wb_*` input individually and confirm the stall stays `'1'`.
+- Hold a vector with nonzero forwarding codes. Vary each `id_*` input, `ex_rd`, `ex_is_load`, `ex_x_we` and `ex_f_we` individually and confirm all three codes are unchanged.
+
+### T8: random and statelessness
+
+- Run at least 10,000 vectors with a fixed, logged seed. Draw indices mostly from a small set such as {0, 1, 2, 31} to force collisions, and the rest uniformly from 0..31. Randomize all flags and compare all four outputs.
+- Apply vector A, then vector B with different outputs, then A again. A must give identical results both times.

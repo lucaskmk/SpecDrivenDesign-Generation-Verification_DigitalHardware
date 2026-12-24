@@ -1,0 +1,253 @@
+# Component semantic contract: fp_round
+
+## Public interface
+```vhdl
+entity fp_round is
+    port(
+        sign : in std_logic;
+        exp : in signed(11 downto 0);
+        mant : in std_logic_vector(26 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        special : in std_logic;
+        special_result : in std_logic_vector(31 downto 0);
+        special_flags : in std_logic_vector(4 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fp_round;
+```
+
+## Responsibility
+Shared combinational IEEE binary32 normalize-subnormal, round and pack stage.
+
+If special = '1', result = special_result and flags = special_flags.
+
+Otherwise the input value is (-1)^sign * (mant / 2^26) * 2^(exp - 127). exp is a signed biased exponent and may be <= 0 or >= 255. mant(26) is the integer bit and is '1' (producers normalize). mant(25 downto 3) is the fraction, mant(2) guard, mant(1) round, mant(0) sticky.
+
+For exp <= 0 the block right-shifts into subnormal form, collecting sticky, with shift saturation. It rounds per rm (000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM) and handles carry into the exponent. Overflow returns infinity or the largest finite value according to rm and sign, and sets OF and NX. UF is set only when the result is inexact and tiny after rounding (RISC-V rule). flags order is (4) NV, (3) DZ, (2) OF, (1) UF, (0) NX.
+
+## Timing
+
+- The component is purely combinational. It has no clock, handshake or internal state.
+- Latency is zero cycles. `result` and `flags` depend only on the current input values and settle within the same simulation time step (after delta cycles).
+- A new, unrelated set of inputs may be applied at any time. Earlier inputs never affect the outputs.
+
+## Reset
+
+none
+
+## Behavior
+
+### Ports
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `sign` | in | Sign of the value (`1` is negative) |
+| `exp` | in | Signed two's-complement biased exponent, range -2048 to 2047 |
+| `mant` | in | Significand: bit 26 is the integer bit, bits 25..3 the fraction, bit 2 guard, bit 1 round, bit 0 sticky |
+| `rm` | in | Rounding mode (see Operations) |
+| `special` | in | Selects the bypass path |
+| `special_result` | in | Result used when `special = '1'` |
+| `special_flags` | in | Flags used when `special = '1'` |
+| `result` | out | IEEE 754 binary32 encoding: bit 31 sign, bits 30..23 exponent, bits 22..0 fraction |
+| `flags` | out | Bit 4 NV, bit 3 DZ, bit 2 OF, bit 1 UF, bit 0 NX |
+
+### Bypass path (`special = '1'`)
+
+`result = special_result` and `flags = special_flags`, bit for bit. `sign`, `exp`, `mant` and `rm` have no effect. No canonicalization or flag filtering is applied.
+
+### Numeric path (`special = '0'`)
+
+**Precondition:** `mant(26) = '1'`. Producers must normalize, and must send exact zero, infinity and NaN through the bypass path.
+
+The input magnitude is `V = mant × 2^(exp - 153)`, with `mant` read as an unsigned integer. This equals `(mant / 2^26) × 2^(exp - 127)`. A `'1'` in `mant(0)` stands for nonzero discarded value below that position.
+
+**Rounding to the destination.** Let:
+
+- `E = max(exp, 1)`
+- `d = 3 + E - exp`, so `d = 3` for `exp >= 1` and `d = 4 - exp` for `exp <= 0`
+- `T = floor(mant / 2^d)`
+- `rem = mant mod 2^d`
+- `half = 2^(d-1)`
+
+`inc` (0 or 1) is determined by `rm`, `sign`, `T`, `rem` and `half` as listed in Operations. The rounded significand is `M = T + inc`. The magnitude encoding is the unbounded integer:
+
+`P = (E - 1) × 2^23 + M`
+
+**No overflow (`P < 0x7F800000`):**
+
+- `result(31) = sign`.
+- `result(30 downto 0) = P`.
+- `OF = 0`.
+- `NX = 1` if and only if `rem ≠ 0`.
+
+This covers normal results, subnormal results, signed zero produced by rounding, carry from the fraction into the exponent, and promotion from the largest subnormal to the smallest normal.
+
+**Overflow (`P >= 0x7F800000`):**
+
+- `result(31) = sign`.
+- The magnitude is infinity or the largest finite value, as selected in Operations.
+- `OF = 1`, `NX = 1`, `UF = 0`, even if `rem = 0`.
+
+**Underflow (tininess detected after rounding).** `UF = 1` if and only if `NX = 1` and the value is tiny. The value is tiny when, rounded to 24 significant bits with an unbounded exponent range, its magnitude is still below `2^-126`. That means:
+
+- `exp < 0`: always tiny.
+- `exp = 0`: tiny, except when `mant(26 downto 3)` is all ones and the selected rounding mode increments at 24-bit precision. For this test, `T = mant(26 downto 3)`, `rem = mant(2 downto 0)` and `half = 4`.
+- `exp >= 1`: never tiny.
+
+A result of `0x00800000` or `0x80800000` can therefore have `UF = 1` or `UF = 0`, depending on the input.
+
+In the numeric path, `NV = 0` and `DZ = 0` always.
+
+## Operations
+
+### `special`
+
+| `special` | Operation |
+|---|---|
+| `0` | Normalize-subnormal, round and pack |
+| `1` | Pass through `special_result` and `special_flags` |
+
+### `rm`
+
+| `rm` | Mode | `inc = 1` when | Overflow magnitude, `sign = 0` | Overflow magnitude, `sign = 1` |
+|---|---|---|---|---|
+| `000` | RNE | `rem > half`, or `rem = half` and `T` is odd | infinity | infinity |
+| `001` | RTZ | never | largest finite | largest finite |
+| `010` | RDN | `sign = 1` and `rem ≠ 0` | largest finite | infinity |
+| `011` | RUP | `sign = 0` and `rem ≠ 0` | infinity | largest finite |
+| `100` | RMM | `rem >= half` | infinity | infinity |
+| `101` | reserved | as RTZ | as RTZ | as RTZ |
+| `110` | reserved | as RTZ | as RTZ | as RTZ |
+| `111` | unresolved DYN | as RTZ | as RTZ | as RTZ |
+
+Infinity has magnitude `0x7F800000`. The largest finite value has magnitude `0x7F7FFFFF`.
+
+Dependents must resolve dynamic rounding and reject illegal modes before relying on the result. This component raises no illegal-mode indication.
+
+## Edge cases
+
+- **Exponent extremes:** every `exp` from -2048 to 2047 is legal. Very small exponents must not wrap or alias to a smaller shift.
+- **Deep underflow (`exp <= -24`):** `V` is below half of the smallest subnormal.
+  - The result is a signed zero.
+  - The exception is RUP with a positive sign, or RDN with a negative sign, which gives the smallest subnormal of that sign.
+  - `flags = 00011`.
+- **`exp = -23`:**
+  - With `mant = 0x4000000`, the value is exactly half the smallest subnormal. RNE gives zero and RMM gives the smallest subnormal.
+  - With any larger `mant`, both give the smallest subnormal.
+- **Exact subnormals:** they raise no flags, including no UF.
+- **`exp = 254`:** overflow occurs only if rounding carries out of the significand. With RTZ, or a directed mode rounding toward zero for that sign, an all-ones significand gives the largest finite value with `NX` only.
+- **`exp >= 255`:** always overflow, in every mode, even for exact inputs.
+- **`mant(26) = '0'` with `special = '0'`:** this violates the precondition. `result` and `flags` are unspecified, and tests and dependents must not rely on them.
+
+## Test strategy
+
+### Method
+
+- Drive all inputs, wait 1 ns with no clock, then compare both `result` and `flags` exactly.
+- The reference model uses unbounded Python integers or exact rationals and implements the formulas above. It must not use host floating-point rounding.
+- In the numeric-path tests, set `special = '0'` and hold `special_result = 0xA5C35A3C` and `special_flags = 10101`. Any leakage from the bypass path then shows up.
+- In each group, change only the named factor between comparisons.
+- Literal vectors below are mandatory, independently of the model. Flags are written as 5-bit values.
+
+### 1. Bypass selection and routing
+
+- **Control classes:** `special = 0` and `special = 1`.
+- **Relation:** when `special = 1`, outputs equal the two special inputs.
+- Walk a one and a zero through all 32 bits of `special_result` and all 5 bits of `special_flags`.
+- With `special = 1`, vary `sign`, `exp`, `mant` (including `mant(26) = 0`) and `rm`, one at a time. Outputs must not change.
+- With `sign = 0`, `exp = 127`, `mant = 0x4000000`, `rm = 000`, toggle only `special`. The outputs must alternate between `0x3F800000` / `00000` and `0xA5C35A3C` / `10101`.
+
+### 2. Field placement
+
+- **Sign:** toggle `sign` on an exact input. Only `result(31)` changes.
+- **Exponent:** for every `exp` in 1..254, with `mant = 0x4000000`, expect `result = exp << 23` and flags `00000`.
+- **Fraction:** for each k in 3..25, with `exp = 127` and `mant = 2^26 + 2^k`, expect `0x3F800000 | 2^(k-3)` and flags `00000`. This detects offset, reversed or truncated slices.
+
+### 3. Rounding decode
+
+- Use `exp = 127` and `mant = 0x4000000 + 8×L + GRS`.
+- Cross L ∈ {0,1}, GRS ∈ 0..7, both signs and all 8 `rm` values.
+- Expect `result = sign | (0x3F800000 + L + inc)`.
+- Expect `NX = 1` exactly when GRS ≠ 0.
+- Required anchors for RNE with GRS = 100:
+  - L = 0 gives `0x3F800000`.
+  - L = 1 gives `0x3F800002`.
+
+### 4. Carry into the exponent
+
+With `sign = 0`, `exp = 127`, `mant = 0x7FFFFFF`:
+
+| `rm` | `result` | `flags` |
+|---|---|---|
+| `000` | `0x40000000` | `00001` |
+| `001` | `0x3FFFFFFF` | `00001` |
+
+### 5. Overflow
+
+| `sign` | `exp` | `mant` | `rm` | `result` | `flags` |
+|---|---|---|---|---|---|
+| 0 | 254 | `0x7FFFFF8` | 000 | `0x7F7FFFFF` | `00000` |
+| 0 | 254 | `0x7FFFFFC` | 000 | `0x7F800000` | `00101` |
+| 0 | 254 | `0x7FFFFFC` | 001 | `0x7F7FFFFF` | `00001` |
+| 1 | 254 | `0x7FFFFF9` | 010 | `0xFF800000` | `00101` |
+| 1 | 254 | `0x7FFFFF9` | 011 | `0xFF7FFFFF` | `00001` |
+
+Also cross `exp` ∈ {255, 256, 1023, 2047} with both signs and all `rm` values, using `mant = 0x4000000`. Every case must have flags `00101` and the sign- and mode-selected magnitude.
+
+### 6. Subnormal shift and sticky collection
+
+- **Shift distance:** with `mant = 0x4000000` and RNE, sweep `exp` from 0 down to -22. Expect `2^(22 + exp)` and flags `00000`. Anchors: `exp = 0` gives `0x00400000`, and `exp = -22` gives `0x00000001`.
+- **Sticky:** with `exp = -10` and `mant = 2^26 + 2^k`, for each k in 0..13, expect flags `00011` and:
+  - RTZ: `0x00001000`.
+  - RUP (positive): `0x00001001`.
+  - RNE: `0x00001000`.
+  - RMM: `0x00001000` for k < 13, and `0x00001001` for k = 13.
+- **First retained bit:** with k = 14, expect `0x00001001` and flags `00000`.
+- **Ties at `exp = 0`:**
+
+| `mant` | `rm` | `result` | `flags` |
+|---|---|---|---|
+| `0x4000008` | 000 | `0x00400000` | `00011` |
+| `0x4000008` | 100 | `0x00400001` | `00011` |
+| `0x4000018` | 000 | `0x00400002` | `00011` |
+
+### 7. Saturation
+
+- Cross `exp` ∈ {-22, -23, -24, -25, -26, -27, -31, -32, -33, -64, -256, -1024, -2047, -2048} with `mant` ∈ {`0x4000000`, `0x4000001`, `0x7FFFFFF`}, both signs and all `rm` values. Compare against the model.
+- Required anchors:
+
+| `sign` | `exp` | `mant` | `rm` | `result` | `flags` |
+|---|---|---|---|---|---|
+| 0 | -23 | `0x4000000` | 000 | `0x00000000` | `00011` |
+| 0 | -23 | `0x4000000` | 100 | `0x00000001` | `00011` |
+| 0 | -23 | `0x4000001` | 000 | `0x00000001` | `00011` |
+| 0 | -2048 | `0x7FFFFFF` | 000 | `0x00000000` | `00011` |
+| 1 | -2048 | `0x4000000` | 010 | `0x80000001` | `00011` |
+| 1 | -2048 | `0x4000000` | 011 | `0x80000000` | `00011` |
+
+### 8. Minimum-normal boundary and tininess
+
+| `sign` | `exp` | `mant` | `rm` | `result` | `flags` |
+|---|---|---|---|---|---|
+| 0 | 0 | `0x7FFFFF0` | 000 | `0x007FFFFF` | `00000` |
+| 0 | 0 | `0x7FFFFF8` | 000 | `0x00800000` | `00011` |
+| 0 | 0 | `0x7FFFFF8` | 001 | `0x007FFFFF` | `00011` |
+| 0 | 0 | `0x7FFFFF8` | 100 | `0x00800000` | `00011` |
+| 0 | 0 | `0x7FFFFF9` | 000 | `0x00800000` | `00011` |
+| 0 | 0 | `0x7FFFFF9` | 011 | `0x00800000` | `00001` |
+| 1 | 0 | `0x7FFFFF9` | 010 | `0x80800000` | `00001` |
+| 0 | 0 | `0x7FFFFFA` | 000 | `0x00800000` | `00011` |
+| 0 | 0 | `0x7FFFFFC` | 000 | `0x00800000` | `00001` |
+| 0 | 0 | `0x7FFFFFC` | 001 | `0x007FFFFF` | `00011` |
+| 0 | 0 | `0x7FFFFFC` | 100 | `0x00800000` | `00001` |
+| 0 | 1 | `0x4000000` | 000 | `0x00800000` | `00000` |
+| 0 | 1 | `0x4000001` | 000 | `0x00800000` | `00001` |
+
+Also cross `exp` ∈ {-1, 0, 1} with `mant` in `0x7FFFFF0`..`0x7FFFFFF`, both signs and all `rm` values, against the model.
+
+### 9. Randomized comparison and history independence
+
+- Run at least 20,000 seeded vectors with `special = 0` and `mant(26) = 1`.
+- Bias `exp` toward -30..2 and 252..257, with the rest drawn from the full signed range. Cover all `rm` values.
+- Apply vector A, then a different vector B, then A again. Both A observations must be identical.

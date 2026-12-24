@@ -1,0 +1,283 @@
+# Component semantic contract: fpu_addmul
+
+## Public interface
+```vhdl
+entity fpu_addmul is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        fp_op : in std_logic_vector(4 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        c : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        sign : out std_logic;
+        exp : out signed(11 downto 0);
+        mant : out std_logic_vector(26 downto 0);
+        special : out std_logic;
+        special_result : out std_logic_vector(31 downto 0);
+        special_flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_addmul;
+```
+
+## Responsibility
+Multicycle FADD, FSUB, FMUL and the four FMA variants (fp_op 0 to 6). Stages: unpack including subnormals, exact 24x24 product, alignment with sticky in a wide datapath (at least 75 bits, so there is a single rounding), add or subtract, then leading-zero normalize. ADD/SUB compute a*1 +/- b. MUL computes a*b and keeps the product's zero sign.
+
+Outputs use the fp_round input format and are held valid while done = '1'. NaN, infinity, zero and invalid cases are reported with special = '1'. These produce canonical 0x7FC00000. NV is set on sNaN, on inf - inf and on 0 * inf, even when the addend is a qNaN. The sign of an exact zero sum follows rm (negative only under RDN, unless both terms are negative).
+
+The start/busy/done handshake is identical to muldiv, and rm is latched at start.
+
+## Timing
+
+The component is sequential and multicycle. It samples on the rising edge of `clk`. This section is the normative definition of the `start`/`busy`/`done` handshake shared with `muldiv`.
+
+**Accepting an operation.** A rising edge E0 accepts an operation when all of these hold just before the edge:
+
+- `rst = '0'`, `busy = '0'` and `done = '0'`.
+- `start = '1'`.
+- `fp_op` is in the range 0 to 6.
+
+**Input capture.** `fp_op`, `rm`, `a`, `b` and `c` are all captured at E0. Later changes to them have no effect on that operation.
+
+**Latency.** Latency is fixed for every operation and operand class, including special cases. E1, E2, and so on are the rising edges following E0.
+
+| Interval | `busy` | `done` |
+|---|---|---|
+| Before E0 (idle) | 0 | 0 |
+| From after E0 until E5 (five clock cycles) | 1 | 0 |
+| From after E5 until E6 (one clock cycle) | 0 | 1 |
+| After E6 (idle) | 0 | 0 |
+
+**Result validity.** All result outputs are valid and stable for the whole cycle in which `done = '1'`. While `done = '0'` they are unspecified, and consumers must not use them.
+
+**Ignored `start`.** `start` is ignored at E1 to E6, including the edge that ends the `done` cycle. The earliest edge that can accept the next operation is E7. If `start` is held high continuously, operations are accepted at E0, E7, E14, and so on.
+
+**Releasing `start`.** `start` need not stay high after E0. Dropping it does not cancel the operation.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+- Asserting `rst` forces `busy = '0'` and `done = '0'` without waiting for a clock edge.
+- It aborts any operation in progress or in its `done` cycle. An aborted operation never produces `done`.
+- While `rst = '1'`, `start` is ignored.
+- The first rising edge with `rst = '0'` may accept a new operation.
+- Result outputs are unspecified during and after reset, until the next `done`.
+
+## Behavior
+
+### Operand values
+
+`a`, `b` and `c` are IEEE 754 binary32 encodings. Subnormals keep their exact value, `(-1)^s × fraction × 2^-149`, and are never flushed to zero.
+
+### Terms
+
+Every operation computes an exact sum `V = P + Z` (FMUL computes `V = P` only). `P` is the first term and `Z` is the second term, as listed in `## Operations`. No intermediate rounding occurs.
+
+### Result classes
+
+The first matching class applies.
+
+| Class | Condition | `special` | `special_result` | `special_flags` |
+|---|---|---|---|---|
+| NaN or invalid | A used operand is NaN, or the operation is invalid (see below) | 1 | `0x7FC00000` | `10000` if NV applies, else `00000` |
+| Infinity | A term is infinite | 1 | `0x7F800000` or `0xFF800000`, with the sign of the infinite term | `00000` |
+| Exact zero | `V = 0` | 1 | `0x00000000` or `0x80000000` | `00000` |
+| Finite nonzero | Otherwise | 0 | unspecified | `00000` |
+
+### Invalid operation (NV)
+
+NV applies if any of the following is true:
+
+- A used operand is a signaling NaN (exponent all ones, fraction nonzero, bit 22 = 0).
+- For FMUL and FMA, one of `a`, `b` is ±0 and the other is ±infinity. This sets NV even when `c` is a quiet NaN.
+- **Infinity minus infinity:** `P` and `Z` are both infinite with opposite effective signs. `P` is infinite only if neither of its operands is NaN and the product is not 0 × infinity.
+
+Quiet NaN operands alone do not set NV. NaN payloads and NaN signs are never propagated.
+
+### Sign of an exact zero
+
+- **FMUL:** the sign is `sign(a) XOR sign(b)`, regardless of `rm`.
+- **All other operations, terms with equal effective signs** (both are then zeros): the result takes that sign. So `(+0) + (+0) = +0` in every mode, including RDN, and `(-0) + (-0) = -0` in every mode.
+- **All other operations, terms with opposite effective signs** (opposite-signed zeros, or exact cancellation of nonzero values): the result is -0 if `rm = "010"` (RDN), else +0.
+
+`rm` affects nothing else in this component. Codes `000`, `001`, `011`, `100`, `101`, `110` and `111` all behave as "not RDN". `DYN` is not resolved here; the caller supplies the effective rounding mode.
+
+### Finite nonzero output (the `fp_round` input format)
+
+Let `e = floor(log2(|V|))`. Then:
+
+- `sign` is 1 if `V < 0`, else 0.
+- `exp = e + 127`. It is the biased exponent as a two's complement 12-bit value, **not clamped**. It may be ≤ 0 or ≥ 255.
+- `mant(26)` is the leading one and is always 1.
+- `mant(25 downto 3)` holds the next 23 bits of `|V|`.
+- `mant(2)` is the guard bit and `mant(1)` is the round bit.
+- `mant(0)` is the sticky bit. It is 1 if any bit of `|V|` at or below weight `2^(e-26)` is 1.
+
+Equivalently, `mant = floor(|V| / 2^(e-26))`, with bit 0 forced to 1 if that division has a nonzero remainder.
+
+The result is normalized even when it lies in the binary32 subnormal range. Denormalization, rounding, overflow, underflow and inexact detection belong to the consumer. This component never sets DZ, OF, UF or NX.
+
+The reachable range of `exp` is -171 to 382.
+
+When `special = '1'`, `sign`, `exp` and `mant` are unspecified.
+
+`special_flags` bit order is `[4]` NV, `[3]` DZ, `[2]` OF, `[1]` UF, `[0]` NX.
+
+## Operations
+
+`fp_op` is a 5-bit unsigned selector.
+
+| `fp_op` | Code | Operation | `P` | `Z` | Ignored operands |
+|---|---|---|---|---|---|
+| 0 | `00000` | FADD | `+a` | `+b` | `c` |
+| 1 | `00001` | FSUB | `+a` | `-b` | `c` |
+| 2 | `00010` | FMUL | `+(a×b)` | none | `c` |
+| 3 | `00011` | FMADD | `+(a×b)` | `+c` | none |
+| 4 | `00100` | FMSUB | `+(a×b)` | `-c` | none |
+| 5 | `00101` | FNMSUB | `-(a×b)` | `+c` | none |
+| 6 | `00110` | FNMADD | `-(a×b)` | `-c` | none |
+| 7 to 31 | other | not accepted | | | all |
+
+A `start` with `fp_op` 7 to 31 leaves the component idle: `busy` and `done` stay 0.
+
+Ignored operands influence no output, including flags, even when they are NaN or infinity.
+
+The effective sign of a term includes the negation shown in the table.
+
+## Edge cases
+
+- `0 × infinity + qNaN` (any FMA): canonical NaN with NV.
+- `infinity × nonzero` plus an infinite addend of the same effective sign: signed infinity, no flags.
+- A finite product, however large, plus an infinite addend gives the addend's effective infinity. A large finite product is never infinite here: it is reported with `special = '0'` and `exp ≥ 255`.
+- A nonzero product, however small, is never zero: FMUL of two minimum subnormals gives `special = '0'`, `exp = -171`.
+- A zero product plus a nonzero finite addend returns the effective addend exactly, normalized, with `special = '0'`.
+- A nonzero product plus a zero addend returns the exact product.
+- A term far below the other still sets sticky when added. When subtracted, it borrows from the larger term, which can lower `exp` by one.
+- Massive cancellation preserves every exact remaining bit. For example, a fused product minus its rounded value yields the exact residual.
+
+## Test strategy
+
+### Oracle and checking
+
+Use a Python model with exact integer arithmetic. Every finite binary32 value is an integer multiple of `2^-149`, and every product is a multiple of `2^-298`. Derive `sign`, `exp` and `mant` from the definition above. Do not use host floating-point arithmetic.
+
+At each `done`, always compare `special` and `special_flags`. If `special = '1'`, compare `special_result`. Otherwise compare `sign`, `exp` and `mant`. Do not compare unspecified outputs.
+
+Notation below is `(sign, exp, mant)` with `mant` in hex.
+
+### 1. Operation selection and operand routing
+
+Use `a = 0x40400000` (3), `b = 0x40A00000` (5), `c = 0x41300000` (11), `rm = 000`. Change only `fp_op`. The seven results are all different.
+
+| `fp_op` | Value | Expected |
+|---|---|---|
+| 0 | 8 | (0, 130, 4000000) |
+| 1 | -2 | (1, 128, 4000000) |
+| 2 | 15 | (0, 130, 7800000) |
+| 3 | 26 | (0, 131, 6800000) |
+| 4 | 4 | (0, 129, 4000000) |
+| 5 | -4 | (1, 129, 4000000) |
+| 6 | -26 | (1, 131, 6800000) |
+
+- For `fp_op` 0 to 2, replace only `c` with `0x7F800001`, then `0xFF800000`. Outputs and flags must not change.
+- For each of 3 to 6, change only `c`, and confirm the result follows the model.
+- For each `fp_op` 0 to 6, negate one operand at a time (`a`, then `b`, then `c`) to check sign routing.
+- For `fp_op` 7, 8 and 31, drive `start = 1` for several cycles. `busy` and `done` must stay 0. A following valid operation must complete normally.
+
+### 2. Significand packing, guard, round and sticky
+
+Each row changes one factor relative to its neighbors.
+
+| Operation | Operands | Expected |
+|---|---|---|
+| FADD | `3F800000`, `33800000` (2^-24) | (0, 127, 4000004) |
+| FADD | `3F800000`, `33000000` (2^-25) | (0, 127, 4000002) |
+| FADD | `3F800000`, `32800000` (2^-26) | (0, 127, 4000001) |
+| FADD | `3F800000`, `21800000` (2^-60) | (0, 127, 4000001) |
+| FSUB | `3F800000`, `21800000` | (0, 126, 7FFFFFF) |
+| FMUL | `3F800001`, `3F800001` | (0, 127, 4000011) |
+| FMUL | `3FC00000`, `3FC00000` | (0, 128, 4800000) |
+| FMSUB | `a = b = 3F800001`, `c = 3F800002` | (0, 81, 4000000) |
+
+Also swap `a` and `b` in the FADD rows to prove that alignment works in both directions.
+
+Walk a single one through each fraction bit of `a`, using FMUL by 1.0. Each bit must appear at its own `mant` position.
+
+### 3. Exponent range and subnormals
+
+| Operation | Operands | Expected |
+|---|---|---|
+| FMUL | `00000001`, `00000001` | (0, -171, 4000000) |
+| FADD | `00000001`, `00000001` | (0, -21, 4000000) |
+| FADD | `00000003`, `00000000` | (0, -21, 6000000) |
+| FMUL | `007FFFFF`, `3F800000` | (0, 0, 7FFFFF0) |
+| FMUL | `7F7FFFFF`, `7F7FFFFF` | (0, 382, 7FFFFF1) |
+| FMADD | `00000001`, `00000001`, `3F800000` | (0, 127, 4000001) |
+| FMSUB | `00000001`, `00000001`, `3F800000` | (1, 126, 7FFFFFF) |
+
+Sweep the exponent difference between `P` and `Z` from -300 to +300 where representable. Do this for both effective addition and effective subtraction, with distinct non-trivial significands.
+
+### 4. Zero sign
+
+For each case, run all eight `rm` values and change nothing else.
+
+- FADD of each of the four ±0 pairs.
+- FSUB of each of the four ±0 pairs.
+- FSUB of `3F800000`, `3F800000` (cancellation).
+- Each FMA variant with a zero product and zero addend, over all sign combinations of `a`, `b` and `c`.
+- Each FMA variant with a nonzero exact cancellation, for example `a = 40400000`, `b = 40A00000`, `c = ±41700000` (15).
+- FMUL of each ±0 by ±5. The sign must not depend on `rm`.
+
+### 5. Special values
+
+For each `fp_op`, take a finite base vector and replace one operand position at a time with each of:
+
+- ±0
+- ±infinity
+- `7FC00000`
+- `FFC01234`
+- `7F800001`
+- `FF800001`
+
+Then cover these pairs and triples:
+
+- 0 × infinity, in both operand orders and all signs, with `c` finite, infinite, qNaN and sNaN.
+- infinity − infinity and same-sign infinities, for FADD, FSUB and all four FMA variants.
+- NaN × infinity with an infinite `c`. NV must be 0 for a quiet NaN.
+
+Check the exact `special_result` and flags, including the sign of infinity for each variant.
+
+### 6. Input capture
+
+For each of `a`, `b`, `c`, `fp_op` and `rm` separately, change only that input on the cycle after E0 to a value that would give a different result. The result must match the captured inputs.
+
+For `rm`, use FSUB of 1.0 and 1.0. Capture `010` and then drive `000`: expect `80000000`. Then do the reverse: expect `00000000`.
+
+### 7. Handshake
+
+- Pulse `start` for one cycle. Check `busy` and `done` on every cycle against the timing table, for one normal, one special and one subnormal case.
+- Pulse `start` with different operands separately before each of E1 to E6. No extra operation may occur and the current result must be unchanged.
+- Hold `start` high and change operands between operations. Acceptance must occur at E0, E7 and E14, each with the correct distinct result.
+
+### 8. Reset
+
+- Assert `rst` between clock edges during each busy cycle and during the `done` cycle. `busy` and `done` must fall without a clock edge.
+- No late `done` may follow.
+- Hold `start = 1` through reset. Nothing is accepted while `rst = 1`.
+- After release, run a different operation and check its result and latency, so that no earlier state leaks into it.
+
+### 9. Random regression
+
+Run seeded random vectors for all seven operations and all `rm` values. Bias them toward:
+
+- Subnormals and exponent extremes.
+- Zeros, infinities and NaNs.
+- Near-cancellation, with `c` close to the rounded `±(a×b)`.
+- Alignment distances around the guard, round and sticky boundaries.
+
+Report the seed and the operands on any failure.

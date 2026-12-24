@@ -1,0 +1,283 @@
+# Component semantic contract: hazard_unit
+
+## Public interface
+```vhdl
+entity hazard_unit is
+    port(
+        id_rs1 : in std_logic_vector(4 downto 0);
+        id_rs2 : in std_logic_vector(4 downto 0);
+        id_rs3 : in std_logic_vector(4 downto 0);
+        id_uses_rs1 : in std_logic;
+        id_uses_rs2 : in std_logic;
+        id_uses_rs3 : in std_logic;
+        id_rs1_fp : in std_logic;
+        id_rs2_fp : in std_logic;
+        id_valid : in std_logic;
+        id_is_system : in std_logic;
+        ex_rs1 : in std_logic_vector(4 downto 0);
+        ex_rs2 : in std_logic_vector(4 downto 0);
+        ex_rs3 : in std_logic_vector(4 downto 0);
+        ex_rs1_fp : in std_logic;
+        ex_rs2_fp : in std_logic;
+        ex_rd : in std_logic_vector(4 downto 0);
+        ex_reg_write : in std_logic;
+        ex_fp_reg_write : in std_logic;
+        ex_mem_read : in std_logic;
+        ex_valid : in std_logic;
+        ex_is_system : in std_logic;
+        mem_rd : in std_logic_vector(4 downto 0);
+        mem_reg_write : in std_logic;
+        mem_fp_reg_write : in std_logic;
+        mem_valid : in std_logic;
+        mem_is_system : in std_logic;
+        wb_rd : in std_logic_vector(4 downto 0);
+        wb_reg_write : in std_logic;
+        wb_fp_reg_write : in std_logic;
+        ex_busy : in std_logic;
+        branch_taken : in std_logic;
+        trap_or_mret : in std_logic;
+        fwd_rs1 : out std_logic_vector(1 downto 0);
+        fwd_rs2 : out std_logic_vector(1 downto 0);
+        fwd_rs3 : out std_logic_vector(1 downto 0);
+        stall_pc : out std_logic;
+        stall_if_id : out std_logic;
+        stall_id_ex : out std_logic;
+        flush_if_id : out std_logic;
+        flush_id_ex : out std_logic;
+        flush_ex_mem : out std_logic
+    );
+end hazard_unit;
+```
+
+## Responsibility
+Combinational forwarding and pipeline-control unit. Forwarding: for the EX operands rs1, rs2 and rs3 it compares the ID/EX source index and bank (integer or FP) against the EX/MEM and MEM/WB destinations and produces 2-bit selects ("00" ID/EX value, "10" EX/MEM result, "01" MEM/WB result). Integer matches ignore x0. FP matches never suppress f0. The banks are never crossed. Stalls: 1-cycle load-use when ID/EX is a load (LW or FLW family) whose destination and bank match a source used in ID. Multicycle busy (divider or FPU units not done) freezes PC, IF/ID and ID/EX and inserts a bubble in EX/MEM. CSR serialization: a CSR/system instruction in ID waits until ID/EX and EX/MEM hold no valid instruction, and any instruction in ID waits while a CSR/system instruction is in ID/EX or EX/MEM. Flushes: trap or MRET at MEM kills IF/ID, ID/EX and EX/MEM (highest priority). A taken branch or jump in EX kills IF/ID and ID/EX.
+
+## Timing
+
+- Purely combinational: there is no clock, no state and no memory of earlier input values.
+- Every output is a function of the current inputs only, and settles within the same delta-cycle settling as any input change.
+- Applying the same input vector twice gives the same outputs, whatever vectors came in between.
+- The forwarding outputs (`fwd_rs1`, `fwd_rs2`, `fwd_rs3`) describe the current cycle only. A consumer that keeps an instruction in EX for several cycles must not assume the selects stay valid after the first cycle.
+- Every output is always driven to `'0'`/`'1'` when all inputs are `'0'`/`'1'`. Behavior for metavalue inputs (`'U'`, `'X'`, `'Z'`, ...) is unspecified.
+
+## Reset
+
+none. The unit has no reset port and no state. With all inputs at `'0'` (the reset image of a cleared pipeline), every output is `'0'` and every forward select is `"00"`.
+
+## Behavior
+
+### Input semantics
+
+| Input | Meaning |
+|---|---|
+| `id_rs1`, `id_rs2`, `id_rs3` | Source register indices of the instruction in ID (IF/ID). |
+| `id_uses_rs1`, `id_uses_rs2`, `id_uses_rs3` | `'1'` when the ID instruction actually reads that source. |
+| `id_rs1_fp`, `id_rs2_fp` | Bank of the ID source: `'1'` = FP bank (`f0..f31`), `'0'` = integer bank (`x0..x31`). `id_rs3` is always an FP-bank source. |
+| `id_valid` | `'1'` when IF/ID holds a real instruction (not a bubble). |
+| `id_is_system` | `'1'` when the ID instruction is a CSR/system instruction that must be serialized. |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | Source register indices of the instruction in EX (ID/EX). |
+| `ex_rs1_fp`, `ex_rs2_fp` | Bank of the EX source (`'1'` = FP, `'0'` = integer). `ex_rs3` is always an FP-bank source. |
+| `ex_rd` | Destination index of the instruction in EX. |
+| `ex_reg_write` / `ex_fp_reg_write` | The EX instruction writes the integer / FP bank at `ex_rd`. |
+| `ex_mem_read` | The EX instruction is a memory load (LW family or FLW family). |
+| `ex_valid`, `ex_is_system` | ID/EX holds a real instruction / it is a CSR/system instruction. |
+| `mem_rd`, `mem_reg_write`, `mem_fp_reg_write` | Destination index and bank write enables of the instruction in MEM (EX/MEM). |
+| `mem_valid`, `mem_is_system` | EX/MEM holds a real instruction / it is a CSR/system instruction. |
+| `wb_rd`, `wb_reg_write`, `wb_fp_reg_write` | Destination index and bank write enables of the instruction in WB (MEM/WB). |
+| `ex_busy` | A multicycle unit serving the EX instruction has not finished. |
+| `branch_taken` | The EX instruction redirects the PC this cycle (taken branch or jump). |
+| `trap_or_mret` | The MEM instruction takes a trap or executes `MRET` this cycle. |
+
+Write enables must already be `'0'` for bubbles and killed instructions. The forwarding logic does not consult any `*_valid` input.
+
+### Forwarding outputs (`fwd_rs1`, `fwd_rs2`, `fwd_rs3`)
+
+For each EX source `k` in {rs1, rs2, rs3}, define the source bank as `ex_rs1_fp`, `ex_rs2_fp`, or constant FP for rs3. Then define:
+
+- `match_mem(k)` is true when `ex_rsk = mem_rd` and one of these holds:
+  - the source bank is integer, `mem_reg_write = '1'` and `ex_rsk /= "00000"`;
+  - the source bank is FP and `mem_fp_reg_write = '1'` (index 0 included).
+- `match_wb(k)` is the same relation using `wb_rd`, `wb_reg_write` and `wb_fp_reg_write`.
+
+The select value is:
+
+| Condition (first match wins) | `fwd_rsk` |
+|---|---|
+| `match_mem(k)` | `"10"` |
+| `match_wb(k)` | `"01"` |
+| otherwise | `"00"` |
+
+- The three selects are computed independently of one another.
+- They depend only on `ex_rs1`, `ex_rs2`, `ex_rs3`, `ex_rs1_fp`, `ex_rs2_fp`, `mem_rd`, `mem_reg_write`, `mem_fp_reg_write`, `wb_rd`, `wb_reg_write` and `wb_fp_reg_write`. No other input may change them.
+- Banks are never crossed: an integer source never matches on an FP write enable, and an FP source never matches on an integer write enable.
+- `fwd_rs3` never depends on `mem_reg_write`, `wb_reg_write`, `ex_rs1_fp` or `ex_rs2_fp`.
+
+### Pipeline-control conditions
+
+**Load-use** (`load_use`) is true when `id_valid = '1'`, `ex_valid = '1'`, `ex_mem_read = '1'` and at least one of these holds:
+
+- rs1: `id_uses_rs1 = '1'`, `id_rs1 = ex_rd`, and either
+  - `id_rs1_fp = '0'`, `ex_reg_write = '1'` and `id_rs1 /= "00000"`, or
+  - `id_rs1_fp = '1'` and `ex_fp_reg_write = '1'`.
+- rs2: the same relation with `id_uses_rs2`, `id_rs2` and `id_rs2_fp`.
+- rs3: `id_uses_rs3 = '1'`, `id_rs3 = ex_rd` and `ex_fp_reg_write = '1'` (FP bank always, index 0 included).
+
+**CSR/system serialization** (`sys_wait`) is true when `id_valid = '1'` and at least one of these holds:
+
+- `id_is_system = '1'` and (`ex_valid = '1'` or `mem_valid = '1'`);
+- `ex_valid = '1'` and `ex_is_system = '1'`;
+- `mem_valid = '1'` and `mem_is_system = '1'`.
+
+`ex_is_system` and `mem_is_system` have no effect when the matching `*_valid` is `'0'`.
+
+**ID stall**: `id_stall = load_use or sys_wait`.
+
+### Stall and flush outputs
+
+The first row whose condition is true defines all six outputs.
+
+| Priority | Condition | `stall_pc` | `stall_if_id` | `stall_id_ex` | `flush_if_id` | `flush_id_ex` | `flush_ex_mem` |
+|---:|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| 1 | `trap_or_mret = '1'` | 0 | 0 | 0 | 1 | 1 | 1 |
+| 2 | `branch_taken = '1'` | 0 | 0 | 0 | 1 | 1 | 0 |
+| 3 | `ex_busy = '1'` | 1 | 1 | 1 | 0 | 0 | 1 |
+| 4 | `id_stall` | 1 | 1 | 0 | 0 | 1 | 0 |
+| 5 | none of the above | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Output meaning for the integrating pipeline:
+
+- `stall_pc = '1'`: the PC keeps its value at the next clock edge.
+- `stall_if_id = '1'` / `stall_id_ex = '1'`: that pipeline register keeps its contents.
+- `flush_if_id`, `flush_id_ex`, `flush_ex_mem = '1'`: that pipeline register loads a bubble (invalid NOP with no side effects) at the next clock edge.
+- Whenever a redirect is signalled (rows 1 and 2), `stall_pc` is `'0'`, so the PC is free to load the redirect target.
+- This unit never asserts a stall and a flush for the same register in the same cycle.
+- Row 3 freezes PC, IF/ID and ID/EX and inserts a bubble in EX/MEM.
+- Row 4 freezes PC and IF/ID and inserts a bubble in ID/EX. Load-use lasts one cycle; system serialization lasts until the condition clears.
+
+## Operations
+
+Encoded selector outputs `fwd_rs1`, `fwd_rs2` and `fwd_rs3` (2 bits each, same encoding):
+
+| Encoding | Meaning |
+|---|---|
+| `"00"` | Use the value carried in ID/EX (no forwarding). |
+| `"10"` | Use the EX/MEM result (instruction currently in MEM). |
+| `"01"` | Use the MEM/WB result (instruction currently in WB). |
+| `"11"` | Never produced. |
+
+Bank selector inputs (`id_rs1_fp`, `id_rs2_fp`, `ex_rs1_fp`, `ex_rs2_fp`): `'0'` = integer bank, `'1'` = FP bank. The rs3 sources have no selector and are always FP.
+
+There is no other encoded selector.
+
+## Edge cases
+
+- **Integer x0:** an integer source with index `"00000"` never forwards (`"00"`) and never causes load-use, even if a destination index is `"00000"` with `reg_write = '1'`.
+- **FP f0:** an FP source with index `"00000"` forwards and causes load-use exactly like any other index. This applies to rs1, rs2 and rs3.
+- **Same index, other bank:** equal indices with only the opposite bank's write enable set give no forward and no load-use.
+- **Both stages match:** when `match_mem` and `match_wb` are both true, the result is `"10"` (youngest producer wins).
+- **Both write enables set on one stage:** each bank is evaluated on its own. An integer source looks only at `*_reg_write`, an FP source only at `*_fp_reg_write`.
+- **Unused sources in ID:** when `id_uses_rsk = '0'`, a matching index causes no load-use.
+- **Non-load producer in EX:** when `ex_mem_read = '0'` there is never a load-use, whatever the matches.
+- **Bubbles:** `id_valid = '0'` suppresses `load_use` and `sys_wait`. `ex_valid = '0'` suppresses `load_use` and the EX terms of `sys_wait`.
+- **System instruction in ID with an empty pipeline:** `id_is_system = '1'` with `ex_valid = '0'` and `mem_valid = '0'` causes no stall. The WB stage is never considered.
+- **Non-system ID instruction behind a system instruction:** stalls while the system instruction is valid in EX or MEM.
+- **Busy together with an ID-stall condition:** row 3 applies, so `stall_id_ex = '1'` and `flush_id_ex = '0'`. The EX instruction is not killed.
+- **Branch together with busy or ID stall:** row 2 applies, so no stalls and `flush_ex_mem = '0'`. The branch or jump itself proceeds to MEM.
+- **Trap/MRET together with anything:** row 1 applies, so all three flushes are `'1'` and all stalls are `'0'`.
+- **Independence:** forwarding selects are unaffected by `trap_or_mret`, `branch_taken`, `ex_busy`, every `*_valid`, every `*_is_system`, every `id_*` input, `ex_rd`, `ex_reg_write`, `ex_fp_reg_write` and `ex_mem_read`. Stall and flush outputs are unaffected by every `mem_rd`, `mem_*reg_write`, `wb_*`, `ex_rs*` and `ex_rs*_fp` input.
+
+## Test strategy
+
+General method:
+
+- The tests are combinational. Drive all inputs to defined values, wait for settling (a small simulation time step), then compare all nine outputs.
+- Compare against a Python reference model written directly from `## Behavior`. Every check compares all outputs, not only the one under study.
+- The baseline vector is all inputs `'0'`. Expect forwards `"00"` and all stalls and flushes `'0'`.
+- Unless stated otherwise, register indices in one vector must be pairwise distinct and non-zero (for example `ex_rs1=5`, `ex_rs2=9`, `ex_rs3=13`, `mem_rd=17`, `wb_rd=21`). An accidental match on the wrong source or stage would then show up.
+
+### T1. Forwarding, per source and per stage (routing)
+
+Control classes: source in {rs1, rs2, rs3} × bank in {int, FP} (rs3 is FP only) × producer in {MEM, WB, both, none}.
+
+- For each source `k` and bank, set only `mem_rd = ex_rsk` with the matching bank enable. Expect `fwd_rsk = "10"` and the other two selects `"00"`.
+- Repeat with only WB matching. Expect `"01"`.
+- Repeat with both matching. Expect `"10"`.
+- Starting from each matching vector, change exactly one factor and expect `"00"`, or the remaining stage's code:
+  - (a) clear the write enable;
+  - (b) change the destination index by one bit — repeat for each of the 5 bit positions to prove a full 5-bit compare;
+  - (c) swap the write enable to the other bank;
+  - (d) flip the source bank bit (rs1 and rs2 only).
+- Distinguishability: use different indices for the three sources, so that a unit comparing `mem_rd` against the wrong source produces a visibly wrong select. Also run vectors where `mem_rd` matches one source while `wb_rd` matches a different source, and check each select separately.
+
+### T2. Zero-index rules
+
+- Integer source index 0 with `mem_rd = 0` and `mem_reg_write = '1'`: expect `"00"`. Same for WB. Cover rs1 and rs2.
+- FP source index 0 with `mem_rd = 0` and `mem_fp_reg_write = '1'`: expect `"10"`. Same for WB, expecting `"01"`. Cover rs1, rs2 and rs3.
+- rs3 index 0 with only `mem_reg_write = '1'` (integer): expect `"00"`.
+- rs3 with `ex_rs1_fp` and `ex_rs2_fp` toggled through all 4 combinations: `fwd_rs3` does not change.
+
+### T3. Forwarding independence
+
+Take a vector with a known non-trivial forward result (`"10"`, `"01"`, `"00"` on the three sources). Toggle each of the following individually and require the forward outputs to stay the same: `trap_or_mret`, `branch_taken`, `ex_busy`, `id_valid`, `ex_valid`, `mem_valid`, `id_is_system`, `ex_is_system`, `mem_is_system`, `ex_mem_read`, `ex_reg_write`, `ex_fp_reg_write`, `ex_rd`, and all `id_rs*`, `id_uses_*` and `id_rs*_fp` inputs.
+
+### T4. Load-use
+
+Base vector: `id_valid = ex_valid = ex_mem_read = '1'`, with no system, busy, branch or trap input set.
+
+- For each source `k` and bank, make only that source match `ex_rd` with the matching enable and `id_uses_rsk = '1'`. Expect row 4: `stall_pc = 1`, `stall_if_id = 1`, `stall_id_ex = 0`, `flush_if_id = 0`, `flush_id_ex = 1`, `flush_ex_mem = 0`.
+- From each such vector, change one factor at a time and expect row 5 (all zero):
+  - `id_uses_rsk = '0'`;
+  - `ex_mem_read = '0'`;
+  - `id_valid = '0'`;
+  - `ex_valid = '0'`;
+  - write enable cleared;
+  - write enable moved to the other bank;
+  - source bank flipped (rs1 and rs2);
+  - `ex_rd` differing in one bit (each of the 5 bit positions).
+- Zero index: an integer source 0 with `ex_rd = 0` and `ex_reg_write = '1'` gives no stall. An FP source 0 with `ex_rd = 0` and `ex_fp_reg_write = '1'` gives a stall. Cover rs1, rs2 and rs3.
+- rs3 with only `ex_reg_write = '1'`: no stall.
+- Changing `mem_*` and `wb_*` destinations or enables does not change the stall and flush outputs.
+
+### T5. CSR/system serialization
+
+All vectors use no load, busy, branch or trap input. Tabulate all 64 combinations of (`id_valid`, `id_is_system`, `ex_valid`, `ex_is_system`, `mem_valid`, `mem_is_system`) and compare against the `sys_wait` definition. Row 4 is expected when it is true, row 5 otherwise.
+
+Explicitly named cases:
+
+- system in ID with only EX valid → stall;
+- system in ID with only MEM valid → stall;
+- system in ID with both invalid → no stall;
+- non-system in ID with a valid system in EX → stall;
+- non-system in ID with a valid system in MEM → stall;
+- `ex_is_system = '1'` with `ex_valid = '0'` → no stall;
+- `mem_is_system = '1'` with `mem_valid = '0'` → no stall;
+- `id_valid = '0'` with everything else set → no stall;
+- `wb_reg_write` and `wb_fp_reg_write` toggled → no effect.
+
+### T6. Priority of stall and flush rows
+
+Enumerate all 16 combinations of (`trap_or_mret`, `branch_taken`, `ex_busy`, `id_stall`). Produce `id_stall` once through load-use and once through system-wait, and check the exact six-output row from the priority table.
+
+Mandatory single-factor comparisons:
+
+- busy alone → row 3;
+- busy plus load-use → still row 3 (`flush_id_ex = 0`, `stall_id_ex = 1`);
+- branch alone → row 2;
+- branch plus busy → row 2 (`flush_ex_mem = 0`, all stalls 0);
+- branch plus system-wait → row 2 (`stall_pc = 0`);
+- trap alone → row 1;
+- trap plus branch plus busy plus ID stall → row 1.
+
+In every vector, assert that no register has both stall and flush at `'1'`. Assert that `stall_pc = '0'` whenever `trap_or_mret` or `branch_taken` is `'1'`.
+
+### T7. Randomized equivalence
+
+Run at least 20 000 random input vectors against the reference model, comparing all nine outputs.
+
+- Bias register indices to a small set (for example {0, 1, 2, 31}) in half of the vectors so that matches and zero-index cases occur often.
+- Use uniform indices in the other half.
+- Assert that no forward select ever equals `"11"`.
+
+### T8. Statelessness
+
+Apply vector A, then B, then A again, for several random pairs. The outputs for the two applications of A must be identical.

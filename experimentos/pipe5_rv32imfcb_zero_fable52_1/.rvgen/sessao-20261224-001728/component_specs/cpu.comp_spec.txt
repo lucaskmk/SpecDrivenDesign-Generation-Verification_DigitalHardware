@@ -1,0 +1,402 @@
+# Component semantic contract: cpu
+
+## Public interface
+```vhdl
+entity cpu is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        instr_addr : out std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        data_addr : out std_logic_vector(31 downto 0);
+        data_write : out std_logic;
+        data_width : out std_logic_vector(1 downto 0);
+        data_write_data : out std_logic_vector(31 downto 0);
+        data_read_data : in std_logic_vector(31 downto 0)
+    );
+end cpu;
+```
+
+## Responsibility
+Top level with the exact contract entity. It owns the PC and the IF/ID, ID/EX, EX/MEM and MEM/WB registers (asynchronous reset to bubbles) and wires all blocks together.
+
+IF: instr_addr = PC. c_decompressor expands instr_data. Next PC is pc + 2 or pc + 4 by is_compressed. PC mux priority: trap > MRET > EX jump/branch > sequential. IF/ID carries pc, the expanded instruction, the raw instruction (for mtval), is_compressed and the decompressor's illegal flag.
+
+ID: decoder, regfile and fp_regfile reads.
+
+EX: forwarding muxes driven by hazard_unit, then alu, branch_unit, divider, fpu_add_mul, fpu_div_sqrt and fpu_conv_cmp. Multicycle units get start/busy/done sequencing. Link value is pc + 2/4. Effective rm is instr[14:12], or frm when DYN. An invalid rm on an fp_uses_rm instruction, or FS = "00" on any FP instruction, becomes an illegal-instruction exception. Exception flags travel with the instruction.
+
+MEM (commit point): mem_interface drives the data bus. Trap resolution (illegal incl. csr_illegal -> 2, EBREAK -> 3, ECALL -> 11, misaligned load/store -> 4/6) sets mepc/mcause/mtval through csr_unit, redirects to mtvec_base and flushes younger stages, with data_write and the register writes forced to '0'. CSR read/write, MRET, the fflags OR, FS dirty and minstret retire all happen here for valid non-trapping instructions.
+
+WB: writes regfile or fp_regfile from the ALU / load / CSR / FP result.
+
+## Timing
+
+- **Clock and reset.** There is a single clock `clk`. All architectural state changes on its rising edge. `rst` is asynchronous and active high.
+- **Instruction bus.**
+  - `instr_addr` is the address of the instruction being fetched in the current cycle. It depends only on registered state and changes only after a rising edge or on reset.
+  - `instr_addr(0)` is always `'0'`; `instr_addr(1)` may be `'0'` or `'1'`.
+  - The environment must return `instr_data` combinationally in the same cycle: the four bytes at `instr_addr .. instr_addr+3`, little-endian. This holds for every address presented, including addresses that are never executed, and all 32 bits must be `'0'`/`'1'`.
+- **Speculative fetch.** The sequence of `instr_addr` values is not the architectural PC trace. Addresses after a taken branch, jump, trap or `MRET` may be fetched and discarded, and one address may be presented for several cycles. A fetch has no architectural effect by itself.
+- **Data bus, stores.**
+  - Each store that commits produces exactly one clock cycle with `data_write = '1'`.
+  - In that cycle `data_addr`, `data_width` and `data_write_data` are stable and valid, and the environment writes on the rising edge that ends the cycle.
+  - A store is never presented twice and never partially.
+- **Data bus, loads.**
+  - There is no read strobe. In the cycle in which a load commits, `data_addr` holds its effective address.
+  - The environment must return combinationally in `data_read_data` the little-endian word at `data_addr & 0xFFFFFFFC`.
+  - The environment must answer for any `data_addr` at any time, without side effects.
+  - A load that commits in the cycle after a store observes that store.
+- **Idle bus values.** When no load or store is committing, `data_addr`, `data_width` and `data_write_data` are unspecified but contain only `'0'`/`'1'`, and `data_write = '0'`.
+- **Latency.** Cycle counts are not architecturally normative, with these bounds:
+  - A store cannot appear on the data bus earlier than 3 rising edges after the cycle in which its address was fetched.
+  - Each of `DIV`/`DIVU`/`REM`/`REMU` adds at least 33 cycles.
+  - `FDIV.S`/`FSQRT.S` add up to 64 cycles.
+  - `FADD.S`/`FSUB.S`/`FMUL.S`/`FMADD.S`/`FMSUB.S`/`FNMSUB.S`/`FNMADD.S` add about 3 cycles.
+  - A load followed by a dependent instruction adds 1 cycle.
+  - CSR and system instructions (`CSRR*`, `ECALL`, `EBREAK`, `MRET`) execute serialized, so they add a few cycles.
+  - Every instruction completes in bounded time (under 100 cycles), and `data_write = '0'` in all waiting cycles.
+- **Ordering.** Stores, register updates, CSR updates and traps take effect in strict program order, exactly as in sequential one-instruction-at-a-time execution.
+- **Counters.** `mcycle` increments on every rising edge with `rst = '0'`, including waiting cycles.
+
+## Reset
+
+While `rst = '1'`, without waiting for a clock edge:
+
+- `instr_addr = 0x00000000` and `data_write = '0'`.
+- All of `x0..x31` and `f0..f31` hold `0x00000000`.
+- No instruction is in progress; anything previously in flight, including a multicycle operation, is discarded with no effect.
+- The CSRs hold the reset values of the `csr_unit` contract:
+
+| CSR state | Reset value |
+|---|---|
+| `mstatus` | `0x00003800` (`MIE = 0`, `MPIE = 0`, `MPP = "11"`, `FS = "01"`) |
+| `fcsr` | `0` |
+| `mtvec`, `mepc`, `mcause`, `mtval`, `mscratch` | `0` |
+| `mcycle`, `minstret` | `0` |
+
+Rising edges with `rst = '1'` change nothing; there is no fetch progress, counting or write.
+
+After release:
+
+- The first rising edge with `rst = '0'` captures the instruction at address `0x00000000`. Execution starts there.
+- No store, trap or register write may originate from anything fetched before the release.
+
+Asserting `rst` at any time (mid-store, mid-divide, mid-trap) immediately gives the state above. The data bus never shows `data_write = '1'` while `rst = '1'`.
+
+## Behavior
+
+### Fixed decomposition (normative)
+
+`cpu` instantiates each of the following exactly once and does not reimplement their behavior:
+
+`c_decompressor`, `decoder`, `regfile`, `fp_regfile`, `alu`, `branch_unit`, `divider`, `fp_round`, `csr_unit`, `hazard_unit`, `mem_interface`, `fpu_add_mul`, `fpu_div_sqrt`, `fpu_conv_cmp`.
+
+- The behavior of each block is that of its own contract.
+- `cpu` contains no ROM or RAM and has no generics.
+- The integer and FP register storage remain observable as 1-D arrays of 32-bit words indexed `0..31`.
+- Where two dependency contracts use different selector encodings, `cpu` translates them as listed in `## Operations`.
+
+### Architectural model
+
+The CPU executes RV32IMFC_Zba_Zbb_Zbs_Zicond_Zicsr in M-mode only (142 instructions). The observable result is identical to executing one instruction at a time. For each instruction at address `pc`:
+
+1. **Length.**
+   - `instr_data(1 downto 0) /= "11"`: 16-bit instruction, expanded per the `c_decompressor` contract, sequential next address `pc + 2`.
+   - Otherwise: 32-bit instruction, next address `pc + 4`.
+   - A 32-bit instruction may start at `pc mod 4 = 2`.
+2. **Legality.** The instruction is illegal (trap cause 2) when any of these holds:
+   - the decompressor flags it illegal;
+   - the decoder flags it illegal;
+   - it is a CSR instruction and `csr_unit` reports `csr_illegal`;
+   - it is an FP instruction (decoder `is_fp`, including `FLW`/`FSW` and their compressed forms) and `mstatus.FS = "00"`;
+   - it is a rounding instruction (decoder `fp_uses_rm`) whose effective rounding mode is `101`, `110` or `111`.
+
+   The effective rounding mode is `instr[14:12]`, or the current `frm` when `instr[14:12] = "111"`.
+3. **Execution.** Results are exactly those of the ISA references and of the dependency contracts.
+   - `JAL`/`JALR` (and `C.JAL`/`C.JALR`) write the link `pc + 2` if compressed, else `pc + 4`.
+   - The `JALR` target is `(rs1 + imm) & 0xFFFFFFFE`; bit 1 is preserved.
+   - `x0` always reads zero and is never written.
+   - `f0` is an ordinary register.
+   - Results destined for `x[rd]` (`FEQ`/`FLT`/`FLE`/`FCVT.W[U].S`/`FMV.X.W`/`FCLASS`) go to the integer bank only. Results destined for `f[rd]` go to the FP bank only.
+4. **Operand visibility.**
+   - Every source operand is the value left by the most recent older instruction in program order, in the correct bank, whatever the distance between producer and consumer.
+   - This covers integer `rs1`/`rs2`, FP `fs1`/`fs2`/`fs3`, the `FSW` store data, a load immediately followed by its consumer, and `f0`.
+   - Equal indices in different banks never interfere.
+   - CSR reads and writes, `frm` and `mstatus.FS` are likewise seen exactly in program order by every neighbouring instruction.
+
+### Data bus
+
+| Output | Meaning |
+|---|---|
+| `data_addr` | Effective address `rs1 + imm` of the committing load or store, unmasked, all 32 bits. |
+| `data_width` | `"00"` byte (`LB`/`LBU`/`SB`), `"01"` half (`LH`/`LHU`/`SH`), `"10"` word (`LW`/`SW`/`FLW`/`FSW` and all compressed loads/stores). Never `"11"`. |
+| `data_write_data` | Full 32-bit `rs2` (or raw `fs2`), unshifted. The environment writes its low 8/16/32 bits at `data_addr`. |
+| `data_write` | `'1'` only in the single commit cycle of a store that is valid, not discarded, not trapping and aligned. `'0'` otherwise, combinationally. |
+
+Loads take the byte or halfword from `data_read_data` according to `data_addr(1 downto 0)`. `LB`/`LH` sign-extend and `LBU`/`LHU` zero-extend. `FLW` stores the raw word with no NaN canonicalization.
+
+### Traps (synchronous, precise)
+
+Exactly one cause applies per trapping instruction:
+
+| Condition | `mcause` | `mtval` |
+|---|---:|---|
+| Illegal instruction (any rule above) | 2 | raw encoding: the 32-bit word, or the 16-bit encoding zero-extended to 32 bits if compressed |
+| `EBREAK` / `C.EBREAK` | 3 | `pc` of the instruction |
+| Load misaligned (half with addr bit 0 set; word with addr bits 1:0 ≠ 0) | 4 | effective address |
+| Store misaligned (same rule) | 6 | effective address |
+| `ECALL` | 11 | `0` |
+
+Instruction-address-misaligned (cause 0) never occurs.
+
+On a trap:
+
+- `mepc <- pc` (bit 0 = 0, bit 1 preserved), with `mcause` and `mtval` as in the table.
+- `MPIE <- MIE`, `MIE <- 0`.
+- The next instruction executed is at `mtvec[31:2] & "00"`.
+- The trapping instruction writes no register, no memory, no `fflags`, does not change `FS`, and does not count in `minstret`.
+- No younger instruction has any effect.
+- All older instructions complete normally.
+
+`MRET`: the next instruction is at `mepc`, with `MIE <- MPIE` and `MPIE <- 1`. It counts in `minstret`.
+
+Redirect priority when several apply to different instructions is: trap > `MRET` > jump/taken branch > sequential. The oldest instruction always wins.
+
+### CSRs and FP status
+
+- **CSR map and rules.** The address map, read values, WARL masks, illegality and write semantics are those of the `csr_unit` contract.
+- **CSR instructions.**
+  - `rd` receives the old CSR value.
+  - The write operand is `rs1`, or `zimm` zero-extended.
+  - The operation is `funct3[1:0]` (RW/RS/RC).
+  - The write happens only under the decoder's write-intent rule.
+- **Flag accrual.** A committing, non-trapping FP instruction ORs its five flags into `fflags`. `FSGNJ*`, `FMV.*`, `FCLASS`, `FLW` and `FSW` contribute none.
+- **FS dirty.** `mstatus.FS` becomes `"11"` (if it was not `"00"`) when a committing instruction does any of:
+  - writes an FP register;
+  - raises at least one FP flag;
+  - writes `fflags`/`frm`/`fcsr`.
+- **`minstret`.** Increments once per committed non-trapping instruction, never for discarded instructions or waiting cycles. An explicit CSR write to it wins. A `csrr` of `minstret` reads the count of instructions committed before it.
+- **NOPs.** `FENCE` (any field values with `funct3 = 000`) and all RV32I/RV32C HINT encodings execute as NOPs: they count in `minstret`, do not trap and change no other state.
+
+### Termination
+
+Programs end by storing to a `tohost` address and/or entering `JAL x0, 0` or `C.J 0`. In the halt loop no store, trap or state change occurs, other than `mcycle` and `minstret` counting.
+
+## Operations
+
+### Accepted instruction encodings
+
+The accepted set is exactly:
+
+- every 32-bit word the `decoder` contract classifies as legal;
+- every 16-bit encoding the `c_decompressor` contract classifies as legal, executed as its expansion.
+
+Everything else traps with cause 2, subject to the further legality rules in `## Behavior`.
+
+| Opcode `instr[6:0]` | Instructions | Architectural effect |
+|---|---|---|
+| `0110111` / `0010111` | `LUI` / `AUIPC` | `rd = U` / `rd = pc + U` |
+| `1101111` / `1100111` | `JAL` / `JALR` | `rd = link`; `pc = pc + J` / `(rs1 + I) & ~1` |
+| `1100011` | `BEQ`, `BNE`, `BLT`, `BGE`, `BLTU`, `BGEU` (`funct3` 000, 001, 100, 101, 110, 111) | `pc = pc + B` if the condition holds |
+| `0000011` | `LB`, `LH`, `LW`, `LBU`, `LHU` (000, 001, 010, 100, 101) | load |
+| `0100011` | `SB`, `SH`, `SW` (000, 001, 010) | store |
+| `0010011` | OP-IMM: RV32I plus the Zbb/Zbs immediate and unary forms | per the decoder OP-IMM table |
+| `0110011` | OP: RV32I, M, Zba, Zbb, Zbs, Zicond | per the decoder OP table |
+| `0001111` | `FENCE` class, `funct3 = 000` | NOP |
+| `0000111` / `0100111` | `FLW` / `FSW` (`funct3 = 010`) | FP load / store, word |
+| `1000011`, `1000111`, `1001011`, `1001111` | `FMADD.S`, `FMSUB.S`, `FNMSUB.S`, `FNMADD.S` | fused, single rounding |
+| `1010011` | OP-FP (`funct7` per the decoder table) | per the FP unit contracts |
+| `1110011` | `CSRRW/S/C[I]` (`funct3` 001, 010, 011, 101, 110, 111); `ECALL` `0x00000073`; `EBREAK` `0x00100073`; `MRET` `0x30200073` | CSR access / trap / return |
+
+### Output encodings
+
+- `data_width`: `"00"` byte, `"01"` half, `"10"` word.
+- `mcause` values: 2, 3, 4, 6, 11, with bit 31 = 0.
+- Rounding modes: `000` RNE, `001` RTZ, `010` RDN, `011` RUP, `100` RMM, `111` DYN (use `frm`). Effective `101`/`110`/`111` is illegal.
+
+### Selector translation between dependency contracts
+
+The dependency contracts disagree on two selector encodings: the decoder's `alu_op` and `fp_op` codes differ from the codes the `alu`, `fpu_add_mul` and `fpu_conv_cmp` contracts accept. I resolved this by making `cpu` translate as below; decoder codes must never be passed through unchanged.
+
+| Decoder output | Destination | Selector driven |
+|---|---|---|
+| `alu_op` 0..14 | `alu` | same code |
+| `alu_op` 15..18 (`DIV`, `DIVU`, `REM`, `REMU`) | `divider` | `op = funct3[1:0]` (`00` DIV, `01` DIVU, `10` REM, `11` REMU); `a = rs1`, `b = rs2` |
+| `alu_op` 19..44 | `alu` | code − 4 (so `SH1ADD` 19 → 15, …, `CZERO.NEZ` 44 → 40) |
+| `fp_op` 1, 2, 3 (`ADD`, `SUB`, `MUL`) | `fpu_add_mul` | `00000`, `00001`, `00010` |
+| `fp_op` 21..24 (`MADD`, `MSUB`, `NMSUB`, `NMADD`) | `fpu_add_mul` | `00011`, `00100`, `00101`, `00110` |
+| `fp_op` 4 / 5 (`DIV` / `SQRT`) | `fpu_div_sqrt` | `is_sqrt = '0'` / `'1'` |
+| `fp_op` 6..20 | `fpu_conv_cmp` | code + 4 (so `SGNJ` 6 → 10, …, `CLASS` 20 → 24) |
+| `fp_op` 0 | none | no FP computation (`FLW`/`FSW`/non-FP) |
+| CSR `funct3[1:0]` | `csr_unit` | `csr_op` (`01` RW, `10` RS, `11` RC) |
+
+FP operand routing: `a = f[rs1]`, `b = f[rs2]`, `c = f[rs3]`, `int_in = x[rs1]`, and `rm` = effective rounding mode.
+
+## Edge cases
+
+- **Mixed lengths.** A 32-bit instruction at `0x2` after a compressed one at `0x0` continues at `0x6`. Branch, jump and `mepc` targets with bit 1 set are legal.
+- **Link value.** `C.JAL`/`C.JALR` link `pc + 2`; `JAL`/`JALR` link `pc + 4`. `JALR` with `rd = rs1` uses the old `rs1` for the target.
+- **Garbage on a discarded path.** An illegal word, `ECALL`, a store or a divide located right after a taken branch, jump, trap or `MRET` has no effect at all.
+- **Trap behind a multicycle operation.** If an instruction traps while a younger divide or FP operation has already started, the younger operation is abandoned with no result, no flags and no retire.
+- **Misaligned store.** `data_write` stays `'0'` in every cycle, `mtval` is the address, and memory is unchanged. For a misaligned load, `rd`/`fd` is unchanged.
+- **Byte accesses** are never misaligned. `FLW`/`FSW` are subject to the word alignment rule.
+- **`FS = "00"`.**
+  - Every FP instruction (including `FMV`, `FCLASS`, `FLW`, `FSW` and the `C.F*` forms) and every access to `fflags`/`frm`/`fcsr` traps with cause 2.
+  - An `FSW` in this state does not write.
+  - Illegality takes precedence over misalignment.
+- **Dynamic rounding with invalid `frm`.** `frm ∈ {101, 110, 111}` with `rm = DYN` traps on rounding instructions only. `FSGNJ`, `FMIN`/`FMAX`, compares, `FMV` and `FCLASS` do not trap.
+- **Static invalid `rm`.** `rm` of 101 or 110 traps on rounding instructions regardless of `frm`.
+- **CSR adjacency.**
+  - `fsflagsi 0` immediately before an FP operation, and `frflags` immediately after, observe exact values.
+  - `fsrmi` immediately before a DYN operation takes effect on it.
+  - `csrw mtvec` immediately before `ECALL` uses the new vector.
+  - `csrw mepc` immediately before `MRET` uses the new value.
+  - `csrc mstatus, FS` immediately before an FP instruction makes it trap.
+- **CSR with `rd = rs1`.** The CSR receives the old `rs1`, and `rd` receives the old CSR value.
+- **Read-only CSRs.** `CSRRS rd, mhartid, x0` is legal. `CSRRWI x0, mhartid, 1` and a write to `cycle` trap, with `mtval` = the instruction word.
+- **Illegal compressed.** `0x0000` traps with `mtval = 0x00000000`. Other illegal 16-bit encodings give `mtval = 0x0000 & ci`, independent of the following 16 bits.
+- **`f0`.** Writes, loads (`C.FLWSP f0`), forwarding and load-use on `f0` behave like any other FP register.
+- **`x0` as destination** of a load, `JAL`, CSR read or FP-to-integer result: no write, but all other effects (trap check, flags, CSR write) still occur.
+- **Same index in both banks.** `x5` and `f5` are independent, for example `fmv.w.x f5, x5` followed by `add x6, x5, x5`.
+- **Division specials.** Divide by zero and `0x80000000 / -1` give the RV32M table values, with no trap.
+- **Trap with `mtvec = 0`.** Execution continues at address 0.
+- **`MPP`** always reads `"11"`.
+- **Halt loop.** `instr_addr` may alternate between the loop address and the following addresses. `data_write` stays `'0'`.
+
+## Test strategy
+
+### Harness
+
+- A cocotb testbench drives `clk` and `rst` and provides:
+  - a combinational ROM model, byte-addressed, returning 4 bytes at any even address;
+  - a combinational-read, write-on-rising-edge RAM model that honours `data_width`.
+- Programs are assembled into the ROM.
+- Architectural state is observed only through stores to a signature area. Each observed value is stored with `SW` to a distinct address; FP registers are observed via `FSW`, and CSRs via `csrr` followed by `SW`.
+- A program ends with a store to a `tohost` address followed by `j halt`.
+- Every test has a cycle timeout.
+- Expected values come from an independent instruction-level reference model or from the literal tables in the ISA references and dependency contracts.
+
+### Always-on monitors (every test)
+
+- **M1.** `data_write = '0'` whenever `rst = '1'`.
+- **M2.** When `data_write = '1'`, `data_width /= "11"` and the address is aligned for the width.
+- **M3.** The sequence of (`data_addr`, `data_width`, low written bits) with `data_write = '1'` equals the reference model's store sequence exactly: same order, no duplicates, no extras.
+- **M4.** `instr_addr(0) = '0'`, and no output is ever `U`/`X`/`Z` after the first reset.
+- **M5.** ROM locations not on the executed path contain trap-inducing or store-inducing words (`0x00000000`, `ECALL`, `SW` to a sentinel address) so that any wrongly executed discarded-path instruction is detected.
+
+### Tests
+
+**T1 — Reset.**
+- Check `instr_addr = 0` and `data_write = 0` with `rst` asserted and no clock edge.
+- Clock while in reset and check nothing changes.
+- Run a program that stores all `x1..x31`, `f0..f31` and the CSRs right after reset; expect the reset values (`mstatus = 0x00003800`).
+- Re-assert `rst` asynchronously mid-store, mid-`DIV` and mid-`FDIV`; expect a clean restart from 0 with zeroed registers and no stale write.
+
+**T2 — Fetch length and PC stepping.**
+- Control classes: {16-bit, 32-bit} × {`pc mod 4 = 0`, `2`}.
+- Use sequences such as C, 32, 32, C, C, 32 where each instruction writes a distinct constant to a distinct register, then store them all.
+- For a compressed instruction, make the upper 16 bits of the fetch word a harmful instruction's prefix, to prove they are ignored.
+
+**T3 — Per-instruction results.**
+- For each of the 142 instructions, run at least two operand sets through the full CPU with distinct, asymmetric `rs1`/`rs2`/`rs3`/immediate values, and distinct source and destination indices where the encoding allows.
+- Include all "Exemplos para conferir" rows of the M, B, Zicond and F references.
+- Selector translation, with every result compared to the instruction's own reference result:
+  - at least one instruction on each side of every translation boundary (`alu_op` 14/15/18/19/44; `fp_op` 3/4/5/6/20/21/24);
+  - every OP `funct3` at `funct7` in {0x00, 0x20, 0x01, 0x05, 0x07, 0x10, 0x30, 0x24, 0x14, 0x34};
+  - operands chosen so that neighbouring operations give different results.
+
+**T4 — Bank routing.**
+- Preload `x[i] = A_i` and `f[i] = B_i`, all pairwise distinct.
+- For `FMV.X.W`, `FMV.W.X`, `FCVT.*`, `FEQ`/`FLT`/`FLE`, `FCLASS`, `FLW`, `FSW`, check that the correct bank is read and written, and that the same-index register in the other bank is unchanged.
+- Check that `f0` is writable and readable, and that `x0` stays 0 after every writer class.
+
+**T5 — Operand visibility.**
+- Vary one factor at a time: producer–consumer distance in {1, 2, 3, 4+} × source position in {rs1, rs2, rs3, store data, branch operand, `JALR` base, CSR source} × bank in {int, FP} × producer kind in {ALU, load, CSR read, FP unit, divider, link}.
+- The producer value must differ from the stale register value and from the other operand.
+- Include:
+  - load-use for `LW` → consumer and `FLW` → `FMADD` through `fs3`;
+  - `f0` as the forwarded register;
+  - integer `x0` as "destination" followed by a read of `x0` (must be 0);
+  - a same-index cross-bank producer (must not forward);
+  - two successive producers of one register (the youngest wins).
+
+**T6 — Control transfers.**
+- Each branch taken and not taken, forward and backward, with distinguishable marker stores on both paths.
+- `JAL`/`JALR`/`C.J`/`C.JAL`/`C.JR`/`C.JALR` with stored link values, for both lengths and both PC alignments.
+- `JALR` to an odd computed address: bit 0 cleared, bit 1 kept.
+- Discarded-path instructions per M5.
+
+**T7 — Loads and stores.**
+- Preload a RAM word with four distinct bytes having mixed sign bits.
+- `LB`/`LBU` at offsets 0..3 and `LH`/`LHU` at offsets 0 and 2.
+- `SB`/`SH`/`SW` at each legal offset with a source of four distinct bytes: check `data_addr` unmasked, `data_width`, and the resulting RAM contents.
+- A store followed immediately by a load from the same address.
+- `FLW`/`FSW` of sNaN patterns must be bit-exact.
+
+**T8 — Multicycle units.**
+- `DIV`/`DIVU`/`REM`/`REMU`, `FDIV`, `FSQRT`, and the add/mul/fused family, each of the following ways:
+  - back-to-back;
+  - fed by an immediately preceding producer;
+  - followed immediately by a consumer;
+  - followed by a store.
+- `data_write` stays 0 while waiting.
+- Results equal the unit contracts' tables (specials, rounding modes, single-rounding FMA vectors).
+
+**T9 — Traps.**
+- For each cause (2 by each of the five illegality rules, 3 via `EBREAK` and `C.EBREAK`, 4, 6, 11):
+  - use a handler that stores `mepc`, `mcause`, `mtval`, `mstatus`, then advances `mepc` by the instruction length and executes `MRET`;
+  - check the exact values, with the trapping PC at both alignments;
+  - check the destination register and memory are unchanged, and `data_write` never rises for the faulting store;
+  - check the instruction after the trap point executes only after return;
+  - check `MIE`/`MPIE` transitions with `MIE` preset to 0 and to 1.
+- Place a store, a `DIV` and an `FADD` directly after the trapping instruction and show none has an effect before the handler runs.
+- Trap immediately after reset with `mtvec = 0`.
+
+**T10 — CSR semantics and serialization.**
+- All six CSR instructions on `mscratch`, with distinguishable old and new values, and with `rd = rs1`.
+- Suppressed writes (`rs1 = x0`, `zimm = 0`) on a read-only CSR.
+- Read-only write and nonexistent address → cause 2.
+- Each adjacency listed in `## Edge cases` with zero instructions between the two.
+- `fflags` accumulation across several FP operations with different flags.
+- No flags from a trapped or discarded FP instruction.
+
+**T11 — Rounding mode selection.**
+- One inexact operation (for example 1.0 / 3.0 and `FCVT.W.S` of 1.5) under each static `rm` in 000..100, and under DYN with each `frm` in 000..100; results differ by mode as tabulated.
+- Static 101/110, and DYN with `frm` in 101..111, trap with cause 2 and no register or flag change.
+- Non-rounding FP instructions with `frm = 111` do not trap.
+
+**T12 — `mstatus.FS`.**
+- With FS = 00: each FP instruction class and each FP CSR access traps, with no register, memory or flag change.
+- With FS = 01 or 10, separately:
+  - an FP register write makes FS 11;
+  - a flag-raising compare makes FS 11;
+  - an FP CSR write makes FS 11;
+  - a flagless `FEQ` and an integer instruction leave FS unchanged.
+
+**T13 — Counters.**
+- Read `minstret` before and after N known instructions, including compressed, multicycle, taken-branch, NOP/HINT/`FENCE` and one trapping instruction: the difference is the exact committed count, with the trap not counted and `MRET` counted.
+- An explicit write to `minstret` reads back exactly.
+- `mcycle` is strictly increasing and at least the instruction count.
+- The `cycle`/`instret` mirrors agree.
+
+**T14 — HINT and `FENCE`.**
+- Every HINT form in the CPU spec, and `FENCE` with random fields, between two marker stores: no trap (a sentinel handler would store an error marker), no register change, and `minstret` incremented by 1 each.
+
+**T15 — Compressed execution.**
+- Every legal compressed instruction executed with register and immediate patterns per the decompressor contract's routing classes. The observed effect equals that of the expansion with `pc + 2` stepping.
+- Each illegal class → cause 2 with `mtval = 0x0000 & ci`.
+
+**T16 — Randomized differential.**
+- Random legal programs over all extensions with dense dependencies, mixed lengths, interleaved CSR/FP/divide/load/store/branch instructions and occasional traps.
+- Compare the full store trace (M3) and the final signature against the reference model, with fixed logged seeds.
+
+**T17 — Conformance.**
+- The official `riscv-tests` `rv32ui`/`um`/`uf`/`uc`/`mi` suites, the ACT4 ELFs for the declared extensions, and CoreMark run to their pass condition via `tohost`.
+
+**T18 — Structural.**
+- A static check of `src/cpu.vhd`:
+  - the entity ports match exactly and there are no generics;
+  - each of the 14 dependencies is instantiated exactly once;
+  - only `ieee.std_logic_1164` and `ieee.numeric_std` are used;
+  - there are no `/`, `rem` or `mod` operators on signals.

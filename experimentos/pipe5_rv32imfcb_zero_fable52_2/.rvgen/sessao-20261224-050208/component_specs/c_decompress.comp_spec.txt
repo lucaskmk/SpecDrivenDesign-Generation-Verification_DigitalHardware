@@ -1,0 +1,247 @@
+# Component semantic contract: c_decompress
+
+## Public interface
+```vhdl
+entity c_decompress is
+    port(
+        instr_in : in std_logic_vector(31 downto 0);
+        instr_out : out std_logic_vector(31 downto 0);
+        is_compressed : out std_logic;
+        illegal : out std_logic
+    );
+end c_decompress;
+```
+
+## Responsibility
+Purely combinational RV32C (Zca + Zcf) expander. Looks at instr_in(1 downto 0): if "11" passes the 32-bit word through with is_compressed='0'; otherwise expands instr_in(15 downto 0) into the canonical 32-bit RV32I/F instruction (C.ADDI4SPN, C.LW, C.SW, C.FLW, C.FSW, C.NOP/C.ADDI, C.JAL, C.LI, C.ADDI16SP, C.LUI, C.SRLI, C.SRAI, C.ANDI, C.SUB, C.XOR, C.OR, C.AND, C.J, C.BEQZ, C.BNEZ, C.SLLI, C.LWSP, C.FLWSP, C.JR, C.MV, C.EBREAK, C.JALR, C.ADD, C.SWSP, C.FSWSP) with is_compressed='1'. Registers of 3 bits map to "01" & field. HINT encodings (rd=x0, shamt=0, imm=0 on C.ADDI) expand to harmless canonical forms that execute as NOP. Raises illegal='1' for reserved encodings: 0x0000, C.ADDI4SPN with nzuimm=0, C.ADDI16SP/C.LUI with imm=0, C.LWSP with rd=x0, C.JR with rs1=x0, shifts with ci(12)='1', Q1 funct3=100 ci(12:10)=111 (RV64 only), Q0 reserved funct3 (001, 100, 101).
+
+## Timing
+
+- Purely combinational: no clock, no state, no memory of earlier inputs.
+- All three outputs are a function of the current `instr_in` only and settle in the same delta/evaluation without any clock edge.
+- The same `instr_in` always produces the same outputs, regardless of history.
+
+## Reset
+
+none
+
+## Behavior
+
+**Length selection (`instr_in(1:0)`)**
+
+| `instr_in(1:0)` | `is_compressed` | `instr_out` | `illegal` |
+|---|---|---|---|
+| `"11"` | `'0'` | `instr_in(31:0)` unchanged, bit for bit | `'0'` (always; 32-bit legality is not judged here) |
+| `"00"`, `"01"`, `"10"` | `'1'` (even when `illegal='1'`) | expansion of `ci(15:0)` per `## Operations` | `'1'` only for the reserved encodings listed below |
+
+**Compressed path rules**
+
+- `instr_in(31:16)` has no influence on any output.
+- When `illegal='0'`, `instr_out` is exactly the canonical 32-bit word in `## Operations`, and `instr_out(1:0)="11"`.
+- When `illegal='1'`, `instr_out = x"0000" & instr_in(15:0)`, the zero-extended raw compressed word.
+  - Dependents must not execute it.
+  - It is usable as the illegal-instruction trap value.
+- `illegal` reports only reserved or unsupported 16-bit encodings.
+- HINT encodings are legal (`illegal='0'`) and expand to canonical forms with no architectural effect; they are not replaced by a fixed NOP word.
+- `is_compressed='1'` tells dependents that sequential advance and link value are `pc + 2`. The expansions of `C.JAL`/`C.JALR` are ordinary `JAL`/`JALR` words.
+
+## Operations
+
+The selector is `op = ci(1:0)`, `funct3 = ci(15:13)`, plus the sub-discriminators shown. Any compressed encoding not listed as legal is illegal.
+
+### Quadrant 0 (`op = "00"`)
+
+| `funct3` | Instruction | `instr_out` (MSB→LSB) | Illegal when |
+|---|---|---|---|
+| `000` | `C.ADDI4SPN` → `addi rd', x2, nzuimm` | `{"00", ci(10:7), ci(12:11), ci(5), ci(6), "00", "00010", "000", rd', "0010011"}` | `ci(12:5) = 0` (includes `0x0000`, and any `rd'`) |
+| `001` | reserved (`C.FLD`) | — | always |
+| `010` | `C.LW` → `lw rd', uimm(rs1')` | `{"00000", ci(5), ci(12:10), ci(6), "00", rs1', "010", rd', "0000011"}` | never |
+| `011` | `C.FLW` → `flw fd', uimm(rs1')` | same as `C.LW` but opcode `"0000111"` | never |
+| `100` | reserved | — | always |
+| `101` | reserved (`C.FSD`) | — | always |
+| `110` | `C.SW` → `sw rs2', uimm(rs1')` | `{"00000", ci(5), ci(12), rs2', rs1', "010", ci(11:10), ci(6), "00", "0100011"}` | never |
+| `111` | `C.FSW` → `fsw fs2', uimm(rs1')` | same as `C.SW` but opcode `"0100111"` | never |
+
+### Quadrant 1 (`op = "01"`)
+
+| `funct3` | Sub-selector | Instruction | `instr_out` (MSB→LSB) | Illegal when |
+|---|---|---|---|---|
+| `000` | — | `C.NOP`/`C.ADDI` → `addi rd, rd, imm` | `{S×7, ci(6:2), rd, "000", rd, "0010011"}` | never (`rd=0` and/or `imm=0` are HINT/NOP) |
+| `001` | — | `C.JAL` → `jal x1, imm` | `{S, ci(8), ci(10:9), ci(6), ci(7), ci(2), ci(11), ci(5:3), S, S×8, "00001", "1101111"}` | never |
+| `010` | — | `C.LI` → `addi rd, x0, imm` | `{S×7, ci(6:2), "00000", "000", rd, "0010011"}` | never (`rd=0` is HINT) |
+| `011` | `rd = "00010"` | `C.ADDI16SP` → `addi x2, x2, imm` | `{S×3, ci(4:3), ci(5), ci(2), ci(6), "0000", "00010", "000", "00010", "0010011"}` | `{ci(12), ci(6:2)} = 0` |
+| `011` | `rd ≠ "00010"` | `C.LUI` → `lui rd, imm` | `{S×15, ci(6:2), rd, "0110111"}` | `{ci(12), ci(6:2)} = 0`, for any `rd` (`rd=0` with `imm≠0` is a legal HINT) |
+| `100` | `ci(11:10)="00"` | `C.SRLI` → `srli rd', rd', shamt` | `{"0000000", ci(6:2), rd', "101", rd', "0010011"}` | `ci(12)='1'` (`shamt=0` with `ci(12)='0'` is a legal HINT) |
+| `100` | `ci(11:10)="01"` | `C.SRAI` → `srai rd', rd', shamt` | `{"0100000", ci(6:2), rd', "101", rd', "0010011"}` | `ci(12)='1'` |
+| `100` | `ci(11:10)="10"` | `C.ANDI` → `andi rd', rd', imm` | `{S×7, ci(6:2), rd', "111", rd', "0010011"}` | never |
+| `100` | `ci(12:10)="011"`, `ci(6:5)="00"` | `C.SUB` | `{"0100000", rs2', rd', "000", rd', "0110011"}` | never |
+| `100` | `ci(12:10)="011"`, `ci(6:5)="01"` | `C.XOR` | `{"0000000", rs2', rd', "100", rd', "0110011"}` | never |
+| `100` | `ci(12:10)="011"`, `ci(6:5)="10"` | `C.OR` | `{"0000000", rs2', rd', "110", rd', "0110011"}` | never |
+| `100` | `ci(12:10)="011"`, `ci(6:5)="11"` | `C.AND` | `{"0000000", rs2', rd', "111", rd', "0110011"}` | never |
+| `100` | `ci(12:10)="111"` | reserved / RV64-only | — | always (all four `ci(6:5)` values) |
+| `101` | — | `C.J` → `jal x0, imm` | as `C.JAL` but rd field `"00000"` | never |
+| `110` | — | `C.BEQZ` → `beq rs1', x0, imm` | `{S, S, S, S, ci(6:5), ci(2), "00000", rs1', "000", ci(11:10), ci(4:3), S, "1100011"}` | never |
+| `111` | — | `C.BNEZ` → `bne rs1', x0, imm` | as `C.BEQZ` but funct3 `"001"` | never |
+
+### Quadrant 2 (`op = "10"`)
+
+| `funct3` | Sub-selector | Instruction | `instr_out` (MSB→LSB) | Illegal when |
+|---|---|---|---|---|
+| `000` | — | `C.SLLI` → `slli rd, rd, shamt` | `{"0000000", ci(6:2), rd, "001", rd, "0010011"}` | `ci(12)='1'` (`rd=0` or `shamt=0` with `ci(12)='0'` are legal HINTs) |
+| `001` | — | reserved (`C.FLDSP`) | — | always |
+| `010` | — | `C.LWSP` → `lw rd, uimm(x2)` | `{"0000", ci(3:2), ci(12), ci(6:4), "00", "00010", "010", rd, "0000011"}` | `rd = "00000"` |
+| `011` | — | `C.FLWSP` → `flw fd, uimm(x2)` | as `C.LWSP` but opcode `"0000111"` | never (`fd = f0` is legal) |
+| `100` | `ci(12)='0'`, `rs2=0` | `C.JR` → `jalr x0, 0(rs1)` | `{x"000", rs1, "000", "00000", "1100111"}` | `rs1 = "00000"` |
+| `100` | `ci(12)='0'`, `rs2≠0` | `C.MV` → `add rd, x0, rs2` | `{"0000000", rs2, "00000", "000", rd, "0110011"}` | never (`rd=0` is HINT) |
+| `100` | `ci(12)='1'`, `rs2=0`, `rd=0` | `C.EBREAK` (`0x9002`) | `x"00100073"` | never |
+| `100` | `ci(12)='1'`, `rs2=0`, `rs1≠0` | `C.JALR` → `jalr x1, 0(rs1)` | `{x"000", rs1, "000", "00001", "1100111"}` | never |
+| `100` | `ci(12)='1'`, `rs2≠0` | `C.ADD` → `add rd, rd, rs2` | `{"0000000", rs2, rd, "000", rd, "0110011"}` | never (`rd=0` is HINT) |
+| `101` | — | reserved (`C.FSDSP`) | — | always |
+| `110` | — | `C.SWSP` → `sw rs2, uimm(x2)` | `{"0000", ci(8:7), ci(12), rs2, "00010", "010", ci(11:9), "00", "0100011"}` | never |
+| `111` | — | `C.FSWSP` → `fsw fs2, uimm(x2)` | as `C.SWSP` but opcode `"0100111"` | never (`fs2 = f0` is legal) |
+
+## Edge cases
+
+- `instr_in(15:0) = x"0000"`: `illegal='1'`, `is_compressed='1'`, `instr_out = x"00000000"`, regardless of `instr_in(31:16)`.
+- `C.ADDI4SPN` with `ci(12:5)=0` and `rd' ≠ 0` (e.g. `0x001C`): illegal.
+- `0x0001` (`C.NOP`) → `0x00000013`. `C.NOP` with `imm ≠ 0` → `addi x0, x0, imm`, legal.
+- `C.ADDI rd≠0, 0` → `addi rd, rd, 0`, legal.
+- `funct3=011` in Q1: only `rd = x2` selects `C.ADDI16SP`. `rd = x0` selects `C.LUI` (legal HINT when `imm ≠ 0`). Zero immediate is illegal in both.
+- `C.LUI` sign extension: `ci(12)` fills `instr_out(31:17)`. Example: `0x757D` → `0xFFFFF537`.
+- `C.SRLI`/`C.SRAI`/`C.SLLI` with `ci(12)='1'`: illegal for any shamt, including 0.
+- `C.ANDI` uses `ci(12)` as the immediate sign and is never illegal.
+- Q2 `funct3=100`: `C.JR` vs `C.MV` and `C.JALR` vs `C.ADD` are separated only by `rs2 = 0`. `C.EBREAK` vs `C.JALR` is separated only by `ci(11:7) = 0`.
+- `0x8002` (`C.JR x0`) is illegal. `0x9002` is `EBREAK`, never illegal.
+- `C.LWSP` with `rd = x0` is illegal; `C.FLWSP` with `fd = f0` is legal.
+- For `"11"` inputs, any word passes through, including all-ones `0xFFFFFFFF` and undefined 32-bit opcodes, with `illegal='0'`.
+- Outputs are specified only for inputs made of `'0'`/`'1'`.
+
+**Reference vectors (legal, `illegal='0'`, `is_compressed='1'`)**
+
+| `ci` | Instruction | `instr_out` |
+|---|---|---|
+| `0x0800` | `C.ADDI4SPN x8, 16` | `0x01010413` |
+| `0x4144` | `C.LW x9, 4(x10)` | `0x00452483` |
+| `0x0505` | `C.ADDI x10, 1` | `0x00150513` |
+| `0x157D` | `C.ADDI x10, -1` | `0xFFF50513` |
+| `0x2001` | `C.JAL 0` | `0x000000EF` |
+| `0x6105` | `C.ADDI16SP +32` | `0x02010113` |
+| `0x717D` | `C.ADDI16SP -16` | `0xFF010113` |
+| `0x6505` | `C.LUI x10, 1` | `0x00001537` |
+| `0x8C05` | `C.SUB x8, x9` | `0x40940433` |
+| `0xA001` | `C.J 0` | `0x0000006F` |
+| `0xC001` | `C.BEQZ x8, 0` | `0x00040063` |
+| `0x40B2` | `C.LWSP x1, 12(x2)` | `0x00C12083` |
+| `0x8082` | `C.JR x1` | `0x00008067` |
+| `0x852E` | `C.MV x10, x11` | `0x00B00533` |
+| `0x9502` | `C.JALR x10` | `0x000500E7` |
+| `0x952E` | `C.ADD x10, x11` | `0x00B50533` |
+| `0xC606` | `C.SWSP x1, 12(x2)` | `0x00112623` |
+
+## Test strategy
+
+All tests are combinational: drive `instr_in`, wait one simulator time step (no clock), then compare all three outputs.
+
+**Reference model**
+
+- Write a Python model directly from the `## Operations` tables, independent of the DUT.
+- Validate the model against the reference vectors above before using it as an oracle.
+
+**Evidence items**
+
+1. **Length selection / pass-through**
+   - Control classes: `instr_in(1:0)` ∈ {`00`, `01`, `10`, `11`}.
+   - For `11`, drive at least 200 random words with bits 1:0 forced to `11`, plus `0xFFFFFFFF`, `0x00000003`, `0x00000013`, `0x0000006F`.
+   - Expect `instr_out = instr_in`, `is_compressed='0'`, `illegal='0'`.
+   - Include words whose bits 15:0 would be illegal or special if misread as another quadrant, with upper halves that are non-zero and differ from the lower half, so that returning only 16 bits or an expansion is detected.
+
+2. **Upper-half independence**
+   - For at least one legal encoding of each of the 30 instructions and for each illegal class, hold `ci` fixed.
+   - Apply `instr_in(31:16)` ∈ {`0x0000`, `0xFFFF`, `0xA5A5`, a random value}.
+   - All three outputs must be identical across the four.
+
+3. **Exhaustive compressed sweep**
+   - Drive all 49,152 values of `ci` with `ci(1:0) ≠ "11"`, using a fixed non-zero upper half.
+   - Compare `instr_out`, `is_compressed` and `illegal` with the model.
+   - Assert `is_compressed='1'` for every one.
+   - Assert `instr_out(1:0)="11"` whenever `illegal='0'`.
+   - Assert `instr_out = x"0000" & ci` whenever `illegal='1'`.
+
+4. **Reference vectors**
+   - Every row of the Edge-cases table must match exactly, as directed tests reported by instruction name.
+
+5. **Register field routing** (one factor at a time)
+   - For each instruction with a register field, fix all other bits and walk that field through all values: 8 for primed fields, 32 for full fields, minus values that change the instruction class.
+   - Primed fields must appear as `"01" & field` in the stated output positions and nowhere else.
+   - For `C.LW`/`C.FLW`/`C.SW`/`C.FSW`/`C.SUB`/`C.XOR`/`C.OR`/`C.AND`, use `rs1'/rd' ≠ rs2'` (e.g. 3 bits `101` vs `010`) so swapped fields are detected.
+   - For `C.MV`/`C.ADD`, use `rd ≠ rs2`.
+     - `C.MV` must produce rs1 field `00000`.
+     - `C.ADD` must produce rs1 field equal to `rd`.
+   - For `C.ADDI`/`C.SLLI`, `rd` must appear in both the rs1 and rd output fields.
+   - For `C.LI`, the rs1 field must be `00000` for a non-zero `rd`.
+   - Fixed registers:
+     - `x2` as base in `C.ADDI4SPN`/`C.LWSP`/`C.FLWSP`/`C.SWSP`/`C.FSWSP`/`C.ADDI16SP`.
+     - `x1` as link in `C.JAL`/`C.JALR`.
+     - `x0` as link in `C.J`/`C.JR`.
+     - `x0` as rs2 in `C.BEQZ`/`C.BNEZ`.
+
+6. **Immediate bit routing** (walking one)
+   - Applies to each immediate-carrying instruction: `C.ADDI4SPN`, `C.LW`, `C.FLW`, `C.SW`, `C.FSW`, `C.ADDI`, `C.LI`, `C.ANDI`, `C.ADDI16SP`, `C.LUI`, `C.JAL`, `C.J`, `C.BEQZ`, `C.BNEZ`, `C.SRLI`, `C.SRAI`, `C.SLLI`, `C.LWSP`, `C.FLWSP`, `C.SWSP`, `C.FSWSP`.
+   - Set exactly one immediate source bit of `ci` at a time, others zero.
+     - Where an all-zero immediate is illegal, keep one other known bit set and vary the bit under test.
+   - Check that exactly the documented output bit(s) change.
+   - Decode the expanded word's I/S/B/U/J immediate in the test and compare its numeric value to the expected offset.
+   - Also apply an all-ones immediate, and for scrambled immediates a pattern in which adjacent source bits differ.
+
+7. **Sign extension**
+   - For each signed immediate (`C.ADDI`, `C.LI`, `C.ANDI`, `C.ADDI16SP`, `C.LUI`, `C.JAL`, `C.J`, `C.BEQZ`, `C.BNEZ`), toggle only `ci(12)` with other immediate bits fixed and non-zero.
+   - All documented replicated output bits must follow `ci(12)`.
+   - For unsigned immediates (`C.ADDI4SPN`, loads/stores, SP-relative forms), the upper immediate bits must stay `0` with the maximum offset encoded.
+
+8. **Opcode / function selection**
+   - Hold register and immediate fields at fixed distinguishable values; vary only the selector.
+   - Selector pairs to cover:
+     - Q0 `funct3`: `C.LW` vs `C.FLW`, `C.SW` vs `C.FSW`.
+     - Q1 `funct3`: `C.ADDI` vs `C.LI`, `C.JAL` vs `C.J`, `C.BEQZ` vs `C.BNEZ`.
+     - Q1 `ci(11:10)`: `C.SRLI` / `C.SRAI` / `C.ANDI` / register group.
+     - Q1 `ci(6:5)`: `C.SUB` / `C.XOR` / `C.OR` / `C.AND`.
+     - Q2 `funct3`: `C.LWSP` vs `C.FLWSP`, `C.SWSP` vs `C.FSWSP`.
+     - Q2 `funct3=100`: `ci(12)`, `rs2 = 0` vs `≠ 0`, `rd = 0` vs `≠ 0`.
+   - Check that only the opcode/funct3/funct7/link-register output fields change as documented.
+
+9. **`C.ADDI16SP` vs `C.LUI`**
+   - With the same non-zero immediate bits, sweep `rd` over `0, 1, 2, 3, 31`.
+   - Only `rd=2` yields the `addi x2, x2` form; the others yield `lui rd`.
+
+10. **Illegal classes**
+    - For each class: assert `illegal='1'`, `is_compressed='1'`, `instr_out = x"0000" & ci`.
+    - Pair each with a nearest legal neighbour differing in one semantic factor, which must give `illegal='0'`.
+
+    | Illegal case | Legal neighbour |
+    |---|---|
+    | `0x0000` | `0x0001` |
+    | `C.ADDI4SPN` zero immediate, `rd' ≠ 0` | one immediate bit set |
+    | Q0 `funct3` 001, 100, 101 (several payloads each) | `funct3` 010 |
+    | `C.ADDI16SP` `imm=0` | `imm ≠ 0` |
+    | `C.LUI` `imm=0`, for `rd=0` and `rd≠0` | `imm ≠ 0`, including `rd=0` |
+    | `C.SRLI`/`C.SRAI`/`C.SLLI` with `ci(12)=1`, shamt 0 and non-zero | `ci(12)=0`, same shamt |
+    | Q1 `funct3=100`, `ci(12:10)=111`, all four `ci(6:5)` | `ci(12)=0` |
+    | `C.LWSP` `rd=0` | `rd=1`; and `C.FLWSP` `rd=0` |
+    | `C.JR` `rs1=0` (`0x8002`) | `0x8082`; and `0x9002` |
+    | Q2 `funct3` 001, 101 | `funct3` 010 |
+
+11. **HINT legality**
+    - Each must give `illegal='0'` and the exact tabled expansion, with rd field `00000` or shamt/imm zero as applicable:
+      - `C.NOP` with `imm≠0`.
+      - `C.ADDI rd≠0, 0`.
+      - `C.LI x0`.
+      - `C.LUI x0, imm≠0`.
+      - `C.SLLI x0`.
+      - `C.SLLI`/`C.SRLI`/`C.SRAI` with shamt 0 and `ci(12)=0`.
+      - `C.MV x0, rs2`.
+      - `C.ADD x0, rs2`.
+
+12. **Statelessness**
+    - Apply a legal compressed word, then an illegal one, then a 32-bit word, then the first again, in at least two different orders.
+    - Each result must equal its standalone result.
+    - `illegal` and `is_compressed` must not persist from the previous stimulus.

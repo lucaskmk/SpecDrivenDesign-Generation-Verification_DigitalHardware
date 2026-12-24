@@ -1,0 +1,212 @@
+# Component semantic contract: fetch_unit
+
+## Public interface
+```vhdl
+entity fetch_unit is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        stall : in std_logic;
+        redirect : in std_logic;
+        redirect_pc : in std_logic_vector(31 downto 0);
+        instr_data : in std_logic_vector(31 downto 0);
+        instr_addr : out std_logic_vector(31 downto 0);
+        id_valid : out std_logic;
+        id_pc : out std_logic_vector(31 downto 0);
+        id_raw : out std_logic_vector(31 downto 0)
+    );
+end fetch_unit;
+```
+
+## Responsibility
+Holds the PC and the IF/ID register. instr_addr = PC. The instruction length comes from instr_data(1 downto 0): next PC = PC + 4 if it is "11", else PC + 2. Priority on each rising edge:
+1. redirect = '1': PC <= redirect_pc with bit 0 forced to '0', and IF/ID becomes a bubble. This overrides stall.
+2. stall = '1': PC and IF/ID hold.
+3. Otherwise IF/ID captures PC and instr_data, id_valid = '1', and PC advances.
+Asynchronous reset sets PC = 0 and id_valid = '0'. There is no branch prediction.
+
+## Timing
+
+- There is one clock domain. State changes on the rising edge of `clk`, except for the asynchronous reset.
+- All four outputs come from registered state:
+  - `instr_addr` is the current PC.
+  - `id_valid`, `id_pc` and `id_raw` are the current IF/ID contents.
+- No input other than `rst` has a combinational effect on any output. Changes on `stall`, `redirect`, `redirect_pc` or `instr_data` between edges leave all outputs unchanged.
+- `stall`, `redirect`, `redirect_pc` and `instr_data` are sampled at the rising edge. The values present just before the edge determine the state after it.
+- `instr_data` is expected to be the instruction memory's response to the current `instr_addr`, available in the same cycle. The unit uses whatever value is on `instr_data` and does not check this.
+- **Latency:** an instruction addressed during cycle N appears on `id_pc` and `id_raw` after the edge that ends cycle N, provided that edge is a normal advance.
+- **Redirect latency:**
+  - After the edge that samples `redirect = '1'`, `instr_addr` shows the target and `id_valid = '0'`.
+  - The target instruction reaches IF/ID on the next normal advance.
+- **Throughput:** one instruction per cycle when neither `stall` nor `redirect` is asserted.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+While `rst = '1'`, without needing a clock edge:
+
+| Output | Value |
+|---|---|
+| `instr_addr` | `0x00000000` |
+| `id_valid` | `'0'` |
+| `id_pc` | `0x00000000` |
+| `id_raw` | `0x00000000` |
+
+- Reset overrides `redirect`, `stall` and normal advance, including on rising edges that occur while `rst = '1'`.
+- Deasserting `rst` changes no output by itself. The first rising edge with `rst = '0'` follows the normal priority rules, starting from PC 0.
+- `rst` is assumed to be deasserted away from the rising edge of `clk`.
+
+## Behavior
+
+On each rising edge with `rst = '0'`, exactly one of these actions applies, in this priority order.
+
+| Priority | Condition | PC after edge | `id_valid` after edge | `id_pc` after edge | `id_raw` after edge |
+|---|---|---|---|---|---|
+| 1 (redirect) | `redirect = '1'` | `redirect_pc(31 downto 1) & '0'` | `'0'` | unspecified | unspecified |
+| 2 (hold) | `redirect = '0'`, `stall = '1'` | unchanged | unchanged | unchanged | unchanged |
+| 3 (advance) | `redirect = '0'`, `stall = '0'` | old PC + length | `'1'` | old PC | sampled `instr_data` |
+
+- **Length:** it is 4 if the sampled `instr_data(1 downto 0) = "11"`, otherwise 2.
+- **Address arithmetic:** PC addition is unsigned modulo 2³².
+- **`id_raw`:** it is all 32 sampled bits, unmodified. For a 16-bit instruction, `id_raw(31 downto 16)` still holds the sampled upper half. It is not zeroed, expanded or replaced.
+- **`id_pc`:** it is the address of the instruction in `id_raw`, not the next address.
+- **Bubble:** `id_valid = '0'` marks a bubble. Consumers must then ignore `id_pc` and `id_raw`. Their values after a redirect are unspecified, and no test or dependent component may rely on them.
+- **Holding a bubble:** stall preserves `id_valid = '0'`. It does not turn a bubble into a valid instruction.
+- **PC alignment:** `instr_addr(0)` is always `'0'`. `instr_addr(1)` may be `'0'` or `'1'`.
+- **No prediction or decoding:** apart from the length rule, the unit does not inspect the instruction. Jumps, branches and halt loops advance sequentially until `redirect` is asserted.
+
+## Operations
+
+There is no dedicated opcode or selector port. Two sets of input bits select behavior.
+
+**Control selection** (with `rst = '0'`):
+
+| `redirect` | `stall` | Action |
+|---|---|---|
+| `'0'` | `'0'` | advance |
+| `'0'` | `'1'` | hold |
+| `'1'` | `'0'` | redirect |
+| `'1'` | `'1'` | redirect |
+
+**Instruction length selection** (used only when advancing):
+
+| `instr_data(1 downto 0)` | PC increment |
+|---|---|
+| `"00"` | 2 |
+| `"01"` | 2 |
+| `"10"` | 2 |
+| `"11"` | 4 |
+
+## Edge cases
+
+- **Wraparound:**
+  - PC `0xFFFFFFFC` with length 4 gives `0x00000000`.
+  - PC `0xFFFFFFFE` with length 2 gives `0x00000000`.
+  - PC `0xFFFFFFFE` with length 4 gives `0x00000002`.
+- **32-bit instruction at a halfword address:** PC = 4k+2 with length 4 gives PC+4. The PC is not realigned to a word boundary.
+- **Odd redirect target:** only bit 0 is cleared. Bit 1 and all higher bits are preserved.
+- **All-zero instruction word:** it advances by 2 and is captured as valid. Illegal-instruction detection is not this unit's job.
+- **All-ones instruction word:** it advances by 4. Encodings longer than 32 bits are not recognized.
+- **Consecutive redirects:** each edge loads that edge's `redirect_pc`, and `id_valid` stays `'0'`.
+- **Redirect to the current PC:** it still produces a bubble.
+- **Multi-cycle stall:** PC and IF/ID stay unchanged for any number of edges, even if `instr_data` and `redirect_pc` change.
+- **Stall right after reset or redirect:** `id_valid` stays `'0'` and the PC holds.
+- **Ignored inputs:**
+  - `redirect_pc` is ignored when `redirect = '0'`.
+  - `instr_data` is ignored on redirect and hold edges.
+
+## Test strategy
+
+### Harness
+
+- Run a free-running clock.
+- Drive inputs on the falling edge.
+- Check outputs after the rising edge, once signals have settled.
+- Establish a chosen starting PC only through the public redirect operation.
+- Check all four outputs after every step. The one exception is `id_pc` and `id_raw` in a bubble created by redirect, which must not be compared to any value.
+- Use non-zero, mutually distinct values for PC, `redirect_pc` and `instr_data`, so that a wrong source cannot pass by coincidence.
+
+### E1. Asynchronous reset
+
+- **Control classes:** `rst` asserted between edges, held across edges, and released.
+- **Setup:** redirect to `0x00001000`, then advance with `instr_data = 0xDEADBEEF`, so that all outputs are non-zero.
+- **Relation:** asserting `rst` between edges forces the reset values before any clock edge.
+- **Held reset:** for each of the four `redirect`/`stall` combinations, with `redirect_pc = 0xCAFEBAB0`, clock once and confirm the reset values remain.
+- **Release:** confirm that nothing changes before the next edge. Then advance with `0x11223343` and expect `id_valid = '1'`, `id_pc = 0`, `id_raw = 0x11223343` and `instr_addr = 4`.
+
+### E2. Length decode
+
+- **Control classes:** the four values of `instr_data(1 downto 0)`.
+- **Vary only bits 1:0:** from PC `0x00000100`, advance once with each of `0xA5C3F0F0`, `0xA5C3F0F1`, `0xA5C3F0F2` and `0xA5C3F0F3`, redirecting back between cases. Expect `0x102`, `0x102`, `0x102` and `0x104`.
+- **Vary only bits 31:2:**
+  - `0x00000000`, `0xFFFFFFFC`, `0x00030000` and `0xFFFF0001` must each give +2.
+  - `0x00000003`, `0xFFFFFFFF` and `0xFFFC0003` must each give +4.
+- **Relation:** the increment depends only on bits 1:0.
+
+### E3. Capture routing
+
+- **Control class:** advance.
+- **Sequence:** from PC `0x00000200`, advance with `0x89ABCDEF`, `0x76543210`, `0xF00D4001`, `0x12340002` and `0x00000013`.
+- **Expected `id_pc`:** `0x200`, `0x204`, `0x206`, `0x208`, `0x20A`.
+- **Expected `instr_addr`:** `0x204`, `0x206`, `0x208`, `0x20A`, `0x20E`.
+- **Relation:** each `id_raw` equals the full word sampled at that edge, including the upper half of compressed words.
+- **Bit integrity:** capture walking-one and walking-zero words across all 32 bits of `instr_data`.
+
+### E4. Redirect target
+
+- **Control class:** redirect with `stall = '0'`.
+- **Vary only bits 1:0 of `redirect_pc`:**
+
+| `redirect_pc` | Expected `instr_addr` |
+|---|---|
+| `0x12345678` | `0x12345678` |
+| `0x12345679` | `0x12345678` |
+| `0x1234567A` | `0x1234567A` |
+| `0x1234567B` | `0x1234567A` |
+
+- **Bit integrity:** apply walking-one and walking-zero targets across all 32 bits. The expected address is the target with bit 0 cleared.
+- **Independence:** repeat one target with `instr_data` low bits `"00"` and `"11"`. The result must be identical.
+- **Bubble:** `id_valid` must be `'0'`. A following advance must give `id_valid = '1'` and `id_pc` equal to the target.
+
+### E5. Stall
+
+- **Control classes:** holding a valid entry, holding a bubble after reset, and holding a bubble after redirect.
+- **Stimulus:** hold for at least three edges while changing `instr_data` (including both length classes) and `redirect_pc` every cycle.
+- **Relation:** all outputs equal their pre-stall values. For the redirect bubble, check only `instr_addr` and `id_valid`.
+- **Release:** the first advance captures the held PC and the `instr_data` present at that edge.
+
+### E6. Priority
+
+- **Setup:** before each case, establish the same state (PC `0x00000304`, `id_pc = 0x00000300`, `id_raw = 0x0BADF013`, `id_valid = '1'`). Use `redirect_pc = 0x00000801` and `instr_data = 0x55667781`.
+- **Vary only `redirect` and `stall`:**
+
+| `redirect`, `stall` | Expected result |
+|---|---|
+| `0, 0` | PC `0x306`, captures `id_pc = 0x304` and `id_raw = 0x55667781` |
+| `0, 1` | all outputs unchanged |
+| `1, 0` | PC `0x800`, bubble |
+| `1, 1` | PC `0x800`, bubble |
+
+### E7. Arithmetic boundaries
+
+- **Control classes:** both lengths, each crossing a carry boundary.
+- **Cases** (start PC, length → expected `instr_addr`):
+  - `0x0000FFFE`, 2 → `0x00010000`
+  - `0x7FFFFFFC`, 4 → `0x80000000`
+  - `0xFFFFFFFC`, 4 → `0x00000000`
+  - `0xFFFFFFFE`, 2 → `0x00000000`
+  - `0xFFFFFFFE`, 4 → `0x00000002`
+- **Relation:** `id_pc` equals the starting PC in every case.
+
+### E8. No combinational paths
+
+- With `rst = '0'`, change each of `stall`, `redirect`, `redirect_pc` and `instr_data` one at a time between edges.
+- All outputs must remain unchanged until the next rising edge.
+
+### E9. Randomized sequence
+
+- Run at least 1000 cycles against a reference model of the Behavior table, with a fixed, logged seed.
+- Randomize `stall`, `redirect`, `redirect_pc`, `instr_data` and occasional mid-cycle reset pulses.
+- Weight all four length encodings and all four control combinations so that each occurs.
+- The model marks `id_pc` and `id_raw` as not-compared after a redirect until the next advance or reset.

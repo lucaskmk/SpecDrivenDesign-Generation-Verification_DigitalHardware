@@ -1,0 +1,346 @@
+# Component semantic contract: branch_unit
+
+## Public interface
+```vhdl
+entity branch_unit is
+    port(
+        pc : in std_logic_vector(31 downto 0);
+        imm : in std_logic_vector(31 downto 0);
+        rs1_data : in std_logic_vector(31 downto 0);
+        rs2_data : in std_logic_vector(31 downto 0);
+        funct3 : in std_logic_vector(2 downto 0);
+        is_branch : in std_logic;
+        is_jal : in std_logic;
+        is_jalr : in std_logic;
+        is_compressed : in std_logic;
+        taken : out std_logic;
+        target : out std_logic_vector(31 downto 0);
+        link : out std_logic_vector(31 downto 0)
+    );
+end branch_unit;
+```
+
+## Responsibility
+Combinational EX-stage control-transfer resolver. For branches evaluates the condition from funct3 on forwarded rs1/rs2 (000 BEQ, 001 BNE, 100 BLT, 101 BGE, 110 BLTU, 111 BGEU) and computes target = pc + imm; for JAL target = pc + imm; for JALR target = (rs1 + imm) with bit 0 cleared (bit 1 preserved, IALIGN = 16). taken = is_jal or is_jalr or (is_branch and condition). Also outputs link = pc + 2 when is_compressed='1', else pc + 4, used as the rd value of JAL/JALR and as the sequential next pc of the EX instruction.
+
+## Timing
+
+- Purely combinational. There is no clock, no state and no memory of previous inputs.
+- Every output is a function of the current input values only, and settles within the same delta-cycle chain after any input change.
+- Tests must apply inputs, wait a non-zero settle time (e.g. 1 ns) and then sample outputs. No clock edge is required or meaningful.
+- All outputs are always driven. For fully defined inputs (`'0'`/`'1'` on every bit), no output bit may be `'U'`, `'X'`, `'Z'` or `'-'`.
+
+## Reset
+
+none
+
+## Behavior
+
+All arithmetic is 32-bit modular (wrap-around modulo 2^32, carry-out discarded). No exceptions or traps are produced by this component.
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `pc` | Address of the instruction currently in EX. Used as base for PC-relative targets and for `link`. |
+| `imm` | Already sign-extended 32-bit immediate (B, J or I type, selected upstream). Used as-is; this component performs no extension or re-encoding. |
+| `rs1_data` | Forwarded rs1 value. Left comparison operand for branches; base address for JALR. |
+| `rs2_data` | Forwarded rs2 value. Right comparison operand for branches. Has no influence on `target` or `link`. |
+| `funct3` | Branch condition selector (see Operations). Affects only `taken`, and only when `is_branch = '1'`. |
+| `is_branch` | `'1'` when the EX instruction is a conditional branch. |
+| `is_jal` | `'1'` when the EX instruction is JAL (including expanded `C.J` / `C.JAL`). |
+| `is_jalr` | `'1'` when the EX instruction is JALR (including expanded `C.JR` / `C.JALR`). |
+| `is_compressed` | `'1'` when the EX instruction was originally a 16-bit encoding. Affects only `link`. |
+
+Upstream normally asserts at most one of `is_branch`, `is_jal`, `is_jalr`. Behavior for overlapping assertions is nevertheless fully defined below.
+
+### Outputs
+
+**`taken`**
+
+```
+taken = is_jal OR is_jalr OR (is_branch AND cond(funct3, rs1_data, rs2_data))
+```
+
+- `taken` does not depend on `pc`, `imm` or `is_compressed`.
+- When `is_branch = '0'`, `funct3`, `rs1_data` and `rs2_data` have no influence on `taken`.
+- When `is_branch = is_jal = is_jalr = '0'`, `taken = '0'`.
+
+**`target`**
+
+```
+if is_jalr = '1':
+    target = (rs1_data + imm) with bit 0 forced to '0'   -- bits 31..1 preserved, including bit 1
+else:
+    target = pc + imm                                    -- no bit forced or masked
+```
+
+- Selection depends only on `is_jalr`. `is_jal`, `is_branch`, `funct3`, `rs2_data`, `is_compressed` and the branch condition never affect `target`.
+- With `is_jalr = '1'`, `pc` has no influence on `target`.
+- With `is_jalr = '0'`, `rs1_data` has no influence on `target`.
+- `target` is produced whether or not `taken = '1'` (for example for a not-taken branch or when no class flag is set). Consumers must qualify it with `taken`.
+- In the `pc + imm` path, bit 0 is the plain sum bit (`pc(0) XOR imm(0)`). It is not cleared.
+
+**`link`**
+
+```
+link = pc + 2   when is_compressed = '1'
+link = pc + 4   when is_compressed = '0'
+```
+
+- `link` depends only on `pc` and `is_compressed`. It is valid for every input combination, including when no class flag is set.
+- It serves both as the rd value for JAL/JALR and as the sequential next PC of the EX instruction.
+
+## Operations
+
+`funct3` selects the branch condition `cond`. It is consulted only when `is_branch = '1'`.
+
+| `funct3` | Mnemonic | `cond` is true when |
+|---|---|---|
+| `000` | BEQ | `rs1_data = rs2_data` (all 32 bits equal) |
+| `001` | BNE | `rs1_data /= rs2_data` |
+| `010` | (undefined) | never (`cond = false`) |
+| `011` | (undefined) | never (`cond = false`) |
+| `100` | BLT | `signed(rs1_data) < signed(rs2_data)` (two's complement) |
+| `101` | BGE | `signed(rs1_data) >= signed(rs2_data)` |
+| `110` | BLTU | `unsigned(rs1_data) < unsigned(rs2_data)` |
+| `111` | BGEU | `unsigned(rs1_data) >= unsigned(rs2_data)` |
+
+Control-class flags, complete truth table:
+
+| `is_jalr` | `is_jal` | `is_branch` | `taken` | `target` |
+|---|---|---|---|---|
+| 0 | 0 | 0 | `0` | `pc + imm` |
+| 0 | 0 | 1 | `cond` | `pc + imm` |
+| 0 | 1 | 0 | `1` | `pc + imm` |
+| 0 | 1 | 1 | `1` | `pc + imm` |
+| 1 | 0 | 0 | `1` | `(rs1_data + imm) & 0xFFFFFFFE` |
+| 1 | 0 | 1 | `1` | `(rs1_data + imm) & 0xFFFFFFFE` |
+| 1 | 1 | 0 | `1` | `(rs1_data + imm) & 0xFFFFFFFE` |
+| 1 | 1 | 1 | `1` | `(rs1_data + imm) & 0xFFFFFFFE` |
+
+`is_compressed` encoding: `'1'` gives link increment 2, `'0'` gives link increment 4.
+
+## Edge cases
+
+- **Undefined `funct3` (`010`, `011`) with `is_branch = '1'`:** `cond` is false. `taken = '0'` unless `is_jal` or `is_jalr` is set.
+- **Equal operands:** BEQ, BGE and BGEU are true. BNE, BLT and BLTU are false.
+- **Signed versus unsigned:** with `rs1_data = 0xFFFFFFFF` and `rs2_data = 0x00000001`:
+  - BLT true, BGE false (−1 < 1).
+  - BLTU false, BGEU true.
+- **Signed extremes:** with `rs1_data = 0x80000000` and `rs2_data = 0x7FFFFFFF`:
+  - BLT true, BGE false.
+  - BLTU false, BGEU true.
+  - The comparison must be correct even though a naive subtraction would overflow.
+- **Same-sign operands:** when `rs1_data(31) = rs2_data(31)`, signed and unsigned ordering agree. For example `rs1_data = 0x80000000`, `rs2_data = 0xFFFFFFFE` gives BLT true and BLTU true, BGE false and BGEU false.
+- **JALR bit clearing:**
+  - Only bit 0 of the sum is cleared, and it is cleared after the addition. For example `rs1_data = 0x00000001`, `imm = 0x00000001` gives `target = 0x00000002`, since the carry into bit 1 is kept.
+  - Bit 1 is preserved: `rs1_data = 0x00001002`, `imm = 0` gives `target = 0x00001002`.
+  - `rs1_data = 0x00001003`, `imm = 0` gives `target = 0x00001002`.
+- **Wrap-around:**
+  - `pc = 0xFFFFFFFE`, `imm = 0x00000004` gives `target = 0x00000002`.
+  - `rs1_data = 0xFFFFFFFF`, `imm = 0x00000001`, JALR gives `target = 0x00000000`.
+  - `pc = 0xFFFFFFFE` gives `link = 0x00000000` when compressed and `0x00000002` when not.
+  - `pc = 0xFFFFFFFC`, uncompressed, gives `link = 0x00000000`.
+- **Negative immediates:**
+  - `pc = 0x00000100`, `imm = 0xFFFFFFF0` gives `target = 0x000000F0`.
+  - `imm = 0` with `is_jal = '1'` gives `target = pc` (the halt loop).
+- **`pc` with bit 1 set (IALIGN = 16):** `pc = 0x00000002`, uncompressed, gives `link = 0x00000006`. Compressed gives `link = 0x00000004`.
+- **Odd `pc` or odd `imm` on the non-JALR path:** not expected from upstream. The result is still the plain modular sum, with bit 0 not cleared.
+- **No class flag asserted:** `taken = '0'`, `target = pc + imm`, and `link` is still valid.
+- **Multiple class flags asserted:** see the truth table. `is_jalr` alone decides the `target` formula, and any jump flag forces `taken = '1'`.
+- **Not-taken branch:** `target` still equals `pc + imm`. `link` gives the fall-through address.
+
+## Test strategy
+
+All tests are combinational: drive, settle, sample, compare against a Python reference model with 32-bit masking. Every check must assert all three outputs (`taken`, `target`, `link`) unless stated otherwise. No sampled output may contain non-`0`/`1` values. The reference model is the pass/fail authority in every test.
+
+### Base vector and distinguishability rules
+
+Base vector, used wherever a test does not prescribe an input:
+
+- `pc = 0x00001000`
+- `imm = 0x00000124`
+- `rs1_data = 0x00020007`
+- `rs2_data = 0x00300000`
+
+The rules below exist only so that a wrong formula cannot produce the right value by coincidence. Each applies only to the tests listed for it.
+
+**Rule A (full). Applies to T3, T4 and T8 only.** The following five values must be pairwise different:
+
+- `pc + imm`
+- `(rs1_data + imm) & 0xFFFFFFFE`
+- `rs1_data + imm` (uncleared)
+- `pc + 2`
+- `pc + 4`
+
+In addition, `rs2_data + imm` must differ from `pc + imm` and from `(rs1_data + imm) & 0xFFFFFFFE`.
+
+- Rule A implies that the JALR sum `rs1_data + imm` is odd.
+- The base vector satisfies Rule A. Its values are `0x00001124`, `0x0002012A`, `0x0002012B`, `0x00001002`, `0x00001004`, and `rs2_data + imm = 0x00300124`.
+- Rule A still holds when `rs2_data` is set equal to `rs1_data` (the true-condition stimulus of T3 and T4), because `rs2_data + imm = 0x0002012B` differs from both target candidates.
+
+**Rule B (reduced). Applies to the base, non-swept stimuli of T1, T2 and T7 only.** The following four values must be pairwise different:
+
+- `pc + imm`
+- `(rs1_data + imm) & 0xFFFFFFFE`
+- `pc + 2`
+- `pc + 4`
+
+- Rule B has no cleared-versus-uncleared term, so the JALR sum may be even or odd.
+- Rule B holds for every prescribed T1 and T2 operand pair with base `pc` and `imm`.
+- Rule B holds for every prescribed T7 `pc` value with base `imm` and `rs1_data`.
+
+**Exempt tests: T5, T6, T9 and T10.** Neither rule binds them.
+
+- Their vectors may have an even JALR sum, so the cleared and uncleared sums may be equal.
+- Their vectors may make any of the candidate values coincide.
+- The values swept one at a time in T7's independence checks are also exempt.
+- A testbench must not assert pairwise distinctness in an exempt test.
+
+### T1 — Branch condition decode (`funct3` × operand relation)
+
+- Control classes: the 8 `funct3` codes, with `is_branch = '1'` and `is_jal = is_jalr = '0'`.
+- Causal relation: `taken = cond(funct3, rs1_data, rs2_data)`.
+- `pc` and `imm` take the base values. `rs1_data` and `rs2_data` are the operand pairs below (Rule B).
+- For each `funct3` code, apply every operand pair (`rs1_data`, `rs2_data`):
+  1. Equal: `0x12345678`, `0x12345678`.
+  2. Both positive, rs1 < rs2: `0x00000005`, `0x00000009`.
+  3. Both positive, rs1 > rs2: `0x00000009`, `0x00000005`.
+  4. Sign-mixed, rs1 negative: `0xFFFFFFFF`, `0x00000001`.
+  5. Sign-mixed, rs2 negative: `0x00000001`, `0xFFFFFFFF`.
+  6. Signed extremes: `0x80000000`, `0x7FFFFFFF`, and the swapped pair.
+  7. Both negative: `0x80000000`, `0xFFFFFFFE`, and the swapped pair.
+  8. Differ only in bit 31: `0x80000000`, `0x00000000`.
+  9. Differ only in bit 0: `0x00000000`, `0x00000001`.
+- Discrimination:
+  - Pairs 4, 5, 6 (both orders) and 8 have operands of opposite sign. Signed and unsigned ordering disagree, so BLT differs from BLTU and BGE differs from BGEU. Confusing the signed and unsigned codes fails on these pairs.
+  - Pair 7 (both orders) is a same-sign case. Signed and unsigned ordering agree, so BLT must equal BLTU and BGE must equal BGEU. As listed, BLT and BLTU are true and BGE and BGEU false; swapped, the reverse. This catches a comparison that looks only at bit 31.
+  - Pairs 2, 3 and 9 are also same-sign: signed and unsigned results agree.
+  - Pairs 1 to 3 tell apart BEQ/BNE and the strict/non-strict comparisons.
+  - The testbench must not assert a signed/unsigned difference on pairs 1, 2, 3, 7 or 9.
+- Codes `010` and `011` must yield `taken = '0'` on every pair.
+- Each `funct3` code must be observed with both `taken = '1'` and `taken = '0'`, except `010` and `011`, which are only ever `'0'`.
+- In all T1 vectors `target = pc + imm` and `link` must still be correct.
+
+### T2 — Operand ordering
+
+- `pc` and `imm` take the base values (Rule B). `is_branch = '1'`, `is_jal = is_jalr = '0'`.
+- With `funct3 = 100` and `110`, apply the asymmetric pair (`0x00000005`, `0x00000009`) and then (`0x00000009`, `0x00000005`).
+- `taken` must flip between the two. This proves rs1 is the left operand and rs2 the right.
+
+### T3 — Class flags gate `taken`
+
+- Use the base vector (Rule A).
+- Enumerate all 8 combinations of (`is_jalr`, `is_jal`, `is_branch`).
+- For each, apply two stimuli that differ only in `rs2_data`, with `funct3 = 000` (BEQ):
+  - condition true: `rs2_data = rs1_data = 0x00020007`;
+  - condition false: `rs2_data = 0x00300000`.
+- Expected: `taken` matches the truth table.
+- Specifically required:
+  - `000` gives `taken = '0'` even when the condition is true.
+  - `is_jal` only and `is_jalr` only give `taken = '1'` even when the condition is false, and for every `funct3` code (sweep all 8).
+  - `is_branch` only follows the condition.
+
+### T4 — Target source selection
+
+- Use the base vector (Rule A).
+- Enumerate all 8 flag combinations, with the true condition and then the false condition of T3.
+- Expected:
+  - `target = (rs1_data + imm) & 0xFFFFFFFE` exactly when `is_jalr = '1'`.
+  - `target = pc + imm` otherwise.
+- One-factor changes add `0x00010000` to exactly one input. The delta is even and Rule A still holds after each change.
+- From the JALR-only case:
+  - Change only `pc`: `target` is unchanged and `link` changes by the delta.
+  - Change only `rs1_data`: `target` changes by the delta.
+  - Change only `rs2_data`: `target` is unchanged.
+- From the JAL-only and branch-only cases:
+  - Change only `rs1_data`: `target` is unchanged.
+  - Change only `rs2_data`: `target` is unchanged.
+  - Change only `pc`: `target` changes by the delta.
+- In every case, changing only `imm` changes `target` by the delta. The delta is even, so bit 0 clearing does not alter it on the JALR path.
+- Changing only `funct3` or `is_compressed` never changes `target`.
+
+### T5 — JALR bit 0 clearing and bit 1 preservation
+
+Exempt from both rules. This table deliberately includes even sums, where the cleared and uncleared sums are equal.
+
+With `is_jalr = '1'`, `is_jal = is_branch = '0'`, `pc = 0x00400000`, `rs2_data = 0x00300000`:
+
+| `rs1_data` | `imm` | Sum bit 0 | Expected `target` |
+|---|---|---|---|
+| `0x00001000` | `0x00000000` | 0 | `0x00001000` |
+| `0x00001001` | `0x00000000` | 1 | `0x00001000` |
+| `0x00001002` | `0x00000000` | 0 | `0x00001002` |
+| `0x00001003` | `0x00000000` | 1 | `0x00001002` |
+| `0x00000001` | `0x00000001` | 0 | `0x00000002` |
+| `0x00001000` | `0x00000003` | 1 | `0x00001002` |
+| `0x00001004` | `0xFFFFFFFF` | 1 | `0x00001002` |
+| `0xFFFFFFFF` | `0x00000001` | 0 | `0x00000000` |
+| `0xFFFFFFFF` | `0x00000000` | 1 | `0xFFFFFFFE` |
+
+- These cover each bit-0 and bit-1 combination of the sum. They prove that clearing happens after the addition, and that bits 31..1 are untouched.
+- The even-sum rows prove that an already-even sum passes through unmodified.
+- `taken = '1'` and `link = pc + 2` or `pc + 4` must also be checked on every row.
+
+### T6 — PC-relative target arithmetic
+
+Exempt from both rules. `rs1_data = 0x00020007` and `rs2_data = 0x00300000` in every T6 vector. No pairwise distinctness is required or asserted.
+
+With `is_jalr = '0'`, repeated for the JAL-only and branch-only classes:
+
+- Positive `imm`, negative `imm` (`0xFFFFFFF0`, `0xFFFFF000`) and zero `imm` (`target = pc`), each with `pc = 0x00001000`.
+- `pc` with bit 1 set (`0x00000002`, `0x00001006`), with `imm = 0x00000124`.
+- Wrap high: `pc = 0xFFFFFFFE`, `imm = 4`, giving `0x00000002`.
+- Wrap low: `pc = 0x00000002`, `imm = 0xFFFFFFFC`, giving `0xFFFFFFFE`.
+- Carry propagation: `pc = 0x0000FFFE`, `imm = 2`, giving `0x00010000`. Also `pc = 0x7FFFFFFE`, `imm = 2`, giving `0x80000000`.
+- Walking-one on `imm` bits 1..31 with `pc = 0`, and walking-one on `pc` bits 1..31 with `imm = 0`. Each `target` bit must trace to the matching source bit.
+- One vector with odd `imm` (`pc = 0x00001000`, `imm = 0x00000005`): `target = 0x00001005`. This confirms bit 0 is not cleared on this path.
+
+### T7 — Link selection
+
+- Control classes: `is_compressed` in {0, 1}.
+- Causal relation: `link = pc + (2 if is_compressed else 4)`.
+- Base stimuli: `imm`, `rs1_data` and `rs2_data` take the base values (Rule B holds for every `pc` below).
+- For each `pc` in {`0x00000000`, `0x00000002`, `0x00001000`, `0x00001006`, `0x7FFFFFFE`, `0xFFFFFFFC`, `0xFFFFFFFE`}, apply both `is_compressed` values.
+- The two results must differ by exactly 2 (modulo 2^32) and match the model, including wrap.
+- Independence: for a fixed (`pc`, `is_compressed`), vary one at a time each of:
+  - all 8 flag combinations;
+  - `funct3`;
+  - `imm`;
+  - `rs1_data`;
+  - `rs2_data`.
+
+  `link` must not change. The swept values are exempt from Rule B.
+- Conversely, toggling only `is_compressed` must leave `taken` and `target` unchanged. Check this in a branch-taken, a branch-not-taken, a JAL and a JALR scenario.
+
+### T8 — Not-taken and idle outputs remain defined
+
+Use the base vector (Rule A), with `funct3 = 000`.
+
+- Branch not taken (`is_branch = '1'` only, operands unequal): `taken = '0'`, `target = pc + imm`, `link` correct.
+- All flags `'0'`: `taken = '0'`, `target = pc + imm`, `link` correct, for both `is_compressed` values.
+
+### T9 — Randomized cross-check
+
+Exempt from both rules. Random vectors are unconstrained: about half have an even JALR sum, and candidate values may coincide.
+
+- At least 5000 uniformly random vectors over all inputs: full 32-bit data, all 8 `funct3` codes, all flag combinations, both `is_compressed` values.
+- Add at least 1000 vectors biased so that `rs1_data` and `rs2_data` are equal or differ in a single bit. This exercises the equality and ordering boundaries.
+- Compare all three outputs with the reference model.
+- The run must record functional coverage and fail if any of these bins is unhit:
+  - each `funct3` code × {condition true, condition false} with branch only (`010` and `011`: false only);
+  - each of the 8 flag combinations;
+  - JALR with sum bit 0 = 1;
+  - JALR with sum bit 0 = 0;
+  - JALR with sum bit 1 = 1;
+  - `is_compressed` = 0 and 1.
+
+### T10 — Combinational responsiveness
+
+Exempt from both rules.
+
+- Without any clock, apply vector A, sample, apply vector B, sample, then re-apply A.
+- A and B must differ in at least `pc`, `imm`, `rs1_data` and `is_jalr`, so that all three outputs change between them.
+- The outputs for the second A must equal the first.
+- This demonstrates there is no state or history dependence.

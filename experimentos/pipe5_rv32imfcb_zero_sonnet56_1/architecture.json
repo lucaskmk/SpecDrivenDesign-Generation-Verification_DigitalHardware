@@ -1,0 +1,969 @@
+{
+  "design": "pipe5_rv32imfcb_zero_sonnet56_1",
+  "microarquitetura": "pipeline",
+  "isa": "rv32imfcb_zicond_zicsr",
+  "top": "cpu",
+  "origem": "modelo",
+  "blocks": [
+    {
+      "name": "decompressor",
+      "file": "src/decompressor.vhd",
+      "responsibility": "Combinational Zca + Zcf expander used in ID. If raw(1:0) = \"11\", instr_out = raw, is_compressed = '0' and illegal = '0'. Otherwise it expands raw(15:0) into the canonical 32-bit instruction and sets is_compressed = '1'. Compressed registers rd', rs1' and rs2' map to \"01\" & field. It covers all 27 Zca and 4 Zcf instructions, including C.EBREAK -> 0x00100073. illegal = '1' for: the all-zero halfword; C.ADDI4SPN with imm = 0; C.ADDI16SP or C.LUI with imm = 0; C.SRLI, C.SRAI or C.SLLI with ci(12) = '1'; C.LWSP with rd = x0; C.JR with rs1 = x0; and all unused or RV64/D encodings. HINTs (rd = x0, shamt = 0, imm = 0 on C.ADDI and C.NOP) expand to harmless NOP-equivalent instructions and are never illegal.",
+      "ports": [
+        "raw : in std_logic_vector(31 downto 0)",
+        "instr_out : out std_logic_vector(31 downto 0)",
+        "is_compressed : out std_logic",
+        "illegal : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "A pure combinational block that can be tested exhaustively over all 65536 halfwords. The rest of the core only ever sees 32-bit instructions.",
+      "depends_on": []
+    },
+    {
+      "name": "fetch_unit",
+      "file": "src/fetch_unit.vhd",
+      "responsibility": "Holds the PC and the IF/ID register. instr_addr = PC. The instruction length comes from instr_data(1 downto 0): next PC = PC + 4 if it is \"11\", else PC + 2. Priority on each rising edge:\n1. redirect = '1': PC <= redirect_pc with bit 0 forced to '0', and IF/ID becomes a bubble. This overrides stall.\n2. stall = '1': PC and IF/ID hold.\n3. Otherwise IF/ID captures PC and instr_data, id_valid = '1', and PC advances.\nAsynchronous reset sets PC = 0 and id_valid = '0'. There is no branch prediction.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "stall : in std_logic",
+        "redirect : in std_logic",
+        "redirect_pc : in std_logic_vector(31 downto 0)",
+        "instr_data : in std_logic_vector(31 downto 0)",
+        "instr_addr : out std_logic_vector(31 downto 0)",
+        "id_valid : out std_logic",
+        "id_pc : out std_logic_vector(31 downto 0)",
+        "id_raw : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolates IALIGN=16 sequencing and flush/stall priority. Decompression happens after IF/ID, which keeps the fetch path short.",
+      "depends_on": []
+    },
+    {
+      "name": "decoder",
+      "file": "src/decoder.vhd",
+      "responsibility": "Combinational decode of the expanded 32-bit instruction into all control signals, register indices and the selected immediate (I, S, B, U or J).\n\nex_unit: 000 ALU (including LUI, AUIPC, jumps, branches, load/store and system), 001 MULDIV, 010 FPU_ADDMUL, 011 FPU_DIVSQRT, 100 FPU_MISC, 101 CSR.\n\nalu_op (decimal): 0 ADD, 1 SUB, 2 SLL, 3 SLT, 4 SLTU, 5 XOR, 6 SRL, 7 SRA, 8 OR, 9 AND, 10 SH1ADD, 11 SH2ADD, 12 SH3ADD, 13 ANDN, 14 ORN, 15 XNOR, 16 MIN, 17 MINU, 18 MAX, 19 MAXU, 20 ZEXTH, 21 ROL, 22 ROR, 23 CLZ, 24 CTZ, 25 CPOP, 26 SEXTB, 27 SEXTH, 28 ORCB, 29 REV8, 30 BCLR, 31 BEXT, 32 BINV, 33 BSET, 34 CZEQZ, 35 CZNEZ, 36 PASSB.\n\nfp_op (decimal): 0 ADD, 1 SUB, 2 MUL, 3 MADD, 4 MSUB, 5 NMSUB, 6 NMADD, 7 DIV, 8 SQRT, 9 SGNJ, 10 SGNJN, 11 SGNJX, 12 MIN, 13 MAX, 14 FEQ, 15 FLT, 16 FLE, 17 CVT_W, 18 CVT_WU, 19 CVT_S_W, 20 CVT_S_WU, 21 MV_X_W, 22 MV_W_X, 23 CLASS.\n\nOther encodings:\n- alu_a_pc = '1' selects PC (AUIPC).\n- alu_b_imm = '1' selects the immediate.\n- LUI uses PASSB with the immediate.\n- md_op = funct3.\n- csr_op = funct3(1:0): 01 RW, 10 RS, 11 RC. csr_imm = funct3(2).\n- sys_op: 00 none, 01 ECALL, 10 EBREAK, 11 MRET.\n- mem_funct3 = funct3.\n\nis_fp = '1' for every F instruction, including FLW and FSW. uses_rm = '1' only for operations with an rm field: add, sub, mul, the four FMA, div, sqrt and the four fcvt.\n\nFENCE (funct3 = 000, any other fields) is a NOP. All use_* and write flags are '0' for a NOP. illegal = '1' for unknown opcode, funct or fmt encodings, including wrong rs2 on unary operations and SYSTEM words other than the exact ECALL, EBREAK and MRET. CSR existence and permissions are checked in csr_unit.",
+      "ports": [
+        "instr : in std_logic_vector(31 downto 0)",
+        "rs1 : out std_logic_vector(4 downto 0)",
+        "rs2 : out std_logic_vector(4 downto 0)",
+        "rs3 : out std_logic_vector(4 downto 0)",
+        "rd : out std_logic_vector(4 downto 0)",
+        "imm : out std_logic_vector(31 downto 0)",
+        "use_rs1 : out std_logic",
+        "use_rs2 : out std_logic",
+        "use_frs1 : out std_logic",
+        "use_frs2 : out std_logic",
+        "use_frs3 : out std_logic",
+        "x_we : out std_logic",
+        "f_we : out std_logic",
+        "ex_unit : out std_logic_vector(2 downto 0)",
+        "alu_op : out std_logic_vector(5 downto 0)",
+        "alu_a_pc : out std_logic",
+        "alu_b_imm : out std_logic",
+        "md_op : out std_logic_vector(2 downto 0)",
+        "fp_op : out std_logic_vector(4 downto 0)",
+        "is_fp : out std_logic",
+        "uses_rm : out std_logic",
+        "rm : out std_logic_vector(2 downto 0)",
+        "is_load : out std_logic",
+        "is_store : out std_logic",
+        "mem_funct3 : out std_logic_vector(2 downto 0)",
+        "is_branch : out std_logic",
+        "is_jal : out std_logic",
+        "is_jalr : out std_logic",
+        "csr_op : out std_logic_vector(1 downto 0)",
+        "csr_imm : out std_logic",
+        "csr_addr : out std_logic_vector(11 downto 0)",
+        "sys_op : out std_logic_vector(1 downto 0)",
+        "illegal : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "All encoding knowledge sits in one table-like block that can be verified against the ISA listing. Fixed operation codes keep the separately generated execution units consistent.",
+      "depends_on": []
+    },
+    {
+      "name": "int_regfile",
+      "file": "src/int_regfile.vhd",
+      "responsibility": "32 x 32-bit integer registers with two asynchronous read ports and one synchronous write port. x0 always reads zero and ignores writes. Includes a same-cycle WB->ID write-through bypass. Asynchronous reset clears all registers.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "we : in std_logic",
+        "waddr : in std_logic_vector(4 downto 0)",
+        "wdata : in std_logic_vector(31 downto 0)",
+        "raddr1 : in std_logic_vector(4 downto 0)",
+        "raddr2 : in std_logic_vector(4 downto 0)",
+        "rdata1 : out std_logic_vector(31 downto 0)",
+        "rdata2 : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "A small standalone block that is easy to verify. It is kept separate from the FP bank because the x0 rule differs.",
+      "depends_on": []
+    },
+    {
+      "name": "fp_regfile",
+      "file": "src/fp_regfile.vhd",
+      "responsibility": "32 x 32-bit floating-point registers with three asynchronous read ports and one synchronous write port. f0 is an ordinary writable register. Includes a WB->ID write-through bypass on all three ports. Asynchronous reset clears all registers.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "we : in std_logic",
+        "waddr : in std_logic_vector(4 downto 0)",
+        "wdata : in std_logic_vector(31 downto 0)",
+        "raddr1 : in std_logic_vector(4 downto 0)",
+        "raddr2 : in std_logic_vector(4 downto 0)",
+        "raddr3 : in std_logic_vector(4 downto 0)",
+        "rdata1 : out std_logic_vector(31 downto 0)",
+        "rdata2 : out std_logic_vector(31 downto 0)",
+        "rdata3 : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The three read ports needed by FMA stay local to this block, so the integer file is not burdened with them.",
+      "depends_on": []
+    },
+    {
+      "name": "alu",
+      "file": "src/alu.vhd",
+      "responsibility": "Combinational single-cycle integer unit for RV32I operations, Zba, Zbb, Zbs and Zicond, selected by alu_op using the decoder's decimal codes. Shift, rotate and bit index come from b(4 downto 0). For unary operations only operand a is used. CZEQZ returns 0 if b = 0, else a. CZNEZ returns 0 if b /= 0, else a. PASSB returns b.",
+      "ports": [
+        "op : in std_logic_vector(5 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Shares shifters and adders across the base and bit-manipulation extensions. Each operation can be checked directly against a Python model.",
+      "depends_on": []
+    },
+    {
+      "name": "branch_unit",
+      "file": "src/branch_unit.vhd",
+      "responsibility": "Combinational EX-stage control transfer. It evaluates the branch condition from funct3 (BEQ, BNE, BLT, BGE, BLTU, BGEU). taken = is_jal or is_jalr or (is_branch and condition). target = (rs1 + imm) with bit 0 cleared for JALR, else pc + imm. link = pc + 2 if is_compressed, else pc + 4.",
+      "ports": [
+        "is_branch : in std_logic",
+        "is_jal : in std_logic",
+        "is_jalr : in std_logic",
+        "funct3 : in std_logic_vector(2 downto 0)",
+        "pc : in std_logic_vector(31 downto 0)",
+        "imm : in std_logic_vector(31 downto 0)",
+        "rs1_val : in std_logic_vector(31 downto 0)",
+        "rs2_val : in std_logic_vector(31 downto 0)",
+        "is_compressed : in std_logic",
+        "taken : out std_logic",
+        "target : out std_logic_vector(31 downto 0)",
+        "link : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Isolates target and link arithmetic, a common source of RVC bugs (pc+2 versus pc+4), and keeps it off the ALU result path.",
+      "depends_on": []
+    },
+    {
+      "name": "muldiv",
+      "file": "src/muldiv.vhd",
+      "responsibility": "RV32M unit; op = funct3. MUL* uses one registered 33x33 signed multiply and finishes in one or two cycles. DIV* and REM* use an iterative radix-2 restoring divider, with no '/' or 'rem' operators, and handle divide-by-zero and INT_MIN/-1.\n\nHandshake (the same for all sequential units): while idle, a rising edge with start = '1' latches the operands and op. done = '1' for exactly one cycle with result valid. start is ignored during that done cycle, and the unit returns to idle on the next edge. busy = '1' while computing. Asynchronous reset returns it to idle.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "start : in std_logic",
+        "op : in std_logic_vector(2 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "busy : out std_logic",
+        "done : out std_logic",
+        "result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "The iterative divider saves area and timing. Registering the multiplier lets it map to DSP blocks without limiting Fmax.",
+      "depends_on": []
+    },
+    {
+      "name": "fp_round",
+      "file": "src/fp_round.vhd",
+      "responsibility": "Shared combinational IEEE binary32 normalize-subnormal, round and pack stage.\n\nIf special = '1', result = special_result and flags = special_flags.\n\nOtherwise the input value is (-1)^sign * (mant / 2^26) * 2^(exp - 127). exp is a signed biased exponent and may be <= 0 or >= 255. mant(26) is the integer bit and is '1' (producers normalize). mant(25 downto 3) is the fraction, mant(2) guard, mant(1) round, mant(0) sticky.\n\nFor exp <= 0 the block right-shifts into subnormal form, collecting sticky, with shift saturation. It rounds per rm (000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM) and handles carry into the exponent. Overflow returns infinity or the largest finite value according to rm and sign, and sets OF and NX. UF is set only when the result is inexact and tiny after rounding (RISC-V rule). flags order is (4) NV, (3) DZ, (2) OF, (1) UF, (0) NX.",
+      "ports": [
+        "sign : in std_logic",
+        "exp : in signed(11 downto 0)",
+        "mant : in std_logic_vector(26 downto 0)",
+        "rm : in std_logic_vector(2 downto 0)",
+        "special : in std_logic",
+        "special_result : in std_logic_vector(31 downto 0)",
+        "special_flags : in std_logic_vector(4 downto 0)",
+        "result : out std_logic_vector(31 downto 0)",
+        "flags : out std_logic_vector(4 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "A single rounder shared by all FP producers saves area and concentrates the subtlest IEEE behaviour in one testable block.",
+      "depends_on": []
+    },
+    {
+      "name": "fpu_addmul",
+      "file": "src/fpu_addmul.vhd",
+      "responsibility": "Multicycle FADD, FSUB, FMUL and the four FMA variants (fp_op 0 to 6). Stages: unpack including subnormals, exact 24x24 product, alignment with sticky in a wide datapath (at least 75 bits, so there is a single rounding), add or subtract, then leading-zero normalize. ADD/SUB compute a*1 +/- b. MUL computes a*b and keeps the product's zero sign.\n\nOutputs use the fp_round input format and are held valid while done = '1'. NaN, infinity, zero and invalid cases are reported with special = '1'. These produce canonical 0x7FC00000. NV is set on sNaN, on inf - inf and on 0 * inf, even when the addend is a qNaN. The sign of an exact zero sum follows rm (negative only under RDN, unless both terms are negative).\n\nThe start/busy/done handshake is identical to muldiv, and rm is latched at start.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "start : in std_logic",
+        "fp_op : in std_logic_vector(4 downto 0)",
+        "rm : in std_logic_vector(2 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "c : in std_logic_vector(31 downto 0)",
+        "busy : out std_logic",
+        "done : out std_logic",
+        "sign : out std_logic",
+        "exp : out signed(11 downto 0)",
+        "mant : out std_logic_vector(26 downto 0)",
+        "special : out std_logic",
+        "special_result : out std_logic_vector(31 downto 0)",
+        "special_flags : out std_logic_vector(4 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Pipelining FMA over a few cycles avoids the longest combinational path in the design. One datapath serves seven instructions.",
+      "depends_on": []
+    },
+    {
+      "name": "fpu_divsqrt",
+      "file": "src/fpu_divsqrt.vhd",
+      "responsibility": "Iterative FDIV.S (fp_op 7) and FSQRT.S (fp_op 8, operand a only). Subnormal inputs are pre-normalized. It generates one quotient or root bit per cycle, at least 26 significant bits plus a remainder-based sticky, then normalizes to the fp_round format.\n\nSpecial cases: x/0 gives infinity with DZ (finite nonzero x only); 0/0 and inf/inf give NaN with NV; sqrt of a negative nonzero value gives canonical NaN with NV; sqrt(-0) = -0; sNaN sets NV. The handshake is identical to muldiv, and outputs are held valid while done = '1'.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "start : in std_logic",
+        "fp_op : in std_logic_vector(4 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "busy : out std_logic",
+        "done : out std_logic",
+        "sign : out std_logic",
+        "exp : out signed(11 downto 0)",
+        "mant : out std_logic_vector(26 downto 0)",
+        "special : out std_logic",
+        "special_result : out std_logic_vector(31 downto 0)",
+        "special_flags : out std_logic_vector(4 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Digit recurrence shares one subtractor between division and square root and is mandatory for FPGA timing.",
+      "depends_on": []
+    },
+    {
+      "name": "fpu_misc",
+      "file": "src/fpu_misc.vhd",
+      "responsibility": "Combinational FP unit for fp_op 9 to 23: sign injection, min/max, compares, classify, raw moves and conversions.\n\nx_src is the integer rs1 value, used by CVT_S_W, CVT_S_WU and MV_W_X. result is the final value for every operation except CVT_S_W and CVT_S_WU, and flags holds its flags.\n\nFCVT.W and FCVT.WU round internally using rm, saturate with NV, and otherwise set NX if inexact.\n\nInt-to-float conversions drive sign, exp, mant, special and special_result in the fp_round input format (zero uses special = '1'). to_round = '1' tells cpu to take the value and flags from fp_round.",
+      "ports": [
+        "fp_op : in std_logic_vector(4 downto 0)",
+        "rm : in std_logic_vector(2 downto 0)",
+        "a : in std_logic_vector(31 downto 0)",
+        "b : in std_logic_vector(31 downto 0)",
+        "x_src : in std_logic_vector(31 downto 0)",
+        "result : out std_logic_vector(31 downto 0)",
+        "flags : out std_logic_vector(4 downto 0)",
+        "to_round : out std_logic",
+        "sign : out std_logic",
+        "exp : out signed(11 downto 0)",
+        "mant : out std_logic_vector(26 downto 0)",
+        "special : out std_logic",
+        "special_result : out std_logic_vector(31 downto 0)",
+        "special_flags : out std_logic_vector(4 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Groups the non-iterative FP operations so their NaN and flag corner cases can be tested without clocking.",
+      "depends_on": []
+    },
+    {
+      "name": "lsu",
+      "file": "src/lsu.vhd",
+      "responsibility": "Combinational load/store formatting with two independent sides.\n\nEX side: from ex_funct3 and ex_addr_lo it flags misaligned (halfword with bit 0 set; word with bits 1:0 not \"00\").\n\nMEM side: data_width = mem_funct3(1 downto 0). Store data is passed with the value in the low bits, without lane shifting. load_result selects the byte or halfword from data_read_data (an aligned word) using mem_addr_lo, then sign-extends or zero-extends. LW and FLW pass the word through.",
+      "ports": [
+        "ex_funct3 : in std_logic_vector(2 downto 0)",
+        "ex_addr_lo : in std_logic_vector(1 downto 0)",
+        "ex_misaligned : out std_logic",
+        "mem_funct3 : in std_logic_vector(2 downto 0)",
+        "mem_addr_lo : in std_logic_vector(1 downto 0)",
+        "mem_store_value : in std_logic_vector(31 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "load_result : out std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Keeps all byte-lane and alignment rules in one small block that is shared by integer and FP accesses.",
+      "depends_on": []
+    },
+    {
+      "name": "csr_unit",
+      "file": "src/csr_unit.vhd",
+      "responsibility": "M-mode and FP CSRs, updated only from the EX stage, which is the commit point.\n\nCSRs: fflags, frm, fcsr, mstatus (MIE, MPIE, MPP fixed \"11\", FS with reset \"01\"), misa (0x40001124), mtvec, mscratch, mepc (bit 0 = 0), mcause, mtval, mcycle/h, minstret/h, the read-only cycle and instret shadows, and mhartid = 0.\n\ncsr_rdata is combinational and returns the old value. csr_illegal is combinational and depends only on csr_valid, csr_addr, csr_op, csr_src_nonzero and FS. It is '1' for an unknown address, for a write to a read-only CSR (csr(11:10) = \"11\"), or for an FP CSR access while FS = \"00\". RS and RC with csr_src_nonzero = '0' do not write. No write happens if csr_illegal = '1'.\n\ntrap_take stores mepc, mcause and mtval, sets MPIE <= MIE and MIE <= 0. mret_take restores them and sets MPIE <= 1.\n\nfflags_we ORs fflags_in into fflags. fp_dirty, fflags_we with nonzero flags, or a write to an FP CSR sets FS to \"11\" when FS /= \"00\". retire increments minstret. An explicit CSR write to a counter wins over its increment. mcycle counts every clock out of reset.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "csr_valid : in std_logic",
+        "csr_op : in std_logic_vector(1 downto 0)",
+        "csr_addr : in std_logic_vector(11 downto 0)",
+        "csr_wdata : in std_logic_vector(31 downto 0)",
+        "csr_src_nonzero : in std_logic",
+        "csr_rdata : out std_logic_vector(31 downto 0)",
+        "csr_illegal : out std_logic",
+        "trap_take : in std_logic",
+        "trap_cause : in std_logic_vector(3 downto 0)",
+        "trap_pc : in std_logic_vector(31 downto 0)",
+        "trap_tval : in std_logic_vector(31 downto 0)",
+        "mret_take : in std_logic",
+        "fflags_we : in std_logic",
+        "fflags_in : in std_logic_vector(4 downto 0)",
+        "fp_dirty : in std_logic",
+        "retire : in std_logic",
+        "trap_vector : out std_logic_vector(31 downto 0)",
+        "mepc_out : out std_logic_vector(31 downto 0)",
+        "frm_out : out std_logic_vector(2 downto 0)",
+        "fs_off : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Committing all CSR, flag, trap and counter state at one stage gives precise exceptions and in-order CSR/FP consistency without pipeline draining.",
+      "depends_on": []
+    },
+    {
+      "name": "hazard_unit",
+      "file": "src/hazard_unit.vhd",
+      "responsibility": "Combinational forwarding and load-use detection, with integer and FP register spaces kept separate.\n\nForward selects per EX source: \"00\" ID/EX value, \"01\" EX/MEM result, \"10\" MEM/WB result. EX/MEM has priority. Integer matches require rd /= 0; FP matches do not, so f0 forwards normally. fwd_a and fwd_b use the integer or FP space according to ex_use_frs1 and ex_use_frs2 (otherwise integer). fwd_c is FP only.\n\nload_use_stall = '1' when the instruction in EX is a load whose destination (x with rd /= 0, or any f) matches a source that the ID instruction actually uses.",
+      "ports": [
+        "id_rs1 : in std_logic_vector(4 downto 0)",
+        "id_rs2 : in std_logic_vector(4 downto 0)",
+        "id_rs3 : in std_logic_vector(4 downto 0)",
+        "id_use_rs1 : in std_logic",
+        "id_use_rs2 : in std_logic",
+        "id_use_frs1 : in std_logic",
+        "id_use_frs2 : in std_logic",
+        "id_use_frs3 : in std_logic",
+        "ex_rs1 : in std_logic_vector(4 downto 0)",
+        "ex_rs2 : in std_logic_vector(4 downto 0)",
+        "ex_rs3 : in std_logic_vector(4 downto 0)",
+        "ex_use_frs1 : in std_logic",
+        "ex_use_frs2 : in std_logic",
+        "ex_rd : in std_logic_vector(4 downto 0)",
+        "ex_is_load : in std_logic",
+        "ex_x_we : in std_logic",
+        "ex_f_we : in std_logic",
+        "mem_rd : in std_logic_vector(4 downto 0)",
+        "mem_x_we : in std_logic",
+        "mem_f_we : in std_logic",
+        "wb_rd : in std_logic_vector(4 downto 0)",
+        "wb_x_we : in std_logic",
+        "wb_f_we : in std_logic",
+        "fwd_a : out std_logic_vector(1 downto 0)",
+        "fwd_b : out std_logic_vector(1 downto 0)",
+        "fwd_c : out std_logic_vector(1 downto 0)",
+        "load_use_stall : out std_logic"
+      ],
+      "satisfies": [],
+      "design_rationale": "Dependency rules, including the f0 exception, can be verified exhaustively in isolation.",
+      "depends_on": []
+    },
+    {
+      "name": "cpu",
+      "file": "src/cpu.vhd",
+      "responsibility": "Top level with exactly the contract ports. It instantiates all other blocks and owns the ID/EX, EX/MEM and MEM/WB registers, all with asynchronous reset to bubbles.\n\nID: decompressor, decoder and both register files. The raw instruction (zero-extended to 16 bits if compressed), PC, is_compressed and the illegal flags travel into ID/EX.\n\nEX stall: a multicycle unit (muldiv, fpu_addmul or fpu_divsqrt) is selected and not yet done. start stays high until done. During the stall, PC, IF/ID and ID/EX hold, EX/MEM receives a bubble, and ID/EX operand registers are overwritten every cycle with the forwarded values so that draining producers are not lost.\n\nLoad-use stall: hold IF and insert a bubble into ID/EX.\n\nEX trap decision, only for a valid instruction:\n- cause 2 (tval = raw instruction) for: decoder or decompressor illegal; csr_illegal; an FP instruction while fs_off; or uses_rm with an invalid effective rm (101, 110, or 111 after selecting frm).\n- ECALL: cause 11, tval 0.\n- EBREAK: cause 3, tval = pc.\n- Misaligned load: cause 4; misaligned store: cause 6; tval = address.\nAn illegal or FS-off instruction never starts a unit.\n\nA trapping instruction and all younger ones are discarded: no register write, store, fflags update or retire. Older instructions in MEM and WB complete.\n\nRedirect priority: trap > MRET > jal, jalr or taken branch. A redirect flushes IF/ID and ID/EX and overrides stalls.\n\nretire, fflags_we, fp_dirty and CSR writes fire once, on the cycle the instruction leaves EX. fflags_we is used for FP arithmetic, conversion and compare results. CSR serialization follows from committing all of them in EX, so no drain is needed.\n\nFP results: fp_round takes its inputs from whichever producer is active (addmul, divsqrt, or fpu_misc when to_round = '1'). The rm given to units and fp_round is the effective rm.\n\nThe EX result (ALU, link, muldiv, FP or CSR) goes to EX/MEM. FSW uses the forwarded FP rs2 as store data.\n\nMEM: data_addr = EX/MEM address. data_write = '1' only for a valid store, and '0' while rst = '1'. WB writes the x or f file.",
+      "ports": [
+        "clk : in std_logic",
+        "rst : in std_logic",
+        "instr_addr : out std_logic_vector(31 downto 0)",
+        "instr_data : in std_logic_vector(31 downto 0)",
+        "data_addr : out std_logic_vector(31 downto 0)",
+        "data_write : out std_logic",
+        "data_width : out std_logic_vector(1 downto 0)",
+        "data_write_data : out std_logic_vector(31 downto 0)",
+        "data_read_data : in std_logic_vector(31 downto 0)"
+      ],
+      "satisfies": [],
+      "design_rationale": "Keeps integration, pipeline registers and precise-exception sequencing in one place, with all datapath complexity delegated to testable leaf blocks.",
+      "depends_on": [
+        "decompressor",
+        "fetch_unit",
+        "decoder",
+        "int_regfile",
+        "fp_regfile",
+        "alu",
+        "branch_unit",
+        "muldiv",
+        "fp_round",
+        "fpu_addmul",
+        "fpu_divsqrt",
+        "fpu_misc",
+        "lsu",
+        "csr_unit",
+        "hazard_unit"
+      ]
+    }
+  ],
+  "notes": "5-stage pipeline (IF, ID, EX, MEM, WB). EX is the single commit point for traps, CSRs, fflags, mstatus.FS and minstret. Branches and jumps resolve in EX with a 2-cycle penalty and no prediction. Load-use costs 1 stall. MUL/DIV, FADD/FSUB/FMUL/FMA and FDIV/FSQRT are multicycle and share one start/busy/done handshake. Only ieee.std_logic_1164 and ieee.numeric_std are used (signed ports come from numeric_std).",
+  "instructions": [
+    {
+      "mnemonic": "lui",
+      "description": "Write U-immediate (instr[31:12] << 12) to x[rd]."
+    },
+    {
+      "mnemonic": "auipc",
+      "description": "Write pc + U-immediate to x[rd]."
+    },
+    {
+      "mnemonic": "jal",
+      "description": "Write pc+4 to x[rd] and jump to pc + J-immediate."
+    },
+    {
+      "mnemonic": "jalr",
+      "description": "Write pc+4 to x[rd] and jump to (x[rs1] + I-immediate) with bit 0 cleared."
+    },
+    {
+      "mnemonic": "beq",
+      "description": "Branch to pc + B-immediate if x[rs1] equals x[rs2]."
+    },
+    {
+      "mnemonic": "bne",
+      "description": "Branch to pc + B-immediate if x[rs1] differs from x[rs2]."
+    },
+    {
+      "mnemonic": "blt",
+      "description": "Branch to pc + B-immediate if x[rs1] < x[rs2], signed."
+    },
+    {
+      "mnemonic": "bge",
+      "description": "Branch to pc + B-immediate if x[rs1] >= x[rs2], signed."
+    },
+    {
+      "mnemonic": "bltu",
+      "description": "Branch to pc + B-immediate if x[rs1] < x[rs2], unsigned."
+    },
+    {
+      "mnemonic": "bgeu",
+      "description": "Branch to pc + B-immediate if x[rs1] >= x[rs2], unsigned."
+    },
+    {
+      "mnemonic": "lb",
+      "description": "Load byte at x[rs1]+I, sign-extend to 32 bits, write x[rd]; data_width=00."
+    },
+    {
+      "mnemonic": "lh",
+      "description": "Load halfword at x[rs1]+I, sign-extend, write x[rd]; data_width=01, trap cause 4 if misaligned."
+    },
+    {
+      "mnemonic": "lw",
+      "description": "Load word at x[rs1]+I into x[rd]; data_width=10, trap cause 4 if misaligned."
+    },
+    {
+      "mnemonic": "lbu",
+      "description": "Load byte at x[rs1]+I, zero-extend, write x[rd]; data_width=00."
+    },
+    {
+      "mnemonic": "lhu",
+      "description": "Load halfword at x[rs1]+I, zero-extend, write x[rd]; data_width=01, trap cause 4 if misaligned."
+    },
+    {
+      "mnemonic": "sb",
+      "description": "Store low 8 bits of x[rs2] at x[rs1]+S; data_width=00."
+    },
+    {
+      "mnemonic": "sh",
+      "description": "Store low 16 bits of x[rs2] at x[rs1]+S; data_width=01, trap cause 6 if misaligned."
+    },
+    {
+      "mnemonic": "sw",
+      "description": "Store x[rs2] at x[rs1]+S; data_width=10, trap cause 6 if misaligned."
+    },
+    {
+      "mnemonic": "addi",
+      "description": "x[rd] = x[rs1] + I-immediate, modulo 2^32."
+    },
+    {
+      "mnemonic": "slti",
+      "description": "x[rd] = 1 if x[rs1] < I-immediate signed, else 0."
+    },
+    {
+      "mnemonic": "sltiu",
+      "description": "x[rd] = 1 if x[rs1] < sign-extended I-immediate compared unsigned, else 0."
+    },
+    {
+      "mnemonic": "xori",
+      "description": "x[rd] = x[rs1] XOR I-immediate."
+    },
+    {
+      "mnemonic": "ori",
+      "description": "x[rd] = x[rs1] OR I-immediate."
+    },
+    {
+      "mnemonic": "andi",
+      "description": "x[rd] = x[rs1] AND I-immediate."
+    },
+    {
+      "mnemonic": "slli",
+      "description": "x[rd] = x[rs1] shifted left logically by shamt instr[24:20]."
+    },
+    {
+      "mnemonic": "srli",
+      "description": "x[rd] = x[rs1] shifted right logically by shamt instr[24:20]."
+    },
+    {
+      "mnemonic": "srai",
+      "description": "x[rd] = x[rs1] shifted right arithmetically by shamt instr[24:20]."
+    },
+    {
+      "mnemonic": "add",
+      "description": "x[rd] = x[rs1] + x[rs2], modulo 2^32."
+    },
+    {
+      "mnemonic": "sub",
+      "description": "x[rd] = x[rs1] - x[rs2], modulo 2^32."
+    },
+    {
+      "mnemonic": "sll",
+      "description": "x[rd] = x[rs1] shifted left by x[rs2][4:0]."
+    },
+    {
+      "mnemonic": "slt",
+      "description": "x[rd] = 1 if x[rs1] < x[rs2] signed, else 0."
+    },
+    {
+      "mnemonic": "sltu",
+      "description": "x[rd] = 1 if x[rs1] < x[rs2] unsigned, else 0."
+    },
+    {
+      "mnemonic": "xor",
+      "description": "x[rd] = x[rs1] XOR x[rs2]."
+    },
+    {
+      "mnemonic": "srl",
+      "description": "x[rd] = x[rs1] shifted right logically by x[rs2][4:0]."
+    },
+    {
+      "mnemonic": "sra",
+      "description": "x[rd] = x[rs1] shifted right arithmetically by x[rs2][4:0]."
+    },
+    {
+      "mnemonic": "or",
+      "description": "x[rd] = x[rs1] OR x[rs2]."
+    },
+    {
+      "mnemonic": "and",
+      "description": "x[rd] = x[rs1] AND x[rs2]."
+    },
+    {
+      "mnemonic": "mul",
+      "description": "x[rd] = low 32 bits of x[rs1] * x[rs2]."
+    },
+    {
+      "mnemonic": "mulh",
+      "description": "x[rd] = high 32 bits of the signed by signed 64-bit product."
+    },
+    {
+      "mnemonic": "mulhsu",
+      "description": "x[rd] = high 32 bits of the signed rs1 by unsigned rs2 product."
+    },
+    {
+      "mnemonic": "mulhu",
+      "description": "x[rd] = high 32 bits of the unsigned by unsigned product."
+    },
+    {
+      "mnemonic": "div",
+      "description": "Iterative signed quotient truncated toward zero; divide by zero gives -1, INT_MIN/-1 gives INT_MIN."
+    },
+    {
+      "mnemonic": "divu",
+      "description": "Iterative unsigned quotient; divide by zero gives 0xFFFFFFFF."
+    },
+    {
+      "mnemonic": "rem",
+      "description": "Iterative signed remainder with dividend's sign; divide by zero gives rs1, INT_MIN/-1 gives 0."
+    },
+    {
+      "mnemonic": "remu",
+      "description": "Iterative unsigned remainder; divide by zero gives rs1."
+    },
+    {
+      "mnemonic": "sh1add",
+      "description": "x[rd] = (x[rs1] << 1) + x[rs2]."
+    },
+    {
+      "mnemonic": "sh2add",
+      "description": "x[rd] = (x[rs1] << 2) + x[rs2]."
+    },
+    {
+      "mnemonic": "sh3add",
+      "description": "x[rd] = (x[rs1] << 3) + x[rs2]."
+    },
+    {
+      "mnemonic": "andn",
+      "description": "x[rd] = x[rs1] AND NOT x[rs2]."
+    },
+    {
+      "mnemonic": "orn",
+      "description": "x[rd] = x[rs1] OR NOT x[rs2]."
+    },
+    {
+      "mnemonic": "xnor",
+      "description": "x[rd] = NOT (x[rs1] XOR x[rs2])."
+    },
+    {
+      "mnemonic": "min",
+      "description": "x[rd] = signed minimum of x[rs1] and x[rs2]."
+    },
+    {
+      "mnemonic": "minu",
+      "description": "x[rd] = unsigned minimum of x[rs1] and x[rs2]."
+    },
+    {
+      "mnemonic": "max",
+      "description": "x[rd] = signed maximum of x[rs1] and x[rs2]."
+    },
+    {
+      "mnemonic": "maxu",
+      "description": "x[rd] = unsigned maximum of x[rs1] and x[rs2]."
+    },
+    {
+      "mnemonic": "zext.h",
+      "description": "x[rd] = x[rs1][15:0] zero-extended (OP, funct7=0x04, rs2=0, funct3=100)."
+    },
+    {
+      "mnemonic": "rol",
+      "description": "x[rd] = x[rs1] rotated left by x[rs2][4:0]."
+    },
+    {
+      "mnemonic": "ror",
+      "description": "x[rd] = x[rs1] rotated right by x[rs2][4:0]."
+    },
+    {
+      "mnemonic": "clz",
+      "description": "x[rd] = count of leading zeros in x[rs1], 32 if zero."
+    },
+    {
+      "mnemonic": "ctz",
+      "description": "x[rd] = count of trailing zeros in x[rs1], 32 if zero."
+    },
+    {
+      "mnemonic": "cpop",
+      "description": "x[rd] = number of set bits in x[rs1]."
+    },
+    {
+      "mnemonic": "sext.b",
+      "description": "x[rd] = x[rs1][7:0] sign-extended."
+    },
+    {
+      "mnemonic": "sext.h",
+      "description": "x[rd] = x[rs1][15:0] sign-extended."
+    },
+    {
+      "mnemonic": "rori",
+      "description": "x[rd] = x[rs1] rotated right by shamt instr[24:20]."
+    },
+    {
+      "mnemonic": "orc.b",
+      "description": "Set each result byte to 0xFF if the corresponding rs1 byte is nonzero, else 0x00."
+    },
+    {
+      "mnemonic": "rev8",
+      "description": "x[rd] = x[rs1] with its four bytes reversed."
+    },
+    {
+      "mnemonic": "bclr",
+      "description": "x[rd] = x[rs1] with bit x[rs2][4:0] cleared."
+    },
+    {
+      "mnemonic": "bclri",
+      "description": "x[rd] = x[rs1] with bit shamt cleared."
+    },
+    {
+      "mnemonic": "bext",
+      "description": "x[rd] = bit x[rs2][4:0] of x[rs1], zero-extended."
+    },
+    {
+      "mnemonic": "bexti",
+      "description": "x[rd] = bit shamt of x[rs1], zero-extended."
+    },
+    {
+      "mnemonic": "binv",
+      "description": "x[rd] = x[rs1] with bit x[rs2][4:0] inverted."
+    },
+    {
+      "mnemonic": "binvi",
+      "description": "x[rd] = x[rs1] with bit shamt inverted."
+    },
+    {
+      "mnemonic": "bset",
+      "description": "x[rd] = x[rs1] with bit x[rs2][4:0] set."
+    },
+    {
+      "mnemonic": "bseti",
+      "description": "x[rd] = x[rs1] with bit shamt set."
+    },
+    {
+      "mnemonic": "czero.eqz",
+      "description": "x[rd] = 0 if x[rs2] is zero, else x[rs1]."
+    },
+    {
+      "mnemonic": "czero.nez",
+      "description": "x[rd] = 0 if x[rs2] is nonzero, else x[rs1]."
+    },
+    {
+      "mnemonic": "c.addi4spn",
+      "description": "Expand to addi rd', x2, nzuimm; zero immediate is illegal."
+    },
+    {
+      "mnemonic": "c.lw",
+      "description": "Expand to lw rd', uimm(rs1') using x8..x15."
+    },
+    {
+      "mnemonic": "c.sw",
+      "description": "Expand to sw rs2', uimm(rs1') using x8..x15."
+    },
+    {
+      "mnemonic": "c.nop",
+      "description": "Expand to addi x0, x0, 0 (nonzero immediates are HINT NOPs); pc advances by 2."
+    },
+    {
+      "mnemonic": "c.addi",
+      "description": "Expand to addi rd, rd, sign-extended imm; rd=x0 or imm=0 is a NOP."
+    },
+    {
+      "mnemonic": "c.jal",
+      "description": "Expand to jal x1, imm with link value pc+2."
+    },
+    {
+      "mnemonic": "c.li",
+      "description": "Expand to addi rd, x0, sign-extended imm; rd=x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.addi16sp",
+      "description": "Expand to addi x2, x2, sign-extended nonzero imm scaled by 16; zero immediate is illegal."
+    },
+    {
+      "mnemonic": "c.lui",
+      "description": "Expand to lui rd, sign-extended nzimm (rd not x2); zero immediate is illegal, rd=x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.srli",
+      "description": "Expand to srli rd', rd', shamt; ci[12] must be 0 on RV32."
+    },
+    {
+      "mnemonic": "c.srai",
+      "description": "Expand to srai rd', rd', shamt; ci[12] must be 0 on RV32."
+    },
+    {
+      "mnemonic": "c.andi",
+      "description": "Expand to andi rd', rd', sign-extended imm."
+    },
+    {
+      "mnemonic": "c.sub",
+      "description": "Expand to sub rd', rd', rs2'."
+    },
+    {
+      "mnemonic": "c.xor",
+      "description": "Expand to xor rd', rd', rs2'."
+    },
+    {
+      "mnemonic": "c.or",
+      "description": "Expand to or rd', rd', rs2'."
+    },
+    {
+      "mnemonic": "c.and",
+      "description": "Expand to and rd', rd', rs2'."
+    },
+    {
+      "mnemonic": "c.j",
+      "description": "Expand to jal x0, imm."
+    },
+    {
+      "mnemonic": "c.beqz",
+      "description": "Expand to beq rs1', x0, imm; fall-through is pc+2."
+    },
+    {
+      "mnemonic": "c.bnez",
+      "description": "Expand to bne rs1', x0, imm; fall-through is pc+2."
+    },
+    {
+      "mnemonic": "c.slli",
+      "description": "Expand to slli rd, rd, shamt; ci[12] must be 0, rd=x0 or shamt=0 is a NOP."
+    },
+    {
+      "mnemonic": "c.lwsp",
+      "description": "Expand to lw rd, uimm(x2); rd=x0 is illegal (reserved)."
+    },
+    {
+      "mnemonic": "c.jr",
+      "description": "Expand to jalr x0, 0(rs1); rs1=x0 is reserved."
+    },
+    {
+      "mnemonic": "c.mv",
+      "description": "Expand to add rd, x0, rs2 (rs2 nonzero); rd=x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.ebreak",
+      "description": "Encoding 0x9002; expand to ebreak and trap with mcause=3."
+    },
+    {
+      "mnemonic": "c.jalr",
+      "description": "Expand to jalr x1, 0(rs1) with link value pc+2."
+    },
+    {
+      "mnemonic": "c.add",
+      "description": "Expand to add rd, rd, rs2 (rs2 nonzero); rd=x0 is a NOP."
+    },
+    {
+      "mnemonic": "c.swsp",
+      "description": "Expand to sw rs2, uimm(x2)."
+    },
+    {
+      "mnemonic": "csrrw",
+      "description": "Atomically read old CSR into x[rd] and write x[rs1]; rd=x0 skips the read."
+    },
+    {
+      "mnemonic": "csrrs",
+      "description": "Read CSR into x[rd] and set the bits in x[rs1]; rs1=x0 performs no write."
+    },
+    {
+      "mnemonic": "csrrc",
+      "description": "Read CSR into x[rd] and clear the bits in x[rs1]; rs1=x0 performs no write."
+    },
+    {
+      "mnemonic": "csrrwi",
+      "description": "Read CSR into x[rd] and write zero-extended zimm."
+    },
+    {
+      "mnemonic": "csrrsi",
+      "description": "Read CSR into x[rd] and set zimm bits; zimm=0 performs no write."
+    },
+    {
+      "mnemonic": "csrrci",
+      "description": "Read CSR into x[rd] and clear zimm bits; zimm=0 performs no write."
+    },
+    {
+      "mnemonic": "ecall",
+      "description": "Precise trap with mcause=11, mtval=0, mepc=pc; flush and jump to mtvec base."
+    },
+    {
+      "mnemonic": "ebreak",
+      "description": "Precise trap with mcause=3, mepc=pc; flush and jump to mtvec base."
+    },
+    {
+      "mnemonic": "mret",
+      "description": "Jump to mepc, set MIE=MPIE, MPIE=1, MPP=11, and flush younger instructions."
+    },
+    {
+      "mnemonic": "flw",
+      "description": "Load raw 32-bit word at x[rs1]+I into f[rd]; no flags, misalignment traps with cause 4."
+    },
+    {
+      "mnemonic": "fsw",
+      "description": "Store raw f[rs2] at x[rs1]+S as a word; no flags, misalignment traps with cause 6."
+    },
+    {
+      "mnemonic": "fmadd.s",
+      "description": "f[rd] = (f[rs1]*f[rs2]) + f[rs3] with a single rounding; update fflags."
+    },
+    {
+      "mnemonic": "fmsub.s",
+      "description": "f[rd] = (f[rs1]*f[rs2]) - f[rs3] with a single rounding; update fflags."
+    },
+    {
+      "mnemonic": "fnmsub.s",
+      "description": "f[rd] = -(f[rs1]*f[rs2]) + f[rs3] with a single rounding; update fflags."
+    },
+    {
+      "mnemonic": "fnmadd.s",
+      "description": "f[rd] = -(f[rs1]*f[rs2]) - f[rs3] with a single rounding; update fflags."
+    },
+    {
+      "mnemonic": "fadd.s",
+      "description": "f[rd] = f[rs1] + f[rs2], rounded per rm/frm; canonical NaN and fflags."
+    },
+    {
+      "mnemonic": "fsub.s",
+      "description": "f[rd] = f[rs1] - f[rs2], rounded per rm/frm; canonical NaN and fflags."
+    },
+    {
+      "mnemonic": "fmul.s",
+      "description": "f[rd] = f[rs1] * f[rs2], rounded per rm/frm with subnormal support and fflags."
+    },
+    {
+      "mnemonic": "fdiv.s",
+      "description": "Iterative f[rs1] / f[rs2] with stall, rounding per rm/frm; set DZ, NV and other flags."
+    },
+    {
+      "mnemonic": "fsqrt.s",
+      "description": "Iterative square root of f[rs1] with stall and rounding; negative nonzero input gives canonical NaN and NV."
+    },
+    {
+      "mnemonic": "fsgnj.s",
+      "description": "f[rd] = magnitude of f[rs1] with sign of f[rs2]; no flags."
+    },
+    {
+      "mnemonic": "fsgnjn.s",
+      "description": "f[rd] = magnitude of f[rs1] with inverted sign of f[rs2]; no flags."
+    },
+    {
+      "mnemonic": "fsgnjx.s",
+      "description": "f[rd] = magnitude of f[rs1] with sign s1 XOR s2; no flags."
+    },
+    {
+      "mnemonic": "fmin.s",
+      "description": "f[rd] = minNum(f[rs1], f[rs2]), -0 below +0; NV on sNaN, canonical NaN if both NaN."
+    },
+    {
+      "mnemonic": "fmax.s",
+      "description": "f[rd] = maxNum(f[rs1], f[rs2]), +0 above -0; NV on sNaN, canonical NaN if both NaN."
+    },
+    {
+      "mnemonic": "feq.s",
+      "description": "x[rd] = 1 if f[rs1] equals f[rs2] (NaN gives 0); NV only on sNaN."
+    },
+    {
+      "mnemonic": "flt.s",
+      "description": "x[rd] = 1 if f[rs1] < f[rs2] (NaN gives 0); NV on any NaN."
+    },
+    {
+      "mnemonic": "fle.s",
+      "description": "x[rd] = 1 if f[rs1] <= f[rs2] (NaN gives 0); NV on any NaN."
+    },
+    {
+      "mnemonic": "fcvt.w.s",
+      "description": "Round f[rs1] to signed int32 in x[rd]; saturate with NV (NaN gives 0x7FFFFFFF), else NX if inexact."
+    },
+    {
+      "mnemonic": "fcvt.wu.s",
+      "description": "Round f[rs1] to uint32 in x[rd]; saturate with NV (NaN gives 0xFFFFFFFF), else NX if inexact."
+    },
+    {
+      "mnemonic": "fcvt.s.w",
+      "description": "Convert signed x[rs1] to binary32 in f[rd] per rm/frm; set NX if inexact."
+    },
+    {
+      "mnemonic": "fcvt.s.wu",
+      "description": "Convert unsigned x[rs1] to binary32 in f[rd] per rm/frm; set NX if inexact."
+    },
+    {
+      "mnemonic": "fmv.x.w",
+      "description": "Copy raw bits of f[rs1] to x[rd]; no flags."
+    },
+    {
+      "mnemonic": "fmv.w.x",
+      "description": "Copy raw bits of x[rs1] to f[rd]; no flags."
+    },
+    {
+      "mnemonic": "fclass.s",
+      "description": "Write the 10-bit one-hot class mask of f[rs1] to x[rd]; no flags."
+    },
+    {
+      "mnemonic": "c.flw",
+      "description": "Expand to flw fd', uimm(rs1') with fd' in f8..f15."
+    },
+    {
+      "mnemonic": "c.fsw",
+      "description": "Expand to fsw fs2', uimm(rs1') with fs2' in f8..f15."
+    },
+    {
+      "mnemonic": "c.flwsp",
+      "description": "Expand to flw fd, uimm(x2); f0 is a valid destination."
+    },
+    {
+      "mnemonic": "c.fswsp",
+      "description": "Expand to fsw fs2, uimm(x2) for any f0..f31."
+    }
+  ]
+}

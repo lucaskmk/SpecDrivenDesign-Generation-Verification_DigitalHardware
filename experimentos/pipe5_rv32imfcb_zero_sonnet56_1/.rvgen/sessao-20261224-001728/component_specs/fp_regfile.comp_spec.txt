@@ -1,0 +1,127 @@
+# Component semantic contract: fp_regfile
+
+## Public interface
+```vhdl
+entity fp_regfile is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        we : in std_logic;
+        waddr : in std_logic_vector(4 downto 0);
+        wdata : in std_logic_vector(31 downto 0);
+        raddr1 : in std_logic_vector(4 downto 0);
+        raddr2 : in std_logic_vector(4 downto 0);
+        raddr3 : in std_logic_vector(4 downto 0);
+        rdata1 : out std_logic_vector(31 downto 0);
+        rdata2 : out std_logic_vector(31 downto 0);
+        rdata3 : out std_logic_vector(31 downto 0)
+    );
+end fp_regfile;
+```
+
+## Responsibility
+32 x 32-bit floating-point registers with three asynchronous read ports and one synchronous write port. f0 is an ordinary writable register. Includes a WB->ID write-through bypass on all three ports. Asynchronous reset clears all registers.
+
+## Timing
+
+- **Reads are asynchronous (combinational).** `rdata1`, `rdata2` and `rdata3` respond to changes on `rst`, `we`, `waddr`, `wdata`, their own `raddrN` and the register contents, without needing a clock edge.
+- **Writes are synchronous.** A register is updated only on a rising edge of `clk` at which `rst = '0'` and `we = '1'`. The values of `waddr` and `wdata` present at that edge are the ones used.
+- **Falling edges** and steady clock levels never change register contents.
+- **Write-through bypass has zero-cycle latency.** A pending write is visible on a matching read port before the rising edge that stores it.
+- **After the storing edge,** the written value is readable in the same cycle, with no extra latency.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+- Asserting `rst` clears all 32 registers to `0x00000000` immediately, without a clock edge.
+- While `rst = '1'`, all three read outputs are `0x00000000` for every read address. This holds even if `we = '1'` and `waddr` matches a read address, so reset overrides the bypass.
+- While `rst = '1'`, writes are ignored, including at rising edges of `clk`.
+- After `rst` returns to `'0'`, every register holds `0x00000000` until it is written. The first rising edge with `rst = '0'` and `we = '1'` writes normally.
+- Releasing `rst` does not itself write anything. If `we = '1'` when `rst` is released, the bypass applies at once, but nothing is stored until a rising edge.
+
+## Behavior
+
+### State
+
+There are 32 registers, `f0` to `f31`, each 32 bits wide. The 5-bit address is an unsigned binary number that selects the register: `"00000"` is `f0` and `"11111"` is `f31`. All 32, including `f0`, are ordinary readable and writable registers.
+
+### Inputs
+
+| Port | Meaning |
+|---|---|
+| `clk` | Write clock; the rising edge is active. |
+| `rst` | Asynchronous reset, active high. |
+| `we` | Write enable, `'1'` to write. |
+| `waddr` | Destination register of the write. |
+| `wdata` | 32-bit value to write. |
+| `raddr1`, `raddr2`, `raddr3` | Register selected by read port 1, 2 and 3 respectively. |
+
+### Outputs
+
+For each port N in {1, 2, 3}, `rdataN` is given by the first rule that applies:
+
+1. If `rst = '1'`, `rdataN = 0x00000000`.
+2. Else if `we = '1'` and `waddr = raddrN`, `rdataN = wdata` (bypass).
+3. Else `rdataN` is the value currently stored in the register selected by `raddrN`.
+
+### General properties
+
+- The three ports are independent. Any combination of equal or different read addresses is legal, and each output depends only on its own read address.
+- The bypass is evaluated separately for each port. Zero, one, two or three ports may bypass at the same time.
+- A write changes only the register selected by `waddr`. All other registers keep their values.
+- With `we = '0'`, `waddr` and `wdata` have no effect on outputs or stored values.
+- All 32 data bits are stored and returned unchanged, with bit `i` of `wdata` appearing as bit `i` of `rdataN`. No value is interpreted, modified or canonicalized, including NaN, infinity, subnormal and signed-zero bit patterns.
+
+## Operations
+
+none
+
+## Edge cases
+
+- **`f0`:** writing `f0` stores the value, and bypass applies to `f0` like any other register. It is never forced to zero except by reset.
+- **Read and write of the same address:** the output shows the new `wdata` before the edge (bypass), not the old value.
+- **`wdata` changing with a matching address and `we = '1'`:** the output follows `wdata` combinationally. Only the value present at a rising edge is stored.
+- **`wdata` changing after the edge:** the stored value does not change until another rising edge. The output still follows `wdata` while the bypass condition holds.
+- **`we` pulsed between rising edges:** the bypass is visible during the pulse, but nothing is stored.
+- **Writing zero over a nonzero value:** the bypass shows zero, and zero is stored at the edge.
+- **Consecutive writes to one register:** the last value sampled at a rising edge wins.
+- **Reset asserted during a pending write:** the outputs go to zero immediately, all registers are cleared and the write is discarded.
+- **Non-binary input values** (`U`, `X`, `Z`, `-` and so on): the affected results are unspecified. Behavior is defined for `'0'` and `'1'` only.
+- **Simultaneous changes:** behavior is unspecified if `rst` is released, or `we`, `waddr` or `wdata` changes, at the same simulation instant as a rising edge of `clk`. Tests must change these while `clk` is stable.
+
+## Test strategy
+
+### Common procedure
+
+- Drive `clk` manually so that every check has a known relation to the clock edges.
+- Change inputs only while `clk` is stable. Wait 1 ns before sampling outputs.
+- A "write edge" means: set `we`, `waddr` and `wdata` with `clk = '0'`, wait 1 ns, raise `clk`, wait 1 ns, lower `clk`, wait 1 ns.
+- Start with `rst = '1'`, `clk = '0'`, `we = '0'` and all addresses and data at zero, then release reset.
+- Keep a reference model of 32 words that follows the rules in this contract. Every expected value comes from that model.
+- Define `V(i) = (i+1) * 0x01010101` and `W(i) = NOT V(i)`. All 64 values are distinct and nonzero.
+- "Load image" means writing `V(i)` to every register `i`.
+
+### Required tests
+
+| ID | Behavior and control classes | Stimulus, varying one factor at a time | Required causal evidence |
+|---|---|---|---|
+| T1 | Write decode and read selection, each address on each port | Load image. With `we = '0'`, for each port sweep its address 0 to 31 while the other two hold different fixed addresses. | The swept output equals `V(raddr)`. The held outputs do not change. |
+| T2 | Port routing with three simultaneous reads | Load image. For each `a` in 0 to 31, set the addresses to `a`, `(a+11) mod 32` and `(a+22) mod 32`. Also apply all six orderings of addresses 1, 2 and 4. | Each `rdataN` equals `V(raddrN)` for its own address, so swapped ports are detected. |
+| T3 | Write destination isolation | For each `k` in 0 to 31: load image, do one write edge of `W(k)` to `k`, set `we = '0'`, read all 32 registers. | Register `k` is `W(k)`. Every other register `j` is still `V(j)`. |
+| T4 | Write enable gating | Load image. With `we = '0'`, for each `k` set `waddr = k`, `wdata = W(k)`, all `raddrN = k`, check, apply a rising edge, check again. | Outputs stay `V(k)` before and after the edge. |
+| T5 | Bypass selection, per port and per address | Load image. For each port `p` and each `k`: set `raddr_p = k`, the other two addresses to `(k+1) mod 32` and `(k+2) mod 32`, `we = '1'`, `waddr = k`, `wdata = W(k)`. Check without a clock edge. Then change only `we` to `'0'`. | With `we = '1'`, port `p` shows `W(k)` and the others show their stored `V`. With `we = '0'`, port `p` returns to `V(k)`. |
+| T6 | Bypass match combinations (all 8 subsets of ports) | Load image. With `waddr = 5` and `we = '1'`, give each port either 5 or its own distinct non-matching address (9, 17, 26), for all 8 combinations. | Exactly the matching ports show `wdata`. The others show their stored values. |
+| T7 | Bypass address comparison uses all 5 bits | For `k` in {0, 10, 21, 31}, each bit `b` in 0 to 4 and each port: set `raddr = k`, `waddr = k XOR (1 << b)`, `we = '1'`, `wdata = 0xDEADBEEF`. | The port shows stored `V(k)`, not `wdata`. |
+| T8 | Data path integrity, bypass and stored | For each port, apply each walking-one and walking-zero word, `0x00000000`, `0xFFFFFFFF`, `0x7FC00001`, `0x7F800001`, `0x80000000` and `0x00000001`. Check the bypass, apply a write edge, set `we = '0'`, check again. Use `f0` and `f31`. | The output equals the applied word bit for bit, both before and after storage. |
+| T9 | Synchronous write timing | Load image. Pulse `we` high then low with `clk = '0'`, and separately with `clk = '1'`. Separately, apply only a falling edge with `we` raised while `clk = '1'`. Read with `we = '0'`. | The register keeps its old value in every case. |
+| T10 | Value captured at the edge | Write edge with `wdata = A`. While `clk` is still high, change `wdata` to `B` with `we = '1'`, check, then set `we = '0'`. | The output shows `B` while bypassing, then `A`. |
+| T11 | Back-to-back writes | Write `V(3)` then `W(3)` to register 3 on consecutive edges. Also write different registers on consecutive edges. | The last value wins for one register. Each register keeps its own value otherwise. |
+| T12 | `f0` is ordinary | Write edge of `0xCAFEF00D` to `f0`, then writes to other registers. Read `f0` on all three ports. | All three ports show `0xCAFEF00D`. |
+| T13 | Asynchronous clear | Load image. With `clk` held at `'0'` and then, in a repeat run, at `'1'`, pulse `rst` with no clock edge. Read all addresses on all ports during and after the pulse. | All values read zero during the pulse and remain zero after release. |
+| T14 | Reset priority over write and bypass | Assert `rst` with `we = '1'`, `waddr = raddr1 = raddr2 = raddr3 = 7` and nonzero `wdata`. Apply several rising edges. Set `we = '0'`, then release `rst`. | Outputs are zero throughout, and register 7 is zero after release. |
+| T15 | Reset release with a pending write | With `clk = '0'`, release `rst` while `we = '1'` and the addresses match. Check, then set `we = '0'` without an edge. Repeat, this time applying a write edge. | Without an edge the output shows `wdata` and then zero. With an edge the value is stored. |
+
+### Supplementary randomized test
+
+Run at least 2000 cycles with a fixed seed. Randomize `we`, `waddr`, the three read addresses, `wdata` and occasional reset pulses, forcing a matching read and write address in a significant fraction of cycles. Compare all three outputs with the reference model both before and after each rising edge. This test adds to T1–T15 and does not replace them.

@@ -1,0 +1,370 @@
+# Component semantic contract: hazard_unit
+
+## Public interface
+```vhdl
+entity hazard_unit is
+    port(
+        id_rs1 : in std_logic_vector(4 downto 0);
+        id_rs2 : in std_logic_vector(4 downto 0);
+        id_rs3 : in std_logic_vector(4 downto 0);
+        id_rs1_int_used : in std_logic;
+        id_rs2_int_used : in std_logic;
+        id_rs1_fp_used : in std_logic;
+        id_rs2_fp_used : in std_logic;
+        id_rs3_fp_used : in std_logic;
+        id_valid : in std_logic;
+        id_serial : in std_logic;
+        ex_rs1 : in std_logic_vector(4 downto 0);
+        ex_rs2 : in std_logic_vector(4 downto 0);
+        ex_rs3 : in std_logic_vector(4 downto 0);
+        ex_rs1_fp : in std_logic;
+        ex_rs2_fp : in std_logic;
+        ex_rd : in std_logic_vector(4 downto 0);
+        ex_reg_write : in std_logic;
+        ex_fp_write : in std_logic;
+        ex_mem_read : in std_logic;
+        ex_valid : in std_logic;
+        ex_serial : in std_logic;
+        mem_rd : in std_logic_vector(4 downto 0);
+        mem_reg_write : in std_logic;
+        mem_fp_write : in std_logic;
+        mem_valid : in std_logic;
+        mem_serial : in std_logic;
+        wb_rd : in std_logic_vector(4 downto 0);
+        wb_reg_write : in std_logic;
+        wb_fp_write : in std_logic;
+        exec_busy : in std_logic;
+        ex_redirect : in std_logic;
+        mem_redirect : in std_logic;
+        fwd_a : out std_logic_vector(1 downto 0);
+        fwd_b : out std_logic_vector(1 downto 0);
+        fwd_c : out std_logic_vector(1 downto 0);
+        stall_pc : out std_logic;
+        stall_if_id : out std_logic;
+        stall_id_ex : out std_logic;
+        flush_if_id : out std_logic;
+        flush_id_ex : out std_logic;
+        flush_ex_mem : out std_logic;
+        unit_flush : out std_logic
+    );
+end hazard_unit;
+```
+
+## Responsibility
+Combinational forwarding, stall and flush control. Forwarding for the EX operands A (rs1), B (rs2) and C (rs3), each "00" = ID/EX value, "01" = EX/MEM result, "10" = MEM/WB result: an integer source matches only an integer destination with rd /= 0; an FP source matches only an FP destination with NO exclusion of f0; EX/MEM has priority over MEM/WB. Load-use stall: when the instruction in ID/EX is a load (ex_mem_read, integer or FLW) whose destination, in the same bank, is used by the instruction in ID, stall PC and IF/ID one cycle and bubble ID/EX. Serialization: stall ID (bubble ID/EX) while the ID instruction is serial (CSR/ECALL/EBREAK/MRET) and ID/EX or EX/MEM holds a valid instruction, and stall any ID instruction while a serial instruction is valid in ID/EX or EX/MEM, so CSR reads/writes at MEM see and produce exact architectural state. Multicycle stall: exec_busy='1' (EX instruction needs divider/fpu_addmul/fpu_divsqrt and its done is not yet asserted) holds PC, IF/ID and ID/EX and bubbles EX/MEM. Flushes: mem_redirect (trap/MRET at MEM, highest priority) flushes IF/ID, ID/EX and EX/MEM and aborts iterative units (unit_flush); ex_redirect (taken branch/JAL/JALR in EX, only when not exec_busy) flushes IF/ID and ID/EX.
+
+## Timing
+
+- Purely combinational. There is no clock, no state and no memory of previous inputs.
+- Every output is a function of the current input values only, and settles within the same delta-settled evaluation after any input change.
+- Tests apply inputs, wait for a settle time (for example 1 ns) and then sample outputs. No clock edges are needed.
+- Behavior is normative for inputs that are `'0'` or `'1'` on every bit. For such inputs every output bit is `'0'` or `'1'`, never `'U'`, `'X'` or `'Z'`.
+
+## Reset
+
+none
+
+The unit has no reset input and no state. During CPU reset the pipeline registers present bubbles (all valid, write, serial, busy and redirect inputs at `'0'`), which yields the idle outputs: `fwd_a = fwd_b = fwd_c = "00"` and all stall and flush outputs `'0'`.
+
+## Behavior
+
+### Input semantics
+
+| Input | Meaning |
+|---|---|
+| `id_rs1`, `id_rs2`, `id_rs3` | Source register indices of the instruction in ID (IF/ID). |
+| `id_rs1_int_used`, `id_rs2_int_used` | The ID instruction reads `x[id_rs1]` / `x[id_rs2]`. |
+| `id_rs1_fp_used`, `id_rs2_fp_used`, `id_rs3_fp_used` | The ID instruction reads `f[id_rs1]` / `f[id_rs2]` / `f[id_rs3]`. |
+| `id_valid` | ID holds a real instruction (not a bubble). |
+| `id_serial` | The ID instruction is serializing (CSR*, ECALL, EBREAK, MRET). |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | Source indices of the instruction in EX (ID/EX), for operands A, B and C. |
+| `ex_rs1_fp`, `ex_rs2_fp` | `'1'`: operand A / B comes from the FP bank. `'0'`: from the integer bank. Operand C (`ex_rs3`) is always from the FP bank. |
+| `ex_rd` | Destination index of the EX instruction. |
+| `ex_reg_write`, `ex_fp_write` | The EX instruction writes `x[ex_rd]` / `f[ex_rd]`. |
+| `ex_mem_read` | The EX instruction is a load (integer load or FLW). |
+| `ex_valid`, `ex_serial` | ID/EX holds a real instruction / that instruction is serializing. |
+| `mem_rd`, `mem_reg_write`, `mem_fp_write` | Destination index and bank write enables of the instruction in MEM (EX/MEM). |
+| `mem_valid`, `mem_serial` | EX/MEM holds a real instruction / that instruction is serializing. |
+| `wb_rd`, `wb_reg_write`, `wb_fp_write` | Destination index and bank write enables of the instruction in WB (MEM/WB). |
+| `exec_busy` | The EX instruction needs an iterative unit whose result is not yet available this cycle. |
+| `ex_redirect` | Taken branch / JAL / JALR resolved in EX this cycle. |
+| `mem_redirect` | Trap or MRET taken in MEM this cycle. |
+
+### Forwarding outputs (`fwd_a`, `fwd_b`, `fwd_c`)
+
+The three selectors are computed independently. Each depends only on the inputs below. In particular, they do not depend on any `*_valid`, `*_serial`, `exec_busy`, `ex_redirect`, `mem_redirect`, `id_*` input, `ex_rd`, `ex_reg_write`, `ex_fp_write` or `ex_mem_read`.
+
+| Selector | Source index `s` | Bank |
+|---|---|---|
+| `fwd_a` | `ex_rs1` | FP if `ex_rs1_fp = '1'`, else integer |
+| `fwd_b` | `ex_rs2` | FP if `ex_rs2_fp = '1'`, else integer |
+| `fwd_c` | `ex_rs3` | always FP |
+
+Match predicates for a source index `s`:
+
+- Integer bank:
+  - `mem_match = (mem_reg_write = '1') and (mem_rd /= "00000") and (mem_rd = s)`
+  - `wb_match = (wb_reg_write = '1') and (wb_rd /= "00000") and (wb_rd = s)`
+- FP bank (no exclusion of index 0):
+  - `mem_match = (mem_fp_write = '1') and (mem_rd = s)`
+  - `wb_match = (wb_fp_write = '1') and (wb_rd = s)`
+
+Result: `"01"` if `mem_match`; else `"10"` if `wb_match`; else `"00"`. EX/MEM has priority over MEM/WB. The value `"11"` is never produced.
+
+Banks never cross:
+
+- An integer operand ignores `mem_fp_write` and `wb_fp_write`.
+- An FP operand ignores `mem_reg_write` and `wb_reg_write`.
+
+Structural consequence (used by the test strategy): there is one `mem_rd` and one `wb_rd`. Two operands can both select `"01"` only if their source indices are both equal to `mem_rd`. Two operands can both select `"10"` only if their source indices are both equal to `wb_rd`. With three pairwise-distinct source indices, at most two selectors are non-`"00"` in any one vector.
+
+### Intermediate conditions (definitions only)
+
+```text
+int_load_use = (ex_reg_write = '1') and (ex_rd /= "00000") and
+               ( (id_rs1_int_used = '1' and id_rs1 = ex_rd) or
+                 (id_rs2_int_used = '1' and id_rs2 = ex_rd) )
+
+fp_load_use  = (ex_fp_write = '1') and            -- ex_rd = 0 (f0) included
+               ( (id_rs1_fp_used = '1' and id_rs1 = ex_rd) or
+                 (id_rs2_fp_used = '1' and id_rs2 = ex_rd) or
+                 (id_rs3_fp_used = '1' and id_rs3 = ex_rd) )
+
+load_use     = (id_valid = '1') and (ex_valid = '1') and (ex_mem_read = '1') and
+               (int_load_use or fp_load_use)
+
+serial_stall = (id_valid = '1') and
+               ( (id_serial = '1' and (ex_valid = '1' or mem_valid = '1')) or
+                 (ex_valid = '1' and ex_serial = '1') or
+                 (mem_valid = '1' and mem_serial = '1') )
+
+M = (mem_redirect = '1')                                   -- trap/MRET flush
+B = (exec_busy = '1') and not M                            -- multicycle hold
+X = (ex_redirect = '1') and (exec_busy = '0') and not M    -- EX redirect flush
+S = (load_use or serial_stall) and not M and not B and not X   -- ID stall
+```
+
+Priority is strictly M > B > X > S. `B` and `X` are mutually exclusive by definition.
+
+### Control outputs
+
+| Output | Equation | Meaning for the consumer |
+|---|---|---|
+| `stall_pc` | `B or S` | PC keeps its value at the next clock edge. |
+| `stall_if_id` | `B or S` | IF/ID keeps its contents. |
+| `stall_id_ex` | `B` | ID/EX keeps its contents. |
+| `flush_if_id` | `M or X` | IF/ID becomes a bubble. |
+| `flush_id_ex` | `M or X or S` | ID/EX becomes a bubble. |
+| `flush_ex_mem` | `M or B` | EX/MEM becomes a bubble. |
+| `unit_flush` | `M` | Iterative units abort and return to idle. |
+
+Output pattern per active condition:
+
+| Condition | `stall_pc` | `stall_if_id` | `stall_id_ex` | `flush_if_id` | `flush_id_ex` | `flush_ex_mem` | `unit_flush` |
+|---|---|---|---|---|---|---|---|
+| none | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| M | 0 | 0 | 0 | 1 | 1 | 1 | 1 |
+| B | 1 | 1 | 1 | 0 | 0 | 1 | 0 |
+| X | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
+| S | 1 | 1 | 0 | 0 | 1 | 0 | 0 |
+
+Guaranteed invariants for all inputs:
+
+- `stall_pc = stall_if_id`.
+- `stall_if_id` and `flush_if_id` are never both `'1'`.
+- `stall_id_ex` and `flush_id_ex` are never both `'1'`.
+- Whenever a redirect is effective (M or X), `stall_pc = '0'`, so the PC can load the redirect target.
+- `unit_flush = '1'` implies `flush_if_id = flush_id_ex = flush_ex_mem = '1'`.
+
+### Obligations on the integrator (normative for dependents)
+
+- A register with both stall and flush at `'0'` advances normally.
+- `fwd_*` describe the current cycle only. While `exec_busy` holds an instruction in EX, its producers leave EX/MEM and MEM/WB, so the operand values selected in the first cycle of that instruction must be preserved by the consumer (for example, captured by the iterative unit at start).
+- `mem_*_write` and `wb_*_write` must be `'0'` for bubbles, because forwarding is not qualified by valid bits.
+- `"10"` must select the value being written by WB, which for a load is the loaded data. One load-use stall cycle therefore suffices.
+
+## Operations
+
+Forwarding selector encoding, identical for `fwd_a`, `fwd_b` and `fwd_c`:
+
+| Code | Operand source |
+|---|---|
+| `"00"` | ID/EX value (register value read in ID) |
+| `"01"` | EX/MEM result |
+| `"10"` | MEM/WB result (write-back value) |
+| `"11"` | never produced |
+
+Bank selector encoding (`ex_rs1_fp`, `ex_rs2_fp`): `'0'` = integer bank (x0 never forwarded), `'1'` = FP bank (f0 forwarded normally).
+
+All single-bit controls are active-high.
+
+## Edge cases
+
+**Forwarding**
+
+- Integer operand with `s = 0`: always `"00"`, even when `mem_rd = 0` or `wb_rd = 0` with `*_reg_write = '1'`.
+- FP operand with `s = 0`: forwards normally (`"01"` / `"10"`) from an FP writer with `rd = 0`.
+- Both stages match: `"01"`.
+- Same index, wrong bank (integer operand vs `mem_fp_write` only, or FP operand vs `mem_reg_write` only): no match from that stage. A correct-bank MEM/WB match still gives `"10"`.
+- A stage asserting both `*_reg_write` and `*_fp_write` matches operands of either bank; each bank is evaluated independently.
+- `fwd_c` never reacts to `mem_reg_write` / `wb_reg_write` and is unaffected by `ex_rs1_fp` / `ex_rs2_fp`.
+- Forwarding outputs are unchanged by `mem_redirect`, `ex_redirect`, `exec_busy` and any valid bit.
+- Two operands with the same source index and the same bank always get the same selector value. Two operands with the same index in different banks are still evaluated independently.
+
+**Load-use**
+
+- Integer load with `ex_rd = 0`: no stall.
+- FLW with `ex_rd = 0` and ID using `f0`: stall.
+- Integer load (`ex_reg_write = '1'`, `ex_fp_write = '0'`) with an equal index used only as FP in ID: no stall. The symmetric case (FLW vs integer use) also gives no stall.
+- Index equal but the matching `*_used` flag is `'0'`: no stall.
+- `id_rs3` is only ever compared for the FP bank.
+- `ex_mem_read = '0'`, `ex_valid = '0'` or `id_valid = '0'`: no load-use stall.
+
+**Serialization**
+
+- `id_serial = '1'` with `ex_valid = '0'` and `mem_valid = '0'`: no stall. The WB stage is not considered.
+- `ex_serial = '1'` with `ex_valid = '0'`, or `mem_serial = '1'` with `mem_valid = '0'`: ignored.
+- `id_valid = '0'`: no serialization stall.
+
+**Priorities**
+
+- `mem_redirect = '1'` with any combination of `exec_busy`, `ex_redirect`, load-use or serialization: exactly the M row.
+- `exec_busy = '1'` and `ex_redirect = '1'` with `mem_redirect = '0'`: exactly the B row. `ex_redirect` is ignored, and in particular `flush_if_id = '0'` and `flush_id_ex = '0'`.
+- `exec_busy = '1'` with load-use or serialization true: exactly the B row (`flush_id_ex = '0'`).
+- `ex_redirect = '1'`, `exec_busy = '0'`, with load-use or serialization true: exactly the X row (`stall_pc = '0'`, `stall_if_id = '0'`).
+
+## Test strategy
+
+Changes in this revision (test strategy only; no Behavior equation, encoding or output row changed):
+
+- **§1 step 13** is replaced by four explicit vectors. The old text asked for three simultaneous matches on three distinct indices, which is impossible with one `mem_rd` and one `wb_rd`.
+- **Idle baseline indices** for `ex_rs1`, `ex_rs2`, `ex_rs3` and `mem_rd` are changed from 4, 5, 6, 8 to 17, 18, 19, 10. The old values collided with the one-bit-neighbour sweep of §1 step 5: `mem_rd = 4` matched the untested `ex_rs1 = 4`.
+
+All tests are combinational: drive every input, wait for the settle time, then compare all ten outputs against the expected values. Every check asserts all outputs, not just the one under study. Each directed test starts from the idle baseline and changes one semantic factor at a time.
+
+**Idle baseline:** all single-bit inputs `'0'`. Register indices are set to pairwise-distinct non-zero values:
+
+| Input | Value |
+|---|---|
+| `id_rs1`, `id_rs2`, `id_rs3` | 1, 2, 3 |
+| `ex_rs1`, `ex_rs2`, `ex_rs3` | 17, 18, 19 |
+| `ex_rd` | 7 |
+| `mem_rd` | 10 |
+| `wb_rd` | 9 |
+
+Expected: all `fwd_* = "00"` and all controls `'0'`.
+
+Distinct indices are mandatory in directed tests, so that a comparison against the wrong index, stage or operand cannot pass by coincidence. The only exception is vector V4 of §1 step 13, which states its shared index explicitly.
+
+### 1. Forwarding
+
+Run for each operand: A (`ex_rs1`, with `ex_rs1_fp`), B (`ex_rs2`, with `ex_rs2_fp`) and C (`ex_rs3`, FP only). In steps 1–12 only the source index of the operand under test is changed (to `s`); the other two keep their baseline indices. In those steps, also assert that the other two selectors stay `"00"`. No value driven on `mem_rd` or `wb_rd` in steps 1–12 (0, 4, 8, 12, 13, 14, 28) equals a baseline `ex_rs*` index (17, 18, 19), which proves per-operand routing.
+
+Integer bank (A and B, `ex_rsN_fp = '0'`), source index `s = 12`:
+
+1. `mem_rd = 12`, `mem_reg_write = '1'` → `"01"`.
+2. Only `wb_rd = 12`, `wb_reg_write = '1'` → `"10"`.
+3. Both stages match → `"01"` (priority).
+4. `mem_rd = 12` with `mem_reg_write = '0'`, WB matching → `"10"`. With both enables `'0'` → `"00"`.
+5. `mem_rd = 13` (index differs in bit 0), `mem_reg_write = '1'` → `"00"`. Repeat with `mem_rd` = 14, 8, 4 and 28 (bits 1 to 4 flipped) to prove a full 5-bit comparison. Repeat the five values on `wb_rd` with `wb_reg_write = '1'`.
+6. Bank isolation: `mem_rd = 12`, `mem_fp_write = '1'`, `mem_reg_write = '0'` → `"00"`. Same for WB. With a wrong-bank MEM and a correct-bank WB → `"10"`.
+7. x0 exclusion: `s = 0`, `mem_rd = 0`, `mem_reg_write = '1'` → `"00"`. Same for WB, and for both together.
+
+FP bank (A and B with `ex_rsN_fp = '1'`, and C):
+
+8. Repeat steps 1–5 using `*_fp_write`.
+9. Bank isolation: only `*_reg_write = '1'` with an equal index → `"00"`.
+10. f0: `s = 0`, `mem_rd = 0`, `mem_fp_write = '1'` → `"01"`. WB only → `"10"`. Both → `"01"`.
+11. For C: toggling `ex_rs1_fp` and `ex_rs2_fp` does not change `fwd_c`. An integer writer with a matching index gives `"00"`.
+
+Other forwarding checks:
+
+12. Bank-select causality: with `mem_rd = ex_rs1 = 12`, `mem_reg_write = '1'` and `mem_fp_write = '0'`, toggling `ex_rs1_fp` from 0 to 1 changes `fwd_a` from `"01"` to `"00"`. With the write enables swapped it changes from `"00"` to `"01"`. Same for B.
+13. Independence from control inputs. Only two producer stages exist, so the check uses the four vectors below. Inputs not listed keep their idle-baseline values, and the four write enables are `'0'` unless listed.
+
+    | Vector | `ex_rs1` / `ex_rs1_fp` | `ex_rs2` / `ex_rs2_fp` | `ex_rs3` | `mem_rd` and enable | `wb_rd` and enable | Expected `fwd_a`, `fwd_b`, `fwd_c` |
+    |---|---|---|---|---|---|---|
+    | V1 | 12 / `'0'` | 13 / `'0'` | 19 | 12, `mem_reg_write = '1'` | 13, `wb_reg_write = '1'` | `"01"`, `"10"`, `"00"` |
+    | V2 | 12 / `'1'` | 18 / `'0'` | 14 | 14, `mem_fp_write = '1'` | 12, `wb_fp_write = '1'` | `"10"`, `"00"`, `"01"` |
+    | V3 | 17 / `'0'` | 13 / `'1'` | 14 | 13, `mem_fp_write = '1'` | 14, `wb_fp_write = '1'` | `"00"`, `"01"`, `"10"` |
+    | V4 (shared index) | 12 / `'1'` | 13 / `'0'` | 12 | 12, `mem_fp_write = '1'` | 13, `wb_reg_write = '1'` | `"01"`, `"10"`, `"01"` |
+
+    - V1–V3 use pairwise-distinct `ex_rs1`, `ex_rs2`, `ex_rs3`, so exactly two selectors are non-`"00"`.
+    - V4 deliberately sets `ex_rs1 = ex_rs3 = 12`, both in the FP bank, so that all three selectors are non-`"00"` at once. This is the only way to get A and C both at `"01"`.
+    - For each vector, first assert the expected selectors with all controls idle.
+    - Then set each of these inputs to `'1'` one at a time, restoring it before the next: `mem_redirect`, `ex_redirect`, `exec_busy`, `mem_valid`, `ex_valid`, `id_valid`, `mem_serial`, `ex_mem_read`.
+    - After each toggle, assert that `fwd_a`, `fwd_b` and `fwd_c` are unchanged.
+    - The control outputs must still follow `## Behavior` on each toggle: `mem_redirect` → M row, `exec_busy` → B row, `ex_redirect` → X row, each of the other five → idle row.
+14. `"11"` is never observed in any test, including the random ones.
+
+### 2. Load-use stall
+
+Base: `id_valid = '1'`, `ex_valid = '1'`, `ex_mem_read = '1'`, `ex_rd = 7`, no serial flags, no busy, no redirects. Expected S row when stalled: `stall_pc = 1`, `stall_if_id = 1`, `stall_id_ex = 0`, `flush_if_id = 0`, `flush_id_ex = 1`, `flush_ex_mem = 0`, `unit_flush = 0`.
+
+1. Integer: `ex_reg_write = '1'`. For each of rs1 and rs2 separately: set `id_rsN = 7` and `id_rsN_int_used = '1'` → S row. The other ID indices stay distinct with their used flags at `'0'`.
+2. For each case, clear one factor at a time and expect the idle row:
+   - `id_rsN_int_used = '0'`;
+   - `id_rsN = 6` (and other one-bit-different indices);
+   - `ex_mem_read = '0'`;
+   - `ex_valid = '0'`;
+   - `id_valid = '0'`;
+   - `ex_reg_write = '0'`.
+3. x0: `ex_rd = 0`, `id_rs1 = 0`, `id_rs1_int_used = '1'`, `ex_reg_write = '1'` → idle.
+4. FP: `ex_fp_write = '1'`, `ex_reg_write = '0'`. For each of rs1, rs2 and rs3 separately with `id_rsN_fp_used = '1'` and `id_rsN = 7` → S row. Apply the same one-factor negations as in step 2.
+5. f0: `ex_rd = 0`, `id_rsN = 0`, `id_rsN_fp_used = '1'`, `ex_fp_write = '1'` → S row, for each of rs1, rs2 and rs3.
+6. Bank isolation:
+   - integer load (`ex_reg_write` only) with `id_rs1 = 7` and only `id_rs1_fp_used = '1'` → idle;
+   - FLW (`ex_fp_write` only) with only `id_rs1_int_used = '1'` → idle;
+   - `id_rs3 = 7` with `id_rs3_fp_used = '1'` and an integer load → idle.
+7. The load-use check uses `ex_rd`, not `mem_rd` or `wb_rd`: with `mem_rd = id_rs1` and `wb_rd = id_rs1` but `ex_rd` different → idle.
+
+### 3. Serialization stall
+
+Start from the baseline with no load-use condition. The expected row is the S row.
+
+1. `id_valid = 1`, `id_serial = 1`:
+   - `ex_valid = 1` only → S;
+   - `mem_valid = 1` only → S;
+   - both → S;
+   - neither → idle.
+2. `id_valid = 1`, `id_serial = 0`:
+   - `ex_valid = 1` and `ex_serial = 1` → S;
+   - `ex_serial = 1` with `ex_valid = 0` → idle;
+   - `ex_valid = 1` with `ex_serial = 0` → idle.
+3. Same three cases for `mem_valid` / `mem_serial`.
+4. Each stalled case with `id_valid = 0` → idle.
+
+### 4. Multicycle stall
+
+1. `exec_busy = 1` alone → B row (`1, 1, 1, 0, 0, 1, 0` in the column order of the Behavior table).
+2. `exec_busy = 1` plus a load-use condition → B row.
+3. `exec_busy = 1` plus a serialization condition → B row.
+4. `exec_busy = 1` plus `ex_redirect = 1` → B row.
+
+### 5. Redirects and priority
+
+1. `ex_redirect = 1` alone → X row (`0, 0, 0, 1, 1, 0, 0`).
+2. `ex_redirect = 1` plus a load-use condition → X row. Same with a serialization condition.
+3. `mem_redirect = 1` alone → M row (`0, 0, 0, 1, 1, 1, 1`).
+4. `mem_redirect = 1` combined with each of `exec_busy`, `ex_redirect`, load-use and serialization, individually and all together → M row.
+5. One-factor transitions from the vector "all conditions active", asserting the full row at each step:
+   - M row;
+   - clear `mem_redirect` → B row;
+   - clear `exec_busy` → X row;
+   - clear `ex_redirect` → S row;
+   - clear the stall causes → idle.
+
+### 6. Randomized reference check
+
+Apply at least 20 000 uniformly random input vectors with a fixed, logged seed. Add at least 20 000 biased vectors in which:
+
+- register indices are drawn from a small set such as {0, 1, 2, 31}, so that matches and zero indices are frequent;
+- control bits are drawn with a probability that exercises all of M, B, X, S and idle.
+
+Compare all outputs against a Python reference model written directly from the equations in `## Behavior`. On every vector, also assert:
+
+- each invariant listed in `## Behavior`;
+- no `fwd_*` equals `"11"`;
+- all outputs are resolved to `'0'` or `'1'`.
+
+The test must report that each of the five condition rows, and each of `"00"`, `"01"` and `"10"` on each of the three selectors in both applicable banks, was observed at least once. Coverage is counted per selector and is not required to occur in the same vector. Vectors with all three selectors non-`"00"` arise only when source indices are shared, as in V4.

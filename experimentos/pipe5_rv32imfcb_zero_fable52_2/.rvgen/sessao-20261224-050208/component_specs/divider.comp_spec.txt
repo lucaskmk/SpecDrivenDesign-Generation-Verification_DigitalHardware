@@ -1,0 +1,168 @@
+# Component semantic contract: divider
+
+## Public interface
+```vhdl
+entity divider is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        flush : in std_logic;
+        start : in std_logic;
+        funct3 : in std_logic_vector(2 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end divider;
+```
+
+## Responsibility
+Iterative radix-2 restoring divider for DIV/DIVU/REM/REMU (one quotient bit per clock, about 33 cycles; no '/' or 'rem' operators). Protocol shared by all iterative units: when start='1' and the unit is idle it latches a, b and funct3 and raises busy; when finished it lowers busy and asserts done for exactly one cycle with result valid; flush='1' aborts and returns to idle. funct3 selects 100 DIV, 101 DIVU, 110 REM, 111 REMU. Handles special cases: divisor 0 gives quotient 0xFFFFFFFF and remainder = dividend; 0x80000000 / -1 gives quotient 0x80000000 and remainder 0. Signed ops use magnitude division with sign fix-up (remainder takes the dividend sign). Asynchronous reset leaves it idle (busy='0', done='0').
+
+## Timing
+
+- Single clock domain. All state changes on the rising edge of `clk`. `rst` is asynchronous, active high.
+- `busy`, `done` and `result` depend only on registered state. They never respond combinationally to `flush`, `start`, `funct3`, `a` or `b`.
+- **Acceptance edge (E0):** a rising edge at which `rst='0'`, `flush='0'`, `start='1'`, `busy='0'` and `done='0'`. At E0 the unit samples `a`, `b` and `funct3`. They are not sampled at any other time.
+- **Latency:** let N be the number of rising edges from E0 to the edge after which `done='1'`. N is in the range 1 to 36 inclusive. It may depend on operand values, so consumers and tests must wait for `done` and never count cycles. With no `flush` or `rst`:
+  - after edges E0 to E(N-1), `busy='1'` and `done='0'`, so `busy` is high for exactly N consecutive cycles;
+  - after edge E(N), `busy='0'`, `done='1'` and `result` is valid;
+  - after edge E(N+1), `done='0'` and `busy='0'`, unless that edge is itself an acceptance edge. It cannot be, because `done='1'` is sampled there.
+- `done` is high for exactly one clock cycle per accepted and non-aborted operation. `busy` and `done` are never high together.
+- **`start` is ignored** at any edge where `busy='1'` or `done='1'`, so a caller may hold `start='1'` continuously through the `done` cycle without re-triggering. If `start` is still `'1'` at the first edge after the `done` cycle, a new operation is accepted with the inputs present at that edge. The earliest back-to-back acceptance is therefore edge E(N+2).
+- **`flush`** is sampled synchronously at every rising edge and has priority over `start` and over completion. After any edge with `flush='1'`, `busy='0'` and `done='0'`, the operation in progress is discarded, and no `done` pulse is ever produced for it. This holds even if that edge would otherwise have been E(N). A `start='1'` at the same edge is not accepted. `flush='1'` while idle has no visible effect.
+- `result` is guaranteed only while `done='1'`. At all other times its value is unspecified and must not be consumed.
+
+## Reset
+
+- While `rst='1'`, without waiting for a clock edge, `busy='0'` and `done='0'`. Any operation in progress is discarded and never produces `done`.
+- `start` is not accepted at any edge where `rst='1'`.
+- After `rst` returns to `'0'` the unit is idle and accepts a start at the next qualifying rising edge.
+- `result` during and after reset is unspecified until the next `done='1'`.
+
+## Behavior
+
+| Port | Dir | Semantics |
+|---|---|---|
+| `clk` | in | Clock, rising-edge active. |
+| `rst` | in | Asynchronous reset, active high. Forces idle. |
+| `flush` | in | Synchronous abort, active high. Has priority over `start` and over completion. |
+| `start` | in | Request, level-sensitive. Effective only at an acceptance edge. |
+| `funct3` | in | Operation selector, sampled at E0. |
+| `a` | in | Dividend (`rs1`), sampled at E0. |
+| `b` | in | Divisor (`rs2`), sampled at E0. |
+| `busy` | out | `'1'` from the cycle after E0 until the cycle before `done`. `'0'` otherwise. |
+| `done` | out | One-cycle pulse marking `result` valid for the accepted operation. |
+| `result` | out | 32-bit result of the accepted operation, valid while `done='1'`. |
+
+- The result is a pure function of the values of `a`, `b` and `funct3` sampled at E0. Changes on these inputs after E0 have no effect on the operation in progress, on its `result`, or on its latency class.
+- Each accepted operation is independent. The result never depends on earlier operations, aborted operations, or earlier input values.
+- Exactly one `done` pulse occurs per accepted operation that is not aborted by `flush` or `rst`. No `done` pulse occurs without a preceding acceptance.
+- The unit never raises any exception or error indication. Every input combination yields a defined result.
+
+## Operations
+
+Selector: `funct3` sampled at E0. In the definitions, `A` and `B` are the sampled `a` and `b`. `sA` and `sB` are their two's-complement signed values, and `uA` and `uB` are their unsigned values. Results are 32-bit.
+
+| `funct3` | Name | Result when `B ≠ 0` and no overflow | `B = 0` | Overflow (`A = 0x80000000`, `B = 0xFFFFFFFF`) |
+|---|---|---|---|---|
+| `100` | DIV | signed quotient `sA / sB`, truncated toward zero | `0xFFFFFFFF` | `0x80000000` |
+| `101` | DIVU | unsigned quotient `floor(uA / uB)` | `0xFFFFFFFF` | n/a (ordinary: `0x00000000`) |
+| `110` | REM | signed remainder `sA − sB × trunc(sA / sB)`. Its sign equals the sign of `sA`, or it is zero. | `A` | `0x00000000` |
+| `111` | REMU | unsigned remainder `uA mod uB` | `A` | n/a (ordinary: `0x80000000`) |
+
+- For every non-special case, `quotient × B + remainder = A` (mod 2³²) and `|remainder| < |B|`.
+- `funct3(2)` is not examined. Encodings `000`, `001`, `010`, `011` behave exactly as `100`, `101`, `110`, `111` respectively. The integrating CPU is expected to assert `start` only with `funct3(2)='1'`.
+
+## Edge cases
+
+- **Divisor zero**, for any `A` including `0` and `0x80000000`: DIV and DIVU give `0xFFFFFFFF`, and REM and REMU give `A` unchanged.
+- **Signed overflow** (`A=0x80000000`, `B=0xFFFFFFFF`): DIV gives `0x80000000` and REM gives `0x00000000`. The same operands under DIVU and REMU are ordinary and give `0x00000000` and `0x80000000`.
+- **`A=0x80000000` with other divisors:** DIV by `1` gives `0x80000000` with REM `0`. DIV by `0x80000000` gives `1` with REM `0`. DIV by `2` gives `0xC0000000` with REM `0`.
+- **`B=0x80000000` with a smaller-magnitude dividend:** DIV gives `0` and REM gives `A`. For example, `A=0xFFFFFFFF` gives REM `0xFFFFFFFF`.
+- **Remainder sign follows the dividend, never the divisor:** `7 rem −2 = 1` and `−7 rem 2 = −1`. A zero remainder is `0x00000000`.
+- **Unsigned `uA < uB`:** the quotient is `0` and the remainder is `A`.
+- **`A = 0`, `B ≠ 0`:** all four operations return `0`.
+- **Special cases use the same handshake.** `busy` is raised after E0, there is a single `done` pulse, and N is in the range 1 to 36.
+- **`start` held high through the `done` cycle** does not start a new operation at that edge.
+- **`flush` at the edge that would complete the operation:** there is no `done` pulse and the unit is idle afterwards.
+- **`flush` and `start` both high while idle:** no acceptance occurs. Acceptance happens at the first later edge with `flush='0'` and `start='1'`.
+- **`flush` during the `done` cycle:** `done` falls on the next edge as usual, and `start` at that edge is not accepted.
+- **`rst` asserted mid-operation:** `busy` and `done` go low immediately, without waiting for an edge. No `done` appears later.
+
+## Test strategy
+
+All tests use a Python reference model. It applies the special cases first and otherwise uses truncating signed or unsigned division on 32-bit values. Each check drives the inputs, pulses or holds `start`, waits for `done` with a timeout of 40 cycles, and samples `result` in the `done` cycle. Every operation test also asserts that N is in the range 1 to 36, that `busy` is high on all cycles between acceptance and `done`, that `busy='0'` when `done='1'`, and that `done` lasts exactly one cycle.
+
+1. **Reset.**
+   - Assert `rst` with no clock edge and check `busy='0'` and `done='0'`.
+   - Hold `rst='1'` and `start='1'` over several edges. Check that there is no `busy` and no `done`, including for 40 cycles after `rst` is released with `start='0'`.
+   - Start an operation, assert `rst` between clock edges while `busy='1'`, and check that `busy` falls before the next edge and that no `done` ever occurs.
+
+2. **Operation selection (control class: `funct3`).** Operands are fixed and only `funct3` varies. All four expected results must be pairwise distinct, so a wrong selection cannot pass.
+
+   | `a` | `b` | DIV | DIVU | REM | REMU |
+   |---|---|---|---|---|---|
+   | `0xFFFFFFF9` | `0x00000002` | `0xFFFFFFFD` | `0x7FFFFFFC` | `0xFFFFFFFF` | `0x00000001` |
+   | `0xDEADBEEF` | `0x00000003` | `0xF4E494FB` | `0x4A39EA4F` | `0xFFFFFFFE` | `0x00000002` |
+
+   Repeat the first row with `funct3` = `000`, `001`, `010`, `011` and expect the same results as `100` to `111`.
+
+3. **Operand routing (dividend versus divisor).** Hold `funct3` and swap `a` and `b`.
+   - `a=100`, `b=7`: DIVU gives `14` and REMU gives `2`.
+   - `a=7`, `b=100`: DIVU gives `0` and REMU gives `7`.
+   - The results differ in both orders, so swapped operands are detected.
+
+4. **Sign handling.** The magnitudes are fixed at 7 and 2 and one sign varies at a time, for DIV and REM.
+
+   | `a` | `b` | DIV | REM |
+   |---|---|---|---|
+   | `7` | `2` | `3` | `1` |
+   | `−7` | `2` | `−3` (`0xFFFFFFFD`) | `−1` (`0xFFFFFFFF`) |
+   | `7` | `−2` | `−3` | `1` |
+   | `−7` | `−2` | `3` | `−1` |
+
+   These rows distinguish truncation from flooring and a remainder that follows the dividend sign from one that follows the divisor sign. Run the same four operand pairs under DIVU and REMU and compare with the reference model, to prove that no sign fix-up leaks into the unsigned operations.
+
+5. **Divide by zero.** Use `b=0` with `a` in {`0x12345678`, `0x80000000`, `0xFFFFFFFF`, `0x00000000`} and all four `funct3` values. Expect quotient `0xFFFFFFFF` and remainder equal to `a`. The distinct `a` values prove that the remainder is routed from the dividend.
+
+6. **Signed overflow and neighbours.** Vary one operand at a time around the overflow pair `a=0x80000000`, `b=0xFFFFFFFF`.
+   - The pair itself, under all four `funct3` values: DIV `0x80000000`, REM `0`, DIVU `0`, REMU `0x80000000`.
+   - `a=0x80000001`, `b=0xFFFFFFFF`: DIV `0x7FFFFFFF`, REM `0`.
+   - `a=0x7FFFFFFF`, `b=0xFFFFFFFF`: DIV `0x80000001`, REM `0`.
+   - `a=0x80000000`, `b=1`: DIV `0x80000000`, REM `0`.
+   - `a=0x80000000`, `b=0x80000000`: DIV `1`, REM `0`.
+   - `a=0x80000000`, `b=2`: DIV `0xC0000000`, REM `0`.
+   - `a=0xFFFFFFFF`, `b=0x80000000`: DIV `0`, REM `0xFFFFFFFF`.
+
+7. **Unsigned boundaries.**
+   - `0xFFFFFFFF / 1`: quotient `0xFFFFFFFF`, remainder `0`.
+   - `0xFFFFFFFF / 0xFFFFFFFF`: quotient `1`, remainder `0`.
+   - `0xFFFFFFFE / 0xFFFFFFFF`: quotient `0`, remainder `0xFFFFFFFE`.
+   - `0 / 5`: quotient `0`, remainder `0`.
+   - `1 / 1`: quotient `1`, remainder `0`.
+   - `0x80000000 / 3`: quotient `0x2AAAAAAA`, remainder `2`.
+   - Walking-one dividend: for `a = 1 << k`, k from 0 to 31, with `b=1`, DIVU must return `a`. This proves that every quotient bit position is produced.
+   - Walking-one divisor: for `a=0xFFFFFFFF` and `b = 1 << k`, DIVU must return `0xFFFFFFFF >> k` and REMU must return `(1 << k) − 1`.
+
+8. **Randomised equivalence.** Run at least 2000 random triples of `funct3` in `100` to `111`, `a` and `b` against the reference model. Bias the operands towards small divisors, equal operands, values near `0`, `0x7FFFFFFF`, `0x80000000` and `0xFFFFFFFF`, and `b=0`. For non-special cases also check that the DUT's quotient and remainder for the same operands satisfy `q × b + r ≡ a` (mod 2³²).
+
+9. **Input capture.** Start with the row-1 operands of test 2 and `funct3=100`. One cycle after acceptance, change `a`, `b` and `funct3` to a different triple whose result differs, for example `a=100`, `b=7`, `funct3=111`, with `start='0'`. The result at `done` must be that of the original triple, `0xFFFFFFFD`.
+
+10. **`start` ignored while busy and in the `done` cycle.**
+    - Hold `start='1'` from acceptance through the `done` cycle with operands A. During `busy`, switch the inputs to operands B, which have a distinct result. Expect a single `done` carrying result A.
+    - Deassert `start` at the edge that ends the `done` cycle. Check that there is no `busy` and no second `done` for 40 cycles.
+    - Variant: keep `start='1'` past the `done` cycle. Expect a second acceptance at the edge ending the `done` cycle plus one, that is E(N+2), and a second `done` carrying result B.
+
+11. **Independence and back-to-back operation.** Run sequences of operations with differing `funct3` and operands, with `start` reasserted as early as allowed. Every result must match the reference model, whatever the preceding operation was. Include a special case immediately after an ordinary case and the reverse.
+
+12. **Flush.**
+    - Abort mid-operation: for several offsets k after acceptance (k = 1, 2, 16 and N−1), pulse `flush` for one edge. Check `busy='0'` and `done='0'` on the following cycle and no `done` for 40 cycles. Then run a new operation with different operands and check that its result is correct, with no contamination from the aborted one.
+    - Abort at completion: first measure N for a given operand set, then rerun it with `flush='1'` at edge E(N). Expect no `done` pulse.
+    - `flush` with `start`: while idle, drive both high for one edge and expect no `busy`. Then drop `flush` with `start` still high and expect acceptance and a correct result.
+    - `flush` while idle with `start='0'`: `busy` and `done` remain `'0'`.
+    - `flush` during the `done` cycle with `start='1'`: `done` falls and no acceptance occurs at that edge.
+
+13. **Latency bound for special cases.** For divide by zero and for signed overflow, assert the same handshake shape and that N is in the range 1 to 36.

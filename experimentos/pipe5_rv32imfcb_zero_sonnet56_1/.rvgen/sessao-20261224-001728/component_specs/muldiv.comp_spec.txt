@@ -1,0 +1,246 @@
+# Component semantic contract: muldiv
+
+## Public interface
+```vhdl
+entity muldiv is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        op : in std_logic_vector(2 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0)
+    );
+end muldiv;
+```
+
+## Responsibility
+RV32M unit; op = funct3. MUL* uses one registered 33x33 signed multiply and finishes in one or two cycles. DIV* and REM* use an iterative radix-2 restoring divider, with no '/' or 'rem' operators, and handle divide-by-zero and INT_MIN/-1.
+
+Handshake (the same for all sequential units): while idle, a rising edge with start = '1' latches the operands and op. done = '1' for exactly one cycle with result valid. start is ignored during that done cycle, and the unit returns to idle on the next edge. busy = '1' while computing. Asynchronous reset returns it to idle.
+
+## Timing
+
+**Edges and cycles**
+- The unit is clocked on the rising edge of `clk`.
+- A rising edge is an **accepting edge** (`E0`) when `rst = '0'`, the unit is idle and `start = '1'`.
+- `Ek` is the k-th rising edge after `E0`. **Cycle k** is the interval between `E(k-1)` and `Ek`.
+- Output values for cycle k are those settled after `E(k-1)` and observed before `Ek`.
+
+**Latency**
+
+Each accepted operation has a latency `N`: the number of the cycle in which `done = '1'`.
+
+| Operation class | Allowed `N` |
+|---|---|
+| `MUL`, `MULH`, `MULHSU`, `MULHU` | 1 or 2 |
+| `DIV`, `DIVU`, `REM`, `REMU`, including special cases | 1 to 35 |
+
+Users of the unit must wait for `done` and must not depend on a particular `N` within these ranges.
+
+**Handshake sequence**
+
+| Interval or edge | `busy` | `done` | `result` | `start` |
+|---|---|---|---|---|
+| Idle, before `E0` | `0` | `0` | unspecified | sampled at each rising edge |
+| Cycles 1 to N−1 | `1` | `0` | unspecified | ignored |
+| Cycle N (done cycle) | `0` | `1` | valid | ignored |
+| `EN`, which ends the done cycle | — | — | — | ignored; the unit returns to idle |
+| Cycle N+1 | `0` | `0` | unspecified | sampled at `E(N+1)` |
+
+- `done` is high for exactly one cycle per accepted, unaborted operation.
+- `busy` and `done` are never high at the same time.
+- When `N = 1`, `busy` is never asserted for that operation.
+- If `start` is held high continuously, the next operation is accepted at `E(N+1)`, not at `EN`.
+- `busy` does not rise combinationally with `start`. It is still `0` before `E0`.
+- Changes on `start`, `op`, `a` or `b` between clock edges have no immediate effect on `busy`, `done` or `result`.
+
+## Reset
+
+`rst` is asynchronous and active high.
+
+- Asserting `rst` forces `busy = '0'` and `done = '0'` without waiting for a clock edge.
+- It returns the unit to idle from any point, including during computation or during the done cycle.
+- An aborted operation never produces a later `done`.
+- While `rst = '1'`, no operation is accepted, whatever the value of `start`.
+- After `rst` is released, the first rising edge with `start = '1'` is an accepting edge.
+- `result` is unspecified during and after reset until the next done cycle.
+
+## Behavior
+
+**Inputs**
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; rising edge active |
+| `rst` | Asynchronous reset, active high |
+| `start` | Request to begin an operation; honored only while idle |
+| `op` | Operation selector, equal to the RV32M `funct3` |
+| `a` | First operand (`rs1`): multiplicand or dividend |
+| `b` | Second operand (`rs2`): multiplier or divisor |
+
+**Outputs**
+
+| Port | Meaning |
+|---|---|
+| `busy` | `1` while an accepted operation is computing and its done cycle has not begun |
+| `done` | One-cycle completion pulse |
+| `result` | 32-bit result of the accepted operation; meaningful only while `done = '1'` |
+
+**Operand capture**
+- `op`, `a` and `b` are captured together at `E0`.
+- The result depends only on those captured values.
+- Later changes to `op`, `a`, `b` or `start` do not alter the result or latency of the operation in progress.
+
+**Independence between operations**
+- The result of an operation does not depend on any earlier operation, completed or aborted.
+- There are no flags, exceptions or other state visible to the user.
+
+**Consumption**
+- A consumer must capture `result` during the done cycle. The value is not guaranteed to be held afterwards.
+
+## Operations
+
+In the formulas below:
+- `S(x)` is `x` read as a 32-bit two's-complement integer.
+- `U(x)` is `x` read as a 32-bit unsigned integer.
+- Products are exact 64-bit values.
+- Division truncates toward zero.
+
+| `op` | Name | `result` |
+|---|---|---|
+| `000` | `MUL` | bits `[31:0]` of `S(a) × S(b)` (identical for any signedness) |
+| `001` | `MULH` | bits `[63:32]` of `S(a) × S(b)` |
+| `010` | `MULHSU` | bits `[63:32]` of `S(a) × U(b)` |
+| `011` | `MULHU` | bits `[63:32]` of `U(a) × U(b)` |
+| `100` | `DIV` | signed quotient of `S(a) / S(b)` |
+| `101` | `DIVU` | unsigned quotient of `U(a) / U(b)` |
+| `110` | `REM` | signed remainder of `S(a) / S(b)`; zero or the sign of `a` |
+| `111` | `REMU` | unsigned remainder of `U(a) / U(b)` |
+
+All eight encodings are valid. Behavior for inputs containing values other than `0` and `1` is unspecified.
+
+For a nonzero divisor, excluding signed overflow, `a = quotient × b + remainder` and `|remainder| < |b|`, under the matching signed or unsigned reading.
+
+## Edge cases
+
+**Divide by zero** (`b = 0x00000000`), for any `a`:
+
+| Operation | `result` |
+|---|---|
+| `DIV`, `DIVU` | `0xFFFFFFFF` |
+| `REM`, `REMU` | `a` |
+
+**Signed overflow** (`a = 0x80000000`, `b = 0xFFFFFFFF`):
+
+| Operation | `result` |
+|---|---|
+| `DIV` | `0x80000000` |
+| `REM` | `0x00000000` |
+| `DIVU` | `0x00000000` (ordinary unsigned division) |
+| `REMU` | `0x80000000` (ordinary unsigned division) |
+
+**Other boundaries**
+- A zero dividend with a nonzero divisor gives quotient 0 and remainder 0.
+- If the dividend magnitude is smaller than the divisor magnitude, the quotient is 0 and the remainder is `a`.
+- A multiplication by zero gives 0 for all four multiply operations.
+- Special cases use the same handshake as every other operation.
+- A `start` pulse that occurs only during `busy` or during the done cycle is lost. It is not queued.
+
+## Test strategy
+
+### Common procedure and checks
+
+1. Drive inputs away from the rising edge.
+2. Present `start = '1'` for one accepting edge.
+3. Sample `busy`, `done` and `result` in every following cycle, after signals settle.
+4. Fail if `done` does not appear within the class bound (2 for multiply, 35 for divide).
+5. In every cycle before the done cycle, require `busy = '1'` and `done = '0'`.
+6. In the done cycle, require `busy = '0'`, `done = '1'` and `result` equal to the expected value.
+7. In the following cycle, require `busy = '0'` and `done = '0'`.
+
+Expected values come from an independent integer reference model of the Operations and Edge cases sections. The model must implement truncation toward zero explicitly, because Python `//` rounds toward negative infinity.
+
+### Operation decoding
+
+Hold the operands fixed and vary only `op`. The causal relation is that `op` selects which arithmetic function of the same pair appears on `result`.
+
+With `a = 0x80000003` and `b = 0xFFFFFFFB`:
+
+| `op` | Expected `result` |
+|---|---|
+| `000` | `0x7FFFFFF1` |
+| `001` | `0x00000002` |
+| `010` | `0x80000005` |
+| `011` | `0x80000000` |
+
+With `a = 0xFFFFFF9C` and `b = 0x00000007`:
+
+| `op` | Expected `result` |
+|---|---|
+| `100` | `0xFFFFFFF2` |
+| `101` | `0x24924916` |
+| `110` | `0xFFFFFFFE` |
+| `111` | `0x00000002` |
+
+### Operand order and signedness
+
+- **Order:** exchange `a` and `b` with `op = 010`. `(0x80000003, 0xFFFFFFFB)` gives `0x80000005`, and the exchanged pair gives `0xFFFFFFFD`.
+- **Divide order:** `DIVU(100, 7) = 14`, while `DIVU(7, 100) = 0`. `REMU` gives 2 and 7 respectively.
+- **Sign control:** for all four divide operations, run `(100, 7)`, `(-100, 7)`, `(100, -7)` and `(-100, -7)`. Each step that changes only one operand's sign isolates that sign.
+
+| `(a, b)` | `DIV` | `REM` | `DIVU` | `REMU` |
+|---|---|---|---|---|
+| `(100, 7)` | 14 | 2 | 14 | 2 |
+| `(-100, 7)` | -14 | -2 | `0x24924916` | 2 |
+| `(100, -7)` | -14 | 2 | 0 | 100 |
+| `(-100, -7)` | 14 | -2 | 0 | `0xFFFFFF9C` |
+
+### Data width and bit positions
+
+For each of the following, vary one operand bit position at a time over 0 to 31, holding `op` and the other operand fixed:
+
+| Stimulus | Relation checked |
+|---|---|
+| `MUL(1<<i, 0x00000003)` | every input bit of `a` reaches the low product |
+| `MUL(0x00000003, 1<<i)` | every input bit of `b` reaches the low product |
+| `MULHU(1<<i, 0xFFFFFFFF)` and the exchanged pair | high-half slicing |
+| `DIVU(1<<i, 3)` and `REMU(1<<i, 3)` | every dividend bit is used |
+| `DIVU(0xFFFFFFFF, 1<<i)` and `REMU(0xFFFFFFFF, 1<<i)` | every divisor bit is used |
+
+Also check `DIVU` and `REMU` of `(0xFFFFFFFF, 0x80000001)`, expecting 1 and `0x7FFFFFFE`.
+
+### Boundary values
+
+- Run all eight operations on the Cartesian product of `{0, 1, 2, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF}` for both `a` and `b`.
+- Explicitly assert the divide-by-zero table with several distinct nonzero values of `a`, including positive and negative ones.
+- Explicitly assert the signed overflow table.
+- Vary only `b` from `0xFFFFFFFF` to `0xFFFFFFFE` with `a = 0x80000000`. `DIV` changes from `0x80000000` to `0x40000000`.
+- Vary only `a` from `0x80000000` to `0x80000001` with `b = 0xFFFFFFFF`. `DIV` changes from `0x80000000` to `0x7FFFFFFF`.
+
+### Randomized comparison
+
+Using a fixed seed, run at least 200 random operand pairs per opcode. Bias part of the set toward small divisors, zero and sign boundaries.
+
+### Handshake and capture
+
+Run each of these for at least one multiply and one divide operation:
+
+- **Capture of `a`:** after `E0`, change only `a` to a value that would give a different result. The original result is required.
+- **Capture of `b` and `op`:** repeat, changing only `b`, then only `op`, including a change from multiply to divide and the reverse.
+- **Start while busy:** pulse `start` with different inputs during a divide. The result and completion cycle must be unaffected, and no second `done` may follow.
+- **Start in done cycle:** assert `start` only across `EN`, then deassert it. No operation may begin.
+- **Continuous start:** hold `start` high and apply distinct operands for the next operation. It must be accepted at `E(N+1)`, giving exactly one idle cycle between `done` and the next operation's cycle 1.
+- **Idle:** with `start = '0'`, toggle `op`, `a` and `b` for several cycles. `busy` and `done` stay `0`.
+- **Back-to-back:** run all ordered pairs of opcodes consecutively with distinct operands, to detect leftover state.
+
+### Reset
+
+- Assert `rst` between clock edges during a divide. `busy` and `done` must be `0` before the next edge.
+- Assert `rst` during a done cycle. `done` must drop immediately.
+- Hold `rst` with `start = '1'` across several edges. No operation may begin.
+- After release, confirm that no stale `done` appears over at least 40 idle cycles.
+- Then run a new operation and check its correct result and handshake.

@@ -1,0 +1,320 @@
+# Component semantic contract: decoder
+
+## Public interface
+```vhdl
+entity decoder is
+    port(
+        instr : in std_logic_vector(31 downto 0);
+        rs1 : out std_logic_vector(4 downto 0);
+        rs2 : out std_logic_vector(4 downto 0);
+        rs3 : out std_logic_vector(4 downto 0);
+        rd : out std_logic_vector(4 downto 0);
+        imm : out std_logic_vector(31 downto 0);
+        use_rs1 : out std_logic;
+        use_rs2 : out std_logic;
+        use_frs1 : out std_logic;
+        use_frs2 : out std_logic;
+        use_frs3 : out std_logic;
+        x_we : out std_logic;
+        f_we : out std_logic;
+        ex_unit : out std_logic_vector(2 downto 0);
+        alu_op : out std_logic_vector(5 downto 0);
+        alu_a_pc : out std_logic;
+        alu_b_imm : out std_logic;
+        md_op : out std_logic_vector(2 downto 0);
+        fp_op : out std_logic_vector(4 downto 0);
+        is_fp : out std_logic;
+        uses_rm : out std_logic;
+        rm : out std_logic_vector(2 downto 0);
+        is_load : out std_logic;
+        is_store : out std_logic;
+        mem_funct3 : out std_logic_vector(2 downto 0);
+        is_branch : out std_logic;
+        is_jal : out std_logic;
+        is_jalr : out std_logic;
+        csr_op : out std_logic_vector(1 downto 0);
+        csr_imm : out std_logic;
+        csr_addr : out std_logic_vector(11 downto 0);
+        sys_op : out std_logic_vector(1 downto 0);
+        illegal : out std_logic
+    );
+end decoder;
+```
+
+## Responsibility
+Combinational decode of the expanded 32-bit instruction into all control signals, register indices and the selected immediate (I, S, B, U or J).
+
+ex_unit: 000 ALU (including LUI, AUIPC, jumps, branches, load/store and system), 001 MULDIV, 010 FPU_ADDMUL, 011 FPU_DIVSQRT, 100 FPU_MISC, 101 CSR.
+
+alu_op (decimal): 0 ADD, 1 SUB, 2 SLL, 3 SLT, 4 SLTU, 5 XOR, 6 SRL, 7 SRA, 8 OR, 9 AND, 10 SH1ADD, 11 SH2ADD, 12 SH3ADD, 13 ANDN, 14 ORN, 15 XNOR, 16 MIN, 17 MINU, 18 MAX, 19 MAXU, 20 ZEXTH, 21 ROL, 22 ROR, 23 CLZ, 24 CTZ, 25 CPOP, 26 SEXTB, 27 SEXTH, 28 ORCB, 29 REV8, 30 BCLR, 31 BEXT, 32 BINV, 33 BSET, 34 CZEQZ, 35 CZNEZ, 36 PASSB.
+
+fp_op (decimal): 0 ADD, 1 SUB, 2 MUL, 3 MADD, 4 MSUB, 5 NMSUB, 6 NMADD, 7 DIV, 8 SQRT, 9 SGNJ, 10 SGNJN, 11 SGNJX, 12 MIN, 13 MAX, 14 FEQ, 15 FLT, 16 FLE, 17 CVT_W, 18 CVT_WU, 19 CVT_S_W, 20 CVT_S_WU, 21 MV_X_W, 22 MV_W_X, 23 CLASS.
+
+Other encodings:
+- alu_a_pc = '1' selects PC (AUIPC).
+- alu_b_imm = '1' selects the immediate.
+- LUI uses PASSB with the immediate.
+- md_op = funct3.
+- csr_op = funct3(1:0): 01 RW, 10 RS, 11 RC. csr_imm = funct3(2).
+- sys_op: 00 none, 01 ECALL, 10 EBREAK, 11 MRET.
+- mem_funct3 = funct3.
+
+is_fp = '1' for every F instruction, including FLW and FSW. uses_rm = '1' only for operations with an rm field: add, sub, mul, the four FMA, div, sqrt and the four fcvt.
+
+FENCE (funct3 = 000, any other fields) is a NOP. All use_* and write flags are '0' for a NOP. illegal = '1' for unknown opcode, funct or fmt encodings, including wrong rs2 on unary operations and SYSTEM words other than the exact ECALL, EBREAK and MRET. CSR existence and permissions are checked in csr_unit.
+
+## Timing
+
+- `decoder` is purely combinational. It has no clock, no state and no handshake.
+- Every output is a function of the current value of `instr` only. It settles in the same cycle, after combinational delay.
+- Identical `instr` values always give identical outputs, regardless of what came before.
+- Every output has a defined value for every binary value of `instr`. Non-binary input values (`U`, `X`, `Z` and so on) are outside the contract.
+
+## Reset
+
+none
+
+## Behavior
+
+`instr` is an already expanded 32-bit instruction. The decoder knows nothing about compressed encodings.
+
+Notation: `opcode = instr[6:0]`, `funct3 = instr[14:12]`, `funct7 = instr[31:25]`, `fmt = instr[26:25]`, `rs2f = instr[24:20]`.
+
+### Raw field outputs
+
+These are always driven from the stated bits, for legal, NOP and illegal words alike.
+
+| Output | Value |
+|---|---|
+| `rd` | `instr[11:7]` |
+| `rs1` | `instr[19:15]` (also the CSR `zimm`) |
+| `rs2` | `instr[24:20]` |
+| `rs3` | `instr[31:27]` |
+| `md_op` | `instr[14:12]` |
+| `rm` | `instr[14:12]` |
+| `mem_funct3` | `instr[14:12]` (also the branch condition selector) |
+| `csr_addr` | `instr[31:20]` |
+
+A register index or selector output has meaning only when the corresponding control output says it is used.
+
+### Immediate
+
+`imm` depends only on `opcode`, even when the word is illegal.
+
+| Format | Opcodes | `imm[31:0]` |
+|---|---|---|
+| S | `0100011`, `0100111` | 20 × `instr[31]`, `instr[31:25]`, `instr[11:7]` |
+| B | `1100011` | 19 × `instr[31]`, `instr[31]`, `instr[7]`, `instr[30:25]`, `instr[11:8]`, `0` |
+| U | `0110111`, `0010111` | `instr[31:12]`, 12 × `0` |
+| J | `1101111` | 11 × `instr[31]`, `instr[31]`, `instr[19:12]`, `instr[20]`, `instr[30:21]`, `0` |
+| I | every other opcode | 20 × `instr[31]`, `instr[31:20]` |
+
+Fields are listed from most significant to least significant.
+
+### Inactive control vector
+
+The following values are the default for all control outputs:
+
+- `use_rs1`, `use_rs2`, `use_frs1`, `use_frs2`, `use_frs3`, `x_we`, `f_we` are `0`.
+- `alu_a_pc`, `alu_b_imm`, `is_fp`, `uses_rm`, `is_load`, `is_store`, `is_branch`, `is_jal`, `is_jalr`, `csr_imm`, `illegal` are `0`.
+- `ex_unit = "000"`, `alu_op = 0`, `fp_op = 0`, `csr_op = "00"`, `sys_op = "00"`.
+
+Every control output keeps this default unless `## Operations` states otherwise for the decoded instruction.
+
+- A **NOP** (FENCE) produces exactly the inactive vector.
+- An **illegal** word produces the inactive vector except `illegal = '1'`. No partial decode is visible: it requests no register read or write, memory access, control transfer, CSR access or system operation.
+
+### Meaning of the control outputs
+
+| Output | `'1'` or selected value means |
+|---|---|
+| `use_rs1`, `use_rs2` | the instruction reads integer register `rs1` or `rs2` |
+| `use_frs1`, `use_frs2`, `use_frs3` | the instruction reads FP register `rs1`, `rs2` or `rs3` |
+| `x_we` | the instruction writes integer register `rd` |
+| `f_we` | the instruction writes FP register `rd` |
+| `alu_a_pc` | ALU operand A is the PC, not integer `rs1` |
+| `alu_b_imm` | ALU operand B is `imm`, not integer `rs2` |
+| `is_fp` | the instruction belongs to the F extension, including FLW and FSW |
+| `uses_rm` | the instruction has a rounding-mode field |
+| `is_load`, `is_store` | memory read or write, integer or FP |
+| `is_branch`, `is_jal`, `is_jalr` | control-transfer class |
+
+`ex_unit`: `000` ALU, `001` MULDIV, `010` FPU_ADDMUL, `011` FPU_DIVSQRT, `100` FPU_MISC, `101` CSR.
+
+### Responsibilities left to other components
+
+- `x_we` is **not** gated by `rd = 0`. Consumers must discard writes to `x0` and must not forward from them. `f_we` with `rd = 0` is a real write to `f0`.
+- `use_rs1` and `use_rs2` are not gated by an index of zero.
+- `rm` is not validated, so reserved values `101`, `110` and `111` do not set `illegal`. The consumer must check the effective rounding mode when `uses_rm = '1'`.
+- `mstatus.FS` is not considered.
+- CSR existence, permissions and suppression of CSR writes are not considered.
+- The link value and branch or jump targets are not described by `alu_a_pc` for JAL or branches.
+
+## Operations
+
+Only non-default control outputs are listed. A word that matches no row, and is not the FENCE NOP, is illegal.
+
+### Upper immediate, jumps, branches and memory (`ex_unit = 000`)
+
+| Instruction | `opcode` | `funct3` | Non-default outputs |
+|---|---|---|---|
+| LUI | `0110111` | any | `alu_op=36` (PASSB), `alu_b_imm`, `x_we` |
+| AUIPC | `0010111` | any | `alu_op=0`, `alu_a_pc`, `alu_b_imm`, `x_we` |
+| JAL | `1101111` | any | `is_jal`, `x_we` |
+| JALR | `1100111` | `000` | `is_jalr`, `use_rs1`, `alu_b_imm`, `x_we` |
+| BEQ, BNE, BLT, BGE, BLTU, BGEU | `1100011` | `000`, `001`, `100`, `101`, `110`, `111` | `is_branch`, `use_rs1`, `use_rs2` |
+| LB, LH, LW, LBU, LHU | `0000011` | `000`, `001`, `010`, `100`, `101` | `is_load`, `use_rs1`, `alu_b_imm`, `x_we` |
+| SB, SH, SW | `0100011` | `000`, `001`, `010` | `is_store`, `use_rs1`, `use_rs2`, `alu_b_imm` |
+| FLW | `0000111` | `010` | `is_load`, `is_fp`, `use_rs1`, `alu_b_imm`, `f_we` |
+| FSW | `0100111` | `010` | `is_store`, `is_fp`, `use_rs1`, `use_frs2`, `alu_b_imm` |
+
+### OP-IMM (`opcode = 0010011`)
+
+All rows set `use_rs1`, `alu_b_imm`, `x_we`, with `ex_unit=000`. `use_rs2` is `0`.
+
+| Instruction | `funct3` | `funct7` | `rs2f` | `alu_op` |
+|---|---|---|---|---|
+| ADDI | `000` | any | any | 0 |
+| SLTI | `010` | any | any | 3 |
+| SLTIU | `011` | any | any | 4 |
+| XORI | `100` | any | any | 5 |
+| ORI | `110` | any | any | 8 |
+| ANDI | `111` | any | any | 9 |
+| SLLI | `001` | `0000000` | any | 2 |
+| BSETI | `001` | `0010100` | any | 33 |
+| BCLRI | `001` | `0100100` | any | 30 |
+| BINVI | `001` | `0110100` | any | 32 |
+| CLZ | `001` | `0110000` | `00000` | 23 |
+| CTZ | `001` | `0110000` | `00001` | 24 |
+| CPOP | `001` | `0110000` | `00010` | 25 |
+| SEXT.B | `001` | `0110000` | `00100` | 26 |
+| SEXT.H | `001` | `0110000` | `00101` | 27 |
+| SRLI | `101` | `0000000` | any | 6 |
+| SRAI | `101` | `0100000` | any | 7 |
+| RORI | `101` | `0110000` | any | 22 |
+| BEXTI | `101` | `0100100` | any | 31 |
+| ORC.B | `101` | `0010100` | `00111` | 28 |
+| REV8 | `101` | `0110100` | `11000` | 29 |
+
+### OP (`opcode = 0110011`)
+
+All rows set `use_rs1`, `x_we`, and `use_rs2` (except ZEXT.H). `alu_b_imm` is `0`.
+
+`ex_unit=000`:
+
+| `funct7` | `funct3` → instruction (`alu_op`) |
+|---|---|
+| `0000000` | `000` ADD(0), `001` SLL(2), `010` SLT(3), `011` SLTU(4), `100` XOR(5), `101` SRL(6), `110` OR(8), `111` AND(9) |
+| `0100000` | `000` SUB(1), `100` XNOR(15), `101` SRA(7), `110` ORN(14), `111` ANDN(13) |
+| `0010000` | `010` SH1ADD(10), `100` SH2ADD(11), `110` SH3ADD(12) |
+| `0000101` | `100` MIN(16), `101` MINU(17), `110` MAX(18), `111` MAXU(19) |
+| `0000100` | `100` with `rs2f=00000`: ZEXT.H(20), `use_rs2=0` |
+| `0110000` | `001` ROL(21), `101` ROR(22) |
+| `0100100` | `001` BCLR(30), `101` BEXT(31) |
+| `0110100` | `001` BINV(32) |
+| `0010100` | `001` BSET(33) |
+| `0000111` | `101` CZERO.EQZ(34), `111` CZERO.NEZ(35) |
+
+`ex_unit=001`, `funct7=0000001`, `alu_op=0`:
+
+| `md_op = funct3` | `000` | `001` | `010` | `011` | `100` | `101` | `110` | `111` |
+|---|---|---|---|---|---|---|---|---|
+| Instruction | MUL | MULH | MULHSU | MULHU | DIV | DIVU | REM | REMU |
+
+### Fused multiply-add (`fmt = 00`, any `funct3`)
+
+All set `ex_unit=010`, `is_fp`, `uses_rm`, `use_frs1`, `use_frs2`, `use_frs3`, `f_we`.
+
+| Instruction | `opcode` | `fp_op` |
+|---|---|---|
+| FMADD.S | `1000011` | 3 |
+| FMSUB.S | `1000111` | 4 |
+| FNMSUB.S | `1001011` | 5 |
+| FNMADD.S | `1001111` | 6 |
+
+### OP-FP (`opcode = 1010011`)
+
+All rows set `is_fp`. The full 7-bit `funct7` must match, so any `fmt /= 00` is illegal.
+
+| Instruction | `funct7` | `rs2f` | `funct3` | `ex_unit` | `fp_op` | Reads | Write | `uses_rm` |
+|---|---|---|---|---|---|---|---|---|
+| FADD.S | `0000000` | any | any | `010` | 0 | frs1, frs2 | `f_we` | 1 |
+| FSUB.S | `0000100` | any | any | `010` | 1 | frs1, frs2 | `f_we` | 1 |
+| FMUL.S | `0001000` | any | any | `010` | 2 | frs1, frs2 | `f_we` | 1 |
+| FDIV.S | `0001100` | any | any | `011` | 7 | frs1, frs2 | `f_we` | 1 |
+| FSQRT.S | `0101100` | `00000` | any | `011` | 8 | frs1 | `f_we` | 1 |
+| FSGNJ.S | `0010000` | any | `000` | `100` | 9 | frs1, frs2 | `f_we` | 0 |
+| FSGNJN.S | `0010000` | any | `001` | `100` | 10 | frs1, frs2 | `f_we` | 0 |
+| FSGNJX.S | `0010000` | any | `010` | `100` | 11 | frs1, frs2 | `f_we` | 0 |
+| FMIN.S | `0010100` | any | `000` | `100` | 12 | frs1, frs2 | `f_we` | 0 |
+| FMAX.S | `0010100` | any | `001` | `100` | 13 | frs1, frs2 | `f_we` | 0 |
+| FEQ.S | `1010000` | any | `010` | `100` | 14 | frs1, frs2 | `x_we` | 0 |
+| FLT.S | `1010000` | any | `001` | `100` | 15 | frs1, frs2 | `x_we` | 0 |
+| FLE.S | `1010000` | any | `000` | `100` | 16 | frs1, frs2 | `x_we` | 0 |
+| FCVT.W.S | `1100000` | `00000` | any | `100` | 17 | frs1 | `x_we` | 1 |
+| FCVT.WU.S | `1100000` | `00001` | any | `100` | 18 | frs1 | `x_we` | 1 |
+| FCVT.S.W | `1101000` | `00000` | any | `100` | 19 | rs1 | `f_we` | 1 |
+| FCVT.S.WU | `1101000` | `00001` | any | `100` | 20 | rs1 | `f_we` | 1 |
+| FMV.X.W | `1110000` | `00000` | `000` | `100` | 21 | frs1 | `x_we` | 0 |
+| FCLASS.S | `1110000` | `00000` | `001` | `100` | 23 | frs1 | `x_we` | 0 |
+| FMV.W.X | `1111000` | `00000` | `000` | `100` | 22 | rs1 | `f_we` | 0 |
+
+In the Reads column, `frsN` means `use_frsN` and `rs1` means `use_rs1`.
+
+### FENCE and SYSTEM
+
+| Instruction | Match | Non-default outputs |
+|---|---|---|
+| FENCE (includes FENCE.TSO and hints) | `opcode=0001111`, `funct3=000`, all other bits arbitrary | none (NOP) |
+| ECALL | `instr = 0x00000073` | `sys_op="01"` |
+| EBREAK | `instr = 0x00100073` | `sys_op="10"` |
+| MRET | `instr = 0x30200073` | `sys_op="11"` |
+| CSRRW, CSRRS, CSRRC | `opcode=1110011`, `funct3` = `001`, `010`, `011` | `ex_unit=101`, `csr_op=funct3[1:0]`, `use_rs1`, `x_we` |
+| CSRRWI, CSRRSI, CSRRCI | `opcode=1110011`, `funct3` = `101`, `110`, `111` | `ex_unit=101`, `csr_op=funct3[1:0]`, `csr_imm`, `x_we` |
+
+## Edge cases
+
+- `0x00000000`, `0xFFFFFFFF` and any word with `instr[1:0] /= "11"` are illegal.
+- `FENCE.I` (`opcode=0001111`, `funct3=001`) and every other non-zero MISC-MEM `funct3` are illegal.
+- `opcode=1110011` with `funct3=100` is illegal.
+- With `funct3=000`, any SYSTEM word other than the three exact words is illegal. This includes WFI (`0x10500073`) and ECALL, EBREAK or MRET with non-zero `rd` or `rs1`.
+- A CSR instruction with any `csr_addr` is legal here, including read-only or non-existent CSRs.
+- CSR instructions on `fflags`, `frm` or `fcsr` have `is_fp = '0'`.
+- A CSR instruction with `rd=0`, `rs1=0` or `zimm=0` produces the same controls as any other index.
+- Shift-immediate encodings with `instr[25]=1` (RV64 shift amounts) are illegal, because the full `funct7` must match.
+- ZEXT.H, the unary OP-IMM operations, FSQRT, FCVT, FMV and FCLASS are illegal with any `rs2f` other than the listed one.
+- The RV64 REV8 encoding (`imm = 0x6B8`) is illegal.
+- `rm` of `101`, `110` or `111` on a rounding instruction is legal at this component.
+- HINT forms (for example `addi x0, x0, 5` or `add x0, x1, x2`) decode as their base operation.
+
+## Test strategy
+
+### Oracle and method
+
+- A Python reference function, written independently from this document, maps any 32-bit word to the expected values of **all** outputs.
+- Each vector drives `instr`, waits for combinational settling, and compares **every** output. Checking only the outputs of interest is not sufficient.
+- A failure reports the input word in hex, the output name, and the expected and observed values.
+
+### Evidence per behavior
+
+| Behavior | Control classes | Causal relation to show | Stimulus, varying one factor at a time |
+|---|---|---|---|
+| Register indices | `rd`, `rs1`, `rs2`, `rs3` | each output follows only its own bit slice | Start from fields with distinct values (for example `rd=5`, `rs1=10`, `rs2=19`, `rs3` as given by bits 31:27). Sweep one field through 0..31 while the others stay fixed. Use R4 words so that all four are independent. |
+| Raw selectors | `md_op`, `rm`, `mem_funct3` | each equals `funct3` | Sweep `funct3` 0..7 in OP with M, FADD, loads, branches and an illegal opcode. |
+| CSR address | `csr_addr` | equals `instr[31:20]` | Walking one and walking zero over 12 bits, plus `0x001`, `0x300`, `0xC00`, `0xF14`. |
+| Immediate I, S, B, U, J | one per format | each `imm` bit comes from the stated instruction bit | For one legal opcode of each format: all zeros, all ones, and a walking one and walking zero over `instr[31:7]`. Each single-bit case distinguishes a swapped or misplaced source. |
+| Immediate selection | opcode class | the format changes with the opcode only | Hold `instr[31:7]` at an asymmetric pattern (for example from `0xA5C3F6xx`) and sweep all 128 opcodes. |
+| Instruction decode | each row of `## Operations` | the row's selector gives the row's control vector | One vector per instruction with distinct register indices, then a second with different unconstrained fields. Controls must not change. |
+| ALU, MULDIV and FP selectors | `alu_op`, `ex_unit`, `fp_op` | each depends only on the discriminating fields | For neighbouring rows, change one of `funct3`, `funct7`, `rs2f` or `opcode` and check the changed result. |
+| Source and destination class | integer versus FP | reads and writes go to the right register file | Compare pairs: FEQ and FSGNJ, FCVT.W.S and FCVT.S.W, FMV.X.W and FMV.W.X, FLW and LW, FSW and SW, FMA and FADD. |
+| CSR forms | register and immediate | `funct3[2]` selects `csr_imm` and removes `use_rs1`; `funct3[1:0]` selects `csr_op` | All 8 `funct3` values with `rs1` both zero and non-zero, and `rd` both zero and non-zero. |
+| FENCE | NOP | unused fields have no effect on controls | Walking one over `instr[31:15]` and `instr[11:7]`, plus FENCE.TSO (`0x8330000F`) and PAUSE (`0x0100000F`). |
+| System words | ECALL, EBREAK, MRET | only the exact word sets `sys_op` | The three words, then every single-bit flip of each. The oracle decides which flips are legal (for example ECALL to EBREAK, or a flip that yields a CSR instruction). |
+
+### Exhaustive and random sweeps
+
+1. For OP, OP-IMM and OP-FP: all `funct7` (128) × `funct3` (8) × `rs2f` (32), with `rd` and `rs1` fixed and distinct.
+2. For the four FMA opcodes: all `fmt` (4) × `funct3` (8), with distinct `rs1`, `rs2` and `rs3`.
+3. For LOAD, STORE, BRANCH, JALR, LOAD-FP, STORE-FP, MISC-MEM and SYSTEM: all 8 `funct3` values.
+4. All 128 opcodes crossed with all 8 `funct3` values. Every unknown opcode must give `illegal = '1'` with the inactive vector.
+5. At least 20,000 seeded uniform random words, plus 20,000 random words with a forced known opcode. The seed is logged.

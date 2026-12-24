@@ -1,0 +1,502 @@
+# Component semantic contract: fpu_addmul
+
+## Public interface
+```vhdl
+entity fpu_addmul is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        flush : in std_logic;
+        start : in std_logic;
+        opcode : in std_logic_vector(6 downto 0);
+        funct7 : in std_logic_vector(6 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        c : in std_logic_vector(31 downto 0);
+        busy : out std_logic;
+        done : out std_logic;
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0)
+    );
+end fpu_addmul;
+```
+
+## Responsibility
+Multicycle FP unit for FADD.S, FSUB.S, FMUL.S, FMADD.S, FMSUB.S, FNMSUB.S, FNMADD.S, using the same start/busy/done/flush protocol as the divider (operands latched on start; done pulses one cycle with result and flags valid; about 3 clock cycles: unpack + 24x24 multiply, align + add with full-width exact product and sticky, leading-zero normalize + fp_round). Operation is selected from opcode and funct7: opcode 1000011 FMADD, 1000111 FMSUB, 1001011 FNMSUB, 1001111 FNMADD (a*b +/- c with a single rounding of the exact result), opcode 1010011 with funct7 0x00 FADD (a + b), 0x04 FSUB (a - b), 0x08 FMUL (a * b). Full subnormal input support (operands normalized internally). Special cases: any NaN input or invalid operation returns canonical 0x7FC00000; NV for sNaN, inf - inf, 0 * inf (including 0 * inf + qNaN); exact zero result sign is + except RDN gives - (and like-signed zeros keep their sign). Normalized result is handed to fp_round with a 27-bit significand plus sticky; flags = NV & DZ & OF & UF & NX.
+
+## Timing
+
+- All state changes happen on the rising edge of `clk`, or asynchronously while `rst = '1'`.
+- No output depends combinationally on any input other than `rst`. `busy`, `done`, `result` and `flags` change only as a consequence of a rising clock edge or of reset.
+- **Idle** means `busy = '0'` and `done = '0'`.
+- **Acceptance.** An operation is accepted on a rising edge, called `E0`, when all of these hold just before the edge:
+  - `rst = '0'`, `flush = '0'` and `start = '1'`;
+  - the unit is idle.
+- At `E0` the values of `opcode`, `funct7`, `rm`, `a`, `b` and `c` are captured. Later changes on these inputs have no effect on the accepted operation.
+- **Latency.** It is fixed at three clock cycles for every operation and every operand class, special cases included. `E1` to `E5` are the next five rising edges after `E0`.
+
+| Clock period | `busy` | `done` | `result`, `flags` | `start` sampled at the edge ending the period |
+|---|---|---|---|---|
+| before `E0` (idle) | `0` | `0` | unspecified | accepted (this edge is `E0`) |
+| `E0` to `E1` | `1` | `0` | unspecified | ignored |
+| `E1` to `E2` | `1` | `0` | unspecified | ignored |
+| `E2` to `E3` | `1` | `0` | unspecified | ignored |
+| `E3` to `E4` (done period) | `0` | `1` | valid and stable | ignored |
+| `E4` to `E5` (idle) | `0` | `0` | unspecified | accepted (`E5` is the next `E0`) |
+| after `E5`, if no acceptance at `E5` | `0` | `0` | unspecified | accepted |
+
+- `done` is high for exactly one clock period per accepted operation that is not flushed. `busy` and `done` are never both `'1'`.
+- `result` and `flags` are meaningful only while `done = '1'`. Dependents must capture them in the done period and must not use them at any other time.
+- **Start is ignored** on any rising edge where `busy = '1'` or `done = '1'` just before the edge, that is at `E1`, `E2`, `E3` and `E4`.
+  - An ignored `start` does not disturb the running operation, its `result` or its `flags`.
+  - The edge `E4` always leaves the unit idle, whatever `start` is.
+  - A `start` held high from `E0` through the done period and released before `E5` (low when sampled at `E5`) produces exactly one `done` pulse.
+  - The earliest next acceptance is at `E5`, not `E4`, so back-to-back operations have a period of five cycles.
+  - A `start` held high continuously is accepted at `E0`, `E5`, `E10`, …, with `done` periods starting at `E3`, `E8`, `E13`, …. Each acceptance captures the inputs present at that edge.
+- Dependents should wait for `done` rather than count cycles, but the latency above is normative for tests.
+- **Flush.** `flush` is synchronous and sampled on every rising edge. When `flush = '1'` at a rising edge with `rst = '0'`:
+  - any operation in progress is abandoned, and after that edge `busy = '0'` and `done = '0'`;
+  - no `done` pulse is ever produced for the abandoned operation, including when the flush edge is `E3`;
+  - a `start = '1'` on the same edge is not accepted, because flush has priority;
+  - `flush` sampled at `E4` does not shorten the done pulse, and that edge leaves the unit idle as it would anyway;
+  - `flush` while idle has no effect, other than blocking acceptance on that edge.
+- After a flush the unit is idle, so it accepts a new operation on the next rising edge with `flush = '0'` and `start = '1'`. The result of that operation is unaffected by the abandoned one.
+
+## Reset
+
+- `rst` is asynchronous and active high.
+- While `rst = '1'`, `busy = '0'` and `done = '0'` immediately, without waiting for a clock edge. Any operation in progress is abandoned and `start` is ignored.
+- `result` and `flags` are unspecified during reset.
+- After `rst` returns to `'0'` the unit is idle. The first rising edge with `rst = '0'`, `flush = '0'` and `start = '1'` accepts an operation.
+- No `done` pulse ever appears for an operation abandoned by reset.
+
+## Behavior
+
+### Ports
+
+| Port | Meaning |
+|---|---|
+| `clk` | Clock; rising edge active. |
+| `rst` | Asynchronous reset, active high. |
+| `flush` | Synchronous abort of the operation in progress. |
+| `start` | Request to begin an operation; honoured only when idle (`busy = '0'` and `done = '0'`). |
+| `opcode`, `funct7` | Operation selector, captured at acceptance. See `## Operations`. |
+| `rm` | Rounding mode, already resolved by the caller (never `DYN`), captured at acceptance. |
+| `a`, `b`, `c` | binary32 operands `f[rs1]`, `f[rs2]`, `f[rs3]`, captured at acceptance. |
+| `busy` | `'1'` while an accepted operation has not yet reached its done period. |
+| `done` | One-period pulse marking `result` and `flags` valid. |
+| `result` | binary32 result of the captured operation. |
+| `flags` | `NV & DZ & OF & UF & NX`, with `flags(4)` = NV and `flags(0)` = NX. `flags(3)` (DZ) is always `'0'`. |
+
+### Fixed decomposition
+
+`fpu_addmul` instantiates `fp_round` exactly once and does not reimplement its behavior. Every finite nonzero rounded result, and its OF, UF and NX flags, is the `fp_round` output for a normalized 27-bit significand that carries a sticky bit. Rounding, overflow, underflow and inexact semantics are therefore exactly those of the `fp_round` contract.
+
+The captured `rm` is passed to `fp_round` unchanged. Both components use the same `rm` meaning, including "illegal codes behave as RNE", so no selector adaptation is needed.
+
+### Operand interpretation
+
+- Each operand is a binary32 value: zero, subnormal, normal, infinity, qNaN (fraction bit 22 = 1) or sNaN (exponent 255, fraction nonzero, bit 22 = 0).
+- Subnormal operands take part with their exact value. They are never treated as zero.
+
+### Terms
+
+Every operation is defined through a term `P` and an optional term `Q`, as listed in `## Operations`.
+
+- A product `a×b` has sign `a(31) xor b(31)`. This also holds when the product is zero or infinite.
+- Negating a term flips its sign. This also holds for zeros and infinities.
+- The **participating operands** are `a` and `b` for FADD, FSUB and FMUL, and `a`, `b` and `c` for the four fused operations.
+- Non-participating inputs are ignored completely, even if they hold an sNaN.
+
+### Result rules, in priority order
+
+1. **NaN or invalid.** `result = 0x7FC00000` when any participating operand is a NaN or when the operation is invalid. NaN sign and payload are never propagated.
+   - `flags = "10000"` when at least one of these holds:
+     - a participating operand is an sNaN;
+     - the operation contains a product and one of `a`, `b` is a zero while the other is an infinity. This applies whatever `c` is, including `c` = qNaN;
+     - both `P` and `Q` are infinities with opposite signs.
+   - Otherwise only qNaN inputs caused the NaN, and `flags = "00000"`.
+   - A NaN result never carries OF, UF or NX.
+
+2. **Infinity.** Otherwise, if `P` or `Q` is infinite, `result` is the infinity with that term's sign, `0x7F800000` or `0xFF800000`, and `flags = "00000"`.
+   - A product is infinite only when `a` or `b` is an infinity.
+   - A finite product whose magnitude exceeds the binary32 range is not an infinity for this rule.
+
+3. **Exact zero.** Otherwise, let `V` be the exact real value: `P + Q`, or `P` alone for FMUL. If `V = 0`, the result is a zero and `flags = "00000"`. Its sign is:
+   - FMUL: the sign of the product;
+   - `P` and `Q` both zero with equal signs: that sign, for every `rm`;
+   - `P` and `Q` both zero with opposite signs: `+0`, or `−0` when `rm = "010"` (RDN);
+   - `P` and `Q` nonzero and cancelling exactly: `+0`, or `−0` when `rm = "010"` (RDN).
+
+4. **Finite nonzero.** Otherwise `result` is `V` rounded **once** to binary32 under `rm`.
+   - For fused operations the product is never rounded before the addition.
+   - The result's sign is the sign of `V`.
+   - NV = 0 and DZ = 0. OF, UF and NX follow the `fp_round` contract:
+     - NX is set when the result differs from `V`, and only then. An exactly representable `V` gives `flags = "00000"` under every `rm`;
+     - on overflow the result is ±∞ or ±largest finite according to mode and sign, with `flags = "00101"`;
+     - UF is set only when the result is inexact and tiny, with tininess detected after rounding;
+     - subnormal results are produced, never flushed.
+   - If `V` rounds to zero through underflow, the zero keeps the sign of `V` and `flags = "00011"`. Rule 3 does not apply.
+
+Only these `flags` values can occur: `"00000"`, `"00001"`, `"00011"`, `"00101"`, `"10000"`.
+
+## Operations
+
+### Operation selector
+
+| `opcode` | `funct7` | Operation | `P` | `Q` | Participating |
+|---|---|---|---|---|---|
+| `1010011` | `0000000` | FADD.S | `a` | `b` | `a`, `b` |
+| `1010011` | `0000100` | FSUB.S | `a` | `−b` | `a`, `b` |
+| `1010011` | `0001000` | FMUL.S | `a×b` | none | `a`, `b` |
+| `1000011` | ignored | FMADD.S | `a×b` | `c` | `a`, `b`, `c` |
+| `1000111` | ignored | FMSUB.S | `a×b` | `−c` | `a`, `b`, `c` |
+| `1001011` | ignored | FNMSUB.S | `−(a×b)` | `c` | `a`, `b`, `c` |
+| `1001111` | ignored | FNMADD.S | `−(a×b)` | `−c` | `a`, `b`, `c` |
+
+- For the four fused opcodes every bit of `funct7` is ignored. In the instruction word those bits hold `rs3` and `fmt`.
+- FMUL is not "product plus `+0`". Its zero results keep the product sign under every mode.
+- For any other `opcode`/`funct7` combination, `result` and `flags` are unspecified. The handshake still completes normally, with one `done` pulse at the fixed latency. Dependents must not start the unit with such a combination.
+
+### Rounding mode selector
+
+| `rm` | Mode | Meaning |
+|---|---|---|
+| `000` | RNE | Nearest, ties to even |
+| `001` | RTZ | Toward zero |
+| `010` | RDN | Toward −∞. The only mode that gives `−0` for an exact-zero sum of opposite-signed terms |
+| `011` | RUP | Toward +∞ |
+| `100` | RMM | Nearest, ties away from zero |
+| `101`, `110`, `111` | — | Not legal; the caller traps first. The unit behaves exactly as RNE (`000`), including the exact-zero sign rule. It does not behave as RTZ or as any other mode |
+
+## Edge cases
+
+- **Addend or product zero, other term finite nonzero.**
+  - FADD/FSUB with one zero operand return the other operand's value exactly, with flags `00000`. For FSUB with `a` zero, the sign of `b` is flipped. Subnormals are returned unchanged.
+  - A fused operation with a zero product and finite nonzero `c` returns `Q` exactly, with flags `00000`.
+  - A fused operation with `c` zero returns the rounded product, with the product's sign and flags.
+- **FADD/FSUB never set UF.** Any sum of two binary32 values with magnitude below `2^−126` is exact.
+- **Far alignment.** When the exact `V` is not representable, a term far smaller than the other still sets NX and still steers directed and tie rounding. No discarded bit is lost, whatever the exponent distance, up to subnormal against largest finite.
+- **Near alignment is exact.** When the smaller term still fits in the result's 24-bit significand, `V` is representable and flags are `00000` in every mode. For example `1.0 + 2^−d` is exact for `d ≤ 23`, and `1.0 − 2^−d` is exact for `d ≤ 24`.
+- **Massive cancellation.** When `P` and `Q` nearly cancel, the result is exact wherever the exact difference is representable. For fused operations the low bits of the exact product survive cancellation.
+- **Fused overflow and underflow.** They are judged on `V` only. A product beyond the finite range that is brought back into range by `Q` yields a finite result with no OF.
+- **Finite out-of-range product with infinite `c`.** The result is the infinity of `Q`'s sign with flags `00000`.
+- **`0 × ∞` with `c` infinite or `c` NaN.** NV is set and the result is `0x7FC00000`.
+- **Protocol corners.**
+  - `start` together with `flush` is not accepted.
+  - `start` sampled at `E1`, `E2` or `E3` (busy) is not accepted and does not disturb the running operation.
+  - `start` sampled at `E4` (the edge ending the done period) is not accepted. The unit is idle after `E4`, and a `start` still high at `E5` is accepted there.
+  - A `start` held high continuously yields one `done` pulse every five cycles, never every four.
+  - A flush at the edge that would raise `done` (`E3`) suppresses it.
+  - Reset at any point leaves the unit idle.
+- **Metavalues** (`U`, `X`, `Z`, …) on `a`, `b`, `c`, `opcode`, `funct7` or `rm` at acceptance make `result` and `flags` unspecified. Metavalues on `start`, `flush` or `rst` make all behavior unspecified.
+
+### Normative reference vectors
+
+Values are hex. `rm` is RNE unless stated. `c` is `00000000` and `funct7` is `0000000` for fused operations unless stated.
+
+| Op | `a` | `b` | `c` | `rm` | `result` | `flags` |
+|---|---|---|---|---|---|---|
+| FADD | `3F800000` | `40000000` | — | any | `40400000` | `00000` |
+| FADD | `40000000` | `40400000` | `3F000000` | any | `40A00000` | `00000` |
+| FSUB | `40000000` | `40400000` | `3F000000` | any | `BF800000` | `00000` |
+| FMUL | `40000000` | `40400000` | `3F000000` | any | `40C00000` | `00000` |
+| FMADD | `40000000` | `40400000` | `3F000000` | any | `40D00000` | `00000` |
+| FMSUB | `40000000` | `40400000` | `3F000000` | any | `40B00000` | `00000` |
+| FNMSUB | `40000000` | `40400000` | `3F000000` | any | `C0B00000` | `00000` |
+| FNMADD | `40000000` | `40400000` | `3F000000` | any | `C0D00000` | `00000` |
+| FADD | `3F800000` | `33800000` | — | RNE | `3F800000` | `00001` |
+| FADD | `3F800000` | `33800000` | — | RTZ | `3F800000` | `00001` |
+| FADD | `3F800000` | `33800000` | — | RDN | `3F800000` | `00001` |
+| FADD | `3F800000` | `33800000` | — | RUP | `3F800001` | `00001` |
+| FADD | `3F800000` | `33800000` | — | RMM | `3F800001` | `00001` |
+| FADD | `BF800000` | `B3800000` | — | RDN | `BF800001` | `00001` |
+| FADD | `BF800000` | `B3800000` | — | RUP | `BF800000` | `00001` |
+| FADD | `3F800000` | `00000001` | — | RNE | `3F800000` | `00001` |
+| FADD | `3F800000` | `00000001` | — | RUP | `3F800001` | `00001` |
+| FSUB | `3F800000` | `00000001` | — | RTZ | `3F7FFFFF` | `00001` |
+| FSUB | `3F800000` | `00000001` | — | RNE | `3F800000` | `00001` |
+| FSUB | `3F800000` | `00000001` | — | RDN | `3F7FFFFF` | `00001` |
+| FSUB | `3F800000` | `00000001` | — | RUP | `3F800000` | `00001` |
+| FSUB | `3F800000` | `00000001` | — | RMM | `3F800000` | `00001` |
+| FSUB | `3F800001` | `3F800000` | — | any | `34000000` | `00000` |
+| FADD | `00000001` | `00000001` | — | any | `00000002` | `00000` |
+| FSUB | `00800000` | `007FFFFF` | — | any | `00000001` | `00000` |
+| FADD | `7F7FFFFF` | `7F7FFFFF` | — | RNE | `7F800000` | `00101` |
+| FADD | `7F7FFFFF` | `7F7FFFFF` | — | RTZ | `7F7FFFFF` | `00101` |
+| FMUL | `3F800001` | `3F800001` | — | RNE | `3F800002` | `00001` |
+| FMUL | `00000001` | `4B000000` | — | any | `00800000` | `00000` |
+| FMUL | `00800000` | `3F000000` | — | any | `00400000` | `00000` |
+| FMUL | `00000001` | `3F000000` | — | RNE | `00000000` | `00011` |
+| FMUL | `00000001` | `3F000000` | — | RUP | `00000001` | `00011` |
+| FMUL | `00000001` | `3F000000` | — | RMM | `00000001` | `00011` |
+| FMUL | `80000001` | `3F000000` | — | RNE | `80000000` | `00011` |
+| FMUL | `00FFFFFF` | `3F000000` | — | RNE | `00800000` | `00011` |
+| FMUL | `0FF80000` | `30042108` | — | RNE | `00800000` | `00001` |
+| FMUL | `0FF80000` | `30042108` | — | RTZ | `007FFFFF` | `00011` |
+| FMUL | `BF800000` | `00000000` | — | any | `80000000` | `00000` |
+| FMUL | `3F800000` | `00000000` | — | any | `00000000` | `00000` |
+| FMADD | `3F800001` | `3F800001` | `BF800002` | any | `28800000` | `00000` |
+| FMADD | `30800000` | `30800000` | `3F800000` | RNE | `3F800000` | `00001` |
+| FMADD | `30800000` | `30800000` | `3F800000` | RUP | `3F800001` | `00001` |
+| FMADD | `30800000` | `30800000` | `BF800000` | RTZ | `BF7FFFFF` | `00001` |
+| FMADD | `40000000` | `40400000` | `C0C00000` | RNE | `00000000` | `00000` |
+| FMADD | `40000000` | `40400000` | `C0C00000` | RDN | `80000000` | `00000` |
+| FMADD | `BF800000` | `00000000` | `00000000` | RNE | `00000000` | `00000` |
+| FMADD | `BF800000` | `00000000` | `00000000` | RDN | `80000000` | `00000` |
+| FMADD | `BF800000` | `00000000` | `80000000` | any | `80000000` | `00000` |
+| FNMADD | `3F800000` | `00000000` | `00000000` | any | `80000000` | `00000` |
+| FADD | `80000000` | `80000000` | — | any | `80000000` | `00000` |
+| FADD | `00000000` | `80000000` | — | RNE | `00000000` | `00000` |
+| FADD | `00000000` | `80000000` | — | RDN | `80000000` | `00000` |
+| FSUB | `00000000` | `00000000` | — | RUP | `00000000` | `00000` |
+| FSUB | `00000000` | `00000000` | — | RDN | `80000000` | `00000` |
+| FSUB | `80000000` | `00000000` | — | any | `80000000` | `00000` |
+| FSUB | `3F800000` | `3F800000` | — | RNE | `00000000` | `00000` |
+| FSUB | `3F800000` | `3F800000` | — | RDN | `80000000` | `00000` |
+| FADD | `7FC00000` | `3F800000` | — | any | `7FC00000` | `00000` |
+| FADD | `3F800000` | `FFC00001` | — | any | `7FC00000` | `00000` |
+| FADD | `7F800001` | `3F800000` | — | any | `7FC00000` | `10000` |
+| FADD | `3F800000` | `40000000` | `7F800001` | any | `40400000` | `00000` |
+| FADD | `7F800000` | `7F800000` | — | any | `7F800000` | `00000` |
+| FADD | `7F800000` | `FF800000` | — | any | `7FC00000` | `10000` |
+| FSUB | `7F800000` | `7F800000` | — | any | `7FC00000` | `10000` |
+| FSUB | `FF800000` | `7F800000` | — | any | `FF800000` | `00000` |
+| FMUL | `00000000` | `7F800000` | — | any | `7FC00000` | `10000` |
+| FMUL | `FF800000` | `40000000` | — | any | `FF800000` | `00000` |
+| FMADD | `00000000` | `7F800000` | `7FC00000` | any | `7FC00000` | `10000` |
+| FMADD | `7F800000` | `80000000` | `3F800000` | any | `7FC00000` | `10000` |
+| FMADD | `3F800000` | `40000000` | `7FC00000` | any | `7FC00000` | `00000` |
+| FMADD | `3F800000` | `40000000` | `7F800001` | any | `7FC00000` | `10000` |
+| FMADD | `7F800000` | `3F800000` | `FF800000` | any | `7FC00000` | `10000` |
+| FMSUB | `7F800000` | `3F800000` | `7F800000` | any | `7FC00000` | `10000` |
+| FMSUB | `7F800000` | `3F800000` | `FF800000` | any | `7F800000` | `00000` |
+| FNMSUB | `7F800000` | `3F800000` | `7F800000` | any | `7FC00000` | `10000` |
+| FNMADD | `7F800000` | `3F800000` | `7F800000` | any | `FF800000` | `00000` |
+| FNMADD | `7F800000` | `3F800000` | `FF800000` | any | `7FC00000` | `10000` |
+| FMADD | `7F7FFFFF` | `7F7FFFFF` | `FF800000` | any | `FF800000` | `00000` |
+| FMADD | `7F7FFFFF` | `40000000` | `FF7FFFFF` | any | `7F7FFFFF` | `00000` |
+
+### Normative rounding-mode routing vectors
+
+These rows are part of the normative vector set. Every row is inexact, so `flags = "00001"` for every `rm` code. Each cell is `result` for that mode. Codes `101`, `110` and `111` give the RNE column.
+
+- **Even tie +**: `V` lies exactly halfway and the lower neighbour has an even LSB.
+- **Even tie −**: the same case negated.
+- **Odd tie +**: `V` lies exactly halfway and the lower neighbour has an odd LSB.
+
+| Id | Op | `a` | `b` | `c` | Kind | RNE `000` | RTZ `001` | RDN `010` | RUP `011` | RMM `100` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A1 | FADD | `3F800000` | `33800000` | — | even tie + | `3F800000` | `3F800000` | `3F800000` | `3F800001` | `3F800001` |
+| A2 | FADD | `BF800000` | `B3800000` | — | even tie − | `BF800000` | `BF800000` | `BF800001` | `BF800000` | `BF800001` |
+| A3 | FADD | `3F800001` | `33800000` | — | odd tie + | `3F800002` | `3F800001` | `3F800001` | `3F800002` | `3F800002` |
+| M1 | FMUL | `3F800003` | `3FC00000` | — | even tie + | `3FC00004` | `3FC00004` | `3FC00004` | `3FC00005` | `3FC00005` |
+| M2 | FMUL | `BF800003` | `3FC00000` | — | even tie − | `BFC00004` | `BFC00004` | `BFC00005` | `BFC00004` | `BFC00005` |
+| M3 | FMUL | `3F800001` | `3FC00000` | — | odd tie + | `3FC00002` | `3FC00001` | `3FC00001` | `3FC00002` | `3FC00002` |
+| F1 | FMADD | `33800000` | `3F800000` | `3F800000` | even tie + | `3F800000` | `3F800000` | `3F800000` | `3F800001` | `3F800001` |
+| F2 | FMADD | `B3800000` | `3F800000` | `BF800000` | even tie − | `BF800000` | `BF800000` | `BF800001` | `BF800000` | `BF800001` |
+| F3 | FMADD | `33800000` | `3F800000` | `3F800001` | odd tie + | `3F800002` | `3F800001` | `3F800001` | `3F800002` | `3F800002` |
+
+Within each triple (A1–A3, M1–M3, F1–F3) the five legal modes give five pairwise different result triples:
+
+- RNE and RTZ differ only on the odd tie (A3, M3, F3).
+- RTZ and RDN differ only on the negative even tie.
+- RNE and RMM differ on both even ties.
+- RUP and RMM differ only on the negative even tie.
+
+## Test strategy
+
+**Changes in this revision.** Only items 8 and 9 changed, together with the vectors that support them. No behavior, timing, encoding or previously listed expected value changed.
+
+- **Item 8** now uses the named triples of the routing-vector table. The earlier stimulus set gave identical outputs for RNE and RTZ, so it could not prove that illegal codes map to RNE.
+- **Item 9** no longer claims NX for every distance. The model decides, with stated exact and inexact ranges.
+- **New normative rows** were added for the routing vectors and for the three remaining modes of FSUB `3F800000 − 00000001`.
+
+### General rules
+
+- The tests are clocked Cocotb tests on the real `fpu_addmul` with its real `fp_round`. `fp_round` is not mocked.
+- A helper `run_op` does the following:
+  1. drives the inputs with `start = '1'` for one cycle while the unit is idle (`busy = '0'` and `done = '0'`);
+  2. checks `busy`/`done` in every period against the timing table;
+  3. samples `result` and `flags` in the done period;
+  4. compares all 32 result bits and all 5 flag bits;
+  5. returns only after `E4`, when the unit is idle again.
+- A test that checks only `result` or only `flags` is insufficient.
+- Unless a test says otherwise, `run_op` overwrites `a`, `b`, `c`, `opcode`, `funct7` and `rm` with different values in the cycle after acceptance. Every vector therefore also proves operand capture.
+- Tests drive only `'0'`/`'1'` and only the seven legal selector combinations, except where item 4 says otherwise.
+- Illegal `rm` codes `101`, `110`, `111` are driven only in items 8 and 14.
+- On every vector of every test, assert `flags(3) = '0'` and that `flags` is one of `00000`, `00001`, `00011`, `00101`, `10000`.
+- On every clock period of every test, assert that `busy` and `done` are not both `'1'`.
+
+### Reference model
+
+- The testbench contains an independent Python model built on exact rational arithmetic (`fractions.Fraction`).
+- It decodes operands to exact values and classes, applies result rules 1 to 3, and otherwise forms the exact `V`.
+- It rounds `V` to binary32 from the mathematical definition.
+- It derives OF from the unbounded-exponent rounding, tininess after rounding, and NX from `rounded ≠ V`.
+- It treats `rm` codes `101`, `110` and `111` as RNE.
+- It must not use host floating-point arithmetic for results.
+- It must reproduce every row of both normative tables before being used as an oracle.
+
+### Directed evidence
+
+Each item is a separate test.
+
+1. **Normative vectors.** Apply every row of the normative reference vector table. Expand rows marked "any" over all five legal `rm` values. The routing-vector table is applied by item 8.
+
+2. **Operation decode.**
+   - Use `a = 40000000`, `b = 40400000`, `c = 3F000000`, which give seven pairwise different results.
+   - Run all seven selectors and expect the seven table values.
+   - Repeat with `a = C0000000`, comparing against the model, so sign handling per operation is separated from magnitude.
+
+3. **`funct7` ignored for fused opcodes.**
+   - For each of the four fused opcodes, with the item 2 operands, apply `funct7` in {`0000000`, `0000100`, `0001000`, `1111111`, `1010110`}.
+   - The result must not change.
+   - The values `0000100` and `0001000` prove that the FSUB/FMUL codes do not leak into fused decoding.
+
+4. **Handshake with unspecified selector.**
+   - Start with `opcode = 1010011`, `funct7 = 0001100`.
+   - Check only that `busy`/`done` follow the timing table.
+   - Check that a following legal operation gives the correct result.
+
+5. **Operand routing, one factor at a time.**
+   - FSUB with `a = 40A00000`, `b = 3F800000` gives `40800000`. Swapped operands give `C0800000`, proving `a`/`b` order.
+   - FADD, FSUB and FMUL with fixed `a`, `b` and `c` in {`00000000`, `7F800000`, `7F800001`, `C1200000`} give identical outputs, proving `c` is ignored.
+   - FMADD with `a = 40000000`, `b = 40400000`: change only `c` over {`3F000000`, `3F800000`, `C0000000`} and expect `40D00000`, `40E00000`, `40800000`.
+   - FMADD with `c = 3F000000`: change only `a`, then only `b`, to `40800000`. Compare against the model, using values where a swap of `a` or `b` with `c` gives a different result.
+
+6. **Term sign per fused operation.**
+   - For each fused opcode, enumerate the 8 sign combinations of `a`, `b`, `c` with magnitudes 2.0, 3.0, 0.5.
+   - Compare against the model.
+   - The set must contain pairs differing only in the sign of `c` and pairs differing only in the product sign.
+
+7. **Result field packing.**
+   - Exponent: FMUL of `3F800000` by `2^k` for every `k` giving result exponent fields 1 to 254. Expect that exponent field, fraction 0 and flags `00000`.
+   - Fraction: FADD of `+0` and a value with exponent field 127 whose fraction is a walking one, a walking zero, `0x2AAAAA` or `0x123456`. Expect the same pattern back, bit for bit.
+   - Fraction through the product path: FMUL of those same values by `3F800000`.
+   - Sign: repeat one case per operation with the sign of `a` flipped.
+
+8. **Rounding mode routing.**
+   - Stimuli: the nine rows A1–A3, M1–M3 and F1–F3 of the routing-vector table, plus FSUB `3F800000 − 00000001`.
+   - Apply all 8 `rm` codes to every one of these ten stimuli. Compare `result` and `flags` in full.
+   - **Legal codes.** `000` to `100` must give exactly the values in their table column. For the FSUB stimulus the expected values are RNE `3F800000`, RTZ `3F7FFFFF`, RDN `3F7FFFFF`, RUP `3F800000`, RMM `3F800000`, each with flags `00001`.
+   - **Illegal codes.** `101`, `110` and `111` must give exactly the RNE column on every stimulus. For the FSUB stimulus that is `3F800000`/`00001`.
+   - **Why this is sufficient.**
+     - On A3, M3, F3 and the FSUB stimulus, RNE and RTZ give different results. An implementation that maps illegal codes to RTZ, or that swaps `000` and `001`, therefore fails.
+     - On A1, M1 and F1, RNE differs from RUP and RMM.
+     - On A2, M2 and F2, RNE differs from RDN and RMM.
+     - So the RNE triple is unique among the five modes within each operation, and an illegal code that matches it on all three rows cannot be any other mode.
+   - **Self-check.** Before driving the DUT, the test asserts on its expected values that, for each triple, the five legal modes give five pairwise different result triples. It also asserts that the RNE and RTZ expectations differ on A3, M3, F3 and the FSUB stimulus. This stops the test from silently degrading if a vector is edited.
+   - The FMUL and FMADD triples prove that `rm` is routed identically on the product path and the fused path, not only on the add path.
+
+9. **Alignment distance and sticky.**
+   - Use `d` from 1 to 149 and all five legal modes. Compare `result` and `flags` against the model for every case. The model decides exactness; the test must not assume NX = 1.
+   - Families:
+     - FADD and FSUB with `a = 3F800000` and `b = 2^−d`;
+     - the same with the operands swapped;
+     - FMADD with `a×b = 2^−d` and `c = ±1.0`;
+     - FMADD with `a×b = 1.0` and `c = ±2^−d`.
+   - For the FMADD families, build `2^−d` as `a = 2^−⌈d/2⌉`, `b = 2^−⌊d/2⌋`, so both factors are normal numbers.
+   - **Exact distances.** The result equals `V` and flags are `00000` in every mode:
+     - terms of equal sign (magnitude `1 + 2^−d`): `d ≤ 23`;
+     - terms of opposite sign (magnitude `1 − 2^−d`): `d ≤ 24`.
+   - **Inexact distances.** Flags are `00001` in every mode, and the result depends on the mode:
+     - magnitude `1 + 2^−d`, `d ≥ 24`: the result magnitude is `3F800000` or `3F800001`. `d = 24` is a tie. For a positive `V` the results are RNE `3F800000`, RTZ `3F800000`, RDN `3F800000`, RUP `3F800001`, and RMM `3F800001` at `d = 24` but `3F800000` for `d ≥ 25`.
+     - magnitude `1 − 2^−d`, `d ≥ 25`: the result magnitude is `3F7FFFFF` or `3F800000`. `d = 25` is a tie. For a positive `V` the results are RNE `3F800000`, RTZ `3F7FFFFF`, RDN `3F7FFFFF`, RUP `3F800000`, RMM `3F800000`.
+     - For a negative `V` the RDN and RUP results swap magnitudes. The model gives the exact values.
+   - **Explicit assertions**, in addition to the model comparison:
+     - in each family NX = 0 for every `d` in the exact range and NX = 1 for every `d` beyond it, up to `d = 149`;
+     - in each family and for every inexact `d`, at least two of the five modes give different results. This shows that the discarded term is kept as sticky at every distance.
+
+10. **Cancellation and normalization distance.**
+    - FSUB of `a = 3F800000 + 2^k ulp` and `b = 3F800000` for `k = 0..22`. Expect the exact power of two with flags `00000`.
+    - FMADD with `a = b = 3F800001`, `c = BF800002`. Expect `28800000`, the single-rounding witness.
+    - FMSUB with `a = b` equal to a random 24-bit significand and `c` equal to the rounded square. Expect the exact residual from the model with flags `00000`.
+
+11. **Subnormal operands.**
+    - For each operation, use operands from {`00000001`, `00000002`, `00400000`, `007FFFFF`, `00800000`} and their negatives in every participating position, paired with normals.
+    - Compare against the model.
+    - Include FMUL `00000001` × `4B000000` = `00800000`, which fails if subnormals are treated as zero or misaligned.
+
+12. **Overflow.**
+    - FADD `7F7FFFFF` + `7F7FFFFF`.
+    - FMUL `7F7FFFFF` × `40000000`.
+    - FMADD `7F7FFFFF` × `40000000` + `00000000`.
+    - Apply all five modes and both result signs. Expect the `fp_round` overflow table with flags `00101`.
+    - Counter-case: FMADD `7F7FFFFF` × `40000000` + `FF7FFFFF` gives `7F7FFFFF` with flags `00000`.
+
+13. **Underflow and tininess.**
+    - Use the FMUL rows with `00000001` × `3F000000`, `00FFFFFF` × `3F000000`, and `0FF80000` × `30042108`.
+    - Apply all five modes and both signs of `a`, compared against the model.
+    - The set must contain two cases with magnitude result `00800000`, one with UF = 1 and one with UF = 0.
+    - Exact subnormal products must give flags `00000`.
+    - FADD/FSUB over 200 random subnormal pairs must always give flags `00000`.
+
+14. **Exact zero sign.**
+    - For FADD and FSUB, enumerate the 4 zero-sign combinations × 8 `rm` codes.
+    - For FMUL, enumerate the 4 sign combinations of zero × nonzero and zero × zero, × 5 modes.
+    - For each fused opcode, enumerate the 8 sign combinations of (`a = ±1.0`, `b = ±0`, `c = ±0`) × 5 modes.
+    - For nonzero exact cancellation, use FSUB `x − x`, FADD `x + (−x)`, and FMADD/FMSUB/FNMSUB/FNMADD with product ±6.0 and `c = ±6.0`, in all 5 modes.
+    - Expected values come from rule 3. Flags are always `00000`.
+    - The set must show `−0` only for RDN in the opposite-sign and cancellation classes.
+    - The set must show that FMUL keeps the product sign under RDN and RUP.
+    - For illegal codes this item only shows "not RDN", because RNE, RTZ, RUP and RMM all give `+0`. The proof that illegal codes are RNE is item 8.
+
+15. **NaN and invalid matrix.**
+    - Operand classes: `+0`, `−0`, `+subnormal`, `−normal`, `+normal`, `+∞`, `−∞`, qNaN `7FC00000`, qNaN with payload and sign `FFC00001`, sNaN `7F800001`, sNaN `FFBFFFFF`.
+    - For FADD, FSUB and FMUL, run the full class × class product.
+    - For each fused opcode, run the full class × class × class product.
+    - Compare result and flags against the model.
+    - The matrix must contain pairs that differ only in:
+      - qNaN versus sNaN in one position, where NV toggles;
+      - the sign of one infinity, where the outcome moves between invalid and infinity;
+      - `c` = qNaN with and without `0 × ∞`, where NV toggles and the result stays `7FC00000`.
+    - Every NaN result must be exactly `7FC00000`.
+
+16. **Protocol.** Edge names are those of `## Timing`, with `E0` the acceptance edge of the first operation of each case.
+    - **Latency.** Check the period-by-period `busy`/`done` pattern, from before `E0` through the period `E4` to `E5`, for each of the seven operations, for one NaN case and for one zero case.
+    - **Single pulse.** `done` is high for exactly one period, and the unit stays idle for 5 further cycles with `start = '0'`.
+    - **Held start, released.** Keep `start = '1'` with constant inputs from `E0` until just after `E4`, and drive it low before `E5`. Expect exactly one `done` pulse (period `E3` to `E4`) and no further `done` in the next 8 cycles.
+    - **Held start, continuous.** Keep `start = '1'` with constant inputs across 11 consecutive rising edges, numbered 0 to 10, then drive it low.
+      - Acceptances occur at edges 0, 5 and 10 only.
+      - `done` is high exactly in the periods starting at edges 3, 8 and 13, each with the correct result and flags.
+      - `busy` is high exactly in the periods starting at edges 0–2, 5–7 and 10–12.
+      - No other `done` appears through edge 20. The spacing between `done` pulses is exactly 5 cycles.
+    - **Start while busy or done.** In four separate runs, pulse `start` for one cycle so that it is sampled at `E1`, `E2`, `E3` and `E4` respectively, with different operands and a different operation.
+      - The original result must appear in the period `E3` to `E4`.
+      - The unit is idle after `E4`, and no extra `done` appears in the next 8 cycles.
+    - **Back to back.** Run two different operations with the second `start` sampled at `E5`, the first edge at which the unit is idle.
+      - The second operation's `done` period must start exactly 5 cycles after the first one's.
+      - Both results must be correct.
+      - Variant: drive `start = '1'` with operation X inputs so it is sampled at `E4`, then keep `start = '1'` with different operation Y inputs so it is sampled at `E5`. Exactly one further `done` appears, in the period starting three edges after `E5`, carrying Y's result. This proves `E4` did not accept.
+    - **Flush.** Assert `flush` for one cycle at each of `E1`, `E2`, `E3`. Expect `busy = '0'` and `done = '0'` afterwards and no `done` in the next 8 cycles.
+    - **After each flush**, run a different operation with `start` on the very next edge and expect its correct result at the normal latency.
+    - **Flush with start.** With the unit idle, drive `flush = '1'` and `start = '1'` on the same edge: no acceptance, and the unit stays idle.
+    - **Flush in the done period** (sampled at `E4`): `done` is still one period long, and the unit is idle afterwards. With `start = '1'` on the same edge, there is still no acceptance.
+    - **Flush while idle.** No effect.
+    - **Operand capture.** Run one operation with inputs held stable and one with inputs scrambled from the cycle after acceptance. The outputs must be identical.
+
+17. **Reset.**
+    - With `rst = '1'` and no clock edge, `busy = '0'` and `done = '0'`.
+    - Assert `rst` asynchronously between clock edges, in each busy period and in the done period. `busy` and `done` must fall to `'0'` without a clock edge.
+    - No `done` may appear in the 8 cycles after reset release with `start = '0'`.
+    - `start` held during reset is not accepted until the first edge with `rst = '0'`. The latency is measured from that edge.
+    - An operation after reset gives the correct result.
+
+### Randomized evidence
+
+- Run at least 30 000 random operations with a fixed, logged seed against the reference model.
+- Choose the operation uniformly over the seven selectors and `rm` uniformly over the five legal codes. Illegal `rm` codes are covered by item 8, not here.
+- Use random `funct7` for fused opcodes.
+- Stratify so each stratum gets at least 3 000 operations:
+  - uniform random 32-bit operands;
+  - operands with exponents within ±2 of each other and of the product, which exercises cancellation;
+  - exponent gaps of 20 to 60 between terms, which exercises sticky;
+  - results near overflow, with exponent fields 250 to 254;
+  - results near underflow, with products and sums in `2^−155 .. 2^−120`;
+  - operands drawn from the special set: zeros, subnormal extremes, `00800000`, `7F7FFFFF`, infinities, qNaN, sNaN, ±1.0;
+  - significands with long runs of ones or zeros.
+- Insert random extra idle gaps of 0 to 3 cycles between operations. The gap is counted from the first edge at which the unit is idle: gap 0 puts the next `start` at `E5` of the previous operation, or at the edge right after a flush edge.
+- Interleave random `flush` on about 2 % of operations, at a random edge among `E1`, `E2`, `E3`. A flushed operation must give no `done`, and the next operation must be correct.
+- Report each failure with the operation, `rm`, `a`, `b`, `c`, and the expected and actual `result` and `flags`.

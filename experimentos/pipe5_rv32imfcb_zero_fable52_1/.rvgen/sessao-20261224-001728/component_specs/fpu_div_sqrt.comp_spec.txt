@@ -1,0 +1,405 @@
+# Component semantic contract: fpu_div_sqrt
+
+## Public interface
+```vhdl
+entity fpu_div_sqrt is
+    port(
+        clk : in std_logic;
+        rst : in std_logic;
+        start : in std_logic;
+        flush : in std_logic;
+        is_sqrt : in std_logic;
+        a : in std_logic_vector(31 downto 0);
+        b : in std_logic_vector(31 downto 0);
+        rm : in std_logic_vector(2 downto 0);
+        result : out std_logic_vector(31 downto 0);
+        flags : out std_logic_vector(4 downto 0);
+        busy : out std_logic;
+        done : out std_logic
+    );
+end fpu_div_sqrt;
+```
+
+## Responsibility
+Sequential iterative unit (start/busy/done) for FDIV.S and FSQRT.S. It pre-normalizes subnormal operands, runs a bit-serial restoring division of the significands (quotient with G/R bits plus sticky from the remainder) or a bit-serial integer square root (even/odd exponent adjustment, sticky from the remainder), then rounds through fp_round. Special cases: x/0 gives signed inf with DZ; 0/0 and inf/inf give 0x7FC00000 with NV; x/inf gives signed zero; NaN inputs give the canonical qNaN (NV if sNaN); sqrt of a negative nonzero value or -inf gives qNaN with NV; sqrt(-0) = -0; sqrt(+inf) = +inf. Special cases finish in one or two cycles. flush aborts. Reset makes it idle. It uses no '/' or 'rem' operators.
+
+## Timing
+
+- Synchronous to the rising edge of `clk`, with asynchronous active-high reset `rst`.
+- `busy`, `done`, `result` and `flags` change only as a consequence of a rising `clk` edge or of `rst`. They have no combinational dependence on `start`, `flush`, `is_sqrt`, `a`, `b` or `rm`.
+- `start` and `flush` are sampled on rising `clk` edges only.
+
+**Visible states.** At any time the unit is in exactly one of three states, fully identified by its outputs:
+
+| State | `busy` | `done` | Meaning |
+|---|---|---|---|
+| IDLE | `0` | `0` | no operation in progress |
+| BUSY | `1` | `0` | operation in progress |
+| DONE | `0` | `1` | `result` and `flags` are valid for this cycle |
+
+`busy` and `done` are never both `'1'`.
+
+**Acceptance.** An operation is accepted at a rising edge (the *accepting edge*, edge 0) iff, sampled at that edge, `rst = '0'`, `flush = '0'`, `start = '1'` and the unit is IDLE.
+- `start` is ignored while the unit is BUSY or DONE, and whenever `flush = '1'`.
+- `start` may be a single-cycle pulse or may be held high; only the accepting edge matters.
+- If `start` is still `'1'` at an edge where the unit is IDLE again, a new operation is accepted.
+
+**Operand capture.** `is_sqrt`, `a`, `b` and `rm` are captured at the accepting edge. Their values at any other time have no effect on the operation, its latency, `result` or `flags`.
+
+**Latency.** Let `L` be the number of rising edges from the accepting edge to the edge after which `done = '1'`. The accepting edge itself counts as 1.
+- After edges 0 .. L−2 the unit is BUSY.
+- After edge L−1 the unit is DONE.
+- After edge L the unit is IDLE (or DONE is cut short by `flush`/`rst`).
+- For `L = 1` the unit goes directly IDLE → DONE and `busy` is never asserted.
+- Special-result operations (every row of the special-case tables in `## Behavior`): `1 ≤ L ≤ 2`.
+- All other operations (finite non-zero arithmetic): `1 ≤ L ≤ 64`.
+- Without `flush` or `rst`, every accepted operation produces DONE exactly once, for exactly one clock cycle.
+
+**Output validity.**
+- `result` and `flags` are valid and stable during the whole DONE cycle. The consumer must capture them in that cycle.
+- While `done = '0'`, `result` and `flags` are unspecified and must not be used.
+- The edge that leaves DONE never accepts a new operation, so at least one IDLE cycle separates two operations.
+
+**Flush.** If `flush = '1'` at a rising edge with `rst = '0'`, the unit is IDLE after that edge, whatever its previous state and whatever `start` is.
+- An operation in progress is discarded and never produces `done`.
+- A flush at the edge that would have entered DONE suppresses `done`.
+- Flush in IDLE has no effect.
+- An operation can be accepted at the first edge with `flush = '0'` after a flush.
+
+## Reset
+
+- `rst` is asynchronous and active high. While `rst = '1'`, the unit is IDLE (`busy = '0'`, `done = '0'`) without waiting for a clock edge.
+- Any operation in progress is discarded.
+- Rising edges with `rst = '1'` accept nothing.
+- After `rst` returns to `'0'`, the unit stays IDLE until an accepting edge.
+- The first operation after reset behaves exactly like any other; no state from before reset is retained.
+
+## Behavior
+
+**Fixed decomposition.** `fpu_div_sqrt` instantiates `fp_round` exactly once and does not reimplement its behavior. All rounding, overflow, underflow, inexact detection and packing of finite non-zero arithmetic results is defined by the `fp_round` contract. The unit uses no `/` or `rem` operators.
+
+### Input interpretation
+
+| Port | Meaning |
+|---|---|
+| `start` | Request to begin an operation (see `## Timing`). |
+| `flush` | Abort request (see `## Timing`). |
+| `is_sqrt` | Operation selector (see `## Operations`). |
+| `a` | binary32 dividend (FDIV.S) or radicand (FSQRT.S). |
+| `b` | binary32 divisor (FDIV.S). Completely ignored when the captured `is_sqrt = '1'`. |
+| `rm` | Effective rounding mode, already resolved from `DYN` by the caller. |
+
+Operand classes for an operand `x`, with `e = x(30 downto 23)` and `f = x(22 downto 0)`:
+
+| Class | Condition |
+|---|---|
+| zero | `e = 0`, `f = 0` |
+| subnormal | `e = 0`, `f ≠ 0`; value `(−1)^s × f × 2^-149` |
+| normal | `1 ≤ e ≤ 254`; value `(−1)^s × (2^23 + f) × 2^(e−150)` |
+| infinity | `e = 255`, `f = 0` |
+| qNaN | `e = 255`, `f(22) = '1'` |
+| sNaN | `e = 255`, `f(22) = '0'`, `f ≠ 0` |
+
+"Finite non-zero" means subnormal or normal. Subnormal operands are handled with their exact value.
+
+### Output definition
+
+`flags` uses the `fflags` layout: bit 4 = NV, bit 3 = DZ, bit 2 = OF, bit 1 = UF, bit 0 = NX. The values below are those presented in the DONE cycle.
+
+**Division** (captured `is_sqrt = '0'`). `s = a(31) xor b(31)`. Rows are evaluated in priority order, first match wins:
+
+| # | Condition | `result` | `flags` |
+|---|---|---|---|
+| D1 | `a` or `b` is a NaN | `0x7FC00000` | `0x10` if either is an sNaN, else `0x00` |
+| D2 | `a` infinity and `b` infinity | `0x7FC00000` | `0x10` |
+| D3 | `a` zero and `b` zero | `0x7FC00000` | `0x10` |
+| D4 | `a` infinity (`b` finite, including zero) | `s & 0x7F800000` (signed infinity) | `0x00` |
+| D5 | `b` infinity (`a` finite, including zero) | `s & 31×'0'` (signed zero) | `0x00` |
+| D6 | `b` zero (`a` finite non-zero) | signed infinity with sign `s` | `0x08` |
+| D7 | `a` zero (`b` finite non-zero) | signed zero with sign `s` | `0x00` |
+| D8 | both finite non-zero | rounded quotient, see below | see below |
+
+D8: let `Q = |a| / |b|` be the exact rational quotient. `result` and `flags` equal the outputs of `fp_round` for a value of sign `s` and exact magnitude `Q`, in mode `rm`. In other words:
+- `result` is `Q` correctly rounded to binary32 in mode `rm`, with sign `s`.
+- Overflow gives infinity or the largest finite value per the `fp_round` overflow table, with flags `0x05`.
+- Results below `2^-126` are delivered as subnormals or zero.
+- NX is set iff the delivered value differs from `Q`.
+- UF is set iff the result is inexact and tiny after rounding.
+- NV = DZ = `'0'`.
+
+**Square root** (captured `is_sqrt = '1'`; `b` has no influence, even if it is a NaN). First match wins:
+
+| # | Condition on `a` | `result` | `flags` |
+|---|---|---|---|
+| S1 | NaN (either sign) | `0x7FC00000` | `0x10` if sNaN, else `0x00` |
+| S2 | zero | `a` unchanged (`+0 → +0`, `−0 → −0`) | `0x00` |
+| S3 | `a(31) = '1'` (negative finite non-zero, or −infinity) | `0x7FC00000` | `0x10` |
+| S4 | +infinity | `0x7F800000` | `0x00` |
+| S5 | positive finite non-zero | rounded root, see below | see below |
+
+S5: let `R = sqrt(a)` be the exact real root. `result` is `R` correctly rounded to binary32 in mode `rm`, with sign `'0'`.
+- NX is set iff the delivered value differs from `R`.
+- All other flags are `'0'`; overflow and underflow cannot occur.
+- The result is always normal.
+
+**General guarantees**
+- Any NaN result is exactly `0x7FC00000`. No payload or sign is propagated.
+- In special-case rows (D1–D7, S1–S4), `rm` has no influence on `result` or `flags`.
+- NV and DZ are never set together with OF, UF or NX. NV and DZ are never both set.
+- In the DONE cycle, `result` and `flags` contain only `'0'`/`'1'` for inputs made of `'0'`/`'1'`.
+- The outcome of an operation depends only on the values captured at its accepting edge. It never depends on earlier operations, earlier flushes, or input activity while BUSY.
+
+## Operations
+
+`is_sqrt` (captured at the accepting edge):
+
+| `is_sqrt` | Operation | Operands used |
+|---|---|---|
+| `'0'` | FDIV.S: `a / b` | `a`, `b`, `rm` |
+| `'1'` | FSQRT.S: `sqrt(a)` | `a`, `rm` (`b` ignored) |
+
+`rm` (captured at the accepting edge):
+
+| `rm` | Mode |
+|---|---|
+| `"000"` | RNE, round to nearest, ties to even |
+| `"001"` | RTZ, round toward zero |
+| `"010"` | RDN, round toward −∞ |
+| `"011"` | RUP, round toward +∞ |
+| `"100"` | RMM, round to nearest, ties to max magnitude |
+| `"101"`, `"110"`, `"111"` | invalid: behaves exactly as RNE. The caller raises the illegal-instruction trap and discards the outputs. |
+
+Control inputs sampled at each rising edge, in priority order: `rst` (asynchronous) > `flush` > `start`.
+
+## Edge cases
+
+Flags are written as a 5-bit value in hex: `0x10` NV, `0x08` DZ, `0x05` OF+NX, `0x03` UF+NX, `0x01` NX.
+
+**Division, special cases** (any `rm`)
+
+| `a` | `b` | `result` | `flags` | Note |
+|---|---|---|---|---|
+| `0x3F800000` | `0x00000000` | `0x7F800000` | `0x08` | 1/+0 |
+| `0xBF800000` | `0x00000000` | `0xFF800000` | `0x08` | |
+| `0x3F800000` | `0x80000000` | `0xFF800000` | `0x08` | |
+| `0x00000001` | `0x80000000` | `0xFF800000` | `0x08` | subnormal / −0 |
+| `0x00000000` | `0x00000000` | `0x7FC00000` | `0x10` | |
+| `0x80000000` | `0x00000000` | `0x7FC00000` | `0x10` | NaN sign is not propagated |
+| `0x7F800000` | `0xFF800000` | `0x7FC00000` | `0x10` | |
+| `0x7F800000` | `0x00000000` | `0x7F800000` | `0x00` | inf/0: no DZ |
+| `0xFF800000` | `0x40000000` | `0xFF800000` | `0x00` | |
+| `0x7F800000` | `0xC0000000` | `0xFF800000` | `0x00` | |
+| `0x3F800000` | `0x7F800000` | `0x00000000` | `0x00` | |
+| `0xBF800000` | `0x7F800000` | `0x80000000` | `0x00` | |
+| `0x00000000` | `0xFF800000` | `0x80000000` | `0x00` | |
+| `0x00000000` | `0x3F800000` | `0x00000000` | `0x00` | |
+| `0x80000000` | `0x3F800000` | `0x80000000` | `0x00` | |
+| `0x00000000` | `0x80000001` | `0x80000000` | `0x00` | 0 / negative subnormal |
+| `0x7FC00001` | `0x3F800000` | `0x7FC00000` | `0x00` | qNaN payload dropped |
+| `0x3F800000` | `0xFFC00000` | `0x7FC00000` | `0x00` | |
+| `0x7F800001` | `0x3F800000` | `0x7FC00000` | `0x10` | sNaN |
+| `0x3F800000` | `0xFFBFFFFF` | `0x7FC00000` | `0x10` | negative sNaN in `b` |
+| `0x7FC00000` | `0x7F800001` | `0x7FC00000` | `0x10` | qNaN and sNaN |
+| `0x7FC00000` | `0x00000000` | `0x7FC00000` | `0x00` | NaN has priority over DZ |
+| `0x7F800001` | `0x00000000` | `0x7FC00000` | `0x10` | NV only, no DZ |
+
+**Division, finite non-zero**
+
+| `a` | `b` | `rm` | `result` | `flags` | Note |
+|---|---|---|---|---|---|
+| `0x3F800000` | `0x40000000` | any | `0x3F000000` | `0x00` | 1/2 |
+| `0x40400000` | `0x40000000` | any | `0x3FC00000` | `0x00` | 3/2 |
+| `0x40000000` | `0x40400000` | RNE | `0x3F2AAAAB` | `0x01` | 2/3 |
+| `0x3F800000` | `0x40400000` | RNE / RUP / RMM | `0x3EAAAAAB` | `0x01` | 1/3 |
+| `0x3F800000` | `0x40400000` | RTZ / RDN | `0x3EAAAAAA` | `0x01` | |
+| `0xBF800000` | `0x40400000` | RNE / RDN / RMM | `0xBEAAAAAB` | `0x01` | |
+| `0xBF800000` | `0x40400000` | RTZ / RUP | `0xBEAAAAAA` | `0x01` | |
+| `0xBF800000` | `0xC0400000` | RNE | `0x3EAAAAAB` | `0x01` | sign = xor |
+| `0x00000001` | `0x00000001` | any | `0x3F800000` | `0x00` | subnormal / subnormal |
+| `0x00000003` | `0x00000002` | any | `0x3FC00000` | `0x00` | |
+| `0x00400000` | `0x00000001` | any | `0x4A800000` | `0x00` | 2^22 |
+| `0x00800000` | `0x40000000` | any | `0x00400000` | `0x00` | exact subnormal result, no UF |
+| `0x00800000` | `0x40400000` | RNE / RUP / RMM | `0x002AAAAB` | `0x03` | inexact subnormal |
+| `0x00800000` | `0x40400000` | RTZ / RDN | `0x002AAAAA` | `0x03` | |
+| `0x00FFFFFF` | `0x40000000` | RNE / RUP / RMM | `0x00800000` | `0x03` | tiny after rounding, rounds up to smallest normal |
+| `0x00FFFFFF` | `0x40000000` | RTZ / RDN | `0x007FFFFF` | `0x03` | |
+| `0x00000001` | `0x7F7FFFFF` | RNE / RTZ / RDN / RMM | `0x00000000` | `0x03` | |
+| `0x00000001` | `0x7F7FFFFF` | RUP | `0x00000001` | `0x03` | |
+| `0x80000001` | `0x7F7FFFFF` | RDN | `0x80000001` | `0x03` | |
+| `0x80000001` | `0x7F7FFFFF` | RUP | `0x80000000` | `0x03` | −0 with UF+NX |
+| `0x3F800000` | `0x00000001` | RNE / RUP / RMM | `0x7F800000` | `0x05` | 2^149, exact quotient but overflow |
+| `0x3F800000` | `0x00000001` | RTZ / RDN | `0x7F7FFFFF` | `0x05` | |
+| `0x7F7FFFFF` | `0x3F000000` | RNE | `0x7F800000` | `0x05` | |
+| `0xFF7FFFFF` | `0x3F000000` | RUP / RTZ | `0xFF7FFFFF` | `0x05` | |
+| `0xFF7FFFFF` | `0x3F000000` | RDN / RNE / RMM | `0xFF800000` | `0x05` | |
+| `0x7F7FFFFF` | `0x3F800000` | any | `0x7F7FFFFF` | `0x00` | x/1 = x |
+
+**Square root** (`b` arbitrary)
+
+| `a` | `rm` | `result` | `flags` | Note |
+|---|---|---|---|---|
+| `0x00000000` | any | `0x00000000` | `0x00` | |
+| `0x80000000` | any | `0x80000000` | `0x00` | sqrt(−0) = −0 |
+| `0x7F800000` | any | `0x7F800000` | `0x00` | |
+| `0xFF800000` | any | `0x7FC00000` | `0x10` | |
+| `0xBF800000` | any | `0x7FC00000` | `0x10` | |
+| `0x80000001` | any | `0x7FC00000` | `0x10` | negative subnormal |
+| `0x7FC00001` | any | `0x7FC00000` | `0x00` | |
+| `0xFFC00000` | any | `0x7FC00000` | `0x00` | negative qNaN: NaN rule first, no NV |
+| `0x7F800001` | any | `0x7FC00000` | `0x10` | sNaN |
+| `0xFFA00000` | any | `0x7FC00000` | `0x10` | negative sNaN |
+| `0x3F800000` | any | `0x3F800000` | `0x00` | |
+| `0x40800000` | any | `0x40000000` | `0x00` | sqrt(4), even exponent |
+| `0x41100000` | any | `0x40400000` | `0x00` | sqrt(9) |
+| `0x3E800000` | any | `0x3F000000` | `0x00` | sqrt(0.25) |
+| `0x40000000` | RNE / RTZ / RDN / RMM | `0x3FB504F3` | `0x01` | sqrt(2), odd exponent |
+| `0x40000000` | RUP | `0x3FB504F4` | `0x01` | |
+| `0x3F000000` | RNE | `0x3F3504F3` | `0x01` | sqrt(0.5) |
+| `0x40400000` | RNE | `0x3FDDB3D7` | `0x01` | sqrt(3) |
+| `0x00000002` | any | `0x1A800000` | `0x00` | sqrt(2^-148) = 2^-74, exact |
+| `0x00000001` | RNE | `0x1A3504F3` | `0x01` | sqrt(2^-149) |
+| `0x7F7FFFFF` | RNE / RTZ / RDN / RMM | `0x5F7FFFFF` | `0x01` | |
+| `0x7F7FFFFF` | RUP | `0x5F800000` | `0x01` | significand carries |
+
+**Protocol boundaries**
+
+- `start = '1'` and `flush = '1'` at the same edge in IDLE: nothing is accepted and the unit stays IDLE.
+- `start = '1'` in BUSY or DONE: ignored. The running operation's result is unaffected.
+- `start` held high continuously: operations repeat as IDLE → (BUSY…) → DONE → IDLE → …, each using the operands present at its own accepting edge.
+- `flush` at the edge that would enter DONE: the unit goes IDLE and `done` never rises for that operation.
+- `flush` during DONE: IDLE after the edge, identical to the normal exit.
+- `rst` asserted in BUSY or DONE: immediately IDLE, with no `done` afterwards.
+- Invalid `rm`: same `result`, `flags` and protocol as `rm = "000"`.
+
+## Test strategy
+
+**Harness.** All tests use a free-running clock and start with an asynchronous `rst` pulse. A helper `run_op(is_sqrt, a, b, rm)` does the following:
+- Drives the operands and `start = '1'` for one accepting edge.
+- Replaces `a`, `b`, `rm` and `is_sqrt` by their bitwise complements while waiting. This makes capture part of every test.
+- Samples the outputs after each edge.
+- Returns `(result, flags, L)` from the DONE cycle.
+
+**Reference model.** An independent Python model built from `## Behavior` with exact arithmetic:
+- Operand classification follows the class table.
+- The special tables D1–D7 and S1–S4 are applied in priority order.
+- D8 uses `fractions.Fraction` for the exact quotient.
+- S5 uses `math.isqrt` on a scaled integer plus an exactness/sticky test.
+- Rounding to binary32 follows the `fp_round` contract rules (five modes, overflow table, tininess after rounding).
+- The model must first reproduce every row of `## Edge cases`. The tables are the ground truth, not the model.
+
+**Checks applied on every operation**
+- All 32 bits of `result` and all 5 bits of `flags` in the DONE cycle.
+- No `U`/`X`/`Z` on `result`/`flags` in DONE, nor on `busy`/`done` at any time after reset.
+- `busy` and `done` never both `'1'`.
+- `done` high for exactly one cycle.
+- `busy = '1'` on every cycle between acceptance and DONE.
+- NaN results are exactly `0x7FC00000`.
+- NV/DZ never coexist with OF/UF/NX.
+- `L ≤ 2` for special rows, `L ≤ 64` otherwise.
+
+**T1 — Directed vectors.** Run every row of the three data tables in `## Edge cases`, expanding "any" over the five valid modes. Square-root rows are run with at least two different `b` values (`0x3F800000` and `0x7F800001`). These tests pass or fail independently of the model.
+
+**T2 — Reset.**
+- With `rst = '1'` and no clock edge since assertion: `busy = '0'`, `done = '0'`.
+- Clock several edges with `rst = '1'` and `start = '1'`: the unit stays IDLE.
+- Start a long operation (1/3), assert `rst` asynchronously mid-BUSY between edges, and observe IDLE immediately. After release, no `done` appears for 70 cycles.
+- Then run 3/2 and check the correct result. This shows no stale state.
+
+**T3 — Handshake shape and latency.**
+- Run one long operation (1/3) and one special operation (1/0) and record the full `busy`/`done` trace. Compare with IDLE → BUSY×(L−1) → DONE×1 → IDLE and with the latency bounds.
+- With `start = '0'` for 70 cycles after reset: no `busy`, no `done`.
+- With `start` held high for 200 cycles and constant operands: each DONE is followed by at least one IDLE cycle, and every DONE carries the same correct result.
+
+**T4 — Operand capture.**
+- Control classes: inputs changed after the accepting edge ∈ {none, `a`, `b`, `rm`, `is_sqrt`, all}.
+- Base operation: `a = 0x3F800000`, `b = 0x40400000`, `rm = RUP`, division.
+- Change exactly one input per run, one cycle after acceptance: `a` → `0x40A00000`, `b` → `0x40E00000`, `rm` → RTZ, `is_sqrt` → 1.
+- The result must stay `0x3EAAAAAB` with flags `0x01` in every run.
+- Control run: apply each changed value at the accepting edge instead, and confirm the result differs. This proves the test values are distinguishing.
+- Repeat with a base square-root operation: sqrt(2), RUP.
+
+**T5 — Start ignored while BUSY/DONE.**
+- Start 1/3. On each BUSY cycle index in turn (one run per index, up to L−1), and in the DONE cycle, pulse `start` with different operands (4/2).
+- Exactly one `done` occurs with the 1/3 result, at the same `L` as the undisturbed run.
+- No second `done` follows unless `start` is high in a later IDLE cycle.
+
+**T6 — Flush.**
+- Control classes: flush position ∈ {IDLE, with `start` at the would-be accepting edge, each BUSY cycle index, the edge that would enter DONE, the DONE cycle}.
+- For each position: IDLE after the edge, and no `done` for the flushed operation over the next 70 cycles.
+- Immediately afterwards run a different operation (sqrt(9) after a flushed 1/3) and require its exact result and its normal `L`.
+- Also flush a special-case operation (1/0) on its accepting edge and, when its `L = 2`, on its BUSY cycle.
+
+**T7 — Operation selection (`is_sqrt`).**
+- Fixed `a = 0x41100000` (9.0), `b = 0x40400000` (3.0), RNE.
+- Toggling only `is_sqrt`: division gives `0x40400000` and square root gives `0x40400000`. These are equal by design, so this pair is not used.
+- Use instead `a = 0x41800000` (16.0), `b = 0x40000000` (2.0): division gives `0x41000000`, square root gives `0x40800000`.
+- With `is_sqrt = '1'`, sweep `b` over {`0`, `0x3F800000`, `0x7F800000`, `0x7F800001`, `0xFFFFFFFF`, random}. Result and flags must be identical for all `b`.
+- With `is_sqrt = '0'`, the same `b` sweep must change the result per the model.
+
+**T8 — Operand routing (division is not commutative).**
+- Run `(a, b)` and `(b, a)` for pairs with distinguishable quotients: (1, 3), (3, 2), (subnormal `0x00000001`, 1.0), (1.0, +0), (+0, inf).
+- Each direction must match its own expected value.
+- Vary only `a` with `b` fixed, then only `b` with `a` fixed, across {1, 2, 3, 5, 7} encoded as floats.
+
+**T9 — Sign.**
+- For 1/3 under each of the five modes, run all four sign combinations of `a` and `b`. Require `result(31) = a(31) xor b(31)`, and magnitudes following the RDN/RUP swap.
+- Repeat for the special rows D4–D7 (inf/x, x/inf, x/0, 0/x) with all four sign combinations.
+- For square root, toggling only `a(31)` on {zero, subnormal, normal, infinity, qNaN, sNaN} must match table S1–S5.
+
+**T10 — Special-case priority and classification.**
+- Build the full cross product of operand classes for `a` and `b`: {+0, −0, +subnormal, −subnormal, +normal, −normal, +inf, −inf, qNaN, sNaN, negative qNaN, negative sNaN}. That is 144 pairs. Run division and compare with tables D1–D8.
+- Use non-canonical NaN payloads (`0x7FC12345`, `0x7F812345`) so that payload propagation would be detected.
+- Boundary encodings for classification:
+  - `0x7F800001` (sNaN, smallest payload);
+  - `0x7FBFFFFF` (sNaN, largest);
+  - `0x7FC00000` (qNaN);
+  - `0x7F7FFFFF` (largest normal, not infinity);
+  - `0x00800000` (smallest normal);
+  - `0x007FFFFF` (largest subnormal);
+  - `0x00000001` (smallest subnormal).
+- Run each class through square root (12 vectors plus the boundary encodings).
+- For every special row, run all 8 `rm` values and require identical outputs.
+
+**T11 — Rounding-mode selection.**
+- For 1/3, −1/3, 2/3, sqrt(2), sqrt(`0x7F7FFFFF`), `0x00800000`/3 and the two overflow rows, run all 8 `rm` values and compare with the tables and the model.
+- Assert that at least one vector separates each pair of valid modes: RNE/RTZ, RTZ/RUP, RDN/RUP via sign, RNE/RMM.
+- For RNE/RMM use an exact tie in the quotient, for example `a = 0x3F800001`-style operands chosen by the model search. The test must assert that the model found such a tie vector and that RNE and RMM results differ on it.
+- Invalid `rm` rows must equal the RNE rows.
+
+**T12 — Subnormal operands and results.**
+- Division with `a` subnormal walking a single one over fraction bits 0..22 and `b = 1.0`: the result must equal `a` with flags 0.
+- Division with `b` subnormal walking a single one and `a = 2^-126` (`0x00800000`): the result is the exact power of two from the model.
+- Both operands subnormal, with asymmetric patterns (`0x00012345` / `0x00000007`).
+- Square root of a single-one subnormal walked over bits 0..22: even positions give NX, odd positions give exact powers of two, per the model.
+- Square root of `0x007FFFFF` and `0x00800000`.
+- Results in the subnormal range: `0x00800000 / k` for `k` ∈ {2, 3, 4, 5, 7, 2^10, 2^23, 2^24, 2^25} under all five modes and both signs. Check UF exactly per the model, including exact subnormals with UF = 0.
+
+**T13 — Overflow and underflow thresholds.**
+- Vary only `b` across powers of two with `a = 0x7F7FFFFF`: `b` = 1.0 (exact, no flags), 0.5 (overflow), and `0x3F7FFFFF`.
+- Vary only `b` with `a = 0x00800000`: 1.0, 2.0 (exact subnormal), 3.0 (UF+NX), 2^24 (below half of the smallest subnormal), under five modes.
+- Run the tiny-after-rounding rows (`0x00FFFFFF / 2`) under five modes and both signs.
+
+**T14 — Square-root exponent parity and exactness.**
+- Perfect squares `n²` for n = 1..64 and (2^12 − 1)², as floats: exact result, flags 0.
+- For radicands `m × 2^k` with fixed `m` ∈ {1.0, 1.5, `0x3FFFFFFF` significand} and `k` swept over 8 consecutive exponents: the result must follow the model. Even and odd `k` alternate between two distinct fraction patterns, which shows that the exponent parity is honored.
+- `(n² + 1 ulp)` and `(n² − 1 ulp)` radicands must report NX and correct directed rounding in all modes.
+
+**T15 — Sequence independence.** Run A, B, A with A and B from different classes:
+- long division, then special, then the same long division;
+- square root, then division, then the same square root;
+- operation, flush mid-way, then the same operation.
+
+Both A runs must give identical `result`, `flags` and `L`.
+
+**T16 — Randomized comparison.** At least 3,000 divisions and 3,000 square roots against the model, with a fixed, logged seed.
+- Operands are drawn from a mixture:
+  - uniform 32-bit;
+  - normals with random exponent in a narrow band around 127;
+  - exponent extremes (1..3, 252..254);
+  - subnormals;
+  - fractions all-ones or all-zeros or single-bit;
+  - special encodings with probability about 10%.
+- `rm` is uniform over 0..7.
+- For square root, the sign is positive with probability 80%.
+- Between operations, randomly insert idle cycles (0..3) and, with probability about 5%, a flushed operation.
+- All per-operation checks listed above apply.
